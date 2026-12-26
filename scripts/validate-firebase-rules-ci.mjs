@@ -1093,9 +1093,16 @@ export function validateFirebaseRulesCi() {
     );
     assertIncludes(
         deployProd,
-        'needs: [validation-source, production-validation-gate, validate-production-smoke-config]',
+        'needs: [prepare-deploy, production-validation-gate, validate-production-smoke-config]',
         'Production deploy gate'
     );
+    for (const job of ['production-validation-gate', 'validate-production-smoke-config', 'prepare-deploy']) {
+        assertIncludes(
+            deployProd.slice(deployProd.indexOf('\n  deploy:\n'), deployProd.indexOf('\n    environment: production\n')),
+            `needs.${job}.result == 'success'`,
+            'Production deploy requires every gate'
+        );
+    }
     assertIncludes(
         deployProd,
         "needs.validation-source.outputs.change_impact != 'spec-only'",
