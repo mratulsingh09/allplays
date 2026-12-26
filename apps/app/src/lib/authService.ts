@@ -29,6 +29,7 @@ import {
 } from './adapters/legacyAuth';
 import { createLogger } from './logger';
 import { getPrimaryAppCheckHeaders } from './adapters/legacyFirebaseAppCheck';
+import { readMyParentMembershipRequests, readUserProfile, type AuthReadResult } from './adapters/authLinkReads';
 import { loadAuthProfileViaRest } from './adapters/legacyAuthProfileRest';
 import { raceFirstSuccessfulRead } from './adapters/legacyHedgedRead';
 import {
@@ -1115,14 +1116,14 @@ export async function hydrateFirebaseUser(user: FirebaseUser, options: HydrateFi
   let profile: Record<string, unknown> = {};
   let profileHydration: ProfileHydrationStatus = 'success';
   let parentLinkStatus: ParentLinkStatus = 'pending';
+  let profileServerConfirmed = false;
   const dbModulePromise = loadLegacyAuthDb();
-  let membershipRequestsResult: PromiseSettledResult<unknown[]> | undefined;
+  let membershipRequestsResult: PromiseSettledResult<AuthReadResult<unknown[]>> | undefined;
   let ownedTeamsResult: PromiseSettledResult<Array<Record<string, unknown>>> | undefined;
-  const membershipRequestsTask = dbModulePromise
-    .then((dbModule) => dbModule.listMyParentMembershipRequests(user.uid))
+  const membershipRequestsTask = readMyParentMembershipRequests(user.uid)
     .then(
-      (value): PromiseSettledResult<unknown[]> => ({ status: 'fulfilled', value }),
-      (reason): PromiseSettledResult<unknown[]> => ({ status: 'rejected', reason })
+      (value): PromiseSettledResult<AuthReadResult<unknown[]>> => ({ status: 'fulfilled', value }),
+      (reason): PromiseSettledResult<AuthReadResult<unknown[]>> => ({ status: 'rejected', reason })
     )
     .then((result) => {
       membershipRequestsResult = result;
@@ -1150,13 +1151,17 @@ export async function hydrateFirebaseUser(user: FirebaseUser, options: HydrateFi
 
   try {
     const profileResult = await raceFirstSuccessfulRead({
-      primary: () => dbModulePromise.then((dbModule) => dbModule.getUserProfile(user.uid)),
-      fallback: () => loadAuthProfileViaRest({ auth, user, timeoutMs: profileHydrationTimeoutMs }),
+      primary: () => readUserProfile(user.uid),
+      fallback: async () => ({
+        value: await loadAuthProfileViaRest({ auth, user, timeoutMs: profileHydrationTimeoutMs }),
+        serverConfirmed: true
+      }),
       label: 'Profile load',
       fallbackDelayMs: profileRestHedgeDelayMs,
       primaryTimeoutMs: profileHydrationTimeoutMs
     });
-    profile = profileResult.value || {};
+    profile = profileResult.value.value || {};
+    profileServerConfirmed = profileResult.value.serverConfirmed;
     if (profileResult.source === 'fallback') {
       logger.warn('Loaded profile through authenticated REST after the SDK read was slow.', {
         error: profileResult.primaryError || new Error('Profile SDK read exceeded the REST hedge delay.')
@@ -1176,13 +1181,13 @@ export async function hydrateFirebaseUser(user: FirebaseUser, options: HydrateFi
   // signed-in shell wait.
   await accessEnrichmentDeadline;
 
-  const syncApprovedMemberships = async (result: PromiseSettledResult<unknown[]>): Promise<void> => {
+  const syncApprovedMemberships = async (result: PromiseSettledResult<AuthReadResult<unknown[]>>): Promise<void> => {
     try {
       if (result.status === 'rejected') throw result.reason;
       const { mergeApprovedParentMembershipRequests } = await loadLegacyParentMembershipUtils();
-      const parentRequestSync = mergeApprovedParentMembershipRequests(profile, result.value);
-      // An identity-only profile or offline cache cannot prove there are no links.
-      const canConfirmEmpty = profileHydration === 'success' && navigator.onLine;
+      const parentRequestSync = mergeApprovedParentMembershipRequests(profile, result.value.value);
+      // Neither a cache hit nor an optimistic local write proves a link is absent.
+      const canConfirmEmpty = profileServerConfirmed && result.value.serverConfirmed;
       parentLinkStatus = canConfirmEmpty || parentRequestSync.changed ? 'ready' : 'failed';
       if (!parentRequestSync.changed) return;
       Object.assign(profile, parentRequestSync.userUpdate);
