@@ -29,7 +29,7 @@ const dbMocks = vi.hoisted(() => ({
     getTeams: vi.fn(),
     updateTeam: vi.fn(),
     addGame: vi.fn(),
-    addPractice: vi.fn(),
+    addEvent: vi.fn(),
     cancelOccurrence: vi.fn(),
     getTrackedCalendarEventUids: vi.fn(),
     createRideOffer: vi.fn(),
@@ -623,8 +623,19 @@ describe('React app schedule service contract integration', () => {
         expect(detailSource).toContain('onSourcePartial: () => {');
         expect(detailSource).toContain('return { children, events, isPartial: sourcePartial };');
         expect(detailSource).toContain('events = teamEvents.filter((event) => event.id === requestedEventId);');
-        expect(scheduleServiceSource).toContain('const breakdown = buildGameDayRsvpBreakdown({');
-        expect(scheduleServiceSource).toContain('(breakdown.grouped.going || [])');
+    });
+
+    it('uses the shared RSVP breakdown for staff lineup preview and save while keeping auto-fill Going-only', () => {
+        const rosterSource = getScheduleServiceSlice('function buildLineupPlayersWithRsvpStatus', 'function hasLineupAssignments');
+        const previewSource = getScheduleServiceSlice('export async function loadAutoFilledLineupDraftPreviewForApp', 'export async function saveScheduledGameLineupDraftForApp');
+
+        expect(rosterSource).toContain('const breakdown = buildGameDayRsvpBreakdown({');
+        expect(rosterSource).toContain("['not_responded', 'not_going', 'maybe', 'going']");
+        expect(rosterSource).toContain('breakdown.grouped[status]');
+        expect(rosterSource).toContain("availablePlayers.filter((player) => player.rsvpStatus === 'going')");
+        expect(previewSource).toContain('buildLineupPlayersWithRsvpStatus(players, rsvps)');
+        expect(scheduleServiceSource.split('buildLineupPlayersWithRsvpStatus(players, rsvps)')).toHaveLength(3);
+        expect(scheduleServiceSource).toContain('buildAutoFilledLineupDraft({ formationId, goingPlayers, previousGamePlan:');
     });
 
     it('loads parent schedule data through existing site contracts without duplicating schemas', async () => {
@@ -1135,7 +1146,7 @@ describe('React app schedule service contract integration', () => {
             adminEmails: []
         });
         dbMocks.addGame.mockResolvedValue('game-new');
-        dbMocks.addPractice.mockResolvedValue('practice-new');
+        dbMocks.addEvent.mockResolvedValue('practice-new');
         const coach = { uid: 'coach-1', email: 'coach@example.com', displayName: 'Coach' };
 
         await expect(createScheduleImportGame('team-1', {
@@ -1193,9 +1204,11 @@ describe('React app schedule service contract integration', () => {
             }
         }, coach)).resolves.toBe('practice-new');
 
-        expect(dbMocks.addPractice).toHaveBeenCalledWith('team-1', expect.objectContaining({
+        expect(dbMocks.addEvent).toHaveBeenCalledWith('team-1', expect.objectContaining({
             type: 'practice',
             title: 'Speed Session',
+            homeScore: null,
+            awayScore: null,
             opponent: null,
             status: 'scheduled',
             createdBy: 'coach-1',

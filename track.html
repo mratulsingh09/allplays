@@ -17,26 +17,7 @@
   <meta name="robots" content="noindex,nofollow">
     <link rel="icon" type="image/png" href="img/logo_small.png">
     <title>Track Game - ALL PLAYS</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script>
-        tailwind.config = {
-            theme: {
-                extend: {
-                    colors: {
-                        primary: {
-                            50: '#eef2ff',
-                            100: '#e0e7ff',
-                            500: '#6366f1',
-                            600: '#4f46e5',
-                            700: '#4338ca',
-                            800: '#3730a3',
-                            900: '#312e81'
-                        }
-                    }
-                }
-            }
-        }
-    </script>
+    <link rel="stylesheet" href="css/tailwind.generated.css?v=1">
     <style>
         body {
             font-family: 'Montserrat', 'Roboto', sans-serif;
@@ -275,14 +256,14 @@
 
     <script type="module">
         import { getTeamScorePair } from './js/season-record.js';
-        import { getGameDayTeamContext, getGame, getPlayers, getConfigs, logStatEvent, updatePlayerStats, updateGame, getMyRsvp, collection, getDocs, deleteDoc, query } from './js/db.js?v=4433220';
+        import { getGameDayTeamContext, getGame, getPlayers, getConfigs, logStatEvent, updatePlayerStats, updateGame, getMyRsvp, collection, getDocs, deleteDoc, query } from './js/db.js?v=4433223';
         import { db } from './js/firebase.js?v=4433197';
         import { writeBatch, runTransaction, doc, setDoc, addDoc } from './js/firebase.js?v=4433197';
-        import { renderHeader, renderFooter, getUrlParams, escapeHtml } from './js/utils.js?v=443396';
-        import { checkAuth } from './js/auth.js?v=4433225';
+        import { renderHeader, renderFooter, getUrlParams, escapeHtml } from './js/utils.js?v=443398';
+        import { checkAuth } from './js/auth.js?v=4433227';
         import { isAISummaryEnabled, applyAISummaryAvailability } from './js/track-ai-summary.js';
         import { resolveSummaryRecipient } from './js/live-tracker-email.js?v=1';
-        import { hasScorekeepingTeamAccess } from './js/team-access.js?v=44338';
+        import { hasScorekeepingTeamAccess } from './js/team-access.js?v=44339';
         import { commitStandardTrackerFinishData, resetStandardTrackerData } from './js/track-finish.js?v=7';
         import { getPrivatePlayerStatIds } from './js/stat-leaderboards.js?v=4';
         import { getLiveStatsEpoch, readLiveStatsForWrite } from './js/live-aggregate-stats.js?v=2';
@@ -662,11 +643,13 @@
                 currentConfig.columns.forEach(col => {
                     const isPoints = col.toUpperCase() === 'PTS' || col.toUpperCase() === 'POINTS';
                     const statKey = col.toLowerCase();
+                    const savedCount = gameState.opponentStats[opp.id]?.[statKey];
+                    const count = Number.isSafeInteger(savedCount) && savedCount >= 0 ? savedCount : 0;
 
                     if (isPoints) {
                         rowHTML += `<td class="stat-cell-wide p-1">
                             <div class="flex flex-col items-center gap-1">
-                                <div class="font-bold text-sm text-red-600" id="stat-${opp.id}-${statKey}">0</div>
+                                <div class="font-bold text-sm text-red-600" id="stat-${opp.id}-${statKey}">${count}</div>
                                 <div class="flex gap-0.5">
                                     <button class="stat-btn bg-red-50 text-red-600 border border-red-300 rounded w-5 h-5 text-xs font-bold hover:bg-red-100"
                                         onclick="incrementStat('${opp.id}', '${statKey}', 1, true)">1</button>
@@ -680,7 +663,7 @@
                     } else {
                         rowHTML += `<td class="stat-cell p-1">
                             <div class="flex flex-col items-center gap-1">
-                                <div class="font-bold text-sm text-red-600" id="stat-${opp.id}-${statKey}">0</div>
+                                <div class="font-bold text-sm text-red-600" id="stat-${opp.id}-${statKey}">${count}</div>
                                 <div class="flex gap-0.5">
                                     <button class="stat-btn bg-orange-50 text-orange-600 border border-orange-300 rounded w-5 h-5 text-xs font-bold hover:bg-orange-100"
                                         onclick="incrementStat('${opp.id}', '${statKey}', 1, true)">+</button>
