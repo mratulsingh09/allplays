@@ -1238,6 +1238,119 @@ test('real mode follows canonical game, lineup, clock, reset, reaction, and pass
     expect(pageErrors).toEqual([]);
 });
 
+for (const width of [390, 1280]) {
+    test(`manual score sides stay correct through live updates and reload at ${width}px`, async ({ page, baseURL, browser }, testInfo) => {
+        const errors = collectPageErrors(page);
+        await page.setViewportSize({ width, height: 800 });
+        const stubViewer = async (viewer) => {
+            await viewer.route('**/*', route =>
+                new URL(route.request().url()).origin === baseURL ? route.fallback() : route.abort());
+            await stubRealOverlayModules(viewer);
+            await stubYouTubeEmbed(viewer);
+        };
+        const openPlays = async (viewer) => {
+            const panel = viewer.locator('#plays-panel');
+            if (!(await panel.isVisible())) await viewer.getByRole('button', { name: 'Plays', exact: true }).click();
+            await expect(panel).toBeVisible();
+        };
+        await stubViewer(page);
+        await page.addInitScript(() => {
+            window.__OVERLAY_ACTION_TEST_GAME__ = { homeScore: 0, awayScore: 0 };
+            window.__OVERLAY_HISTORY__ = JSON.parse(sessionStorage.getItem('manual-score-history') ?? '[]');
+        });
+        await page.goto(`${baseURL}/live-game-overlay.html?teamId=team-1&gameId=game-1`);
+        await expect(page.locator('#history-status')).toContainText('History checked');
+        await openPlays(page);
+        const list = page.locator('#event-list');
+        const cards = list.locator('.event-card');
+        await expect(cards).toHaveCount(0);
+        await expect.poll(() => page.evaluate(() => typeof window.__OVERLAY_EVENT_CALLBACK__)).toBe('function');
+
+        const edits = [[0, 1, 'Away'], [1, 1, 'Home'], [1, 0, 'Away'], [0, 0, 'Home'], [2, 1, null]];
+        const events = edits.map(([homeScore, awayScore], index) => ({
+            id: `app-live-adjustment-${index}`, type: 'score_update', homeScore, awayScore,
+            previousHomeScore: edits[index - 1]?.[0] ?? 0, previousAwayScore: edits[index - 1]?.[1] ?? 0,
+            description: `Score update: Home ${homeScore}, Away ${awayScore}.`, createdAt: 1000 + index
+        }));
+        const expectRow = async (index, viewer = page) => {
+            const row = viewer.locator(`#event-list [data-event-id="${events[index].id}"]`);
+            const side = edits[index][2];
+            const tag = row.locator('.event-side-tag');
+            await expect(row).toHaveCount(1);
+            await expect(row).toHaveAttribute('data-tone', `${side?.toLowerCase() ?? 'neutral'}-score`);
+            if (side) {
+                await expect(tag).toBeVisible();
+                await expect(tag).toHaveText(side);
+            }
+            else {
+                await expect(tag).toHaveCount(0);
+                await expect(row.locator('.event-label')).toHaveText('SCORE');
+                expect(await row.evaluate(node => getComputedStyle(node, '::before').display)).toBe('none');
+            }
+            await expect(row.locator('.event-description')).toHaveText(events[index].description);
+            await expect(row.locator('.event-player')).toHaveCount(0);
+        };
+        const deliver = (snapshot) => page.evaluate(rows => {
+            sessionStorage.setItem('manual-score-history', JSON.stringify(rows));
+            window.__OVERLAY_HISTORY__ = rows;
+            window.__OVERLAY_EVENT_CALLBACK__(rows);
+        }, snapshot);
+
+        for (let index = 0; index < events.length; index++) {
+            if (index === 2) {
+                await page.evaluate(() => window.__OVERLAY_EVENT_ERROR__(new Error('Feed disconnected')));
+                await expect(page.locator('#connection-message')).toContainText('Play-by-play is temporarily unavailable');
+                await expectRow(0);
+                await page.evaluate(() => window.dispatchEvent(new Event('online')));
+            }
+            await deliver(events.slice(0, index + 1));
+            await expect(page.locator('#home-score')).toHaveText(String(edits[index][0]));
+            await expect(page.locator('#away-score')).toHaveText(String(edits[index][1]));
+            await expectRow(index);
+        }
+
+        await page.reload();
+        await expect(page.locator('#history-status')).toContainText('History checked');
+        await openPlays(page);
+        await expect(cards).toHaveCount(events.length);
+        for (let index = 0; index < events.length; index++) await expectRow(index);
+        await expect(page.locator('#home-score')).toHaveText('2');
+        await expect(page.locator('#away-score')).toHaveText('1');
+        expect(errors).toEqual([]);
+        await page.screenshot({ path: testInfo.outputPath(`manual-score-${width}.png`) });
+
+        const fresh = await browser.newPage({ viewport: { width, height: 800 }, timezoneId: 'Pacific/Auckland' });
+        try {
+            await stubViewer(fresh);
+            const mixed = [
+                { id: 'tracked-goal', type: 'goal', description: 'Tracked goal', playerId: 'p9',
+                    playerNumber: '9', playerName: 'Player 9', statKey: 'goals', value: 1, createdAt: 1005 },
+                { id: 'away-stat', type: 'stat', description: 'Away shot', statKey: 'shots', value: 1,
+                    isOpponent: true, createdAt: 1006 },
+                { id: 'clock-paused', type: 'clock_pause', description: 'Clock paused', createdAt: 1007 }
+            ];
+            await fresh.addInitScript(rows => { window.__OVERLAY_HISTORY__ = rows; }, [...events, ...mixed]);
+            await fresh.goto(page.url());
+            await expect(fresh.locator('#history-status')).toContainText('History checked');
+            await openPlays(fresh);
+            await expect(fresh.locator('#event-list .event-card')).toHaveCount(events.length + mixed.length);
+            for (let index = 0; index < events.length; index++) await expectRow(index, fresh);
+            const goal = fresh.locator('#event-list [data-event-id="tracked-goal"]');
+            await expect(goal.locator('.event-side-tag')).toHaveText('Home');
+            await expect(goal.locator('.event-label')).toHaveText('GOAL');
+            await expect(goal.getByRole('link', { name: '#9 Player 9' })).toHaveAttribute('href', /player\.html/);
+            await expect(fresh.locator('#event-list [data-event-id="away-stat"] .event-side-tag')).toHaveText('Away');
+            const clock = fresh.locator('#event-list [data-event-id="clock-paused"]');
+            await expect(clock).toHaveAttribute('data-tone', 'system');
+            await expect(clock.locator('.event-side-tag')).toHaveCount(0);
+            await expect(fresh.locator('#home-score')).toHaveText('2');
+            await expect(fresh.locator('#away-score')).toHaveText('1');
+        } finally {
+            await fresh.close();
+        }
+    });
+}
+
 test('live event feed exposes bounded full history with explicit team context', async ({ page, baseURL }) => {
     const pageErrors = collectPageErrors(page);
     await stubRealOverlayModules(page);

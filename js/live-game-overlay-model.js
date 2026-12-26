@@ -435,21 +435,44 @@ export function parseYouTubeReplayTelemetry(data) {
     };
 }
 
+function getManualScoreSide(event) {
+    // Preserve the decision (including neutral) after current scores are oriented
+    // for the scoreboard. The previous scores stay in the raw hub order.
+    if (event.manualScoreSide === 'home' || event.manualScoreSide === 'away' || event.manualScoreSide === null) {
+        return event.manualScoreSide;
+    }
+    const { previousHomeScore, previousAwayScore, homeScore, awayScore } = event;
+    if ([previousHomeScore, previousAwayScore, homeScore, awayScore].every(Number.isFinite)) {
+        const homeChanged = homeScore !== previousHomeScore;
+        const awayChanged = awayScore !== previousAwayScore;
+        return homeChanged === awayChanged ? null : homeChanged ? 'home' : 'away';
+    }
+    return typeof event.isOpponent === 'boolean' ? (event.isOpponent ? 'away' : 'home') : null;
+}
+
+function withManualScoreSide(event) {
+    return toText(event.type).toLowerCase() === 'score_update'
+        ? { ...event, manualScoreSide: getManualScoreSide(event) }
+        : event;
+}
+
 export function getOverlayEventTone(event = {}) {
     const type = toText(event.type).toLowerCase();
     const statKey = toText(event.statKey).toLowerCase();
     if (type === 'reset' || ['clock_pause', 'clock_start', 'clock_sync', 'period_change', 'undo', 'log_remove'].includes(type)) {
         return 'system';
     }
-    if (type === 'goal' || type === 'football_score' || type === 'score_update' || ['pts', 'points', 'goals'].includes(statKey)) {
+    if (type === 'score_update') return `${getManualScoreSide(event) ?? 'neutral'}-score`;
+    if (type === 'goal' || type === 'football_score' || ['pts', 'points', 'goals'].includes(statKey)) {
         return event.isOpponent ? 'away-score' : 'home-score';
     }
     return event.isOpponent ? 'away' : 'home';
 }
 
 export function normalizeOverlayEvent(event = {}, index = 0) {
+    event = withManualScoreSide(event);
     const tone = getOverlayEventTone(event);
-    const isScore = tone === 'home-score' || tone === 'away-score';
+    const isScore = tone === 'home-score' || tone === 'away-score' || tone === 'neutral-score';
     const statKey = toText(event.statKey).toLowerCase();
     const description = toText(event.description, isScore ? 'Score recorded' : 'Game update');
     return {
@@ -463,7 +486,7 @@ export function normalizeOverlayEvent(event = {}, index = 0) {
             ? undefined
             : Math.max(0, toFiniteNumber(event.gameClockMs)),
         tone,
-        label: isScore
+        label: tone === 'neutral-score' ? 'SCORE' : isScore
             ? (statKey === 'goals' || event.type === 'goal'
                 ? 'GOAL'
                 : (['pts', 'points'].includes(statKey) && toFiniteNumber(event.value) > 0
@@ -517,7 +540,8 @@ function scoreboardNames(team, game) {
 
 export function createOverlayState({ team = {}, game = {}, players = [], events = [], chatMessages = [] } = {}) {
     const normalizedPlayers = players.map(normalizePlayer);
-    const normalizedEvents = sortNewestFirst(events.map((event, index) => normalizeOverlayEvent(normalizeLiveEventScores(game, event), index)));
+    const normalizedEvents = sortNewestFirst(events.map((event, index) =>
+        normalizeOverlayEvent(normalizeLiveEventScores(game, withManualScoreSide(event)), index)));
     const normalizedChat = sortNewestFirst(chatMessages.map(normalizeChatMessage));
     const liveBaseline = createLiveBaseline(game);
     return {
@@ -921,7 +945,7 @@ function applyEventStat(state, event) {
 export function applyOverlayEvents(state, incomingEvents = []) {
     if (!state) return state;
     incomingEvents.forEach((rawEvent, index) => {
-        rawEvent = normalizeLiveEventScores(state.game, rawEvent);
+        rawEvent = normalizeLiveEventScores(state.game, withManualScoreSide(rawEvent));
         const event = normalizeOverlayEvent(rawEvent, index);
         if (state.eventIds.has(event.id)) return;
 

@@ -1,3 +1,4 @@
+import { fingerprintReplayActions, isTrackedReplayScore } from '../../js/live-game-overlay-actions.js';
 import { describe, expect, it } from 'vitest';
 import {
     applyOverlayEvents,
@@ -16,6 +17,7 @@ import {
     getOverlayReplayStartAt,
     getSafeOverlayProviderUrl,
     hasCompletedReplayLifecycle,
+    normalizeOverlayEvent,
     parseYouTubeReplayTelemetry,
     reconcileOverlayLiveEvents,
     resolvePublicProjectionVideoOptions,
@@ -32,6 +34,97 @@ const stateTools = {
     applyViewerEventToState,
     collectVisibleLiveEventsSequentially
 };
+
+describe('manual score sides in the overlay', () => {
+    const scoreUpdate = (id, previousHomeScore, previousAwayScore, homeScore, awayScore, extra = {}) => ({
+        id: `app-live-${id}`, type: 'score_update',
+        previousHomeScore, previousAwayScore, homeScore, awayScore, createdAt: id, ...extra
+    });
+
+    it.each([
+        [0, 0, 0, 1, 'away'], [0, 1, 1, 1, 'home'],
+        [1, 1, 1, 0, 'away'], [1, 0, 0, 0, 'home']
+    ])('shows %i–%i to %i–%i as a %s adjustment', (prevHome, prevAway, home, away, side) => {
+        const raw = scoreUpdate(1, prevHome, prevAway, home, away, { isOpponent: side === 'home' });
+        expect(getOverlayEventTone(raw)).toBe(`${side}-score`);
+        expect(normalizeOverlayEvent(raw)).toMatchObject({
+            manualScoreSide: side, label: 'SCORE', isOpponent: side === 'home'
+        });
+    });
+
+    it.each([
+        ['both totals changed', { homeScore: 4, awayScore: 7, isOpponent: true }, null],
+        ['neither total changed', { homeScore: 3, awayScore: 8, isOpponent: false }, null],
+        ['missing total', { awayScore: undefined }, null],
+        ['null total', { awayScore: null }, null],
+        ['non-finite total', { awayScore: Infinity, isOpponent: true }, 'away'],
+        ['unknown previous score', { previousHomeScore: null, isOpponent: false }, 'home'],
+        ['non-boolean flag', { previousAwayScore: undefined, isOpponent: 'true' }, null],
+        ['numeric text', { homeScore: '3' }, null]
+    ])('handles %s without guessing from the description', (_name, overrides, side) => {
+        const description = 'Home scored';
+        const event = normalizeOverlayEvent(scoreUpdate(1, 3, 8, 3, 7, { description, ...overrides }));
+        const expected = { manualScoreSide: side, tone: `${side ?? 'neutral'}-score`, label: 'SCORE', description };
+        expect(event).toMatchObject(expected);
+        expect(normalizeOverlayEvent(event)).toMatchObject(expected);
+    });
+
+    it.each(['venue', 'team-opponent'])('preserves sides through rebuild and delayed delivery in %s storage', (scoreOrientation) => {
+        const orient = (home, away) => scoreOrientation === 'venue' ? [home, away] : [away, home];
+        const [homeScore, awayScore] = orient(3, 8);
+        const game = { isHome: false, scoreOrientation, homeScore, awayScore };
+        const away = scoreUpdate(1, 3, 8, 3, 7);
+        const home = scoreUpdate(2, 3, 7, 4, 7);
+        const neutral = scoreUpdate(3, 4, 7, 4, 7);
+        const initial = createOverlayState({ game, events: [home, away, neutral] });
+        const display = (state) => state.events.map(event => [event.id, event.manualScoreSide, event.tone]);
+        const expected = [
+            [neutral.id, null, 'neutral-score'],
+            [home.id, 'home', 'home-score'],
+            [away.id, 'away', 'away-score']
+        ];
+        expect(display(initial)).toEqual(expected);
+        expect([initial.events[2].homeScore, initial.events[2].awayScore]).toEqual(orient(3, 7));
+
+        const incremental = createOverlayState({ game });
+        applyOverlayEvents(incremental, [away]);
+        expect([incremental.homeScore, incremental.awayScore]).toEqual(orient(3, 7));
+        applyOverlayEvents(incremental, [home, neutral, away]);
+        expect(display(incremental)).toEqual(expected);
+
+        const reconciled = createOverlayState({ game });
+        reconcileOverlayLiveEvents(reconciled, [home], stateTools);
+        for (const events of [[neutral, home, away, home], initial.events]) {
+            reconcileOverlayLiveEvents(reconciled, events, stateTools);
+            expect(display(reconciled)).toEqual(expected);
+            expect([reconciled.homeScore, reconciled.awayScore]).toEqual(orient(4, 7));
+            expect(reconciled.stats).toEqual({});
+        }
+        expect([incremental.homeScore, incremental.awayScore]).toEqual(orient(4, 7));
+    });
+
+    it('preserves replay revisions, tracker credit and fallback descriptions in completed history', async () => {
+        const goal = { id: 'goal', type: 'goal', statKey: 'goals', value: 1, playerId: 'p1',
+            isOpponent: false, homeScore: 1, awayScore: 0, createdAt: 1, description: 'Tracked goal' };
+        const manual = scoreUpdate(2, 1, 0, 2, 1);
+        const clock = { id: 'clock', type: 'clock_pause', createdAt: 3 };
+        const state = createOverlayState({ game: { status: 'completed' } });
+        reconcileOverlayLiveEvents(state, [goal, manual, clock], stateTools);
+
+        const [clockRow, manualRow, goalRow] = state.events;
+        expect(clockRow).toMatchObject({ tone: 'system', label: '' });
+        expect(goalRow).toMatchObject({ tone: 'home-score', label: 'GOAL', playerId: 'p1' });
+        expect(manualRow).toMatchObject({ tone: 'neutral-score', label: 'SCORE', description: 'Score recorded' });
+        expect(state.events.filter(event => isTrackedReplayScore(event)).map(event => event.id)).toEqual(['goal']);
+        expect(state.stats).toEqual({ p1: { goals: 1 } });
+        expect([state.homeScore, state.awayScore]).toEqual([2, 1]);
+        const legacyRows = [clock, { ...manual, description: 'Score recorded' }, goal].map(event => ({
+            ...event, period: '', createdAtMs: event.createdAt, serverCreatedAtMs: event.createdAt,
+            description: event.description ?? 'Game update'
+        }));
+        expect(await fingerprintReplayActions(state.events)).toBe(await fingerprintReplayActions(legacyRows));
+    });
+});
 
 describe('live game overlay model', () => {
     it('uses the ordered statsheet completion lifecycle without accepting contradictions', () => {
