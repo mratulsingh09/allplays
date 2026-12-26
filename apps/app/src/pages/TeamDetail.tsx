@@ -37,7 +37,7 @@ import { isRetryableAppServiceError, toAppServiceError, type AppServiceError } f
 import { useAppAsyncOperation } from '../lib/useAsyncOperation';
 import { getEventDetailPath } from '../lib/homeLogic';
 import { createStaffRsvpReminderPreviewLoader, loadParentSchedule, sendStaffRsvpReminder, type StaffRsvpReminderSendResult } from '../lib/scheduleService';
-import { getScheduleTitle, type ParentScheduleEvent, type StaffRsvpReminderPreview } from '../lib/scheduleLogic';
+import { getScheduleTitle, isCompletedScheduleEvent, type ParentScheduleEvent, type StaffRsvpReminderPreview } from '../lib/scheduleLogic';
 import { loadParentTeamDetail, loadParentTeamDetailBootstrap, loadTeamDetailInsights, loadTeamDetailSponsors, loadTeamRosterParentInvites, loadTeamStaffPermissions, loadTeamTrackingAdmin, type TeamDetailEvent, type TeamDetailModel, type TeamDetailStatTrackerConfig, type TeamRosterParentInviteSummary, type TeamTrackingAdminItem } from '../lib/teamDetailService';
 import { useViewLoadTimer } from '../lib/viewLoadTiming';
 import { buildTeamDetailNavigation, type TeamNavigationItem, type TeamNavigationSection } from '../lib/teamNavigation';
@@ -1253,8 +1253,11 @@ function buildTeamSchedulePreviewGroups(
     .filter((event) => isUpcomingTeamDetailEvent(event, now))
     .sort((a, b) => a.date.getTime() - b.date.getTime());
   const recent = events
-    .filter((event) => event.type === 'game' && (event.status.toLowerCase() === 'completed' ||
-      (event.homeScore !== null && event.awayScore !== null && event.date.getTime() < now)))
+    .filter((event) => event.type === 'game' && (
+      isCompletedScheduleEvent(event) ||
+      (event.homeScore !== null && event.awayScore !== null &&
+        event.date.getTime() < now && !isUpcomingTeamDetailEvent(event, now))
+    ))
     .sort((a, b) => b.date.getTime() - a.date.getTime());
 
   return {
@@ -1291,7 +1294,7 @@ function resolveSchedulePreviewTrackerConfig(
 
 function isUpcomingTeamDetailEvent(event: TeamDetailEvent, now = Date.now()) {
   return !event.isCancelled
-    && event.status.toLowerCase() !== 'completed'
+    && !isCompletedScheduleEvent(event)
     && event.date.getTime() >= now - 3 * 60 * 60 * 1000;
 }
 

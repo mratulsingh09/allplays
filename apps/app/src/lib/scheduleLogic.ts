@@ -1219,7 +1219,7 @@ export function formatRideDirection(direction: unknown) {
   return 'To event';
 }
 
-function isCompletedScheduleEvent(event: Pick<ParentScheduleEvent, 'status' | 'liveStatus'>) {
+export function isCompletedScheduleEvent(event: Pick<ParentScheduleEvent, 'status' | 'liveStatus'>) {
   const status = String(event.status || '').toLowerCase();
   const liveStatus = String(event.liveStatus || '').toLowerCase();
   return status === 'completed' || status === 'final' || liveStatus === 'completed' || liveStatus === 'final';
