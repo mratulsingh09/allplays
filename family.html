@@ -334,7 +334,7 @@
         const link = document.createElement('a');
         link.href = url;
         const filename = filterValue
-          ? `${document.getElementById('player-filter')?.selectedOptions[0]?.textContent || 'player'}-schedule.ics`.replace(/[^a-z0-9]+/gi, '-').toLowerCase()
+          ? `${document.getElementById('player-filter')?.selectedOptions[0]?.textContent || 'player'}-schedule`.replace(/[^a-z0-9]+/gi, '-').toLowerCase() + '.ics'
           : 'family-schedule.ics';
         link.download = filename;
         document.body.appendChild(link);
