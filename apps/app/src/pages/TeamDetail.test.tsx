@@ -1153,6 +1153,40 @@ describe('TeamDetail', () => {
     expect(screen.getByRole('link', { name: 'View full team schedule' })).toHaveAttribute('href', '/schedule?teamId=team-1');
   });
 
+  it('keeps a live scored game out of recent results even beyond the upcoming display cap', async () => {
+    const now = Date.now();
+    const earlierEvents = Array.from({ length: 8 }, (_, index) =>
+      createParentScheduleEvent({ id: `earlier-${index}`, title: `Earlier fixture ${index}`, date: new Date(now - 3600000) })
+    );
+    const live = {
+      ...createParentScheduleEvent({ id: 'live', title: 'Live fixture', date: new Date(now - 1800000) }),
+      liveStatus: 'live',
+      homeScore: 12,
+      awayScore: 9
+    };
+    const olderScoredGame = {
+      ...createParentScheduleEvent({ id: 'older', title: 'Older fixture', date: new Date(now - 86400000) }),
+      homeScore: 42,
+      awayScore: 38
+    };
+    scheduleServiceMocks.loadParentSchedule.mockResolvedValue(
+      createScheduleLoadResult([...earlierEvents, live, olderScoredGame], false)
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/teams/team-1?tab=schedule']}>
+        <Routes>
+          <Route path="/teams/:teamId" element={<TeamDetail auth={auth} />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByRole('heading', { name: 'Upcoming — showing 8 of 9' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Recent results — showing 1 of 1' })).toBeTruthy();
+    expect(screen.getByText('Older fixture')).toBeTruthy();
+    expect(screen.queryByText('Live fixture')).toBeNull();
+  });
+
   it('lets a complete empty schedule replace a stale bootstrap event', async () => {
     const staleEvent = createTeamDetailEvent({
       id: 'game-stale',
