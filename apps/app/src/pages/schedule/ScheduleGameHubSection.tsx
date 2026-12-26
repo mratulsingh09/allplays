@@ -3527,9 +3527,9 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
   const showRetrySave = status?.tone === 'error' && dirty;
   const scoreSaveLockNotice = 'Saving score. Taps now won’t count. Tap again when enabled.';
   const helperText = autosaveScheduled
-    ? 'Autosaving score change…'
+    ? 'Player stats unlock after the score saves.'
     : 'Retry or undo score changes before recording player stats.';
-  const stickyStatusMessage = saving
+  const scoreStatusMessage = saving
     ? scoreSaveLockNotice
     : status?.message || (autosaveScheduled
       ? 'Autosaving score change…'
@@ -3557,7 +3557,7 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
         candidate.id === player.id ? { ...candidate, points: result.playerPoints } : candidate
       )));
       setPreviousScoreSnapshots([]);
-      setStatus({ tone: 'success', message: `${player.name} +2 recorded and posted to live play-by-play.` });
+      setStatus({ tone: 'success', message: result.committedLifecycle ? `${player.name} +2 recorded and posted to live play-by-play.` : `${player.name} +2 recorded.` });
     } catch (error: any) {
       setStatus({ tone: 'error', message: error?.message || 'Unable to record player scoring.' });
     } finally {
@@ -3578,9 +3578,6 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
       <div className="mt-3 grid gap-2 sm:grid-cols-2">
         <ScoreStepper label="Home" value={homeScore} onDecrease={() => adjust('home', -1)} onIncrease={() => adjust('home', 1)} disabled={saving || Boolean(playerScoringId)} />
         <ScoreStepper label="Away" value={awayScore} onDecrease={() => adjust('away', -1)} onIncrease={() => adjust('away', 1)} disabled={saving || Boolean(playerScoringId)} />
-      </div>
-      <div aria-live={showStickyControls ? undefined : 'polite'} className={saving ? 'mt-2 text-xs font-bold text-gray-700' : undefined}>
-        {saving ? scoreSaveLockNotice : null}
       </div>
       {hasBasketballGameTools ? <div className="mt-3 rounded-xl border border-gray-200 bg-white p-3">
         <div className="flex items-center justify-between gap-2">
@@ -3637,7 +3634,7 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
               </button>
             ) : null}
           </div>
-          {status ? <span className={`text-xs font-bold ${status.tone === 'error' ? 'text-rose-700' : status.tone === 'warning' ? 'text-amber-700' : 'text-emerald-700'}`}>{status.message}</span> : null}
+          <span aria-live={showStickyControls ? undefined : 'polite'} className={`text-xs font-bold ${saving ? 'text-gray-700' : status?.tone === 'error' ? 'text-rose-700' : status?.tone === 'warning' || dirty ? 'text-amber-700' : 'text-emerald-700'}`}>{scoreStatusMessage}</span>
         </div>
       </div>
       {showStickyControls ? <div className="mobile-live-score-tray" data-testid="mobile-live-score-tray" role="region" aria-label="Mobile live score controls">
@@ -3652,7 +3649,7 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
           </div>
           <div className="mt-2 flex min-h-11 items-center justify-between gap-2 px-1">
             <span className={`min-w-0 text-xs font-bold ${saving ? 'text-gray-700' : status?.tone === 'error' ? 'text-rose-700' : status?.tone === 'warning' || dirty ? 'text-amber-700' : 'text-emerald-700'}`} aria-live="polite">
-              {stickyStatusMessage}
+              {scoreStatusMessage}
             </span>
             {showRetrySave ? (
               <button

@@ -4731,6 +4731,36 @@ describe('native live publishing fallbacks', () => {
     expect(localStorageState['allplays.pendingLivePublishQueue.v1']).toContain('score_update');
   });
 
+  it('rechecks the live window on native queue replay without changing the event time', async () => {
+    const now = new Date();
+    const queuedAt = new Date(now.getTime() - 2 * 60 * 60 * 1000).toISOString();
+    localStorageState['allplays.pendingLivePublishQueue.v1'] = JSON.stringify([{
+      id: 'pending-score-1', kind: 'score_update', teamId: 'team-1', gameId: 'game-1',
+      score: { homeScore: 3, awayScore: 0 }, user, createdAt: queuedAt
+    }]);
+    vi.mocked(globalThis.fetch)
+      .mockReset()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({
+        name: 'projects/allplays-test/databases/(default)/documents/teams/team-1/games/game-1',
+        updateTime: now.toISOString(),
+        fields: {
+          status: { stringValue: 'scheduled' },
+          date: { timestampValue: now.toISOString() },
+          liveClockRunning: { booleanValue: true }
+        }
+      }) } as any)
+      .mockResolvedValueOnce({ ok: true, json: async () => ({}) } as any)
+      .mockRejectedValue(new Error('offline'));
+
+    await publishLiveScoreUpdateEvent('team-1', 'game-2', { homeScore: 1, awayScore: 0 }, user as any);
+
+    const commit = vi.mocked(globalThis.fetch).mock.calls.find(([url]) => String(url).includes(':commit'));
+    const writes = JSON.parse(String(commit?.[1]?.body)).writes;
+    expect(writes[0].update.fields.liveStatus).toEqual({ stringValue: 'live' });
+    expect(writes[1].update.fields.createdAt).toEqual({ timestampValue: queuedAt });
+    expect(localStorageState['allplays.pendingLivePublishQueue.v1']).not.toContain('pending-score-1');
+  });
+
   it('does not claim a lifecycle write when native player stats are only queued offline', async () => {
     mocks.runTransactionMock.mockRejectedValueOnce(new Error('offline'));
 

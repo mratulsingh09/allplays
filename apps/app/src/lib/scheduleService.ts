@@ -6691,8 +6691,8 @@ function assertGameAllowsLivePublishing(game: Record<string, any> | null | undef
     throw new Error('Live play-by-play is unavailable after the game is final.');
   }
   if (game?.date) {
-    const scheduledDate = toEventDate(game.date);
-    if (!Number.isNaN(scheduledDate.getTime()) && Date.now() - scheduledDate.getTime() > liveTrackingMaxStalenessMs) {
+    const scheduledDate = toLiveStatusDate(game.date);
+    if (scheduledDate && Date.now() - scheduledDate.getTime() > liveTrackingMaxStalenessMs) {
       throw new Error('Live play-by-play is unavailable for past games. Use Game Wrapup to set the final score.');
     }
   }
@@ -6739,8 +6739,8 @@ function buildLiveTrackingGamePatch(game: Record<string, any> | null | undefined
  * was already live or this publish flipped it, otherwise null so callers do
  * not treat a deferred flip as a live game.
  */
-function resolveCommittedLiveStatus(game: Record<string, any> | null | undefined, liveGamePatch: Record<string, unknown>): { liveStatus: 'live' } | null {
-  if (!isLiveGameTimeWindowCurrent(game?.date)) return null;
+function resolveCommittedLiveStatus(game: Record<string, any> | null | undefined, liveGamePatch: Record<string, unknown>, now: Date): { liveStatus: 'live' } | null {
+  if (!isLiveGameTimeWindowCurrent(game?.date, now)) return null;
   if (liveGamePatch.liveStatus === 'live') return { liveStatus: 'live' };
   if (String(game?.liveStatus || '').trim().toLowerCase() === 'live') return { liveStatus: 'live' };
   return null;
@@ -6797,7 +6797,8 @@ async function runNativeScoreUpdatePublish(
       const snapshot = await nativeGetDocumentSnapshot(gamePath);
       const currentGame = (snapshot.document || {}) as Record<string, unknown>;
       assertGameAllowsLivePublishing(currentGame);
-      const liveGamePatch = buildLiveTrackingGamePatch(currentGame, user, createdAt);
+      const lifecycleNow = new Date();
+      const liveGamePatch = buildLiveTrackingGamePatch(currentGame, user, lifecycleNow);
       const payload = {
         eventId: createAppLiveEventId(),
         type: 'score_update',
@@ -6847,7 +6848,7 @@ async function runNativeScoreUpdatePublish(
       invalidateParentScheduleCaches(user, { teamId, id: gameId });
       return {
         ...payload,
-        committedLifecycle: resolveCommittedLiveStatus(currentGame, liveGamePatch)
+        committedLifecycle: resolveCommittedLiveStatus(currentGame, liveGamePatch, lifecycleNow)
       };
     } catch (error) {
       if (isNativeConflictError(error) && attempt < 2) continue;
@@ -6939,7 +6940,8 @@ export async function publishLiveScoreUpdateEvent(teamId: string, gameId: string
         const gameSnap = await transaction.get(gameRef);
         const gameData = (gameSnap.exists?.() ? gameSnap.data() || {} : {}) as Record<string, unknown>;
         assertGameAllowsLivePublishing(gameData);
-        const liveGamePatch = buildLiveTrackingGamePatch(gameData, user, createdAt);
+        const lifecycleNow = new Date();
+        const liveGamePatch = buildLiveTrackingGamePatch(gameData, user, lifecycleNow);
         const nextPayload = {
           eventId: createAppLiveEventId(),
           type: 'score_update',
@@ -6962,7 +6964,7 @@ export async function publishLiveScoreUpdateEvent(teamId: string, gameId: string
           ...liveGamePatch
         }, { merge: true });
         transaction.set(doc(db, `${gamePath}/liveEvents/${nextPayload.eventId}`), nextPayload);
-        return { payload: nextPayload, committedLifecycle: resolveCommittedLiveStatus(gameData, liveGamePatch) };
+        return { payload: nextPayload, committedLifecycle: resolveCommittedLiveStatus(gameData, liveGamePatch, lifecycleNow) };
       }) as Promise<{ payload: LiveScoreEventPayload; committedLifecycle: { liveStatus: 'live' } | null }>, 'Live score event');
       updateLocalLiveGameSnapshot(teamId, gameId, (local) => ({
         ...local,
@@ -7250,7 +7252,8 @@ async function runNativePlayerGameStatWrite(
       const existingStats = readLiveStats(statsDoc, gameDoc);
       const playerStatTotal = normalizeGameScoreValue(existingStats[statKey]) + value;
       existingStats[statKey] = playerStatTotal;
-      const liveGamePatch = buildLiveTrackingGamePatch(gameDoc, user, scoreUpdatedAt);
+      const lifecycleNow = new Date();
+      const liveGamePatch = buildLiveTrackingGamePatch(gameDoc, user, lifecycleNow);
       const liveEventId = createAppLiveEventId();
       const trackerEventId = createAppLiveEventId();
       const liveEvent = buildPlayerGameStatLiveEvent({ playerId, playerName, playerNumber, statKey, value, homeScore, awayScore, user, game: gameDoc, eventId: liveEventId });
@@ -7362,7 +7365,7 @@ async function runNativePlayerGameStatWrite(
           eventId: liveEventId,
           createdAt: scoreUpdatedAt
         },
-        committedLifecycle: resolveCommittedLiveStatus(gameDoc, liveGamePatch)
+        committedLifecycle: resolveCommittedLiveStatus(gameDoc, liveGamePatch, lifecycleNow)
       };
     } catch (error) {
       if (isNativeConflictError(error) && attempt < 2) continue;
@@ -7475,7 +7478,7 @@ export async function recordPlayerGameStat(teamId: string, gameId: string, playe
         trackerEventId,
         liveEventId,
         liveEvent,
-        committedLifecycle: resolveCommittedLiveStatus(gameData, liveGamePatch)
+        committedLifecycle: resolveCommittedLiveStatus(gameData, liveGamePatch, scoreUpdatedAt)
       };
     }) as Promise<PlayerGameStatResult>, 'Player game stat');
 
