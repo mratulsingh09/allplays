@@ -5,7 +5,7 @@ const deployWorkflow = readFileSync('.github/workflows/deploy-prod.yml', 'utf8')
 const postDeployWorkflow = readFileSync('.github/workflows/post-deploy-smoke.yml', 'utf8');
 
 describe('production role-smoke gate', () => {
-    it('blocks preparation before production credentials when role fixtures are missing', () => {
+    it('blocks the deploy before production credentials when role fixtures are missing', () => {
         expect(deployWorkflow).toContain('validate-production-smoke-config:');
         expect(deployWorkflow).toContain('environment:\n      name: production-smoke');
         expect(deployWorkflow).toContain('SMOKE_ADMIN_EMAIL: ${{ secrets.SMOKE_ADMIN_EMAIL }}');
@@ -13,9 +13,12 @@ describe('production role-smoke gate', () => {
         expect(deployWorkflow).toContain('SMOKE_PARENT_EMAIL: ${{ secrets.SMOKE_PARENT_EMAIL }}');
         expect(deployWorkflow).toContain('Missing protected configuration names: $missing_csv');
         expect(deployWorkflow).toContain('needs: [validation-source, production-validation-gate]');
+        // Preparation runs beside the tests and holds no production credentials. The job that does waits for every gate.
         expect(deployWorkflow).toContain(
-            'needs: [validation-source, production-validation-gate, validate-production-smoke-config]'
+            'needs: [prepare-deploy, production-validation-gate, validate-production-smoke-config]'
         );
+        const prepare = deployWorkflow.slice(deployWorkflow.indexOf('\n  prepare-deploy:'), deployWorkflow.indexOf('\n  deploy:'));
+        expect(prepare).not.toMatch(/id-token: write|secrets\.|environment: production|google-github-actions\/auth/);
         expect(deployWorkflow).toContain("needs.validation-source.outputs.change_impact != 'spec-only'");
         expect(deployWorkflow.indexOf('validate-production-smoke-config:')).toBeLessThan(
             deployWorkflow.indexOf('  prepare-deploy:')
