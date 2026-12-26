@@ -41,6 +41,10 @@ browser/native route
 6. The app reports redacted logs/telemetry and renders loading, error, empty, or
    success states.
 
+React auth bootstrap is bounded. Parent Tools uses a separate, in-memory link
+check status to distinguish late enrichment from confirmed absence; the timeout
+offers recovery without unlocking a panel or blocking the signed-in shell.
+
 Public team discovery uses one lookahead row per datastore query. Its cursors
 resume after the last consumed raw row, not the lookahead. An empty page with a
 cursor still has unchecked candidates, so listings keep pagination available

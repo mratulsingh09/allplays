@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { act, renderHook } from '@testing-library/react';
+import { useAuth } from './useAuth';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const authState = vi.hoisted(() => ({
@@ -1121,6 +1123,79 @@ describe('hydrateFirebaseUser', () => {
         profileHydration: 'success'
       })
     );
+  });
+
+  it.each(['approved', 'empty', 'pending-only', 'rejected', 'merge failed'] as const)(
+    'hands off a late %s membership result through the real auth hook',
+    async (outcome) => {
+      vi.useFakeTimers();
+      vi.mocked(Capacitor.isNativePlatform).mockReturnValueOnce(false);
+      authObserverMocks.onAuthStateChanged.mockImplementationOnce((_auth, observe) => {
+        observe({ uid: 'user-1' });
+        return vi.fn();
+      });
+      let resolveMembership!: (value: unknown[]) => void;
+      let rejectMembership!: (reason: Error) => void;
+      let resolveTeams!: (value: unknown[]) => void;
+      legacyAuthMocks.listMyParentMembershipRequests.mockImplementation(() => new Promise((resolve, reject) => {
+        resolveMembership = resolve;
+        rejectMembership = reject;
+      }));
+      legacyAuthMocks.getUserTeams.mockImplementation(() => new Promise((resolve) => { resolveTeams = resolve; }));
+      const parentOf = [{ teamId: 'team-2', playerId: 'player-1' }];
+      if (outcome === 'approved') {
+        parentMembershipMocks.mergeApprovedParentMembershipRequests.mockReturnValue({
+          changed: true, userUpdate: { parentOf }
+        });
+      } else if (outcome === 'merge failed') {
+        parentMembershipMocks.mergeApprovedParentMembershipRequests.mockImplementation(() => {
+          throw new Error('merge unavailable');
+        });
+      }
+      const { result } = renderHook(() => useAuth());
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+      expect(result.current).toMatchObject({ loading: false, parentLinkStatus: 'pending' });
+
+      await act(async () => { resolveTeams([{ id: 'team-owned' }]); });
+      expect(result.current.user?.coachOf).toEqual(['team-1', 'team-owned']);
+      expect(result.current.parentLinkStatus).toBe('pending');
+
+      await act(async () => {
+        if (outcome === 'rejected') rejectMembership(new Error('offline'));
+        else resolveMembership(outcome === 'empty' || outcome === 'merge failed' ? [] : [
+          { status: outcome === 'approved' ? 'approved' : 'pending', ...parentOf[0] }
+        ]);
+      });
+      expect(result.current).toMatchObject({
+        parentLinkStatus: outcome === 'rejected' || outcome === 'merge failed' ? 'failed' : 'ready',
+        user: { parentOf: outcome === 'approved' ? parentOf : [], coachOf: ['team-1', 'team-owned'] }
+      });
+      expect(result.current.profile).not.toHaveProperty('parentLinkStatus');
+      if (outcome === 'approved') {
+        expect(legacyAuthMocks.updateUserProfile).toHaveBeenCalledExactlyOnceWith('user-1', { parentOf });
+      } else {
+        expect(legacyAuthMocks.updateUserProfile).not.toHaveBeenCalled();
+      }
+    }
+  );
+
+  it.each([true, false])('only a successful profile fallback confirms empty (REST success: %s)', async (restSuccess) => {
+    legacyAuthMocks.getUserProfile.mockRejectedValue(new Error('SDK unavailable'));
+    if (restSuccess) profileRestMocks.loadAuthProfileViaRest.mockResolvedValue(null);
+    else profileRestMocks.loadAuthProfileViaRest.mockRejectedValue(new Error('REST unavailable'));
+    const hydrated = await hydrateFirebaseUser({ uid: 'user-1' });
+    expect(hydrated.parentLinkStatus).toBe(restSuccess ? 'ready' : 'failed');
+    expect(hydrated.user.parentOf).toEqual([]);
+  });
+
+  it('does not treat empty cached reads while offline as proof of no links', async () => {
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+    try {
+      const hydrated = await hydrateFirebaseUser({ uid: 'user-1' });
+      expect(hydrated.parentLinkStatus).toBe('failed');
+    } finally {
+      online.mockRestore();
+    }
   });
 
   it('publishes an approved membership that succeeds after the access deadline', async () => {
