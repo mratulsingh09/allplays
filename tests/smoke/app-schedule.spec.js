@@ -1767,7 +1767,7 @@ test('mobile game-day score tray stays above the bottom nav while deeper panels 
     await mockScheduleModules(page, {
         isCoach: true,
         staffManageable: true,
-        gameDate: new Date().toISOString(),
+        gameDate: '2026-05-20T12:00:00Z',
         committedLifecycle: { liveStatus: 'live' },
         gameStatus: 'live',
         gameLiveStatus: 'live',

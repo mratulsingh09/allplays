@@ -1645,6 +1645,7 @@ describe('loadParentPlayerDetail custom roster fields', () => {
       isCancelled: false,
       status: 'scheduled',
       liveStatus: 'live',
+      rawReplayLifecycle: { type: 'game', status: 'scheduled', liveStatus: 'live' },
       homeScore: 3,
       awayScore: 0,
       assignments: [],
@@ -1655,7 +1656,6 @@ describe('loadParentPlayerDetail custom roster fields', () => {
       eventKey: 'team-1-future-game-1-player-1',
       id: 'future-game-1',
       date: new Date(now + 2 * 60 * 60 * 1000),
-      liveStatus: 'scheduled',
       homeScore: null,
       awayScore: null
     };
@@ -1665,7 +1665,8 @@ describe('loadParentPlayerDetail custom roster fields', () => {
       id: `prior-${index}`,
       date: new Date(now - (index + 1) * 24 * 60 * 60 * 1000),
       status: 'completed',
-      liveStatus: 'completed'
+      liveStatus: 'completed',
+      rawReplayLifecycle: { type: 'game', status: 'completed', liveStatus: 'completed' }
     }));
     const schedule = {
       children: [{ teamId: 'team-1', teamName: 'Comets', playerId: 'player-1', playerName: 'Sam Player' }],
@@ -1678,7 +1679,10 @@ describe('loadParentPlayerDetail custom roster fields', () => {
     } as any;
     scheduleServiceMocks.loadParentPlayerSchedule.mockResolvedValueOnce(schedule).mockResolvedValueOnce({
       ...schedule,
-      events: [futureGame, { ...liveGame, status: 'completed', liveStatus: 'completed' }, ...priorGames]
+      events: [futureGame, {
+        ...liveGame, status: 'completed', liveStatus: 'completed',
+        rawReplayLifecycle: { type: 'game', status: 'completed', liveStatus: 'completed' }
+      }, ...priorGames]
     });
     let liveGameReads = 0;
     await legacyPlayerDbMocks.getAggregatedStatsForPlayer.withImplementation(
