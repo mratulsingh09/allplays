@@ -293,3 +293,62 @@ test('missing or mismatched publications cannot fall back to draft recipients', 
     assert.deepEqual(result.deliveries, []);
   }
 });
+
+test('staff lists normalize standalone legacy tasks only for the exact active recipient', async () => {
+  const base = `${ROOT}/team-a`;
+  const item = { resourceId: 'drill', url: 'https://example.com/drill' };
+  const extra = {};
+  function seed(assignmentId, playerId, fields = {}, key = taskId(assignmentId, playerId)) {
+    extra[`${base}/tasks/${key}`] = { teamId: 'team-a', assignmentId, playerId, ...item, ...fields };
+  }
+  seed('legacy', 'p3');
+  seed('inactive', 'p-inactive');
+  seed('absent', 'unknown');
+  seed('foreign', 'p3', { teamId: 'team-b' });
+  seed('wrong-key', 'p3', {}, 'wrong');
+  seed('withdrawn', 'p3', { withdrawn: true });
+  seed('modern', 'p3', { version: 1, withdrawn: false });
+  seed('schema', 'p3', { schemaVersion: 1, withdrawn: false });
+  seed('invalid', 'p3', { url: 'invalid' });
+  seed('empty', 'p3', { resourceId: undefined, url: undefined });
+  seed('a-foreign', 'p3');
+  seed('a2', 'p3');
+  extra[`${base}/outbox/legacy`] = { assignmentId: 'legacy', version: 1, playerIds: ['p3'] };
+  const { service, ctx } = buildFixture(extra);
+  const input = { teamId: 'team-a', view: 'staff' };
+  const all = await service.query({ ...input, cursors: { players: null, assignments: null } }, ctx);
+  assert.deepEqual(all.tasks.map(t => t.assignmentId).sort(), ['a1', 'a2', 'legacy']);
+  const scoped = await service.query({ ...input, playerId: 'p3' }, ctx);
+  assert.deepEqual(scoped.tasks.map(t => t.assignmentId), ['legacy']);
+  assert.equal(scoped.tasks[0].items[0].resourceVersion, 1);
+  assert.equal(scoped.tasks[0].url, undefined);
+  assert.deepEqual(scoped.assignments, []);
+  assert.deepEqual(scoped.deliveries, []);
+  assert.deepEqual(scoped.players.map(p => p.id), ['p3']);
+  const roster = await service.query({ ...input, playerId: 'p3', cursors: { tasks: null, assignments: null } }, ctx);
+  assert.deepEqual(roster.players, scoped.players);
+  assert.deepEqual(roster.tasks, []);
+  const sibling = await service.query({ ...input, playerId: 'p2' }, ctx);
+  assert.deepEqual(sibling.tasks.map(t => t.assignmentId), ['a2']);
+  await assert.rejects(service.query({ ...input, assignmentId: 'legacy', playerId: 'p3' }, ctx),
+    { code: 'permission-denied' });
+});
+
+test('a saved draft retains only the prior legacy audience for live staff tasks', async () => {
+  const base = `${ROOT}/team-a`;
+  const assignmentId = 'converted';
+  const task = { teamId: 'team-a', assignmentId, items: [{ resourceId: 'old', url: 'https://example.com/old' }] };
+  const { service, ctx } = buildFixture({
+    [`${base}/assignments/${assignmentId}`]: { assignmentId, schemaVersion: 1, publishedVersion: 0,
+      playerIds: ['p2'], legacyAudience: ['p3'], legacyVersionFloor: 1, lastMutation: { action: 'saveDraft' } },
+    [`${base}/tasks/${taskId(assignmentId, 'p3')}`]: { ...task, playerId: 'p3' },
+    [`${base}/tasks/${taskId(assignmentId, 'p2')}`]: { ...task, playerId: 'p2' }
+  });
+  const input = { teamId: 'team-a', view: 'staff', assignmentId };
+  const result = await service.query(input, ctx);
+  assert.deepEqual(result.tasks.map(t => t.playerId), ['p3']);
+  assert.deepEqual(result.assignments, [{ assignmentId, schemaVersion: 1, publishedVersion: 0, playerIds: ['p2'] }]);
+  const live = await service.query({ ...input, playerId: 'p3' }, ctx);
+  assert.deepEqual(live.assignments, []);
+  assert.deepEqual(live.tasks[0].items.map(i => i.resourceId), ['old']);
+});

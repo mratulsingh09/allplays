@@ -41,9 +41,17 @@ browser/native route
 6. The app reports redacted logs/telemetry and renders loading, error, empty, or
    success states.
 
+The public live overlay treats displayed times of six hours or more as
+unavailable without changing clock anchors or shared clock calculations.
+The ceiling only affects the live scoreboard, not completed games, demo, or replay.
+
 Firebase Auth, Firestore, and scheduled Functions provide event-driven
 background work for notifications, email, cleanup, and synchronization. No
 independent application message queue or worker service was found.
+
+Both fee managers bind each cash payment draft to its displayed due and paid
+totals and latest audit ID. The shared Firestore transaction checks that
+snapshot on every attempt; reconciliation only reads server-confirmed balances.
 
 The MCP flow is intentionally narrower:
 
@@ -86,6 +94,17 @@ it must not become an application-data bypass.
 | Stable aggregate CI job | `mobile-build.yml`, `preview-smoke.yml` | Give branch protection one context despite path-filtered subjobs |
 | Build-then-trust handoff | preview and production workflow pairs | Keep PR code credential-free and bind deployment to verified input |
 | Exact-head controller handoff | `docs/landing-process.md`, `AGENTS.md` | Prevent concurrent producer/remediator/merger writes |
+
+Private web team-detail recovery verifies the current Firebase session and exact team, then reads every roster page before building the model. Recovery reads and hydrated contacts bypass the shared team-detail caches.
+
+The React Standard tracker shows a server aggregate of the game’s typed `stat` event documents. The score-matched local session still owns undo history; the aggregate never restores undo or reconstructs events from score or tally totals.
+
+In the React/Capacitor chat, Team Email uses the current chat audience only as
+a contextual default. The first email audience edit or draft restore creates a
+team-scoped override shared by the email picker, preview, draft save and send;
+it never changes the active conversation or chat composer recipients.
+
+My Teams computes card totals separately from family summaries: only complete current roster and schedule reads can publish numbers, and those numbers are scoped to the current viewer and chooser load.
 
 ## 5) Deployment and Trust Flow
 
