@@ -6052,6 +6052,7 @@ describe('ScheduleEventDetail wrap-up', () => {
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
   });
 
   it('reviews and saves a summary without completing the game or changing the score', async () => {
@@ -6066,6 +6067,8 @@ describe('ScheduleEventDetail wrap-up', () => {
     fireEvent.click(screen.getAllByRole('button', { name: 'Game' })[0]);
     fireEvent.click(screen.getByRole('button', { name: 'Post-game wrap-up' }));
     const summary = await screen.findByLabelText('Summary draft');
+    expect(screen.getByText('Saving this summary keeps the current game status. Use Post-game wrap-up to mark the game completed.')).toBeInTheDocument();
+    expect(screen.getByText('AI summaries are optional.')).toBeInTheDocument();
     fireEvent.change(summary, { target: { value: 'Coach-edited summary.' } });
     fireEvent.click(screen.getByRole('button', { name: 'Review and save summary' }));
 
@@ -6232,15 +6235,32 @@ describe('ScheduleEventDetail wrap-up', () => {
     expect(await screen.findByRole('heading', { name: 'YouTube replay' })).toBeTruthy();
   });
 
-  it('completes wrap-up even when AI analysis fails', async () => {
+  it.each(['first completion', 'repeat completion', 'failed save'])('handles %s when optional AI analysis fails', async (scenario) => {
+    const wasCompleted = scenario === 'repeat completion';
+    const summary = wasCompleted ? 'Previously saved summary.' : '';
+    const practiceFeedItems = wasCompleted
+      ? [{ weakness: 'Closeouts', evidence: 'Late rotations', drillCategory: 'Defense', urgency: 'high', addedAt: '2026-06-10T18:00:00.000Z' }]
+      : [];
     const aiError = new Error('AI unavailable');
     const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     scheduleServiceMocks.loadParentScheduleEventDetail.mockResolvedValue({
-      events: [buildEvent({ isTeamStaff: true, canUpdateScore: true, homeScore: 51, awayScore: 47 })],
+      events: [buildEvent({
+        isTeamStaff: true,
+        canUpdateScore: true,
+        homeScore: 51,
+        awayScore: 47,
+        status: wasCompleted ? 'completed' : 'scheduled',
+        liveStatus: wasCompleted ? 'completed' : 'scheduled',
+        summary,
+        practiceFeedItems
+      })],
       children: []
     });
     scheduleServiceMocks.updateGameScore.mockResolvedValue({ homeScore: 51, awayScore: 47 });
     scheduleServiceMocks.completeGameWrapupForApp.mockResolvedValue({ status: 'completed', liveStatus: 'completed' });
+    if (scenario === 'failed save') {
+      scheduleServiceMocks.completeGameWrapupForApp.mockRejectedValueOnce(new Error('Completion write failed.'));
+    }
     gameWrapupServiceMocks.generateGameWrapupArtifactsForApp.mockRejectedValue(aiError);
 
     renderScheduleEventDetail();
@@ -6256,7 +6276,7 @@ describe('ScheduleEventDetail wrap-up', () => {
     });
 
     fireEvent.change(screen.getByLabelText('Post-game notes'), { target: { value: 'Finished stronger on the glass.' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Complete wrap-up' }));
+    fireEvent.click(screen.getByRole('button', { name: wasCompleted ? 'Run wrap-up again' : 'Complete wrap-up' }));
 
     await waitFor(() => {
       expect(scheduleServiceMocks.updateGameScore).toHaveBeenCalledWith('team-1', 'game-1', { homeScore: 51, awayScore: 47 }, auth.user);
@@ -6271,15 +6291,21 @@ describe('ScheduleEventDetail wrap-up', () => {
           postGameNotes: 'Finished stronger on the glass.',
           status: 'completed',
           liveStatus: 'completed',
-          summary: '',
-          practiceFeedItems: []
+          summary,
+          practiceFeedItems
         }),
         auth.user
       );
     });
-    await waitFor(() => {
-      expect(screen.getByText('Wrap-up saved. AI analysis failed, so you can retry by running wrap-up again.')).toBeTruthy();
-    });
+    if (scenario === 'failed save') {
+      expect(await screen.findByText('Completion write failed.')).toHaveClass('bg-rose-50');
+      expect(screen.queryByText(/Wrap-up saved|^Completed$/)).not.toBeInTheDocument();
+    } else {
+      expect(await screen.findByText('Game completed. Wrap-up saved.')).toHaveClass('bg-emerald-50');
+      expect(screen.getAllByText('Completed').length).toBeGreaterThan(0);
+      expect(screen.queryByText(/Wrap-up saved with .*practice focus/)).not.toBeInTheDocument();
+    }
+    expect(screen.queryByText(/AI analysis failed|you can retry by running wrap-up again/i)).not.toBeInTheDocument();
     expect(consoleWarn).toHaveBeenCalledWith(
       '[schedule-event-detail] Wrap-up AI failed.',
       { error: { name: 'Error', message: aiError.message } }
@@ -6287,7 +6313,7 @@ describe('ScheduleEventDetail wrap-up', () => {
     consoleWarn.mockRestore();
   });
 
-  it('warns when wrap-up saves but the live score post fails', async () => {
+  it.each([false, true])('warns when wrap-up saves but the live score post fails (AI fails: %s)', async (aiFails) => {
     const publishError = new Error('Live feed unavailable');
     const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     scheduleServiceMocks.loadParentScheduleEventDetail.mockResolvedValue({
@@ -6301,6 +6327,9 @@ describe('ScheduleEventDetail wrap-up', () => {
       summary: 'Bears finished strong.',
       practiceFeedItems: []
     });
+    if (aiFails) {
+      gameWrapupServiceMocks.generateGameWrapupArtifactsForApp.mockRejectedValueOnce(new Error('AI unavailable'));
+    }
 
     renderScheduleEventDetail();
 
@@ -6312,9 +6341,9 @@ describe('ScheduleEventDetail wrap-up', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Final home score up' }));
     fireEvent.click(screen.getByRole('button', { name: 'Complete wrap-up' }));
 
-    await waitFor(() => {
-      expect(screen.getByText('Wrap-up saved, but the live score post failed. You can retry by running wrap-up again.')).toBeTruthy();
-    });
+    expect(await screen.findByText('Game completed. Wrap-up saved, but the live score post failed.')).toHaveClass('bg-amber-50');
+    expect(screen.getAllByText('Completed').length).toBeGreaterThan(0);
+    expect(screen.queryByText(/AI analysis failed|you can retry by running wrap-up again/i)).not.toBeInTheDocument();
     expect(scheduleServiceMocks.completeGameWrapupForApp).toHaveBeenCalled();
     expect(consoleWarn).toHaveBeenCalledWith(
       '[schedule-event-detail] Wrap-up score saved but live play-by-play posting failed.',
