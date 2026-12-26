@@ -54,7 +54,12 @@ const profileRestMocks = vi.hoisted(() => ({
 }));
 
 const appDataCacheMocks = vi.hoisted(() => ({
-  clearAppDataCache: vi.fn()
+  clearAppDataCache: vi.fn(),
+  invalidateCachedAppData: vi.fn(),
+  getParentHomeSecondaryCacheKey: (userId: string) => `home-secondary:${userId}`,
+  getParentScheduleScopeCacheKey: (userId: string) => `parent-schedule-scope:${userId}`,
+  getParentScheduleSummaryCacheKey: (userId: string) => `app-schedule-summary:${userId}`,
+  getTeamsSummaryBootstrapCacheKey: (userId: string) => `teams-summary-bootstrap:${userId}`
 }));
 
 const authObserverMocks = vi.hoisted(() => ({
@@ -127,7 +132,12 @@ vi.mock('./adapters/legacyAuth', () => ({
 }));
 
 vi.mock('./appDataCache', () => ({
-  clearAppDataCache: appDataCacheMocks.clearAppDataCache
+  clearAppDataCache: appDataCacheMocks.clearAppDataCache,
+  invalidateCachedAppData: appDataCacheMocks.invalidateCachedAppData,
+  getParentHomeSecondaryCacheKey: appDataCacheMocks.getParentHomeSecondaryCacheKey,
+  getParentScheduleScopeCacheKey: appDataCacheMocks.getParentScheduleScopeCacheKey,
+  getParentScheduleSummaryCacheKey: appDataCacheMocks.getParentScheduleSummaryCacheKey,
+  getTeamsSummaryBootstrapCacheKey: appDataCacheMocks.getTeamsSummaryBootstrapCacheKey
 }));
 
 vi.mock('./adapters/legacyAuthProfileRest', () => profileRestMocks);
@@ -145,6 +155,7 @@ vi.mock('./logger', () => ({
 import { signInWithPopup, signInWithRedirect } from './firebaseAuthRuntime';
 import { Capacitor } from '@capacitor/core';
 import {
+  clearPendingInvite,
   classifyAuthConnectivity,
   describeAuthError,
   ensureNativeWebViewAuthSession,
@@ -156,6 +167,7 @@ import {
   observeFirebaseUser,
   reloadCurrentUser,
   readPendingInvite,
+  rememberPendingInvite,
   redeemInviteForUser,
   revokeCurrentAppleAuthorizationForDeletion,
   resendVerificationEmail,
@@ -680,6 +692,7 @@ describe('auth email validation', () => {
 
 describe('resendVerificationEmail', () => {
   beforeEach(() => {
+    window.localStorage.clear();
     vi.clearAllMocks();
     authState.currentUser = null;
   });
@@ -690,7 +703,7 @@ describe('resendVerificationEmail', () => {
 
   it('queues the verification email through the Resend-backed callable', async () => {
     const reload = vi.fn().mockResolvedValue(undefined);
-    authState.currentUser = { reload, email: 'coach@allplays.ai' } as any;
+    authState.currentUser = { uid: 'coach', reload, email: 'coach@allplays.ai' } as any;
     legacyAuthEmailMocks.queueCurrentUserVerificationEmail.mockResolvedValue({ queued: true });
 
     await resendVerificationEmail();
@@ -699,13 +712,61 @@ describe('resendVerificationEmail', () => {
     expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).toHaveBeenCalledWith();
   });
 
+  it('carries only the signed-in account’s pending invite and preserves safe destinations (#5200)', async () => {
+    authState.currentUser = { uid: 'parent', reload: vi.fn() } as any;
+    rememberPendingInvite('ABCDEFGH', 'parent_invite', 'parent');
+    const queue = legacyAuthEmailMocks.queueCurrentUserVerificationEmail;
+
+    await resendVerificationEmail();
+    expect(queue).toHaveBeenLastCalledWith('', '/accept-invite?code=ABCDEFGH&type=parent');
+    await resendVerificationEmail('/schedule?teamId=team-1');
+    expect(queue).toHaveBeenLastCalledWith('', '/accept-invite?code=ABCDEFGH&type=parent&next=%2Fschedule%3FteamId%3Dteam-1');
+
+    authState.currentUser = { uid: 'other', reload: vi.fn() } as any;
+    expect(readPendingInvite('other').code).toBe('');
+    await resendVerificationEmail('/teams');
+    expect(queue).toHaveBeenLastCalledWith('', '/teams');
+    await resendVerificationEmail('/accept-invite?code=ABCDEFGH&type=parent');
+    expect(queue).toHaveBeenLastCalledWith();
+    clearPendingInvite();
+  });
+
+  it('does not infer ownership from legacy, unbound or replaced browser data', async () => {
+    authState.currentUser = { uid: 'parent', reload: vi.fn() } as any;
+    const queue = legacyAuthEmailMocks.queueCurrentUserVerificationEmail;
+    window.localStorage.setItem('inviteCode', 'OLD12345');
+    await resendVerificationEmail();
+    expect(queue).toHaveBeenLastCalledWith();
+    rememberPendingInvite('ABCDEFGH', 'parent');
+    await resendVerificationEmail();
+    expect(queue).toHaveBeenLastCalledWith();
+    rememberPendingInvite('ABCDEFGH', 'parent', 'parent');
+    window.localStorage.setItem('allplays-app-pending-invite-code', 'OTHER123');
+    await resendVerificationEmail();
+    expect(queue).toHaveBeenLastCalledWith();
+    clearPendingInvite();
+  });
+
+  it('does not send the original account’s invite after a switch during reload', async () => {
+    rememberPendingInvite('ABCDEFGH', 'parent', 'parent');
+    authState.currentUser = {
+      uid: 'parent',
+      reload: async () => {
+        authState.currentUser = { uid: 'other' } as any;
+      }
+    } as any;
+    await expect(resendVerificationEmail()).rejects.toThrow();
+    expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).not.toHaveBeenCalled();
+    clearPendingInvite();
+  });
+
   it.each([
     ['static Diamond viewer', '/live-game-diamond-v2.html?teamId=team%2Fone&gameId=game+one&replay=true'],
     ['family fee', '/parent-tools/fees?teamId=team-1&batchId=batch-1&recipientId=recipient-1'],
     ['schedule', '/schedule?teamId=team-1&eventId=event-1']
   ])('preserves a validated %s next when resending verification', async (_label, nextRoute) => {
     const reload = vi.fn().mockResolvedValue(undefined);
-    authState.currentUser = { reload, email: 'coach@allplays.ai' } as any;
+    authState.currentUser = { uid: 'coach', reload, email: 'coach@allplays.ai' } as any;
     legacyAuthEmailMocks.queueCurrentUserVerificationEmail.mockResolvedValue({ queued: true });
 
     await resendVerificationEmail(nextRoute);
@@ -717,7 +778,7 @@ describe('resendVerificationEmail', () => {
     'drops an unsafe verification next route before queueing: %s',
     async (unsafeRoute) => {
       const reload = vi.fn().mockResolvedValue(undefined);
-      authState.currentUser = { reload, email: 'coach@allplays.ai' } as any;
+      authState.currentUser = { uid: 'coach', reload, email: 'coach@allplays.ai' } as any;
       legacyAuthEmailMocks.queueCurrentUserVerificationEmail.mockResolvedValue({ queued: true });
 
       await resendVerificationEmail(unsafeRoute);
@@ -1190,6 +1251,11 @@ describe('signUpWithEmail', () => {
     window.localStorage.clear();
   });
 
+  afterEach(() => {
+    authState.currentUser = null;
+    window.localStorage.clear();
+  });
+
   it('normalizes signup input and delegates to the shared access-code redemption flow', async () => {
     await signUpWithEmail(' Player@Example.COM ', 'secret1', ' 85nsbz7k ');
 
@@ -1274,6 +1340,7 @@ describe('signUpWithEmail', () => {
   it('passes a validated family-fee route through the web verification-email handoff', async () => {
     const familyFeeRoute = '/parent-tools/fees?teamId=team-1&batchId=batch-1&recipientId=recipient-1';
     vi.mocked(Capacitor.isNativePlatform).mockReturnValue(false);
+    authState.currentUser = { uid: 'new-user' } as any;
     legacySignupFlowMocks.executeEmailPasswordSignup.mockImplementation(async (options: any) => {
       await options.dependencies.sendVerificationEmail();
       return { user: { uid: 'new-user', email: 'player@example.com' } };
@@ -1282,6 +1349,72 @@ describe('signUpWithEmail', () => {
     await signUpWithEmail('player@example.com', 'secret1', '85NSBZ7K', familyFeeRoute);
 
     expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).toHaveBeenCalledWith('', familyFeeRoute);
+  });
+
+  it('does not attach a previous invite to an ordinary signup, even when the code matches', async () => {
+    vi.mocked(Capacitor.isNativePlatform).mockReturnValue(false);
+    authState.currentUser = { uid: 'new-user' } as any;
+    rememberPendingInvite('ABCDEFGH', 'parent', 'previous');
+    legacySignupFlowMocks.executeEmailPasswordSignup.mockImplementation(async (options: any) => {
+      await options.dependencies.sendVerificationEmail();
+      return { user: { uid: 'new-user' } };
+    });
+
+    await signUpWithEmail('parent@example.com', 'secret1', 'ABCDEFGH', '/teams');
+    expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).toHaveBeenCalledWith('', '/teams');
+  });
+
+  it.each([false, true])('carries the actual deferred signup invite through send and resend (native: %s)', async (native) => {
+    vi.mocked(Capacitor.isNativePlatform).mockReturnValue(native);
+    const user = { uid: 'new-user', email: 'parent@example.com' };
+    const pendingFamilyInvite = { code: 'ABCDEFGH', type: 'parent' };
+    if (native) {
+      window.localStorage.setItem('allplays-native-auth-session', JSON.stringify({ ...user, provider: 'native-plugin' }));
+      nativeAuthenticationMocks.getCurrentUser.mockResolvedValue({ user });
+      nativeAuthenticationMocks.getIdToken.mockResolvedValue({ token: 'native-signup-id-token' });
+    } else {
+      authState.currentUser = user as any;
+    }
+    legacySignupFlowMocks.executeEmailPasswordSignup.mockImplementation(async (options: any) => {
+      window.localStorage.setItem('allplays-app-pending-invite-code', 'OTHER123');
+      await options.dependencies.sendVerificationEmail();
+      return { user, pendingFamilyInvite };
+    });
+
+    await signUpWithEmail(user.email, 'secret1', 'ABCDEFGH', '/accept-invite?code=OTHER123');
+    await resendVerificationEmail();
+    const queue = legacyAuthEmailMocks.queueCurrentUserVerificationEmail;
+    expect(queue).toHaveBeenCalledTimes(2);
+    for (const args of queue.mock.calls) {
+      expect(args).toEqual([native ? 'native-signup-id-token' : '', '/accept-invite?code=ABCDEFGH&type=parent']);
+    }
+  });
+
+  it('does not queue a signup invite for a different current user', async () => {
+    vi.mocked(Capacitor.isNativePlatform).mockReturnValue(false);
+    authState.currentUser = { uid: 'other' } as any;
+    legacySignupFlowMocks.executeEmailPasswordSignup.mockImplementation(async (options: any) => {
+      await options.dependencies.sendVerificationEmail();
+      return { user: { uid: 'new-user' }, pendingFamilyInvite: { code: 'ABCDEFGH', type: 'parent' } };
+    });
+    await signUpWithEmail('parent@example.com', 'secret1', 'ABCDEFGH');
+    expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).not.toHaveBeenCalled();
+  });
+
+  it('keeps a completed signup retryable when delivery fails', async () => {
+    vi.mocked(Capacitor.isNativePlatform).mockReturnValue(false);
+    const user = { uid: 'new-user' };
+    authState.currentUser = user as any;
+    legacySignupFlowMocks.executeEmailPasswordSignup.mockImplementation(async (options: any) => {
+      await options.dependencies.sendVerificationEmail();
+      return { user, pendingFamilyInvite: { code: 'ABCDEFGH', type: 'parent' } };
+    });
+    const queue = legacyAuthEmailMocks.queueCurrentUserVerificationEmail;
+    queue.mockRejectedValueOnce(new Error('Unavailable'));
+    await expect(signUpWithEmail('parent@example.com', 'secret1', 'ABCDEFGH')).resolves.toMatchObject({ user });
+    await resendVerificationEmail();
+    expect(queue).toHaveBeenCalledTimes(2);
+    expect(queue).toHaveBeenLastCalledWith('', '/accept-invite?code=ABCDEFGH&type=parent');
   });
 
   it('drops an unsafe next route from native signup verification email delivery', async () => {
@@ -1385,6 +1518,16 @@ describe('signInWithGoogleAccount invite redemption', () => {
     } as any);
   }
 
+  it('does not adopt an abandoned redirect code on a fresh provider sign-in', async () => {
+    window.sessionStorage.setItem('pendingActivationCode', 'OLD12345');
+    mockExistingGoogleUser('member@example.com');
+    authState.currentUser = { uid: 'existing-google-user' } as any;
+    legacyInviteFlowMocks.processInvite.mockRejectedValue({ details: { reason: 'email-verification-required', inviteType: 'parent' } });
+    await signInWithGoogleAccount();
+    expect(legacyInviteFlowMocks.processInvite).not.toHaveBeenCalled();
+    expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).not.toHaveBeenCalled();
+  });
+
   it('applies a join code when Google returns an existing authenticated account', async () => {
     mockExistingGoogleUser('member@example.com');
 
@@ -1442,6 +1585,7 @@ describe('signInWithGoogleAccount invite redemption', () => {
       })
     );
     expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).toHaveBeenCalledTimes(1);
+    expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).toHaveBeenCalledWith('', `/accept-invite?code=CANON123&type=${type}`);
     expect(user.delete).not.toHaveBeenCalled();
     expect(webAuthRuntimeMocks.signOut).not.toHaveBeenCalled();
     expect(legacyAuthMocks.rollbackParentInviteRedemption).not.toHaveBeenCalled();
@@ -1450,6 +1594,7 @@ describe('signInWithGoogleAccount invite redemption', () => {
   });
 
   it.each([false, true])('uses the current friend recipient verification state (%s) before calling the backend', async (emailVerified) => {
+    appDataCacheMocks.invalidateCachedAppData.mockClear();
     authState.currentUser = {
       uid: 'existing-user',
       email: 'recipient@example.com',
@@ -1467,9 +1612,14 @@ describe('signInWithGoogleAccount invite redemption', () => {
     if (emailVerified) {
       await expect(redemption).resolves.toEqual({ success: true });
       expect(legacyAuthMocks.redeemFriendInvite).toHaveBeenCalledWith('existing-user', 'FRIEND12', 'recipient@example.com');
+      expect(appDataCacheMocks.invalidateCachedAppData).toHaveBeenCalledWith('parent-schedule-scope:existing-user');
+      expect(appDataCacheMocks.invalidateCachedAppData).toHaveBeenCalledWith('teams-summary-bootstrap:existing-user');
+      expect(appDataCacheMocks.invalidateCachedAppData).toHaveBeenCalledWith('app-schedule-summary:existing-user');
+      expect(appDataCacheMocks.invalidateCachedAppData).toHaveBeenCalledWith('home-secondary:existing-user');
     } else {
       await expect(redemption).rejects.toMatchObject({ details: { reason: 'email-verification-required' } });
       expect(legacyAuthMocks.redeemFriendInvite).not.toHaveBeenCalled();
+      expect(appDataCacheMocks.invalidateCachedAppData).not.toHaveBeenCalled();
     }
   });
 

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { clearAppDataCache, getCachedAppData, getParentScheduleSummaryCacheKey, invalidateCachedAppData } from './appDataCache';
+import { clearAppDataCache, getCachedAppData, getParentHomeSecondaryCacheKey, getParentScheduleSummaryCacheKey, invalidateCachedAppData } from './appDataCache';
 
 const chatServiceMocks = vi.hoisted(() => ({
     loadChatInbox: vi.fn()
@@ -305,7 +305,7 @@ describe('homeService Teams bootstrap reuse', () => {
         expect(scheduleServiceMocks.loadParentSchedule).not.toHaveBeenCalled();
     });
 
-    it('shares one native profile and managed-team projection across Home schedule and chat', async () => {
+    it('shares the native profile but isolates staff from parent chat across Home schedule and chat', async () => {
         nativeRuntimeMocks.isNativeRuntime.mockReturnValue(true);
         const profile = { parentOf: [], coachOf: ['team-owned'] };
         const managedTeams = [{
@@ -315,10 +315,11 @@ describe('homeService Teams bootstrap reuse', () => {
             conversations: [{ id: 'team' }]
         }];
         profileServiceMocks.loadProfileDocument.mockResolvedValue(profile);
-        profileServiceMocks.loadManagedTeamsFromNativeCallable.mockResolvedValue({
-            teams: managedTeams,
+        const chatTeams = [...managedTeams, { id: 'parent-only', chatAccessVerified: true }];
+        profileServiceMocks.loadManagedTeamsFromNativeCallable.mockImplementation(async (options) => ({
+            teams: options.includeChatMetadata ? chatTeams : managedTeams,
             isPartial: false
-        });
+        }));
         scheduleServiceMocks.loadParentSchedule.mockImplementation(async (_authUser, options) => {
             const [sharedProfile, sharedTeams] = await Promise.all([
                 options.nativeProfileLoader(),
@@ -338,7 +339,7 @@ describe('homeService Teams bootstrap reuse', () => {
                 options.nativeManagedTeamsLoader()
             ]);
             expect(sharedProfile).toBe(profile);
-            expect(sharedTeams.teams).toBe(managedTeams);
+            expect(sharedTeams.teams).toBe(chatTeams);
             return {
                 teams: [{ id: 'team-owned', name: 'Vipers', role: 'Coach', unreadCount: 0 }],
                 isPartial: false
@@ -354,8 +355,9 @@ describe('homeService Teams bootstrap reuse', () => {
         });
 
         expect(profileServiceMocks.loadProfileDocument).toHaveBeenCalledTimes(1);
-        expect(profileServiceMocks.loadProfileDocument).toHaveBeenCalledWith(user.uid);
-        expect(profileServiceMocks.loadManagedTeamsFromNativeCallable).toHaveBeenCalledTimes(1);
+        expect(profileServiceMocks.loadProfileDocument).toHaveBeenCalledWith(user.uid, { verifyParentAccess: true });
+        expect(profileServiceMocks.loadManagedTeamsFromNativeCallable).toHaveBeenCalledTimes(2);
+        expect(profileServiceMocks.loadManagedTeamsFromNativeCallable).toHaveBeenCalledWith({ timeoutMs: 15000 });
         expect(profileServiceMocks.loadManagedTeamsFromNativeCallable).toHaveBeenCalledWith({
             includeChatMetadata: true,
             timeoutMs: 15000
@@ -855,6 +857,18 @@ describe('homeService Teams bootstrap reuse', () => {
         ]);
     });
 
+    it('retries incomplete chat discovery even when the staff scope was complete', async () => {
+        scheduleServiceMocks.loadParentScheduleScope.mockResolvedValue({
+            profile: {}, children: [], staffTeams: [{ teamId: 'team-1', teamName: 'Vipers' }]
+        });
+        chatServiceMocks.loadChatInbox.mockResolvedValueOnce({ teams: [], isPartial: true });
+
+        await loadParentTeamsSummaryBootstrap(user);
+        await loadParentTeamsSummaryBootstrap(user);
+
+        expect(chatServiceMocks.loadChatInbox).toHaveBeenCalledTimes(2);
+    });
+
     it('renders a partial nonempty chooser without caching it as complete', async () => {
         scheduleServiceMocks.loadParentScheduleScope
             .mockResolvedValueOnce({
@@ -924,6 +938,96 @@ describe('homeService Teams bootstrap reuse', () => {
         expect(first.home.teams).toEqual([]);
         expect(second.home.teams).toEqual([]);
         expect(scheduleServiceMocks.loadParentScheduleScope).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the teams summary bootstrap cached in memory for 5 minutes and passes force to scope discovery', async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(1_000_000);
+        try {
+            scheduleServiceMocks.loadParentScheduleScope.mockResolvedValue({
+                profile: {},
+                children: [],
+                staffTeams: [{ teamId: 'team-owned', teamName: 'Vipers' }],
+                staffTeamsPartial: false,
+                isPartial: false
+            });
+
+            await loadParentTeamsSummaryBootstrap(user);
+            expect(scheduleServiceMocks.loadParentScheduleScope).toHaveBeenLastCalledWith(
+                user,
+                expect.objectContaining({ force: false })
+            );
+
+            // At 4 minutes (past the old 30s TTL), teams summary bootstrap is still a warm memory cache hit.
+            vi.setSystemTime(1_000_000 + 4 * 60 * 1000);
+            await loadParentTeamsSummaryBootstrap(user);
+            expect(scheduleServiceMocks.loadParentScheduleScope).toHaveBeenCalledTimes(1);
+            expect(window.localStorage.getItem('allplays:appDataCache:teams-summary-bootstrap%3Aparent-1')).toBeNull();
+
+            // Forced refresh forwards force: true to loadParentScheduleScope.
+            await loadParentTeamsSummaryBootstrap(user, { force: true });
+            expect(scheduleServiceMocks.loadParentScheduleScope).toHaveBeenCalledTimes(2);
+            expect(scheduleServiceMocks.loadParentScheduleScope).toHaveBeenLastCalledWith(
+                user,
+                expect.objectContaining({ force: true })
+            );
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('shares the native profile but isolates staff from parent chat across My Teams chat and schedule scope', async () => {
+        nativeRuntimeMocks.isNativeRuntime.mockReturnValue(true);
+        const profile = { parentOf: [], coachOf: ['team-owned'] };
+        const managedTeams = [{
+            id: 'team-owned',
+            name: 'Vipers',
+            chatAccessVerified: true,
+            conversations: [{ id: 'team' }]
+        }];
+        profileServiceMocks.loadProfileDocument.mockResolvedValue(profile);
+        const chatTeams = [...managedTeams, { id: 'parent-only', chatAccessVerified: true }];
+        profileServiceMocks.loadManagedTeamsFromNativeCallable.mockImplementation(async (options) => ({
+            teams: options.includeChatMetadata ? chatTeams : managedTeams,
+            isPartial: false
+        }));
+        chatServiceMocks.loadChatInbox.mockImplementation(async (_authUser, options) => {
+            const [sharedProfile, sharedTeams] = await Promise.all([
+                options.nativeProfileLoader(),
+                options.nativeManagedTeamsLoader()
+            ]);
+            expect(sharedProfile).toBe(profile);
+            expect(sharedTeams.teams).toBe(chatTeams);
+            return {
+                teams: [{ id: 'team-owned', name: 'Vipers', role: 'Coach', unreadCount: 0 }],
+                isPartial: false
+            };
+        });
+        scheduleServiceMocks.loadParentScheduleScope.mockImplementation(async (_authUser, options) => {
+            const [sharedProfile, sharedTeams] = await Promise.all([
+                options.nativeProfileLoader(),
+                options.nativeStaffTeamsLoader()
+            ]);
+            expect(sharedProfile).toBe(profile);
+            expect(sharedTeams.teams).toBe(managedTeams);
+            return {
+                profile,
+                children: [],
+                staffTeams: [{ teamId: 'team-owned', teamName: 'Vipers' }],
+                staffTeamsPartial: false,
+                isPartial: false
+            };
+        });
+
+        await loadParentTeamsSummaryBootstrap(user, { force: true });
+
+        expect(profileServiceMocks.loadProfileDocument).toHaveBeenCalledTimes(1);
+        expect(profileServiceMocks.loadManagedTeamsFromNativeCallable).toHaveBeenCalledTimes(2);
+        expect(profileServiceMocks.loadManagedTeamsFromNativeCallable).toHaveBeenCalledWith({ timeoutMs: 15000 });
+        expect(profileServiceMocks.loadManagedTeamsFromNativeCallable).toHaveBeenCalledWith({
+            includeChatMetadata: true,
+            timeoutMs: 15000
+        });
     });
 
     it('refreshes a cached schedule summary when the fast scope contains staff teams', async () => {
@@ -1062,6 +1166,39 @@ describe('homeService Teams bootstrap reuse', () => {
 
         expect(complete.teams.map((team) => team.teamId)).toEqual(['team-2', 'team-1']);
         expect(chatServiceMocks.loadChatInbox).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps a coach-only staff team in the secondary Home model when chat has no record of it', async () => {
+        const schedule = {
+            children: [],
+            events: [],
+            staffTeams: [{ teamId: 'team-coach', teamName: 'Vipers' }]
+        } as any;
+
+        const model = await loadParentHomeWithSecondaryData(user, { schedule, force: true });
+
+        expect(model.teams.map((team) => team.teamId)).toEqual(['team-coach']);
+        expect(model.teams[0]?.role).toBe('Coach');
+        expect(model.isPartial).toBe(false);
+    });
+
+    it('marks a secondary Home model built from a partial schedule and does not cache it', async () => {
+        const partialSchedule = { children: [], events: [], staffTeams: [], isPartial: true } as any;
+        const partials: any[] = [];
+        const model = await loadParentHomeWithSecondaryData(user, {
+            schedule: partialSchedule,
+            force: true,
+            onPartial: (partial) => partials.push(partial)
+        });
+
+        expect(model.isPartial).toBe(true);
+        expect(partials.length).toBeGreaterThan(0);
+        expect(partials.every((partial) => partial.isPartial === true)).toBe(true);
+        expect(getCachedAppData(getParentHomeSecondaryCacheKey(user.uid))).toBeNull();
+
+        const completeSchedule = { children: [], events: [], staffTeams: [], isPartial: false } as any;
+        const complete = await loadParentHomeWithSecondaryData(user, { schedule: completeSchedule });
+        expect(complete.isPartial).toBe(false);
     });
 
     it('still surfaces a retryable error when every Home secondary slice fails', async () => {

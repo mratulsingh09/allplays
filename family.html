@@ -19,27 +19,8 @@
   </script>
   <link rel="icon" type="image/png" href="img/logo_small.png">
   <title>Family Page - ALL PLAYS</title>
-  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="css/tailwind.generated.css?v=1">
   <link rel="stylesheet" href="css/styles.css">
-  <script>
-    tailwind.config = {
-      theme: {
-        extend: {
-          colors: {
-            primary: {
-              50: '#eef2ff',
-              100: '#e0e7ff',
-              500: '#6366f1',
-              600: '#4f46e5',
-              700: '#4338ca',
-              800: '#3730a3',
-              900: '#312e81'
-            }
-          }
-        }
-      }
-    }
-  </script>
   <script type="module" src="/js/telemetry.js?v=4"></script>
 </head>
 
@@ -178,9 +159,9 @@
   <div id="footer-container"></div>
 
   <script type="module">
-    import { getFamilyShareView } from './js/db.js?v=4433217';
+    import { getFamilyShareView } from './js/db.js?v=4433223';
     import { hasReplayVideoEvidence, resolveScheduleWatchCta } from './js/schedule-watch-cta.js?v=4';
-    import { renderHeader, renderFooter, escapeHtml, expandRecurrence } from './js/utils.js?v=443393';
+    import { renderHeader, renderFooter, escapeHtml, expandRecurrence } from './js/utils.js?v=443399';
 
     renderFooter(document.getElementById('footer-container'));
 
@@ -260,7 +241,7 @@
       let viewProjection = null;
       try {
         viewProjection = await getFamilyShareView(tokenId);
-        if (Number(viewProjection?.projectionVersion) !== 2) {
+        if (viewProjection?.projectionVersion !== 2) {
           console.error('[family] Unsupported family share projection version:', viewProjection?.projectionVersion);
           showError('Unable to load family page', 'Please try again later or ask the parent for a fresh family share link.');
           return;
@@ -474,7 +455,7 @@
 
     async function buildCombinedSchedule(children, projection = null) {
       if (!children || children.length === 0) return [];
-      if (Number(projection?.projectionVersion) !== 2) return [];
+      if (projection?.projectionVersion !== 2) return [];
 
       const projectedTeamsById = new Map(
         (Array.isArray(projection?.teams) ? projection.teams : [])

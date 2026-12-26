@@ -1,12 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 
-// Regression for the #3232 gap (Codex P1, unaddressed at merge): family.html
-// imports its Family Share callable export from db.js and must keep a fresh
-// cache-bust version (>= 75) so cached older db.js bundles cannot break named
-// imports. After Phase B closure (#5055), family.html exclusively imports
-// getFamilyShareView and never imports getFamilyShareToken or
-// resolveFamilyShareTokenChildren.
+// Keep the viewer on the shared versioned database module without importing source readers.
 
 function read(rel) {
     return readFileSync(new URL(`../../${rel}`, import.meta.url), 'utf8');
@@ -25,7 +20,9 @@ describe('family-share db.js cache-busting', () => {
         const match = html.match(/getFamilyShareView[^}]*\}\s*from\s*'\.\/js\/db\.js\?v=(\d+)'/);
         expect(match, 'db.js import with getFamilyShareView should exist').toBeTruthy();
         const version = Number(match[1]);
-        expect(version).toBeGreaterThanOrEqual(75);
+        const parentVersion = read('parent-dashboard.html').match(/\.\/js\/db\.js\?v=(\d+)'/)?.[1];
+        expect(parentVersion).toBeTruthy();
+        expect(version).toBe(Number(parentVersion));
     });
 
     it('the export actually exists in js/db.js', () => {
