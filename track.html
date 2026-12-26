@@ -1319,6 +1319,8 @@ Write the match report now:`;
                 const latestGame = await getGame(currentTeamId, currentGameId);
                 if (isCancelledGame(latestGame || currentGame)) {
                     alert('Cancelled games cannot be completed. Restore or reschedule the game before saving stats.');
+                    // The unsaved-activity prompt may keep the scorer here.
+                    setFinishSubmissionActive(false);
                     window.location.href = `edit-schedule.html#teamId=${currentTeamId}`;
                     return;
                 }

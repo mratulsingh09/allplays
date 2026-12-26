@@ -753,6 +753,8 @@ async function setupFinishDialog({ notificationEmail = 'team@example.test', summ
     const commit = vi.fn().mockResolvedValue(undefined);
     const getGame = vi.fn().mockResolvedValue({ status: 'scheduled' });
     const navigate = vi.fn();
+    let beforeUnload;
+    let location = 'track.html#teamId=team-1&gameId=game-1';
     const alert = vi.fn();
     const setTimeout = vi.fn();
     const preventDefault = vi.fn();
@@ -767,6 +769,9 @@ async function setupFinishDialog({ notificationEmail = 'team@example.test', summ
             ${extractBlockBody(source, 'function emailSummary()')}
         }
         ${source.slice(start, end)}
+        window.addEventListener('beforeunload', (event) => {
+            ${extractBlockBody(source, "window.addEventListener('beforeunload', (event) => {")}
+        });
         return { manualEmail, isFinishing: () => isFinishing };
     `, {
         alert,
@@ -784,7 +789,7 @@ async function setupFinishDialog({ notificationEmail = 'team@example.test', summ
         db: {},
         doc: vi.fn(),
         document: { getElementById: (id) => elements[id] },
-        gameState: { gameLog: [], opponentStats: {}, playerStats: {} },
+        gameState: { startTime: null, elapsed: 0, gameLog: [], opponentStats: {}, playerStats: {} },
         getGame,
         getGameTime: () => '00:00',
         getLiveStatsEpoch: () => '',
@@ -796,10 +801,24 @@ async function setupFinishDialog({ notificationEmail = 'team@example.test', summ
         resolveSummaryRecipient,
         runTransaction: vi.fn(),
         setTimeout,
-        window: { location: { set href(destination) { navigate(destination); } } }
+        window: {
+            addEventListener: (event, listener) => {
+                if (event === 'beforeunload') beforeUnload = listener;
+            },
+            location: {
+                set href(destination) {
+                    navigate(destination);
+                    const event = { preventDefault: vi.fn() };
+                    beforeUnload(event);
+                    // Simulate choosing Stay whenever the unsaved-activity prompt appears.
+                    if (!event.preventDefault.mock.calls.length) location = destination;
+                }
+            }
+        }
     });
     return {
         alert, cancelButton, commit, elements, getGame, isFinishing, manualEmail, navigate, preventDefault, saveButton, setTimeout,
+        location: () => location,
         isHidden: () => classes.has('hidden'),
         open: () => elements['finish-btn'].click(),
         cancel: () => cancelButton.click(),
@@ -874,7 +893,7 @@ describe('standard tracker Finish Game email opt-in', () => {
         }
     );
 
-    it('keeps the cancelled-game alert and schedule redirect without committing or requesting mail', async () => {
+    it('can close Finish after choosing Stay at the cancelled-game schedule redirect', async () => {
         const h = await setupFinishDialog();
         h.getGame.mockResolvedValue({ status: 'cancelled' });
         h.open();
@@ -884,6 +903,12 @@ describe('standard tracker Finish Game email opt-in', () => {
         expect(h.commit).not.toHaveBeenCalled();
         expect(h.navigate.mock.calls).toEqual([['edit-schedule.html#teamId=team-1']]);
         expect(h.setTimeout).not.toHaveBeenCalled();
+        expect(h.location()).toBe('track.html#teamId=team-1&gameId=game-1');
+        expect(h.isHidden()).toBe(false);
+        expect(h.saveButton.disabled).toBe(false);
+        expect(h.cancelButton.disabled).toBe(false);
+        h.cancel();
+        expect(h.isHidden()).toBe(true);
     });
 
     it.each(['Firestore rejected finalization', 'Offline'])(
