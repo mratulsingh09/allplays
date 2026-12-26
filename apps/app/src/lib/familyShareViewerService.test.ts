@@ -279,10 +279,10 @@ describe('familyShareViewerService', () => {
     expect(scheduleHelperMocks.fetchAndParseCalendar).not.toHaveBeenCalled();
   });
 
-  it('fails closed on unsupported projection versions without invoking any fallback reader', async () => {
+  it.each([1, '2'])('fails closed on unsupported projection version %j without invoking any fallback reader', async (projectionVersion) => {
     const viewCallable = vi.fn(async () => ({
       data: {
-        projectionVersion: 1,
+        projectionVersion,
         presentation: { label: 'Unsupported legacy payload', expiresAt: null },
         children: [{ teamId: 'team-1', teamName: 'Bears', playerId: 'player-1', playerName: 'Sam' }],
         teams: []

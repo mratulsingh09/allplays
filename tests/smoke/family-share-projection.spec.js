@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 
 function captureUnexpectedPageErrors(page) {
   const pageErrors = [];
-  page.on('pageerror', (error) => pageErrors.push(error.message));
+  page.on('pageerror', (error) => pageErrors.push(error.stack || error.message));
   return pageErrors;
 }
 
@@ -358,3 +358,178 @@ test('legacy family page fails closed on generic projection failure and unsuppor
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }
 });
+
+const projectedToken = 'a'.repeat(40);
+const nextProjectedToken = 'b'.repeat(40);
+const activeProjection = {
+  projectionVersion: 2,
+  presentation: { label: 'Projection Test Family', expiresAt: '2100-08-01T00:00:00.000Z' },
+  children: [
+    { teamId: 'private-team', teamName: 'Family Bears', playerId: 'pat', playerName: 'Pat Star' },
+    { teamId: 'other-team', teamName: 'Family Owls', playerId: 'ari', playerName: 'Ari Sky' }
+  ],
+  teams: [{
+    teamId: 'private-team',
+    teamName: 'Family Bears',
+    games: [
+      {
+        id: 'private-game', type: 'game', date: '2100-07-20T18:00:00.000Z',
+        opponent: 'Private Comets', isPrivate: true, canOpenPublicViewer: false
+      },
+      {
+        id: 'series', type: 'practice', title: 'Bears Training', date: '2100-07-21T18:00:00.000Z',
+        isSeriesMaster: true, recurrence: { freq: 'weekly', count: 2 }
+      }
+    ]
+  }],
+  externalEvents: [{
+    id: 'shared-calendar-event', type: 'practice', eventKey: 'shared-calendar-event',
+    date: '2100-07-22T18:00:00.000Z', title: 'Shared Calendar Clinic',
+    childIds: ['pat', 'ari'], childNames: ['Pat Star', 'Ari Sky'], sourceLabel: 'Shared calendar'
+  }],
+  calendarWarnings: ['Calendar 2']
+};
+
+function callableError(status, details) {
+  return { error: { status, message: 'Synthetic projection failure', details } };
+}
+
+async function mockProjectionTransport(page, results) {
+  const calls = [];
+  const forbiddenReads = [];
+  await page.clock.setFixedTime(new Date('2100-07-19T12:00:00.000Z'));
+  await page.route('**/*', async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.hostname.endsWith('.cloudfunctions.net') && url.pathname === '/getFamilyShareView') {
+      if (request.method() === 'OPTIONS') {
+        return route.fulfill({
+          status: 204,
+          headers: {
+            'access-control-allow-origin': '*',
+            'access-control-allow-methods': 'POST',
+            'access-control-allow-headers': request.headers()['access-control-request-headers'] || 'content-type'
+          }
+        });
+      }
+      const tokenId = request.postDataJSON()?.data?.tokenId;
+      calls.push(tokenId);
+      const result = results[tokenId];
+      return route.fulfill({
+        status: result?.error ? 400 : 200,
+        headers: { 'access-control-allow-origin': '*' },
+        json: result || callableError('INVALID_ARGUMENT', { reason: 'invalid' })
+      });
+    }
+    // The React shell initializes Firebase Installations independently of the viewer.
+    if (url.hostname === 'firebaseinstallations.googleapis.com' && url.pathname.endsWith('/installations')
+      && request.method() === 'POST') {
+      return route.fulfill({
+        headers: { 'access-control-allow-origin': '*' },
+        json: { fid: request.postDataJSON().fid, refreshToken: 'smoke-refresh', authToken: { token: 'smoke-auth', expiresIn: '3600s' } }
+      });
+    }
+    if (url.hostname.endsWith('.cloudfunctions.net') || url.hostname === 'firestore.googleapis.com'
+      || /\.ics$/.test(url.pathname)) {
+      forbiddenReads.push(url.pathname);
+      return route.abort();
+    }
+    if (['localhost', '127.0.0.1'].includes(url.hostname)) return route.continue();
+    // Never send a smoke-test request to a real backend or analytics endpoint.
+    return route.abort();
+  });
+  return { calls, forbiddenReads };
+}
+
+const projectionCases = [
+  ['invalid', callableError('INVALID_ARGUMENT', { reason: 'invalid' }), 'This link is no longer valid', 'This link is no longer valid'],
+  ['expired', callableError('PERMISSION_DENIED', { reason: 'expired' }), 'This link has expired', 'This link has expired'],
+  ['revoked', callableError('PERMISSION_DENIED', { reason: 'revoked' }), 'This link has been revoked', 'This link was revoked'],
+  ['throttled', callableError('RESOURCE_EXHAUSTED', { retryAfterSeconds: 29 }), 'Family page temporarily busy', 'Family page temporarily busy'],
+  ['unavailable', callableError('UNAVAILABLE'), 'Unable to load family page', 'This link is no longer valid'],
+  ['string version', { data: { ...activeProjection, projectionVersion: '2' } }, 'Unable to load family page', 'This link is no longer valid']
+];
+
+for (const surface of ['legacy', 'app']) {
+  test.describe(`${surface} Family Share projection transport`, () => {
+    const isApp = surface === 'app';
+    test.skip(isApp && !process.env.SMOKE_APP_BASE_URL, 'SMOKE_APP_BASE_URL is required for React smoke');
+    function familyUrl(baseURL, tokenId) {
+      if (isApp) {
+        const url = new URL(process.env.SMOKE_APP_BASE_URL);
+        url.hash = `/family/${tokenId}`;
+        return url.toString();
+      }
+      return new URL(`family.html?token=${tokenId}`, baseURL).toString();
+    }
+
+    test('renders the scoped schedule, warnings and recurring dates', async ({ page, baseURL }) => {
+      const evidence = await mockProjectionTransport(page, { [projectedToken]: { data: activeProjection } });
+      const pageErrors = captureUnexpectedPageErrors(page);
+      await page.goto(familyUrl(baseURL, projectedToken));
+      await expect(page.getByRole('heading', { name: 'Projection Test Family' })).toBeVisible();
+      await expect(page.getByText('Pat Star', { exact: true }).first()).toBeVisible();
+      await expect(page.getByText('Ari Sky', { exact: true }).first()).toBeVisible();
+      await expect(page.getByText(/vs\.? Private Comets/)).toHaveCount(1);
+      await expect(page.getByText('Bears Training', { exact: true })).toHaveCount(2);
+      await expect(page.getByText('Shared Calendar Clinic', { exact: true })).toHaveCount(1);
+      await expect(page.getByText(/Calendar 2/).first()).toBeVisible();
+      await expect(page.getByRole('link', { name: /watch/i })).toHaveCount(0);
+      if (!isApp) {
+        await page.locator('#player-filter').selectOption('ari');
+        await expect(page.getByText(/vs\.? Private Comets/)).toHaveCount(0);
+        await expect(page.getByText('Shared Calendar Clinic', { exact: true })).toHaveCount(1);
+        const [download] = await Promise.all([
+          page.waitForEvent('download'),
+          page.getByRole('button', { name: 'Add to Calendar (.ics)' }).click()
+        ]);
+        const stream = await download.createReadStream();
+        let ics = '';
+        for await (const chunk of stream) ics += chunk;
+        expect(download.suggestedFilename()).toBe('ari-sky-schedule.ics');
+        expect(ics.match(/BEGIN:VEVENT/g)).toHaveLength(1);
+        expect(ics).toContain('DTSTART:21000722T180000Z');
+        expect(ics).not.toContain('Private Comets');
+      }
+      expect(evidence.calls.length).toBeGreaterThan(0);
+      expect(new Set(evidence.calls)).toEqual(new Set([projectedToken]));
+      expect(evidence.forbiddenReads).toEqual([]);
+      expect(pageErrors).toEqual([]);
+    });
+
+    test('treats an empty allowed scope as final, including after app navigation', async ({ page, baseURL }) => {
+      const evidence = await mockProjectionTransport(page, {
+        [projectedToken]: { data: activeProjection },
+        [nextProjectedToken]: {
+          data: { projectionVersion: 2, presentation: { label: 'Empty Family Scope' }, children: [], teams: [], externalEvents: [] }
+        }
+      });
+      await page.goto(familyUrl(baseURL, projectedToken));
+      await expect(page.getByRole('heading', { name: 'Projection Test Family' })).toBeVisible();
+      await page.goto(familyUrl(baseURL, nextProjectedToken));
+      await expect(page.getByRole('heading', { name: 'Empty Family Scope' })).toBeVisible();
+      await expect(page.getByText(/Pat Star|Private Comets|Shared Calendar Clinic/)).toHaveCount(0);
+      expect(new Set(evidence.calls)).toEqual(new Set([projectedToken, nextProjectedToken]));
+      expect(evidence.forbiddenReads).toEqual([]);
+    });
+
+    for (const [label, result, legacyHeading, appHeading] of projectionCases) {
+      test(`fails closed for ${label}`, async ({ page, baseURL }) => {
+        const evidence = await mockProjectionTransport(page, {
+          [projectedToken]: { data: activeProjection },
+          [nextProjectedToken]: result
+        });
+        await page.goto(familyUrl(baseURL, projectedToken));
+        await expect(page.getByRole('heading', { name: 'Projection Test Family' })).toBeVisible();
+        await page.goto(familyUrl(baseURL, nextProjectedToken));
+        await expect(page.getByRole('heading', { name: isApp ? appHeading : legacyHeading })).toBeVisible();
+        await expect(page.getByText(/Pat Star|Private Comets|Shared Calendar Clinic/)).toHaveCount(0);
+        if (label === 'throttled') {
+          await expect(page.getByText('Please wait about 29 seconds, then retry.')).toBeVisible();
+        }
+        expect(new Set(evidence.calls)).toEqual(new Set([projectedToken, nextProjectedToken]));
+        expect(evidence.forbiddenReads).toEqual([]);
+      });
+    }
+  });
+}

@@ -9,9 +9,9 @@ describe('family share projection-only legacy page wiring', () => {
     it('loads the family page exclusively through getFamilyShareView without raw token or direct Firestore fallbacks', () => {
         const familyPage = readRepoFile('family.html');
 
-        expect(familyPage).toContain("import { getFamilyShareView } from './js/db.js?v=4433217';");
+        expect(familyPage).toMatch(/import { getFamilyShareView } from '\.\/js\/db\.js\?v=\d+';/);
         expect(familyPage).toContain('viewProjection = await getFamilyShareView(tokenId)');
-        expect(familyPage).toContain('if (Number(viewProjection?.projectionVersion) !== 2)');
+        expect(familyPage).toContain('if (viewProjection?.projectionVersion !== 2)');
         expect(familyPage).toContain('function normalizeFamilyPageChildren(children = [])');
         expect(familyPage).toContain('const children = normalizeFamilyPageChildren(viewProjection.children);');
         expect(familyPage).not.toContain('getFamilyShareToken');

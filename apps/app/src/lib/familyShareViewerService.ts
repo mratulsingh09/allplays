@@ -129,7 +129,7 @@ async function loadFamilyShareViewProjection(tokenId: string): Promise<FamilySha
     const callable = httpsCallable(functions, 'getFamilyShareView');
     const response = await callable({ tokenId });
     const data = asRecord(response?.data);
-    if (Number(data.projectionVersion) !== 2) {
+    if (data.projectionVersion !== 2) {
       throw new FamilyShareTokenError('load-failed', 'Unable to load this family share link.');
     }
     const presentation = asRecord(data.presentation);
