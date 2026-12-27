@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { createRideRunner } from './parent-coverage-ride.js';
 import { expect } from '@playwright/test';
 import {
@@ -161,8 +162,8 @@ function makeSyntheticImage(runMarker, workflowId) {
         name: `${runMarker}.png`,
         mimeType: 'image/png',
         buffer: Buffer.from(
-            // The P13 preview and upload need a decodable PNG, as in the profile emulator smoke.
-            workflowId === 'P13'
+            // The P13 preview and P33 upload need a decodable PNG, as in the profile emulator smoke.
+            ['P13', 'P33'].includes(workflowId)
                 ? 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOQrJgGAAHVASijfq9bAAAAAElFTkSuQmCC'
                 : 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nMcAAAAASUVORK5CYII=',
             'base64'
@@ -262,6 +263,11 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
     const pendingCleanupTargets = new Map();
     const mutationTracker = createParentCoverageMutationTracker();
     const variables = getParentCoverageVariables();
+    if (contract.workflowId === 'P33') {
+        if (!/^allplays-parent-qa-[0-9]+$/.test(variables.RUN_MARKER)) throw new Error('P33 run marker unavailable');
+        // GitHub reruns reuse the run ID, so each upload needs its own marker.
+        variables.RUN_MARKER += `-${randomUUID()}`;
+    }
     const secrets = getParentCoverageSecrets();
     const controlledNavigationDepth = new WeakMap();
     const controlledLifecycleClickWorkflows = new Set(['P02', 'P08', 'P37']);
@@ -482,6 +488,79 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         else await expect(remove).toBeVisible({ timeout: 20_000 });
     }
 
+    // The protected fixture supplies a team, not a user-selectable album. Only
+    // a complete default album on that team can establish presence or absence.
+    async function contributorAlbum(runtime) {
+        const { page } = runtime;
+        const team = variables.TEAM_ID;
+        const root = page.locator('[data-media-team]');
+        await expect(root).toBeVisible({ timeout: 20_000 });
+        if (!runtime.signedIn || !/^allplays-smoke-[A-Za-z0-9_-]+$/.test(team) ||
+            page.url() !== buildAppSmokeUrl(appBaseUrl, `/teams/${team}/media`)) {
+            throw new Error('P33 requires the signed-in smoke team media route');
+        }
+        const album = page.locator(`[data-media-team="${team}"][data-contributor-album="allplays-smoke-p33"]`);
+        if (await album.count() !== 1) throw new Error('P33 requires the complete QA contributor album');
+        return album;
+    }
+
+    async function ownPhoto(runtime) {
+        const album = await contributorAlbum(runtime);
+        const card = album.locator('article');
+        const id = await card.count() === 1 && await card.getAttribute('data-own-photo');
+        const name = `${variables.RUN_MARKER}.png`;
+        if (!id || !/^[A-Za-z0-9_-]+$/.test(id) || (runtime.photoId && id !== runtime.photoId) ||
+            await card.getByText(name, { exact: true }).count() !== 1) {
+            throw new Error('P33 cannot identify one owned run photo');
+        }
+        const target = album.locator(`article[data-own-photo="${id}"] button`)
+            .and(album.getByRole('button', { name: `Delete ${name}`, exact: true }));
+        if (await target.count() !== 1 || !await target.isVisible()) throw new Error('P33 photo delete control unavailable');
+        runtime.photoId = id;
+        return target;
+    }
+
+    async function cleanupPhoto(runtime, step) {
+        const { page } = runtime;
+        if (!runtime.photoMutation || runtime.photoMutation !== step.mutationId) {
+            throw new Error('P33 cleanup requires its own attempted upload');
+        }
+        const reload = () => withControlledNavigation(page, () => page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 }));
+        if (!runtime.photoId) {
+            // A lost acknowledgement may leave the write in flight. Give the
+            // card time to arrive, then reconcile against a fresh read.
+            const album = await contributorAlbum(runtime);
+            await album.locator('article').first().waitFor({ timeout: 20_000 }).catch((error) => {
+                if (error.name !== 'TimeoutError') throw error;
+            });
+            if (await album.locator('article').count()) await ownPhoto(runtime);
+        }
+        await reload();
+        const target = await ownPhoto(runtime);
+        await assertClickNavigationAllowed(target, page, appBaseUrl, 'P33');
+        let confirmed = false;
+        const confirm = async (dialog) => {
+            if (dialog.type() !== 'confirm' ||
+                dialog.message() !== `Are you sure you want to delete ${variables.RUN_MARKER}.png? This cannot be undone.`) {
+                await dialog.dismiss();
+                return;
+            }
+            confirmed = true;
+            await dialog.accept();
+        };
+        page.once('dialog', confirm);
+        try {
+            await target.click({ timeout: 15_000 });
+        } finally {
+            page.off('dialog', confirm);
+        }
+        if (!confirmed) throw new Error('P33 expected photo confirmation unavailable');
+        await expect(page.getByText('Media item deleted.', { exact: true })).toBeVisible({ timeout: 20_000 });
+        await reload();
+        const album = await contributorAlbum(runtime);
+        if (await album.locator('article').count()) throw new Error('P33 cleanup did not restore the empty album');
+    }
+
     async function executeStep(step, phase = 'execution') {
         assertParentCoverageStepCapability(contract.workflowId, step, phase, contract.actors[0]);
         const actor = step.actor || contract.actors[0];
@@ -675,13 +754,37 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
             await assertRelationshipRestored(page, lifecycleEmail, restorationNames, contract.workflowId);
             return;
         }
+        if (contract.workflowId === 'P33') {
+            if (step.action === 'click') return cleanupPhoto(runtime, step);
+            if (step.action === 'uploadSyntheticImage') {
+                const album = await contributorAlbum(runtime);
+                const input = album.getByLabel('Upload photos', { exact: true })
+                    .and(album.locator('input[type="file"][accept="image/*"]'));
+                if (runtime.photoMutation || !step.mutationId || !step.commitMutation ||
+                    await album.locator('article').count() || await input.count() !== 1) {
+                    throw new Error('P33 requires one photo input in an empty fixture album');
+                }
+                const image = makeSyntheticImage(variables.RUN_MARKER, 'P33');
+                // Input dispatch can commit even if Playwright loses the response.
+                runtime.photoMutation = step.mutationId;
+                markMutationCompleted();
+                await input.setInputFiles(image, { timeout: 15_000 });
+                return;
+            }
+            if (step.action === 'expectVisible' && step.target.kind === 'role') {
+                const album = await contributorAlbum(runtime);
+                await expect(baseLocator(album, step.target, variables)).toBeVisible({ timeout: 20_000 });
+                await ownPhoto(runtime);
+                return;
+            }
+        }
         const target = await locatorFor(page, step.target, variables, step.scope);
         if ([
             'click', 'clickAndExpectGoogleAuth', 'clickAndExpectRoute',
             'clickAndExpectDownload', 'clickAndExpectStripeCheckout', 'fill',
             'fillActorEmail', 'fillActorPassword', 'check', 'uncheck', 'select',
             'rememberControl', 'restoreControl', 'uploadSyntheticImage',
-            'uploadSyntheticDocument', 'expectUploadDenied'
+            'uploadSyntheticDocument'
         ].includes(step.action)) {
             await expect(target).toHaveCount(1, { timeout: 20_000 });
         }
@@ -896,9 +999,6 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
             break;
         case 'expectNoText':
             await expect(target).not.toContainText(interpolateTextTemplate(step.value, variables), { timeout: 20_000 });
-            break;
-        case 'expectUploadDenied':
-            await expect(target).toBeDisabled({ timeout: 20_000 });
             break;
         default:
             throw new Error(`unsupported action ${step.action}`);

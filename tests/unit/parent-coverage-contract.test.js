@@ -1306,17 +1306,38 @@ describe('parent coverage contract boundary', () => {
         expect(() => validateContract(remembered, catalog, 'P12')).toThrow(/remembered controls must use exact/);
     });
 
-    it('requires P33 to prove a manager-only upload control is denied', () => {
-        const deniedUpload = {
-            action: 'expectUploadDenied',
-            actor: 'primary',
-            target: { kind: 'testId', name: 'Manager upload', exact: true }
-        };
-        expect(() => assertParentCoverageStepCapability('P33', deniedUpload, 'execution', 'primary')).not.toThrow();
-        expect(() => assertParentCoverageStepCapability('P33', {
-            ...deniedUpload,
-            target: { kind: 'testId', name: 'Upload', exact: true }
-        }, 'execution', 'primary')).toThrow(/exact P33 disabled manager upload control/);
+    it('requires real P33 manager boundaries, a persisted photo control and one exact inverse', () => {
+        const context = parentCoverageAuthoringContext('P33');
+        expect(context.allowedActions).not.toContain('expectUploadDenied');
+        expect(context.allowedActions).not.toContain('fill');
+        expect(context.actionConstraints.uploadSyntheticImage.target).toMatchObject({
+            kinds: ['label'], name: 'Upload photos', exact: true
+        });
+        expect(context.actionConstraints.click.phases).toEqual(['cleanup']);
+        const media = JSON.parse(readFileSync('tests/parent-census/P33.json', 'utf8'));
+        expect(validateContract(media, catalog, 'P33').workflowId).toBe('P33');
+        const { steps, cleanupSteps: [remove] } = media;
+        const upload = steps[5];
+        for (const name of ['Manager upload', 'Photo']) {
+            expect(() => assertParentCoverageStepCapability('P33', {
+                action: 'expectUploadDenied', target: { kind: 'testId', name, exact: true }
+            }, 'execution', 'primary')).toThrow();
+        }
+        expect(() => assertParentCoverageStepCapability('P33', remove, 'execution', 'primary')).toThrow();
+        expect(() => assertParentCoverageStepCapability('P33', upload, 'cleanup', 'primary')).toThrow();
+        for (const bad of [
+            ...steps.map((_, i) => steps.filter((_, index) => i !== index)),
+            [...steps, upload],
+            [...steps.slice(0, 5), { ...upload, scope: 'Other' }, steps[6]],
+            ...['{RUN_MARKER}.png', 'Photo uploaded', 'Team media'].map((name) => [
+                ...steps.slice(0, -1), { action: 'expectVisible', target: { kind: 'text', name, exact: true } }
+            ])
+        ]) expect(() => validateContract({ ...media, steps: bad }, catalog)).toThrow();
+        for (const patch of [
+            { scope: 'Existing photo' }, { scope: '{RUN_MARKER}' }, { mutationId: 'another' },
+            { target: { ...remove.target, name: 'Remove media' } },
+            { target: { ...remove.target, role: 'link' } }
+        ]) expect(() => validateContract({ ...media, cleanupSteps: [{ ...remove, ...patch }] }, catalog)).toThrow();
     });
 
     it('keeps the run-scoped P25 notification lifecycle constructible', () => {
