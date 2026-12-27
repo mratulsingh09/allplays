@@ -131,6 +131,9 @@ In the React/Capacitor chat, Team Email uses the current chat audience only as
 a contextual default. The first email audience edit or draft restore creates a
 team-scoped override shared by the email picker, preview, draft save and send;
 it never changes the active conversation or chat composer recipients.
+Staff only opening shares one view-scoped attempt across shortcuts, the picker,
+automatic repair and Retry. Only the current attempt can hand off the composer
+draft or make the canonical thread ready for history and sends.
 
 React/Capacitor game wrap-up includes summary and practice focus in its completion patch only when this run successfully generates both. The optional email recap uses only the generated summary from that successful save, not the open screen’s snapshot.
 
