@@ -213,6 +213,8 @@ async function mockAppModules(page, { user = null, signInUser = null, emailLink 
                     window.localStorage.setItem('allplays-app-pending-invite-type', type);
                 }
 
+                export function snapshotPendingInvite() { return null; }
+
                 export function readPendingInvite() {
                     return {
                         code: window.localStorage.getItem('allplays-app-pending-invite-code') || '',

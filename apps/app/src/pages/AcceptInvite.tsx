@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { CheckCircle2, KeyRound, LogIn, ShieldCheck, UserPlus, XCircle } from 'lucide-react';
@@ -9,12 +9,14 @@ import { openPublicUrl } from '../lib/publicActions';
 import {
   clearPendingInvite,
   completeEmailLink,
+  getNativeAuthUserId,
   isEmailLink,
   mapLegacyRedirectToAppRoute,
   readPendingInvite,
   redeemInviteForUser,
   rememberPendingInvite,
-  resendVerificationEmail
+  resendVerificationEmail,
+  snapshotPendingInvite
 } from '../lib/authService';
 import { getValidatedInviteCode, normalizeInviteCode, redeemSignedInInvite } from '../lib/inviteRedemption';
 import type { AuthState } from '../lib/types';
@@ -36,34 +38,49 @@ export function AcceptInvite({ auth }: { auth: AuthState }) {
   const location = useLocation();
   const nextRoute = getSafeAuthNextRoute(searchParams.get('next'));
   const navigate = useNavigate();
-  const pendingInvite = readPendingInvite();
-  const urlCode = (searchParams.get('code') || '').trim().toUpperCase();
-  const code = urlCode || pendingInvite.code.trim().toUpperCase();
-  const inviteType = (searchParams.get('type') || pendingInvite.type || 'parent').trim().toLowerCase();
+  const uid = auth.user?.uid;
+  const pendingInvite = readPendingInvite(uid);
+  const urlCode = normalizeInviteCode(searchParams.get('code'));
+  const urlType = searchParams.get('type')?.trim().toLowerCase();
+  const savedCode = normalizeInviteCode(pendingInvite.code);
+  const savedType = pendingInvite.type.trim().toLowerCase();
+  const code = urlCode || savedCode;
+  const typeForCode = useCallback(
+    (value: string) => (value === urlCode && urlType) || (value === savedCode && savedType) || 'parent',
+    [urlCode, urlType, savedCode, savedType]
+  );
+  const displayedInviteType = typeForCode(code);
   const [manualCode, setManualCode] = useState(code);
   const [email, setEmail] = useState(readEmailForSignIn);
   const [state, setState] = useState<'idle' | 'processing' | 'email-link' | 'success' | 'error'>('idle');
   const [message, setMessage] = useState('');
-  const processedKeyRef = useRef('');
+  const routeRef = useRef<{ key: string; uid?: string; active: boolean; attempt: { code: string } | null } | null>(null);
   const redirectTimerRef = useRef<number | null>(null);
   const currentPathnameRef = useRef(location.pathname);
 
   const authUrl = useMemo(() => {
-    return buildInviteAuthUrl(code, inviteType, nextRoute);
-  }, [code, inviteType, nextRoute]);
+    return buildInviteAuthUrl(code, displayedInviteType, nextRoute);
+  }, [code, displayedInviteType, nextRoute]);
 
   useEffect(() => {
     currentPathnameRef.current = location.pathname;
   }, [location.pathname]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const previous = routeRef.current;
+    // Keep the duplicate guard when React replays effects on the same route.
+    const route =
+      previous?.key === location.key && previous?.uid === uid ? previous : { key: location.key, uid, active: true, attempt: null };
+    route.active = true;
+    routeRef.current = route;
     return () => {
+      route.active = false;
       if (redirectTimerRef.current !== null) {
         window.clearTimeout(redirectTimerRef.current);
         redirectTimerRef.current = null;
       }
     };
-  }, []);
+  }, [location.key, uid]);
 
   const scheduleRedirect = useCallback(
     (path: string) => {
@@ -87,17 +104,18 @@ export function AcceptInvite({ auth }: { auth: AuthState }) {
   const redeem = useCallback(
     async (codeToRedeem: string) => {
       const normalizedCode = normalizeInviteCode(codeToRedeem);
+      const inviteType = typeForCode(normalizedCode);
       if (!auth.user) {
         rememberPendingInvite(normalizedCode, inviteType);
         navigate(`${buildInviteAuthUrl(normalizedCode, inviteType, nextRoute)}&mode=login`);
         return;
       }
 
-      const key = `${auth.user.uid}:${normalizedCode}`;
-      if (processedKeyRef.current === key) {
-        return;
-      }
-      processedKeyRef.current = key;
+      const route = routeRef.current;
+      if (!route?.active || route.attempt?.code === normalizedCode) return;
+      const attempt = { code: normalizedCode };
+      route.attempt = attempt;
+      const pendingAtSubmission = snapshotPendingInvite();
 
       setState('processing');
       setMessage('Processing invite...');
@@ -109,13 +127,19 @@ export function AcceptInvite({ auth }: { auth: AuthState }) {
           email: auth.user.email,
           refresh: auth.refresh
         });
+        if (!route.active || route.attempt !== attempt) return;
         setState('success');
         setMessage(result.message);
         scheduleRedirect(result.redirectPath);
       } catch (error: any) {
-        processedKeyRef.current = '';
+        if (!route.active || route.attempt !== attempt) return;
         if (error?.details?.reason === 'email-verification-required') {
-          rememberPendingInvite(normalizedCode, error.details.inviteType || inviteType);
+          if (getNativeAuthUserId() !== auth.user.uid || !isCurrentInviteRoute(location.pathname)) return;
+          if (snapshotPendingInvite() !== pendingAtSubmission) {
+            setState('idle');
+            return;
+          }
+          rememberPendingInvite(normalizedCode, error.details.inviteType || inviteType, auth.user.uid);
           // The verification screen tells the user to open an email, so queue one.
           // A returning user's signup-time email is usually long gone.
           void resendVerificationEmail(nextRoute).catch((verificationError: unknown) => {
@@ -124,6 +148,7 @@ export function AcceptInvite({ auth }: { auth: AuthState }) {
           navigate(nextRoute ? `/verify-pending?next=${encodeURIComponent(nextRoute)}` : '/verify-pending', { replace: true });
           return;
         }
+        route.attempt = null;
         if (isTerminalInviteError(error) && normalizeInviteCode(readPendingInvite().code) === normalizedCode) {
           // Clear the failed code, not a different invite saved while this link was open.
           clearPendingInvite();
@@ -132,7 +157,7 @@ export function AcceptInvite({ auth }: { auth: AuthState }) {
         setMessage(error?.message || 'Unable to accept this invite.');
       }
     },
-    [auth.refresh, auth.user, inviteType, navigate, nextRoute, scheduleRedirect]
+    [auth.refresh, auth.user, location.pathname, navigate, nextRoute, scheduleRedirect, typeForCode]
   );
 
   useEffect(() => {
@@ -144,12 +169,14 @@ export function AcceptInvite({ auth }: { auth: AuthState }) {
     if (!auth.loading && auth.user && code) {
       redeem(code);
     }
-  }, [auth.loading, auth.user, code, redeem]);
+  }, [auth.loading, auth.user, code, location.key, redeem]);
 
   const handleManualSubmit = async (event: FormEvent) => {
     event.preventDefault();
     try {
-      await redeem(getValidatedInviteCode(manualCode));
+      const validCode = getValidatedInviteCode(manualCode);
+      if (state === 'idle' && routeRef.current) routeRef.current.attempt = null;
+      await redeem(validCode);
     } catch (error: any) {
       setState('error');
       setMessage(error?.message || 'Please enter a valid 8-character invite code.');
@@ -283,7 +310,10 @@ const terminalInviteMessages = new Set([
 function isTerminalInviteError(error: { message?: unknown } | null | undefined) {
   // Some redemption paths replace the original error with a generic message.
   // Keep the saved invite unless the failure identifies a dead or mismatched code.
-  const message = String(error?.message || '').trim().toLowerCase().replace(/\.$/, '');
+  const message = String(error?.message || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\.$/, '');
   return (
     terminalInviteMessages.has(message) ||
     /^(?:parent|co-parent|admin) invite has expired$/.test(message) ||

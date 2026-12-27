@@ -47,6 +47,10 @@ offers recovery without unlocking a panel or blocking the signed-in shell.
 Only server-confirmed profile and membership reads can establish that there
 are no links. Cached positive results still follow the existing link path.
 
+React invite verification emails only carry a stored invite when its code and
+type are still bound to the same account at dispatch. The continuation survives
+sign-in in a fresh browser, but the server still authorizes redemption.
+
 Public team discovery uses one lookahead row per datastore query. Its cursors
 resume after the last consumed raw row, not the lookahead. An empty page with a
 cursor still has unchecked candidates, so listings keep pagination available

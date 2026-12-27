@@ -161,6 +161,7 @@ vi.mock('./logger', () => ({
   })
 }));
 
+import { loadLegacyAuthEmail } from './adapters/legacyAuth';
 import { signInWithPopup, signInWithRedirect } from './firebaseAuthRuntime';
 import { Capacitor } from '@capacitor/core';
 import {
@@ -755,6 +756,55 @@ describe('resendVerificationEmail', () => {
     await resendVerificationEmail();
     expect(queue).toHaveBeenLastCalledWith();
     clearPendingInvite();
+  });
+
+  it.each(['reload', 'adapter'] as const)('rechecks the invite after async %s work', async (stage) => {
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    if (stage === 'adapter') {
+      vi.mocked(loadLegacyAuthEmail).mockImplementationOnce(async () => {
+        await blocked;
+        return legacyAuthEmailMocks;
+      });
+    }
+    authState.currentUser = { uid: 'parent', reload: stage === 'reload' ? () => blocked : vi.fn() } as any;
+    rememberPendingInvite('ABCDEFGH', 'parent', 'parent');
+    const pending = resendVerificationEmail('/teams');
+    await Promise.resolve();
+    rememberPendingInvite('NEWCODE1', 'household', 'parent');
+    release();
+    await pending;
+    const queue = legacyAuthEmailMocks.queueCurrentUserVerificationEmail;
+    expect(queue).toHaveBeenLastCalledWith('', '/teams');
+
+    await resendVerificationEmail();
+    expect(queue).toHaveBeenLastCalledWith('', '/accept-invite?code=NEWCODE1&type=household');
+  });
+
+  it.each(['clear', 'account switch'] as const)('handles %s while loading the mail adapter', async (change) => {
+    let release!: () => void;
+    const loading = new Promise<void>((resolve) => { release = resolve; });
+    vi.mocked(loadLegacyAuthEmail).mockImplementationOnce(async () => {
+      await loading;
+      return legacyAuthEmailMocks;
+    });
+    authState.currentUser = { uid: 'parent' } as any;
+    rememberPendingInvite('ABCDEFGH', 'parent', 'parent');
+    const pending = resendVerificationEmail('/teams');
+    await Promise.resolve();
+    if (change === 'clear') {
+      clearPendingInvite();
+      release();
+      await pending;
+      expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).toHaveBeenCalledWith('', '/teams');
+    } else {
+      authState.currentUser = { uid: 'other' } as any;
+      release();
+      await expect(pending).rejects.toThrow('The signed-in account changed.');
+      expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).not.toHaveBeenCalled();
+    }
   });
 
   it('does not send the original account’s invite after a switch during reload', async () => {

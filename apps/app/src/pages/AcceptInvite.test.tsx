@@ -9,6 +9,8 @@ import type { AuthState } from '../lib/types';
 const authServiceMocks = vi.hoisted(() => ({
   clearPendingInvite: vi.fn(),
   completeEmailLink: vi.fn(),
+  getNativeAuthUserId: () => 'user-1',
+  snapshotPendingInvite: () => null,
   isEmailLink: vi.fn(() => false),
   mapLegacyRedirectToAppRoute: vi.fn(() => '/home'),
   readPendingInvite: vi.fn(() => ({ code: '', type: '' })),
@@ -59,6 +61,7 @@ function renderAcceptInvite(path = '/accept-invite?code=ABCDEFGH&type=parent', i
     <MemoryRouter initialEntries={[path]}>
       <Routes>
         <Route path="/accept-invite" element={<AcceptInvite auth={inviteAuth} />} />
+        <Route path="/auth" element={<div>Auth route</div>} />
         <Route path="/home" element={<div>Home route</div>} />
         <Route path="/teams" element={<div>Requested destination</div>} />
         <Route path="/verify-pending" element={<div>Verify route</div>} />
@@ -133,6 +136,15 @@ describe('AcceptInvite', () => {
     expect(inviteRedemptionMocks.redeemSignedInInvite).not.toHaveBeenCalled();
   });
 
+  it('stages a signed-out manual invite without binding it or borrowing another code’s type', () => {
+    authServiceMocks.readPendingInvite.mockReturnValue({ code: 'STALE123', type: 'household' });
+    renderAcceptInvite('/accept-invite?code=ABCDEFGH&type=friend', { ...auth, user: null });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Join code' }), { target: { value: 'manual12' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue with code' }));
+    expect(authServiceMocks.rememberPendingInvite).toHaveBeenCalledWith('MANUAL12', 'parent');
+    expect(authServiceMocks.resendVerificationEmail).not.toHaveBeenCalled();
+  });
+
   it('keeps plain sign-in on the email-link completion form even with a code', async () => {
     authServiceMocks.isEmailLink.mockReturnValueOnce(true);
     renderAcceptInvite('/accept-invite?code=ABCDEFGH&type=parent', { ...auth, user: null });
@@ -180,7 +192,7 @@ describe('AcceptInvite', () => {
       );
       renderAcceptInvite();
       expect(await screen.findByText('Verify route')).toBeTruthy();
-      expect(authServiceMocks.rememberPendingInvite).toHaveBeenCalledWith('ABCDEFGH', inviteType);
+      expect(authServiceMocks.rememberPendingInvite).toHaveBeenCalledWith('ABCDEFGH', inviteType, 'user-1');
       expect(authServiceMocks.clearPendingInvite).not.toHaveBeenCalled();
     }
   );
