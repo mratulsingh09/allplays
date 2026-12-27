@@ -6352,48 +6352,137 @@ describe('ScheduleEventDetail wrap-up', () => {
     consoleWarn.mockRestore();
   });
 
-  it('allows wrap-up to skip AI generation and still complete', async () => {
-    scheduleServiceMocks.loadParentScheduleEventDetail.mockResolvedValue({
-      events: [buildEvent({ isTeamStaff: true, canUpdateScore: true, homeScore: 51, awayScore: 47 })],
-      children: []
-    });
-    scheduleServiceMocks.updateGameScore.mockResolvedValue({ homeScore: 51, awayScore: 47 });
-    scheduleServiceMocks.completeGameWrapupForApp.mockResolvedValue({ status: 'completed', liveStatus: 'completed' });
-
-    renderScheduleEventDetail();
-
-    await waitFor(() => {
-      expect(screen.getAllByRole('button', { name: 'Game' }).length).toBeGreaterThan(0);
-    });
-    fireEvent.click(screen.getAllByRole('button', { name: 'Game' })[0]);
-    fireEvent.click(screen.getByRole('button', { name: 'Post-game wrap-up' }));
-
-    await waitFor(() => {
-      expect(screen.getByLabelText('Post-game notes')).toBeTruthy();
-    });
-
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Generate AI summary' }));
-    fireEvent.change(screen.getByLabelText('Post-game notes'), { target: { value: 'Finished stronger on the glass.' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Complete wrap-up' }));
-
-    await waitFor(() => {
-      expect(scheduleServiceMocks.completeGameWrapupForApp).toHaveBeenCalledWith(
-        'team-1',
-        'game-1',
-        expect.objectContaining({
+  it.each([
+    [undefined, 'Latest committed line one.\nLatest committed line two.'],
+    ['', 'Latest committed text.'],
+    ['Earlier summary.', 'Latest committed text.'],
+    ['Earlier summary.', ''],
+    ['', undefined]
+  ])(
+    'keeps the saved summary when completing or repeating without AI (displayed: %j; stored: %j)',
+    async (summary, committed) => {
+      scheduleServiceMocks.loadParentScheduleEventDetail.mockResolvedValue({
+        events: [buildEvent({
+          isTeamStaff: true,
+          canUpdateScore: true,
           homeScore: 51,
           awayScore: 47,
-          postGameNotes: 'Finished stronger on the glass.',
-          summary: '',
-          practiceFeedItems: []
-        }),
-        auth.user
+          summary,
+          ...(summary === undefined ? {} : { status: 'completed', liveStatus: 'completed' })
+        })],
+        children: []
+      });
+      scheduleServiceMocks.updateGameScore.mockResolvedValue({ homeScore: 51, awayScore: 47 });
+      scheduleServiceMocks.completeGameWrapupForApp.mockResolvedValue({ status: 'completed', liveStatus: 'completed' });
+
+      renderScheduleEventDetail();
+
+      await waitFor(() => {
+        expect(screen.getAllByRole('button', { name: 'Game' }).length).toBeGreaterThan(0);
+      });
+      fireEvent.click(screen.getAllByRole('button', { name: 'Game' })[0]);
+      fireEvent.click(screen.getByRole('button', { name: 'Post-game wrap-up' }));
+
+      await waitFor(() => {
+        expect(screen.getByLabelText('Post-game notes')).toBeTruthy();
+      });
+
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Generate AI summary' }));
+      fireEvent.change(screen.getByLabelText('Post-game notes'), { target: { value: 'Finished stronger on the glass.' } });
+      const storedGame = committed === undefined ? {} : {
+        summary: committed,
+        summaryUpdatedAt: new Date('2026-06-10T18:00:00.000Z'),
+        summaryUpdatedBy: 'staff-1'
+      };
+      const savedSummary = { ...storedGame };
+      scheduleServiceMocks.completeGameWrapupForApp.mockImplementationOnce(async (_team, _game, payload) => {
+        Object.assign(storedGame, payload);
+        return { status: 'completed', liveStatus: 'completed' };
+      });
+      fireEvent.change(screen.getByLabelText('Summary draft'), { target: { value: 'Unsaved edit.' } });
+      fireEvent.click(screen.getByRole('button', { name: summary === undefined ? 'Complete wrap-up' : 'Run wrap-up again' }));
+
+      await waitFor(() => {
+        expect(scheduleServiceMocks.completeGameWrapupForApp).toHaveBeenCalledWith(
+          'team-1',
+          'game-1',
+          expect.objectContaining({
+            homeScore: 51,
+            awayScore: 47,
+            postGameNotes: 'Finished stronger on the glass.',
+            practiceFeedItems: []
+          }),
+          auth.user
+        );
+      });
+      const payload = scheduleServiceMocks.completeGameWrapupForApp.mock.calls[0]?.[2];
+      for (const key of ['summary', 'summaryUpdatedAt', 'summaryUpdatedBy']) {
+        expect(payload).not.toHaveProperty(key);
+      }
+      const recordedSummary = Object.fromEntries(
+        Object.entries(storedGame).filter(([key]) => key.startsWith('summary'))
       );
-    });
+      expect(recordedSummary).toEqual(savedSummary);
+      expect(gameWrapupServiceMocks.generateGameWrapupArtifactsForApp).not.toHaveBeenCalled();
+      await waitFor(() => {
+        expect(screen.getByText('Wrap-up saved without AI summary.')).toBeTruthy();
+      });
+    }
+  );
+
+  it('keeps AI and email choices through summary save, then preserves the refreshed draft on completion retry', async () => {
+    const summary = 'First saved line.\nSecond saved line.';
+    const game = { isTeamStaff: true, canUpdateScore: true, homeScore: 51, awayScore: 47 };
+    scheduleServiceMocks.loadParentScheduleEventDetail
+      .mockResolvedValueOnce({ events: [buildEvent(game)], children: [] })
+      .mockResolvedValue({ events: [buildEvent({ ...game, summary })], children: [] });
+    let confirmSave!: () => void;
+    scheduleServiceMocks.saveGameSummaryDraftForApp.mockReturnValueOnce(
+      new Promise<void>((resolve) => { confirmSave = resolve; })
+    );
+    scheduleServiceMocks.updateGameScore.mockResolvedValue({ homeScore: 51, awayScore: 47 });
+    let rejectCompletion!: (error: Error) => void;
+    scheduleServiceMocks.completeGameWrapupForApp
+      .mockReturnValueOnce(new Promise((_resolve, reject) => { rejectCompletion = reject; }))
+      .mockResolvedValueOnce({ status: 'completed', liveStatus: 'completed' });
+
+    renderScheduleEventDetail();
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Game' }))[0]);
+    fireEvent.click(screen.getByRole('button', { name: 'Post-game wrap-up' }));
+    const ai = screen.getByRole('checkbox', { name: 'Generate AI summary' });
+    const email = screen.getByRole('checkbox', { name: 'Email recap after save' });
+    fireEvent.click(ai);
+    fireEvent.click(email);
+    const draft = screen.getByLabelText('Summary draft');
+    fireEvent.change(draft, { target: { value: summary } });
+    fireEvent.click(screen.getByRole('button', { name: 'Review and save summary' }));
+    expect(screen.getByRole('button', { name: 'Saving summary' })).toBeDisabled();
+    expect(draft).toBeDisabled();
+    await act(async () => confirmSave());
+
+    await screen.findByText(/Summary saved\. Scores/);
+    expect(ai).not.toBeChecked();
+    expect(email).toBeChecked();
+    expect(draft).toHaveValue(summary);
+    const complete = screen.getByRole('button', { name: 'Complete wrap-up' });
+    fireEvent.click(complete);
+    expect(screen.getByRole('button', { name: /saving wrap-up/i })).toBeDisabled();
+    await waitFor(() => expect(scheduleServiceMocks.completeGameWrapupForApp).toHaveBeenCalledTimes(1));
+    await act(async () => rejectCompletion(new Error('Completion write failed.')));
+    expect(await screen.findByText('Completion write failed.')).toBeVisible();
+    expect(screen.queryByText(/Wrap-up saved/)).not.toBeInTheDocument();
+    expect(ai).not.toBeChecked();
+    expect(email).toBeChecked();
+
+    fireEvent.click(email);
+    fireEvent.click(screen.getByRole('button', { name: 'Complete wrap-up' }));
+    expect(await screen.findByText('Wrap-up saved without AI summary.')).toBeVisible();
+    expect(draft).toHaveValue(summary);
     expect(gameWrapupServiceMocks.generateGameWrapupArtifactsForApp).not.toHaveBeenCalled();
-    await waitFor(() => {
-      expect(screen.getByText('Wrap-up saved without AI summary.')).toBeTruthy();
-    });
+    expect(scheduleServiceMocks.completeGameWrapupForApp).toHaveBeenCalledTimes(2);
+    for (const [, , payload] of scheduleServiceMocks.completeGameWrapupForApp.mock.calls) {
+      expect(payload).not.toHaveProperty('summary');
+    }
   });
 
   it('shows an explicit final-score share action for completed staff games and posts once to team chat', async () => {
