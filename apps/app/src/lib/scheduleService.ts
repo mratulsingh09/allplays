@@ -158,6 +158,7 @@ import {
   isTeamScheduleGameId,
   parseRecurringPracticeOccurrenceId,
 } from './scheduleLogic';
+import { getLiveScoreBlockReason, LiveScorePublishingClosedError } from './liveScoreEligibility';
 export { parseRecurringPracticeOccurrenceId } from './scheduleLogic';
 import type { AutoFilledLineupPlayer, GamePlanPublishPayloadInput, LineupPlayerRsvpStatus } from './gameDayLineupPublish';
 import { DEFAULT_TEAM_CONVERSATION_ID } from './chatLogic';
@@ -6853,27 +6854,13 @@ function getLiveEventClockMs(game: Record<string, any> | null | undefined) {
   return resolveLiveGameClockSnapshot(game).effectiveClockMs;
 }
 
-function isFinalLiveTrackingStatus(value: unknown) {
-  const normalized = String(value || '').trim().toLowerCase();
-  return normalized === 'completed' || normalized === 'final';
-}
-
-// Games are only ever live for a few hours; reject live publishing once a game's
-// scheduled date is well past so a stray late score update can't flip a stale game
-// to liveStatus: 'live' and leave it stuck there (#2022). Finalizing still happens
-// through Game Wrapup (completeGameWrapupForApp writes liveStatus: 'completed').
-const liveTrackingMaxStalenessMs = 3 * 24 * 60 * 60 * 1000;
-
 function assertGameAllowsLivePublishing(game: Record<string, any> | null | undefined) {
-  if (isFinalLiveTrackingStatus(game?.status) || isFinalLiveTrackingStatus(game?.liveStatus)) {
-    throw new Error('Live play-by-play is unavailable after the game is final.');
-  }
-  if (game?.date) {
-    const scheduledDate = toEventDate(game.date);
-    if (!Number.isNaN(scheduledDate.getTime()) && Date.now() - scheduledDate.getTime() > liveTrackingMaxStalenessMs) {
-      throw new Error('Live play-by-play is unavailable for past games. Use Game Wrapup to set the final score.');
-    }
-  }
+  const reason = getLiveScoreBlockReason({
+    status: game?.status,
+    liveStatus: game?.liveStatus,
+    date: game?.date ? toEventDate(game.date) : undefined
+  });
+  if (reason) throw new LiveScorePublishingClosedError(reason);
 }
 
 function buildLiveTrackingGamePatch(game: Record<string, any> | null | undefined, _user: AuthUser, now: Date) {
@@ -7082,7 +7069,7 @@ export async function publishLiveScoreUpdateEvent(teamId: string, gameId: string
         committedLifecycle: { liveStatus: 'live' as const }
       };
     } catch (error) {
-      if (!isNativeRuntime()) throw error;
+      if (error instanceof LiveScorePublishingClosedError || !isNativeRuntime()) throw error;
       logScheduleWarning('Queueing native live score event publish.', 'live-score-publish-queue', error, { fallback: 'queue', teamId, gameId });
       if (!isNativeOfflineError(error)) throw error;
       const queuedOperation: PendingLivePublishOperation = {
