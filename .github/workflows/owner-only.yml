@@ -8,15 +8,19 @@ name: owner-only
 # pull_request_target in public repositories, so don't go back to that.
 #
 # Each run looks at every open pull request and posts only what is missing or wrong, so
-# a missed event is repaired by the next one.
+# a missed event is repaired by the next one. It also takes back the pass of a pull request
+# that was closed without merging, so a pass never outlives the pull request it was for.
 
 on:
   workflow_run:
     workflows:
       - pr-fast
+      - pr-closed
     types:
       - requested
       - completed
+  schedule: # for a closed pull request whose event GitHub didn't send, for example because of a conflict
+    - cron: '11,41 * * * *'
   workflow_dispatch:
 
 permissions: {}
@@ -54,19 +58,30 @@ jobs:
                     commits(last: 1) { nodes { commit { status { context(name: "owner-only") { state } } } } }
                   }
                 }
+                closed: pullRequests(states: CLOSED, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
+                  nodes {
+                    headRefOid
+                    commits(last: 1) { nodes { commit { status { context(name: "owner-only") { state } } } } }
+                  }
+                }
               }
             }' > pulls.json
 
           # Pull requests that share a head commit also share its status, so there is one
           # answer per commit. Otherwise a copy could block the owner's pull request.
+          # A closed one counts for nothing. Its commit only loses a pass that is still there.
           jq -rs --arg repo "$REPO" --arg ids "$ALLOWED_AUTHOR_IDS" '
-            [.[].data.repository.pullRequests.nodes[] | {
+            def state: .commits.nodes[0].commit | .status.context.state // "NONE";
+            [(.[].data.repository.closed.nodes[] | {sha: .headRefOid, current: state, open: false, allowed: false}),
+             (.[].data.repository.pullRequests.nodes[] | {
               sha: .headRefOid,
-              current: (.commits.nodes[0].commit | .status.context.state // "NONE"),
+              current: state,
+              open: true,
               allowed: ((.author.databaseId | tostring) as $id
                 | ($ids | split(" ") | index($id) != null) and .headRepository.nameWithOwner == $repo)
-            }]
+            })]
             | group_by(.sha)[]
+            | select(any(.open) or .[0].current == "SUCCESS")
             | {sha: .[0].sha, current: .[0].current, wanted: (if any(.allowed) then "SUCCESS" else "FAILURE" end)}
             | select(.current != .wanted)
             | [.sha, (.wanted | ascii_downcase)] | @tsv' pulls.json > changes.tsv

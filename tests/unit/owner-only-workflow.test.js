@@ -19,12 +19,16 @@ const REPO = 'pauljsnider/allplays';
 function postedStatuses(...pages) {
     const directory = mkdtempSync(join(tmpdir(), 'owner-only-'));
     try {
-        const answers = pages.map((pulls) => JSON.stringify({ data: { repository: { pullRequests: { nodes: pulls.map((pull) => ({
+        const node = (pull) => ({
             headRefOid: pull.sha,
             headRepository: pull.repo ? { nameWithOwner: pull.repo } : null,
             author: pull.author ? { databaseId: pull.author } : null,
             commits: { nodes: [{ commit: { status: pull.current ? { context: { state: pull.current } } : null } }] }
-        })) } } } }));
+        });
+        const answers = pages.map((pulls) => JSON.stringify({ data: { repository: {
+            pullRequests: { nodes: pulls.filter((pull) => !pull.closed).map(node) },
+            closed: { nodes: pulls.filter((pull) => pull.closed).map(node) }
+        } } }));
         writeFileSync(join(directory, 'answer.json'), answers.join('\n'));
         writeFileSync(join(directory, 'posted.txt'), '');
         const stub = `gh() {
@@ -47,11 +51,19 @@ function postedStatuses(...pages) {
 
 describe('owner-only workflow', () => {
     it('starts from an event that uses the master version and that GitHub allows', () => {
-        expect(workflow).toMatch(/^  workflow_run:\n    workflows:\n      - pr-fast\n    types:\n      - requested\n      - completed$/m);
+        expect(workflow).toMatch(/^  workflow_run:\n    workflows:\n      - pr-fast\n      - pr-closed\n    types:\n      - requested\n      - completed$/m);
+        expect(workflow).toMatch(/^  schedule:.*\n    - cron: '11,41 \* \* \* \*'$/m);
         expect(workflow).not.toMatch(/^\s+pull_request(_target)?:/m);
         const prFast = readFileSync(new URL('../../.github/workflows/pr-fast.yml', import.meta.url), 'utf8');
         expect(prFast).toMatch(/^name: pr-fast$/m);
         expect(prFast).toMatch(/^  pull_request:\n    types:\n      - opened\n      - synchronize\n      - reopened\n/m);
+    });
+
+    it('looks again when a pull request closes, from a run that can do nothing itself', () => {
+        const prClosed = readFileSync(new URL('../../.github/workflows/pr-closed.yml', import.meta.url), 'utf8');
+        expect(prClosed).toMatch(/^name: pr-closed$/m);
+        expect(prClosed).toMatch(/^  pull_request:\n    types:\n      - closed\n\npermissions: \{\}$/m);
+        expect(prClosed).not.toMatch(/\buses:|\$\{\{|: write/);
     });
 
     it('never touches pull request code', () => {
@@ -85,6 +97,26 @@ describe('owner-only workflow', () => {
         const copy = { sha: 'aaa', author: OUTSIDER, repo: 'outsider/allplays' };
         expect(postedStatuses([mine, copy])).toEqual(['aaa state=success']);
         expect(postedStatuses([copy], [mine])).toEqual(['aaa state=success']);
+    });
+
+    it('takes back a pass when the last owner pull request for a commit closes', () => {
+        const mine = { sha: 'aaa', author: OWNER, repo: REPO, current: 'SUCCESS' };
+        const copy = { sha: 'aaa', author: OUTSIDER, repo: 'outsider/allplays', current: 'SUCCESS' };
+        expect(postedStatuses([{ ...mine, closed: true }, copy])).toEqual(['aaa state=failure']);
+        expect(postedStatuses([copy], [{ ...mine, closed: true }])).toEqual(['aaa state=failure']);
+        // Without any open pull request too, so that nobody finds the pass later.
+        expect(postedStatuses([{ ...mine, closed: true }])).toEqual(['aaa state=failure']);
+        // Another open pull request of the owner for the same commit keeps it.
+        expect(postedStatuses([{ ...mine, closed: true }, mine, copy])).toEqual([]);
+        // Opened again: it passes again.
+        expect(postedStatuses([{ ...mine, current: 'FAILURE' }])).toEqual(['aaa state=success']);
+    });
+
+    it('leaves closed pull requests alone that have no pass', () => {
+        expect(postedStatuses([
+            { sha: 'c1', author: OWNER, repo: REPO, closed: true },
+            { sha: 'c2', author: OUTSIDER, repo: REPO, closed: true, current: 'FAILURE' }
+        ])).toEqual([]);
     });
 
     it('posts only what is missing or wrong, on every page', () => {
