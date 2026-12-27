@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { createRideRunner } from './parent-coverage-ride.js';
 import { expect } from '@playwright/test';
 import {
     assertParentCoverageStepCapability,
@@ -270,6 +271,11 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
     const secrets = getParentCoverageSecrets();
     const controlledNavigationDepth = new WeakMap();
     const controlledLifecycleClickWorkflows = new Set(['P02', 'P08', 'P37']);
+
+    const ride = contract.workflowId === 'P21'
+        ? createRideRunner(contract, variables, appBaseUrl, (page) =>
+            withControlledNavigation(page, () => page.reload({ waitUntil: 'domcontentloaded', timeout: 20_000 })))
+        : null;
 
     async function withControlledNavigation(page, operation) {
         controlledNavigationDepth.set(page, (controlledNavigationDepth.get(page) || 0) + 1);
@@ -694,6 +700,12 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         }
 
         await assertAllowedPage(page, appBaseUrl, contract.workflowId);
+        if (ride) {
+            if (!runtime.signedIn || actor !== 'primary') throw new Error('P21 requires the primary driver');
+            await ride.execute(page, step, phase);
+            markMutationCompleted();
+            return;
+        }
         if (step.action === 'restoreFriendship') {
             const peerEmail = actorCredentials('peer').email;
             const restorationNames = ['Cancel request', 'Remove friend'];
@@ -997,7 +1009,7 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         actors,
         executeStep,
         shouldExecuteCleanup(step) {
-            return mutationTracker.shouldExecute(step);
+            return mutationTracker.shouldExecute(step) || Boolean(ride?.needsReconciliation(step));
         },
         runtimeIssues() {
             return [...actors.values()].flatMap((runtime) => runtime.issues);

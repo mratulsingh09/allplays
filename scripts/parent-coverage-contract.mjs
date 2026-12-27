@@ -279,12 +279,19 @@ const workflowCoverageRequirements = new Map(Object.entries({
         { action: 'click', phase: 'cleanup', actor: 'primary', target: /^release$/i }
     ],
     P21: [
-        { action: 'fill', actor: 'primary', target: /ride|seat|address|note/i, value: /\{RUN_MARKER\}/ },
-        { action: 'click', actor: 'primary', target: /offer ride|create offer/i },
-        { action: 'click', actor: 'primary', target: /close offer/i },
-        { action: 'click', actor: 'primary', target: /reopen offer/i },
-        { actions: ['expectVisible', 'expectText'], actor: 'primary', target: /open|available|\{RUN_MARKER\}/i },
-        { action: 'click', phase: 'cleanup', actor: 'primary', target: /close offer|cancel/i }
+        { action: 'login', actor: 'primary' },
+        { action: 'goto', actor: 'primary', route: /^\/schedule\/\{TEAM_ID\}\/\{EVENT_ID\}\?section=rideshare$/ },
+        { action: 'expectVisible', actor: 'primary', target: /^Rideshare$/ },
+        { action: 'expectVisible', actor: 'primary', target: /^Offer Ride$/ },
+        { action: 'click', actor: 'primary', target: /^Offer Ride$/ },
+        { action: 'fill', actor: 'primary', target: /^Note$/, value: /^\{RUN_MARKER\}$/ },
+        { action: 'click', actor: 'primary', target: /^Save$/ },
+        { action: 'click', actor: 'primary', target: /^Close$/, scope: '{RUN_MARKER}' },
+        { action: 'click', actor: 'primary', target: /^Reopen$/, scope: '{RUN_MARKER}' },
+        { action: 'expectVisible', actor: 'primary', target: /^Close$/, scope: '{RUN_MARKER}' },
+        { action: 'click', phase: 'cleanup', actor: 'primary', target: /^Close$/, scope: '{RUN_MARKER}' },
+        { action: 'click', phase: 'cleanup', actor: 'primary', target: /^Reopen$/, scope: '{RUN_MARKER}' },
+        { action: 'click', phase: 'cleanup', actor: 'primary', target: /^Close$/, scope: '{RUN_MARKER}' }
     ],
     P22: [
         { action: 'click', actor: 'peer', target: /^request spot$/i },
@@ -420,8 +427,8 @@ const reversibleClickInversePairs = new Map(Object.entries({
     P13: [['upload', 'remove']],
     P14: [['upload', 'remove image'], ['upload image', 'remove image'], ['upload photo', 'remove photo']],
     P20: [['sign up', 'release']], P21: [
-        ['offer ride', 'cancel'], ['create offer', 'cancel'],
-        ['close offer', 'reopen offer'], ['reopen offer', 'close offer']
+        ['save', 'close'],
+        ['close', 'reopen'], ['reopen', 'close']
     ],
     P22: [['request spot', 'cancel'], ['confirm', 'cancel']],
     P23: [['send message', 'delete'], ['mute notifications', 'unmute notifications']],
@@ -453,7 +460,7 @@ const mutationTargetCapabilities = new Map(Object.entries({
         primary: /^(?:task|assignment|sign up|release|volunteer|save|cancel)$/i,
         peer: /^(?:task|assignment|sign up|release|volunteer|save|cancel)$/i
     },
-    P21: { primary: /^(?:ride|rideshare|seat|address|note|offer ride|create offer|close offer|reopen offer|save|cancel)$/i },
+    P21: { primary: /^(?:offer ride|seats|direction|note|save|close|reopen)$/i },
     P22: {
         primary: /^(?:confirm|waitlist|decline|cancel)$/i,
         peer: /^(?:request spot|cancel)$/i
@@ -599,12 +606,12 @@ function parentCoverageActionConstraint(workflowId, capability, action) {
     };
     if (fields.includes('target')) {
         if (exactSemanticTargetActions.has(action)) {
-            constraint.target = { kinds: ['role'], roles: ['button', 'link'], exact: true };
+            constraint.target = { kinds: ['role'], roles: workflowId === 'P21' ? ['button'] : ['button', 'link'], exact: true };
         } else if (
             exactControlTargetActions.has(action) &&
             (capability.mode !== 'readOnly' || workflowId === 'P16')
         ) {
-            constraint.target = { kinds: ['label', 'testId'], exact: true };
+            constraint.target = { kinds: workflowId === 'P21' ? ['label'] : ['label', 'testId'], exact: true };
         } else {
             constraint.target = { kinds: [...locatorKinds], roles: [...allowedRoles] };
         }
@@ -863,8 +870,12 @@ function isBoundedRelationshipLifecycle(workflowId, executionGroup, cleanupGroup
 }
 
 function isNonProductionReversibleInteraction(workflowId, step) {
-    return workflowId === 'P16' && step.action === 'select' &&
-        /^(?:team|filter|calendar|date)$/i.test(String(step.target?.name || ''));
+    if (workflowId === 'P16' && step.action === 'select' &&
+        /^(?:team|filter|calendar|date)$/i.test(String(step.target?.name || ''))) {
+        return true;
+    }
+    return workflowId === 'P21' && step.action === 'click' &&
+        /^offer ride$/i.test(String(step.target?.name || ''));
 }
 
 export function workflowRouteAllowed(workflowId, route, resolved = false) {
@@ -1116,6 +1127,35 @@ function validateStep(step, index, declaredActors, workflowId, phase = 'executio
         throw new Error(`${label} transient filter interaction cannot declare a production mutation`);
     }
     assertParentCoverageStepCapability(workflowId, step, phase, declaredActors[0]);
+}
+
+// Ordered evidence normally permits extra steps. P21 must have exactly one
+// creation form and three separate commits; only its default fields may vary.
+function validateRideSequence({ steps, cleanupSteps }) {
+    const save = steps.find((step) => step.target?.name === 'Save');
+    const fields = steps.filter((step) => ['fill', 'select'].includes(step.action));
+    const fieldNames = new Set(fields.map((step) => step.target.name));
+    const validFields = fields.every((step) =>
+        step.target.kind === 'label' && !step.scope && step.mutationId === save.mutationId &&
+        (step.action === 'fill' && step.target.name === 'Note' ||
+         step.action === 'fill' && step.target.name === 'Seats' && /^(?:[1-9]|1[0-2])$/.test(step.value) ||
+         step.action === 'select' && step.target.name === 'Direction' && ['To event', 'From event', 'Round trip'].includes(step.option))
+    );
+    const disclosure = steps.findIndex((step) => step.action === 'click' && step.target.name === 'Offer Ride');
+    const required = workflowCoverageRequirements.get('P21').length;
+    if (!validFields || fields.length !== fieldNames.size || steps.length + cleanupSteps.length !== required + fields.length - 1 ||
+        !fields.every((field, index) => steps[disclosure + 1 + index] === field) ||
+        cleanupSteps.length !== 3 || save.scope || steps.filter((step) => step.commitMutation).length !== 3) {
+        throw new Error('P21 requires exactly one marked creation and two status changes');
+    }
+    for (const step of [...steps, ...cleanupSteps]) {
+        if (!['click', 'expectVisible'].includes(step.action)) continue;
+        const role = step.target.name === 'Rideshare' ? 'heading' : 'button';
+        if (step.target.kind !== 'role' || step.target.role !== role || step.target.exact !== true ||
+            (step.scope && !['Close', 'Reopen'].includes(step.target.name))) {
+            throw new Error('P21 requires exact rideshare controls');
+        }
+    }
 }
 
 // The profile has one photo slot and never renders the uploaded filename.
@@ -1461,6 +1501,7 @@ export function validateContract(contract, catalog, expectedWorkflowId = '') {
         }
         coverageCursor += relativeIndex + 1;
     }
+    if (contract.workflowId === 'P21') validateRideSequence(contract);
     const executionActions = new Set(contract.steps.map(({ action }) => action));
     if (!['expectVisible', 'expectHidden', 'expectText', 'expectNoText', 'expectRoute'].some((action) => executionActions.has(action))) {
         throw new Error(`contract must assert an observable trusted ${contract.workflowId} workflow outcome`);
