@@ -3132,6 +3132,11 @@ function periodScoreScenario() {
 for (const width of [320, 1280]) {
   test(`basketball period scores match the away report and outlast play filters (${width}px)`, async ({ page }) => {
     const scenario = periodScoreScenario();
+    if (width === 320) {
+      // Use long, wrappable names to isolate report-column overflow from the header.
+      scenario.team.name = "<Tracked> Basketball Club";
+      scenario.game.opponentTeamName = "Visitors <&> Junior Basketball Association";
+    }
     await page.setViewportSize({ width, height: 900 });
     await installMocks(page, scenario, width === 320 ? { anonymousAuth: true } : {});
     await page.goto("/game.html#teamId=team-1&gameId=game-1");
@@ -3146,8 +3151,18 @@ for (const width of [320, 1280]) {
     await region.focus();
     await expect(region).toBeFocused();
     if (width === 320) {
-      await page.keyboard.press("End");
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+      const bounds = await region.boundingBox();
+      expect(bounds.x + bounds.width).toBeLessThanOrEqual(width);
+      expect(await region.evaluate(el => el.scrollWidth - el.clientWidth)).toBeGreaterThan(0);
+      expect(await region.evaluate(el => el.scrollLeft)).toBe(0);
+      await page.keyboard.press("ArrowRight");
+      await expect.poll(() => region.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
+      for (let i = 0; i < 8; i += 1) await page.keyboard.press("ArrowRight");
       await expect.poll(() => region.evaluate(el => el.scrollWidth - el.scrollLeft - el.clientWidth)).toBeLessThanOrEqual(1);
+      const total = await table.getByRole("columnheader", { name: "Total" }).boundingBox();
+      expect(total.x + total.width).toBeLessThanOrEqual(bounds.x + bounds.width);
+      expect(await page.evaluate(() => window.scrollX)).toBe(0);
     }
     for (const [filter, count] of [["Q1", 5], ["Q2", 4], ["Q3", 2], ["Q4", 4], ["all", 15]]) {
       await page.locator(`[data-pbp-filter="${filter}"]`).click();

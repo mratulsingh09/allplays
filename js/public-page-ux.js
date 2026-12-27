@@ -676,7 +676,7 @@ export function renderGameVisualsMarkup({
         `;
     }
 
-    const scoringCards = periodTable ? `<div class="grid min-w-0 gap-6">${leftCard}${periodTable}</div>` : leftCard;
+    const scoringCards = periodTable ? `<div class="grid min-w-0 grid-cols-1 gap-6">${leftCard}${periodTable}</div>` : leftCard;
     const gridCols = scoringCards && rightCard ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1';
     return `<div class="grid ${gridCols} gap-6">${scoringCards}${rightCard}</div>`;
 }
