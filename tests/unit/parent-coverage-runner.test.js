@@ -248,11 +248,12 @@ describe('parent coverage cleanup execution', () => {
         expect(page.listenerCount('framenavigated')).toBe(initialFrameListeners);
     });
 
-    it('uses a bounded P27 inverse for either pending or accepted household access', () => {
-        expect(runnerSource).toContain("name: 'Cancel invite', exact: true");
+    it('uses the lifecycle identity, run marker and a bounded P27 inverse for pending or accepted access', () => {
+        expect(runnerSource).toContain("restoreHouseholdAccess(page, actorCredentials('lifecycle').email, appBaseUrl,");
+        expect(runnerSource).toContain("page.reload({ waitUntil: 'domcontentloaded' })), variables.RUN_MARKER);");
         expect(runnerSource).toContain("name: 'Revoke access', exact: true");
         expect(runnerSource).toContain('bounded household restoration target is unavailable or ambiguous');
-        expect(runnerSource).toContain('assertRelationshipRestored(page, lifecycleEmail');
+        expect(runnerSource).toMatch(/Household access revoked\.[\s\S]+await reload\(\)[\s\S]+toBeAttached[\s\S]+expect\(revoke\)\.toHaveCount\(0\)/);
     });
 
     it('reloads and verifies every generic or control cleanup postcondition', () => {
