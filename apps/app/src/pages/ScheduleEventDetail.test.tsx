@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { LiveScorePublishingClosedError } from '../lib/liveScoreEligibility';
 import { readFileSync } from 'node:fs';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -6044,6 +6045,7 @@ describe('ScheduleEventDetail practice timeline', () => {
 describe('ScheduleEventDetail wrap-up', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    scheduleServiceMocks.publishLiveScoreUpdateEvent.mockReset().mockResolvedValue({});
     Object.defineProperty(window, 'scrollTo', {
       value: vi.fn(),
       writable: true
@@ -6163,6 +6165,125 @@ describe('ScheduleEventDetail wrap-up', () => {
         notes: '[Shared voice note] Strong second-half press'
       })
     );
+  });
+
+  it.each([
+    ['completed', 'completed'],
+    ['  FiNaL  ', 'live'],
+    ['live', '  CoMpLeTeD  '],
+    ['scheduled', 'final']
+  ])('corrects a closed wrap-up without broadcasting (%s, %s)', async (status, liveStatus) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    scheduleServiceMocks.loadParentScheduleEventDetail.mockResolvedValue({
+      events: [buildEvent({
+        status, liveStatus, canUpdateScore: true, homeScore: 3, awayScore: 0,
+        summary: 'Saved recap.',
+        practiceFeedItems: [{ weakness: 'Saved focus' }]
+      })],
+      children: []
+    });
+    scheduleServiceMocks.updateGameScore.mockImplementation(async (_team, _game, score) => score);
+    scheduleServiceMocks.publishLiveScoreUpdateEvent.mockRejectedValue(new Error('Feed closed'));
+    renderScheduleEventDetail();
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Game' }))[0]);
+    fireEvent.click(await screen.findByRole('button', { name: 'Post-game wrap-up' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Generate AI summary' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Final home score up' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Run wrap-up again' }));
+
+    expect(await screen.findByText('Wrap-up saved without AI summary.')).toHaveClass('bg-emerald-50');
+    expect(scheduleServiceMocks.updateGameScore).toHaveBeenCalledExactlyOnceWith('team-1', 'game-1', { homeScore: 4, awayScore: 0 }, auth.user);
+    expect(scheduleServiceMocks.completeGameWrapupForApp).toHaveBeenCalledExactlyOnceWith(
+      'team-1', 'game-1', expect.objectContaining({ homeScore: 4, awayScore: 0 }), auth.user
+    );
+    const payload = scheduleServiceMocks.completeGameWrapupForApp.mock.calls[0][2];
+    expect(payload).not.toHaveProperty('summary');
+    expect(payload).not.toHaveProperty('practiceFeedItems');
+    expect(screen.getByText('Saved focus', { exact: false })).toBeVisible();
+    expect(scheduleServiceMocks.publishLiveScoreUpdateEvent).not.toHaveBeenCalled();
+    expect(gameWrapupServiceMocks.buildGameWrapupEmailDraft).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('posting failed'), expect.anything());
+  });
+
+  it.each([
+    ['at cutoff', 0, true],
+    ['past cutoff', 1, false]
+  ] as const)('checks wrap-up publishing %s without treating age as completion', async (_label, offset, posts) => {
+    const date = new Date(Date.now() - 72 * 60 * 60 * 1000 - offset);
+    scheduleServiceMocks.loadParentScheduleEventDetail.mockResolvedValue({
+      events: [buildEvent({ date, canUpdateScore: true, homeScore: 3, awayScore: 0 })],
+      children: []
+    });
+    scheduleServiceMocks.updateGameScore.mockImplementation(async (_team, _game, score) => score);
+    scheduleServiceMocks.publishLiveScoreUpdateEvent.mockResolvedValue({});
+    renderScheduleEventDetail();
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Game' }))[0]);
+    fireEvent.click(await screen.findByRole('button', { name: 'Post-game wrap-up' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Generate AI summary' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Final away score up' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Complete wrap-up' }));
+
+    await screen.findByText('Wrap-up saved without AI summary.');
+    expect(scheduleServiceMocks.publishLiveScoreUpdateEvent).toHaveBeenCalledTimes(posts ? 1 : 0);
+    expect(scheduleServiceMocks.completeGameWrapupForApp).toHaveBeenCalledExactlyOnceWith(
+      'team-1', 'game-1', expect.objectContaining({ homeScore: 3, awayScore: 1 }), auth.user
+    );
+  });
+
+  it('completes after a late closure and reruns immediately from the latest score', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    scheduleServiceMocks.loadParentScheduleEventDetail.mockResolvedValue({
+      events: [buildEvent({ canUpdateScore: true, homeScore: 1, awayScore: 2 })],
+      children: []
+    });
+    scheduleServiceMocks.updateGameScore.mockImplementation(async (_team, _game, score) => score);
+    scheduleServiceMocks.publishLiveScoreUpdateEvent.mockRejectedValueOnce(new LiveScorePublishingClosedError('final'));
+    renderScheduleEventDetail();
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Game' }))[0]);
+    fireEvent.click(await screen.findByRole('button', { name: 'Post-game wrap-up' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Generate AI summary' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Final home score up' }));
+    const complete = screen.getByRole('button', { name: 'Complete wrap-up' });
+    fireEvent.click(complete);
+    expect(screen.getByRole('button', { name: 'Saving wrap-up' })).toBeDisabled();
+    fireEvent.click(complete);
+    await screen.findByText('Wrap-up saved without AI summary.');
+    expect(scheduleServiceMocks.updateGameScore).toHaveBeenCalledTimes(1);
+    expect(scheduleServiceMocks.publishLiveScoreUpdateEvent).toHaveBeenCalledExactlyOnceWith(
+      'team-1', 'game-1', { homeScore: 2, awayScore: 2 }, auth.user, { homeScore: 1, awayScore: 2 }
+    );
+    expect(scheduleServiceMocks.publishLiveScoreUpdateEvent.mock.invocationCallOrder[0])
+      .toBeLessThan(scheduleServiceMocks.completeGameWrapupForApp.mock.invocationCallOrder[0]);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Final away score up' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Run wrap-up again' }));
+    await screen.findByText('Wrap-up saved without AI summary.');
+    expect(scheduleServiceMocks.updateGameScore).toHaveBeenLastCalledWith('team-1', 'game-1', { homeScore: 2, awayScore: 3 }, auth.user);
+    expect(scheduleServiceMocks.completeGameWrapupForApp).toHaveBeenLastCalledWith(
+      'team-1', 'game-1', expect.objectContaining({ homeScore: 2, awayScore: 3 }), auth.user
+    );
+    expect(scheduleServiceMocks.publishLiveScoreUpdateEvent).toHaveBeenCalledTimes(1);
+    expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('posting failed'), expect.anything());
+  });
+
+  it('stops wrap-up if the score write fails', async () => {
+    scheduleServiceMocks.loadParentScheduleEventDetail.mockResolvedValue({
+      events: [buildEvent({ canUpdateScore: true, homeScore: 3, awayScore: 0 })],
+      children: []
+    });
+    scheduleServiceMocks.updateGameScore.mockRejectedValueOnce(new Error('Score write failed.'));
+    renderScheduleEventDetail();
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Game' }))[0]);
+    fireEvent.click(await screen.findByRole('button', { name: 'Post-game wrap-up' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Final home score up' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Complete wrap-up' }));
+
+    expect(await screen.findByText('Score write failed.')).toHaveClass('bg-rose-50');
+    expect(screen.getByRole('button', { name: 'Complete wrap-up' })).toBeEnabled();
+    expect(scheduleServiceMocks.publishLiveScoreUpdateEvent).not.toHaveBeenCalled();
+    expect(scheduleServiceMocks.completeGameWrapupForApp).not.toHaveBeenCalled();
+    expect(gameWrapupServiceMocks.generateGameWrapupArtifactsForApp).not.toHaveBeenCalled();
+    expect(gameWrapupServiceMocks.buildGameWrapupEmailDraft).not.toHaveBeenCalled();
   });
 
   it('completes wrap-up with AI artifacts and broadcasts score corrections', async () => {
@@ -6370,6 +6491,16 @@ describe('ScheduleEventDetail wrap-up', () => {
       '[schedule-event-detail] Wrap-up score saved but live play-by-play posting failed.',
       { error: { name: 'Error', message: publishError.message } }
     );
+    if (saveFails) {
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Email recap after save' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Complete wrap-up' }));
+      await screen.findByRole('button', { name: 'Run wrap-up again' });
+      expect(scheduleServiceMocks.completeGameWrapupForApp).toHaveBeenCalledTimes(2);
+      expect(scheduleServiceMocks.completeGameWrapupForApp).toHaveBeenLastCalledWith(
+        'team-1', 'game-1', expect.objectContaining({ homeScore: 52, awayScore: 47 }), auth.user
+      );
+      expect(scheduleServiceMocks.publishLiveScoreUpdateEvent).toHaveBeenCalledTimes(1);
+    }
     consoleWarn.mockRestore();
   });
 
@@ -7742,6 +7873,53 @@ describe('ScheduleEventDetail Live Score refresh reconciliation', () => {
     await editor.findByText('Score saved and posted to live play-by-play.');
     return editor;
   }
+
+  describe.each(['manual', 'autosave'] as const)('%s publishing eligibility', (mode) => {
+    it.each([
+      ['final', '  FiNaL  ', 'live', 0, false],
+      ['completed', 'live', ' CoMpLeTeD ', 0, false],
+      ['stale', 'live', 'live', 1, false],
+      ['at cutoff', 'live', 'live', 0, true],
+      ['late closure', 'live', 'live', 0, true],
+      ['publish failure', 'live', 'live', 0, true]
+    ] as const)('saves the correction on a %s feed', async (scenario, status, liveStatus, offset, posts) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const date = new Date(Date.now() - 72 * 60 * 60 * 1000 - offset);
+      scheduleServiceMocks.loadParentScheduleEventDetail.mockResolvedValue({
+        events: [liveScoreGame(2, { date, status, liveStatus })],
+        children: []
+      });
+      scheduleServiceMocks.updateGameScore.mockImplementation(async (_team, _game, score) => score);
+      scheduleServiceMocks.publishLiveScoreUpdateEvent.mockResolvedValue({ committedLifecycle: { liveStatus: 'live' } });
+      if (scenario === 'late closure') {
+        scheduleServiceMocks.publishLiveScoreUpdateEvent.mockRejectedValueOnce(new LiveScorePublishingClosedError('stale'));
+      } else if (scenario === 'publish failure') {
+        scheduleServiceMocks.publishLiveScoreUpdateEvent.mockRejectedValueOnce(new Error('Live feed unavailable'));
+      }
+      try {
+        renderScheduleEventDetailWithRouteControls();
+        const editor = within(await screen.findByTestId('live-score-editor'));
+        fireEvent.click(editor.getByRole('button', { name: 'Away score up' }));
+        if (mode === 'manual') fireEvent.click(editor.getByRole('button', { name: 'Save score' }));
+        const saved = mode === 'manual' ? 'Score saved' : 'Score autosaved';
+        const confirmation = scenario === 'at cutoff'
+          ? `${saved} and posted to live play-by-play.`
+          : scenario === 'publish failure' ? `${saved}. Live play-by-play post failed.` : `${saved}.`;
+        await editor.findByText(confirmation, {}, { timeout: 2000 });
+        expectHubScore('3-3');
+        expect(scheduleServiceMocks.updateGameScore).toHaveBeenCalledExactlyOnceWith('team-1', 'game-1', { homeScore: 3, awayScore: 3 }, auth.user);
+        expect(scheduleServiceMocks.publishLiveScoreUpdateEvent).toHaveBeenCalledTimes(posts ? 1 : 0);
+        if (posts) expect(scheduleServiceMocks.publishLiveScoreUpdateEvent).toHaveBeenCalledWith(
+          'team-1', 'game-1', { homeScore: 3, awayScore: 3 }, auth.user, { homeScore: 3, awayScore: 2 }
+        );
+        if (scenario !== 'publish failure') {
+          expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('posting failed'), expect.anything());
+        }
+      } finally {
+        warn.mockRestore();
+      }
+    });
+  });
 
   it.each([
     { label: 'increase', initial: 0, saves: [{ direction: 'up', score: 1 }] },

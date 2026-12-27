@@ -30,6 +30,7 @@ import {
   type ParentPracticePacketChild,
   type ScheduleHomeScoringPlayer,
 } from '../../lib/scheduleService';
+import { getLiveScoreBlockReason, isFinalGame, LiveScorePublishingClosedError } from '../../lib/liveScoreEligibility';
 import type { PlayerGameStatResult, LineupDraftPreviewResult } from '../../lib/scheduleGameDayService';
 import { openPublicUrl, sharePublicUrl } from '../../lib/publicActions';
 import {
@@ -2345,13 +2346,15 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
       setPersistedHomeScore(nextHomeScore);
       setPersistedAwayScore(nextAwayScore);
 
-      if (nextHomeScore !== previousScore.homeScore || nextAwayScore !== previousScore.awayScore) {
+      if ((nextHomeScore !== previousScore.homeScore || nextAwayScore !== previousScore.awayScore) && !getLiveScoreBlockReason(event)) {
         try {
           const { publishLiveScoreUpdateEvent } = await loadScheduleGameDayService();
           await publishLiveScoreUpdateEvent(event.teamId, event.id, { homeScore: nextHomeScore, awayScore: nextAwayScore }, auth.user, previousScore);
         } catch (publishError) {
-          liveBroadcastFailure = true;
-          logger.warn('Wrap-up score saved but live play-by-play posting failed.', { error: publishError });
+          if (!(publishError instanceof LiveScorePublishingClosedError)) {
+            liveBroadcastFailure = true;
+            logger.warn('Wrap-up score saved but live play-by-play posting failed.', { error: publishError });
+          }
         }
       }
 
@@ -2432,7 +2435,7 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
     }
   };
 
-  const isCompleted = String(event.liveStatus || event.status || '').trim().toLowerCase() === 'completed';
+  const isCompleted = isFinalGame(event);
 
   return (
     <div className="mt-3 rounded-2xl border border-violet-200 bg-violet-50/70 p-3">
@@ -3453,6 +3456,7 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
     });
   };
 
+  const { date, status: gameStatus, liveStatus } = event;
   const saveScore = useCallback(async (mode: 'manual' | 'autosave' = 'manual', scoreOverride?: ScoreSnapshot) => {
     if (!auth.user) return;
     const nextScore = scoreOverride || { homeScore, awayScore };
@@ -3472,19 +3476,22 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
       pendingLocalSaveRef.current = { homeScore: nextHomeScore, awayScore: nextAwayScore };
       lastAutosaveFailureRef.current = null;
       onScoreUpdated(nextHomeScore, nextAwayScore);
-      if (nextHomeScore === previousScore.homeScore && nextAwayScore === previousScore.awayScore) {
-        setStatus({ tone: 'success', message: mode === 'autosave' ? 'Score autosaved.' : 'Score saved.' });
-        return;
+      if ((nextHomeScore !== previousScore.homeScore || nextAwayScore !== previousScore.awayScore) && !getLiveScoreBlockReason({ date, status: gameStatus, liveStatus })) {
+        try {
+          const { publishLiveScoreUpdateEvent } = await loadScheduleGameDayService();
+          const published = await publishLiveScoreUpdateEvent(event.teamId, event.id, { homeScore: nextHomeScore, awayScore: nextAwayScore }, auth.user, previousScore);
+          if (published?.committedLifecycle?.liveStatus === 'live') onLiveStatusUpdated();
+          setStatus({ tone: 'success', message: mode === 'autosave' ? 'Score autosaved and posted to live play-by-play.' : 'Score saved and posted to live play-by-play.' });
+          return;
+        } catch (publishError) {
+          if (!(publishError instanceof LiveScorePublishingClosedError)) {
+            logger.warn('Score saved but live play-by-play posting failed.', { error: publishError });
+            setStatus({ tone: 'warning', message: mode === 'autosave' ? 'Score autosaved. Live play-by-play post failed.' : 'Score saved. Live play-by-play post failed.' });
+            return;
+          }
+        }
       }
-      try {
-        const { publishLiveScoreUpdateEvent } = await loadScheduleGameDayService();
-        const published = await publishLiveScoreUpdateEvent(event.teamId, event.id, { homeScore: nextHomeScore, awayScore: nextAwayScore }, auth.user, previousScore);
-        if (published?.committedLifecycle?.liveStatus === 'live') onLiveStatusUpdated();
-        setStatus({ tone: 'success', message: mode === 'autosave' ? 'Score autosaved and posted to live play-by-play.' : 'Score saved and posted to live play-by-play.' });
-      } catch (publishError) {
-        logger.warn('Score saved but live play-by-play posting failed.', { error: publishError });
-        setStatus({ tone: 'warning', message: mode === 'autosave' ? 'Score autosaved. Live play-by-play post failed.' : 'Score saved. Live play-by-play post failed.' });
-      }
+      setStatus({ tone: 'success', message: mode === 'autosave' ? 'Score autosaved.' : 'Score saved.' });
     } catch (error: any) {
       if (mode === 'autosave') {
         lastAutosaveFailureRef.current = nextScore;
@@ -3493,7 +3500,7 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
     } finally {
       setSaving(false);
     }
-  }, [auth.user, awayScore, event.id, event.teamId, homeScore, onLiveStatusUpdated, onScoreUpdated, savedAwayScore, savedHomeScore]);
+  }, [auth.user, awayScore, date, event.id, event.teamId, gameStatus, homeScore, liveStatus, onLiveStatusUpdated, onScoreUpdated, savedAwayScore, savedHomeScore]);
 
   useEffect(() => {
     if (!auth.user || !dirty || saving || playerScoringId) return undefined;

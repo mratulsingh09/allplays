@@ -2,6 +2,7 @@ import { buildGameDayRsvpBreakdown } from '@legacy/game-day-rsvp-breakdown.js';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { LiveScorePublishingClosedError } from './liveScoreEligibility';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const testDir = dirname(fileURLToPath(import.meta.url));
@@ -4630,7 +4631,7 @@ describe('live score publishing', () => {
     mocks.transactionGet.mockReset();
     mocks.transactionGet.mockResolvedValueOnce({ exists: () => true, data: () => ({ id: 'game-1', status: 'completed', liveStatus: 'completed' }) });
 
-    await expect(publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 12, awayScore: 8 }, user)).rejects.toThrow('game is final');
+    await expect(publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 12, awayScore: 8 }, user)).rejects.toThrow(LiveScorePublishingClosedError);
     expect(mocks.transactionSet).not.toHaveBeenCalled();
   });
 
@@ -4644,6 +4645,40 @@ describe('live score publishing', () => {
 
     await expect(publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 12, awayScore: 8 }, user)).rejects.toThrow('past games');
     expect(mocks.transactionSet).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['2026-06-07T18:00:00.000Z', true],
+    ['2026-06-07T13:00:00.000-05:00', true],
+    ['2026-06-07T18:00:00.001+00:00', true],
+    ['2026-06-07T12:59:59.999-05:00', false],
+    ['not a date', true],
+    [undefined, true]
+  ])('checks the scheduled instant before publishing (%s)', async (date, eligible) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-06-10T18:00:00.000Z'));
+    mocks.transactionGet.mockReset().mockResolvedValueOnce({
+      exists: () => true,
+      data: () => ({ date, status: 'scheduled' })
+    });
+    try {
+      const publish = publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 5, awayScore: 3 }, user);
+      if (eligible) {
+        await expect(publish).resolves.toMatchObject({ committedLifecycle: { liveStatus: 'live' } });
+        expect(mocks.transactionSet).toHaveBeenCalledTimes(2);
+      } else {
+        await expect(publish).rejects.toThrow(LiveScorePublishingClosedError);
+        expect(mocks.transactionSet).not.toHaveBeenCalled();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('propagates ordinary web transaction errors unchanged', async () => {
+    const failure = new Error('Live event write failed.');
+    mocks.runTransactionMock.mockRejectedValueOnce(failure);
+    await expect(publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 5, awayScore: 3 }, user)).rejects.toBe(failure);
   });
 
   it('allows live score broadcasts for a game scheduled today', async () => {
@@ -4681,6 +4716,41 @@ describe('native live publishing fallbacks', () => {
     } as any;
     (globalThis as any).fetch = vi.fn();
     vi.mocked(getNativeAuthIdToken).mockResolvedValue('native-token' as any);
+  });
+
+  it.each([
+    { status: { stringValue: '  FiNaL  ' }, liveStatus: { stringValue: 'live' } },
+    { date: { timestampValue: new Date(Date.now() - 73 * 60 * 60 * 1000).toISOString() } }
+  ])('rejects a native score publish when the fresh game is closed (%j)', async (fields) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        name: 'projects/allplays-test/databases/(default)/documents/teams/team-1/games/game-1',
+        fields
+      })
+    } as Response);
+
+    try {
+      await expect(publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 12, awayScore: 8 }, user))
+        .rejects.toThrow(LiveScorePublishingClosedError);
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      expect(localStorageState['allplays.pendingLivePublishQueue.v1']).toBeUndefined();
+      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('Queueing native live score'), expect.anything());
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('still rejects a native permission error without adding to the queue', async () => {
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({
+      ok: false, status: 403,
+      json: async () => ({ error: { message: 'Permission denied.' } })
+    } as Response);
+    await expect(publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 12, awayScore: 8 }, user))
+      .rejects.toMatchObject({ message: expect.stringContaining('Permission denied.'), status: 403 });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(localStorageState['allplays.pendingLivePublishQueue.v1']).toBeUndefined();
   });
 
   it('publishes native live score updates from mapped Firestore documents', async () => {
@@ -4941,6 +5011,37 @@ describe('native live publishing fallbacks', () => {
 
     expect(result.committedLifecycle).toBeNull();
     expect(localStorageState['allplays.pendingLivePublishQueue.v1']).toContain('score_update');
+  });
+
+  it.each(['scheduled', 'completed'])('replays a queued native score only while its game is open (%s)', async (status) => {
+    vi.mocked(globalThis.fetch).mockRejectedValueOnce(new Error('offline'));
+    const queued = await publishLiveScoreUpdateEvent('team-1', 'queued-game', { homeScore: 4, awayScore: 2 }, user);
+    expect(queued.committedLifecycle).toBeNull();
+    const queueKey = 'allplays.pendingLivePublishQueue.v1';
+    expect(JSON.parse(localStorageState[queueKey])).toHaveLength(1);
+
+    vi.mocked(globalThis.fetch).mockImplementation(async (request) => {
+      const url = String(request);
+      if (url.includes(':commit')) return { ok: true, json: async () => ({}) } as Response;
+      const gameId = url.includes('/queued-game') ? 'queued-game' : 'current-game';
+      return {
+        ok: true,
+        json: async () => ({
+          name: `projects/allplays-test/databases/(default)/documents/teams/team-1/games/${gameId}`,
+          updateTime: '2026-06-19T16:00:00.000Z',
+          fields: { status: { stringValue: gameId === 'queued-game' ? status : 'scheduled' } }
+        })
+      } as Response;
+    });
+
+    await publishLiveScoreUpdateEvent('team-1', 'current-game', { homeScore: 5, awayScore: 1 }, user);
+    const writtenEventGames = vi.mocked(globalThis.fetch).mock.calls
+      .filter(([url]) => String(url).includes(':commit'))
+      .flatMap(([, options]) => JSON.parse(String(options?.body)).writes
+        .map((write: { update: { name: string } }) => write.update.name)
+        .filter((name: string) => name.includes('/liveEvents/'))
+        .map((name: string) => name.split('/').slice(-3)[0]));
+    expect(writtenEventGames).toEqual(status === 'scheduled' ? ['queued-game', 'current-game'] : ['current-game']);
   });
 
   it('does not claim a lifecycle write when native player stats are only queued offline', async () => {

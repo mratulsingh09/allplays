@@ -731,6 +731,7 @@ async function mockScheduleModules(page, options = {}) {
                         userId: user?.uid || null
                     };
                     window.__scheduleCalls.liveScoreEvents = (window.__scheduleCalls.liveScoreEvents || []).concat({ teamId, gameId, payload });
+                    if (${JSON.stringify(options.scorePublishError || '')}) throw new Error(${JSON.stringify(options.scorePublishError || '')});
                     return { type: 'score_update', ...payload };
                 }
 
@@ -1516,6 +1517,47 @@ test('tournament game keeps RSVP, tracking, finalization, and reports on the sha
     await expect(reportSections.locator('strong').filter({ hasText: 'Strong start' })).toBeVisible();
     expect(await page.evaluate(() => window.__scheduleCalls.gameReport)).toEqual({ teamId: 'team-1', gameId: 'game-1' });
 });
+
+for (const width of [390, 1280]) {
+    test(`corrects a completed wrap-up without posting at ${width}px`, async ({ page, baseURL }) => {
+        await page.setViewportSize({ width, height: 900 });
+        const localOrigin = new URL(appBaseUrl).origin;
+        await page.route('**/*', route => new URL(route.request().url()).origin === localOrigin
+            ? route.fallback()
+            : route.abort());
+        await mockScheduleModules(page, {
+            isCoach: true,
+            staffManageable: true,
+            gameStatus: 'completed',
+            gameLiveStatus: 'completed',
+            gameHomeScore: 3,
+            gameAwayScore: 0,
+            scorePublishError: 'Live feed closed'
+        });
+        await page.goto(appUrl(baseURL, '/schedule/team-1/game-1?childId=player-1&section=game'), { waitUntil: 'domcontentloaded' });
+        const wrapup = page.getByRole('button', { name: 'Post-game wrap-up', exact: true });
+        await waitForScheduleRoute(page, wrapup);
+        await wrapup.click();
+        await page.getByLabel('Generate AI summary').uncheck();
+        await expect(page.getByLabel('Email recap after save')).not.toBeChecked();
+        await page.getByRole('button', { name: 'Final home score up' }).click();
+        await page.getByRole('button', { name: 'Run wrap-up again' }).click();
+        await expect(page.getByText('Wrap-up saved without AI summary.')).toBeVisible();
+        expect(await page.evaluate(() => window.__scheduleCalls.scoreUpdates)).toEqual([
+            expect.objectContaining({ payload: expect.objectContaining({ homeScore: 4, awayScore: 0 }) })
+        ]);
+        expect(await page.evaluate(() => window.__scheduleCalls.wrapup)).toEqual([
+            expect.objectContaining({ payload: expect.objectContaining({ homeScore: 4, awayScore: 0 }) })
+        ]);
+        await expect(page.getByText('4-0', { exact: true }).first()).toBeVisible();
+        await page.getByRole('button', { name: 'Run wrap-up again' }).click();
+        await expect(page.getByText('Wrap-up saved without AI summary.')).toBeVisible();
+        expect(await page.evaluate(() => window.__scheduleCalls.wrapup.at(-1).payload))
+            .toMatchObject({ homeScore: 4, awayScore: 0 });
+        expect(await page.evaluate(() => window.__scheduleCalls.wrapup.length)).toBe(2);
+        expect(await page.evaluate(() => window.__scheduleCalls.liveScoreEvents || [])).toEqual([]);
+    });
+}
 
 test('calendar day selection opens a visible event picker for multiple events', async ({ page, baseURL }) => {
     await page.setViewportSize({ width: 390, height: 844 });

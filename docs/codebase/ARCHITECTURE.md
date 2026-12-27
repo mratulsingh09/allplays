@@ -61,6 +61,11 @@ Replay uses the recorded timeline instead. For manual score updates, the overlay
 derives the display side from the raw before/after scores before orienting the
 scoreboard totals; the side is not persisted or used for player attribution.
 
+The React game hub saves score corrections separately from optional live posts.
+It shares the final and stale checks in `liveScoreEligibility.ts` with the web
+and native publisher, which still checks fresh game data before writing history;
+a confirmed closure is not a native offline queue candidate.
+
 Firebase Auth, Firestore, and scheduled Functions provide event-driven
 background work for notifications, email, cleanup, and synchronization. No
 independent application message queue or worker service was found.
