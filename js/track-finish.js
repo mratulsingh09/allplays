@@ -125,7 +125,7 @@ export async function commitStandardTrackerFinishData({
     statTrackerConfig = {},
     finalHome,
     finalAway,
-    summary = '',
+    summary,
     opponentStats = {},
     maxPrimaryBatchWrites = STANDARD_TRACKER_MAX_PRIMARY_BATCH_WRITES,
     maxEventBatchWrites = STANDARD_TRACKER_MAX_EVENT_BATCH_WRITES,
@@ -270,7 +270,7 @@ export async function commitStandardTrackerFinishData({
         homeScore: finalHome,
         awayScore: finalAway,
         scoreOrientation: 'team-opponent',
-        summary,
+        ...(typeof summary === 'string' ? { summary } : {}),
         status: 'completed',
         opponentStats
     });

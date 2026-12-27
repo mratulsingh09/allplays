@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { commitStandardTrackerFinishData, resetStandardTrackerData } from '../../js/track-finish.js';
+import { createFinishSummaryDraft } from '../../js/track-finish-summary.js';
 import { resolveSummaryRecipient } from '../../js/live-tracker-email.js';
 import { hasPlayerProfileParticipation } from '../../js/player-profile-stats.js';
 
@@ -613,7 +614,7 @@ describe('standard tracker finish batch limits', () => {
         const helperAwaitIndex = source.indexOf('await commitStandardTrackerFinishData({', saveAndCompleteIndex);
         const catchIndex = source.indexOf('} catch (error) {', helperAwaitIndex);
 
-        expect(source).toContain("import { commitStandardTrackerFinishData, resetStandardTrackerData } from './track-finish.js?v=8';");
+        expect(source).toContain("import { commitStandardTrackerFinishData, resetStandardTrackerData } from './track-finish.js?v=9';");
         expect(helperAwaitIndex).toBeGreaterThan(saveAndCompleteIndex);
         expect(source.indexOf('includeTimeMs: true', helperAwaitIndex)).toBeGreaterThan(helperAwaitIndex);
         expect(source.indexOf('const batch = writeBatch(db);', saveAndCompleteIndex)).toBe(-1);
@@ -623,7 +624,7 @@ describe('standard tracker finish batch limits', () => {
     it('wires the production track.html submit path through the tested finish helper before success-only side effects', () => {
         const source = readFileSync(new URL('../../track.html', import.meta.url), 'utf8');
 
-        expect(source).toContain("import { commitStandardTrackerFinishData, resetStandardTrackerData } from './js/track-finish.js?v=8';");
+        expect(source).toContain("import { commitStandardTrackerFinishData, resetStandardTrackerData } from './js/track-finish.js?v=9';");
         expect(source).toContain('await commitStandardTrackerFinishData({');
         expect(source).toContain('gameState.playerParticipationByPlayerId[doc.id]');
 
@@ -679,6 +680,8 @@ describe('standard tracker finish batch limits', () => {
                 finishSendEmail: { checked: sendEmail },
                 finishSave: { disabled: false }
             },
+            finishSummaryDraft: createFinishSummaryDraft(
+                { addEventListener() {} }, { addEventListener() {} }),
             generateEmailBody: vi.fn(() => 'Email body'),
             getGame: vi.fn().mockResolvedValue({ status: 'scheduled' }),
             isCancelledGame: vi.fn(() => false),
@@ -780,7 +783,11 @@ async function setupFinishDialog({ notificationEmail = 'team@example.test', summ
         'finish-form': element({ querySelector: () => saveButton }),
         finalHomeScore: element(),
         finalAwayScore: element(),
-        gameSummary: element({ value: summary }),
+        gameSummary: element({ value: summary, addEventListener(event, callback) {
+            const previous = this[event];
+            this[event] = () => { previous?.(); callback(); };
+        } }),
+        'update-report-summary': element({ checked: false }),
         sendEmailCheckbox: { checked: /\schecked\b/.test(checkbox) },
         emailPreview: {}
     };
@@ -796,6 +803,8 @@ async function setupFinishDialog({ notificationEmail = 'team@example.test', summ
     const end = source.indexOf("document.getElementById('startBtn').addEventListener", start);
     const { manualEmail, isFinishing } = await runBodyWithContext(`
         let isFinishing = false;
+        const finishSummaryDraft = createFinishSummaryDraft(
+            document.getElementById('gameSummary'), document.getElementById('update-report-summary'));
         function generateEmailBody(finalHomeScore, finalAwayScore, summary = '') {
             ${extractBlockBody(source, 'function generateEmailBody(finalHomeScore, finalAwayScore, summary = \'\')')}
         }
@@ -812,6 +821,7 @@ async function setupFinishDialog({ notificationEmail = 'team@example.test', summ
         applyAISummaryAvailability: vi.fn(),
         awayScore: 18,
         collection: vi.fn(),
+        createFinishSummaryDraft,
         commitStandardTrackerFinishData: commit,
         console: { error: vi.fn(), log: vi.fn() },
         currentConfig: { columns: ['PTS'] },
@@ -887,7 +897,7 @@ describe('standard tracker Finish Game email opt-in', () => {
             expect(h.elements.emailPreview.textContent).toContain('Synthetic draft');
             await h.submit();
             expect(h.commit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-                finalHome: 21, finalAway: 18, summary: 'Synthetic draft'
+                finalHome: 21, finalAway: 18, summary: undefined
             }));
             expect(h.navigate.mock.calls).toEqual([[gameDestination]]);
             expect(h.setTimeout).not.toHaveBeenCalled();
