@@ -246,6 +246,53 @@ test('the Resend SDK sends a fixed support Reply-To for verification and reset e
   }
 });
 
+test('a pending legacy delivery replays the original Resend request without Reply-To', async (t) => {
+  const deliveryId = 'auth_password_reset_legacy';
+  const deliveryPath = `authEmailDeliveries/${deliveryId}`;
+  const idempotencyKey = `allplays-auth-${deliveryId}`;
+  const original = buildJob('https://example.test/reset?code=original');
+  const resend = new Resend('re_test', { baseUrl: 'https://resend.example.test' });
+  const { db, service } = createHarness({ resend });
+
+  // This delivery was reserved before Reply-To existed and the response was lost.
+  db.set(deliveryPath, {
+    recipient: original.to[0],
+    message: original.message,
+    type: original.metadata.type,
+    providerMessageId: null,
+    state: 'sending',
+    attemptCount: 1,
+    idempotencyKey,
+    fallbackState: 'not_requested'
+  });
+
+  const fetch = t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ id: 'legacy-message' })
+  );
+  const result = await service.send({
+    deliveryId,
+    job: buildJob('https://example.test/reset?code=regenerated')
+  });
+  assert.equal(fetch.mock.callCount(), 1);
+  const [url, options] = fetch.mock.calls[0].arguments;
+  assert.equal(url, 'https://resend.example.test/emails');
+  assert.equal(options.method, 'POST');
+  assert.equal(new Headers(options.headers).get('idempotency-key'), idempotencyKey);
+  assert.deepEqual(JSON.parse(options.body), {
+    from: 'ALL PLAYS <noreply@mail.allplays.ai>',
+    to: original.to,
+    ...original.message,
+    tags: [
+      { name: 'category', value: 'auth' },
+      { name: 'auth_type', value: 'password_reset' },
+      { name: 'delivery_id', value: deliveryId }
+    ]
+  });
+  assert.equal(result.providerMessageId, 'legacy-message');
+  assert.equal(db.get('resendEmailMessages/legacy-message').deliveryId, deliveryId);
+  assert.equal(db.get(deliveryPath).replyPolicyVersion, undefined);
+});
+
 test('Resend API delivery retries transient failures with one stable idempotency key', async () => {
   const sleeps = [];
   const harness = createHarness({
