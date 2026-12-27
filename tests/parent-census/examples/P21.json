@@ -1,0 +1,27 @@
+{
+    "schemaVersion": "parent-coverage-contract-v1",
+    "workflowId": "P21",
+    "title": "Rideshare offer create close and reopen",
+    "actors": ["primary"],
+    "viewport": "mobile",
+    "mutatesProduction": true,
+    "cleanupRequired": true,
+    "lifecycleTransition": false,
+    "steps": [
+        { "action": "login", "actor": "primary" },
+        { "action": "goto", "route": "/schedule/{TEAM_ID}/{EVENT_ID}?section=rideshare" },
+        { "action": "expectVisible", "target": { "kind": "role", "role": "heading", "name": "Rideshare", "exact": true } },
+        { "action": "expectVisible", "target": { "kind": "role", "role": "button", "name": "Offer Ride", "exact": true } },
+        { "action": "click", "target": { "kind": "role", "role": "button", "name": "Offer Ride", "exact": true } },
+        { "action": "fill", "target": { "kind": "label", "name": "Note", "exact": true }, "value": "{RUN_MARKER}", "mutationId": "ride-create" },
+        { "action": "click", "target": { "kind": "role", "role": "button", "name": "Save", "exact": true }, "mutationId": "ride-create", "commitMutation": true },
+        { "action": "click", "target": { "kind": "role", "role": "button", "name": "Close", "exact": true }, "mutationId": "ride-close", "scope": "{RUN_MARKER}", "commitMutation": true },
+        { "action": "click", "target": { "kind": "role", "role": "button", "name": "Reopen", "exact": true }, "mutationId": "ride-reopen", "scope": "{RUN_MARKER}", "commitMutation": true },
+        { "action": "expectVisible", "target": { "kind": "role", "role": "button", "name": "Close", "exact": true }, "scope": "{RUN_MARKER}" }
+    ],
+    "cleanupSteps": [
+        { "action": "click", "target": { "kind": "role", "role": "button", "name": "Close", "exact": true }, "mutationId": "ride-reopen", "scope": "{RUN_MARKER}" },
+        { "action": "click", "target": { "kind": "role", "role": "button", "name": "Reopen", "exact": true }, "mutationId": "ride-close", "scope": "{RUN_MARKER}" },
+        { "action": "click", "target": { "kind": "role", "role": "button", "name": "Close", "exact": true }, "mutationId": "ride-create", "scope": "{RUN_MARKER}" }
+    ]
+}
