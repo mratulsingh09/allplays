@@ -1340,6 +1340,46 @@ describe('parent coverage contract boundary', () => {
         ]) expect(() => validateContract({ ...media, cleanupSteps: [{ ...remove, ...patch }] }, catalog)).toThrow();
     });
 
+    it('requires the exact ordered P32 parent award flow and publishes its authoring constraints', () => {
+        const context = parentCoverageAuthoringContext('P32');
+        expect(context.routes).toEqual(['/parent-tools/certificates']);
+        expect(context.actionConstraints.expectVisible.target).toEqual({
+            kinds: ['text'], name: 'Published certificates for linked players.', exact: true
+        });
+        expect(context.actionConstraints.clickAndExpectDownload.target).toEqual({
+            kinds: ['role'], roles: ['button'], name: 'Open', exact: true
+        });
+        const login = { action: 'login', actor: 'primary' };
+        const goto = { action: 'goto', actor: 'primary', route: '/parent-tools/certificates' };
+        const intro = {
+            action: 'expectVisible', actor: 'primary',
+            target: { kind: 'text', name: 'Published certificates for linked players.', exact: true }
+        };
+        const open = {
+            action: 'clickAndExpectDownload', actor: 'primary',
+            target: { kind: 'role', role: 'button', name: 'Open', exact: true }
+        };
+        const certificates = validContract({
+            workflowId: 'P32', title: catalog.workflows[31].title, actors: ['primary']
+        });
+        certificates.steps = [login, goto, intro, open];
+        expect(validateContract(certificates, catalog, 'P32')).toBe(certificates);
+        for (const steps of [
+            [login, { ...goto, route: '/teams/{TEAM_ID}/certificates' }, intro, open],
+            [login, { ...goto, route: goto.route + '?certificateId={TEAM_ID}' }, intro, open],
+            [login, goto, intro],
+            [login, goto, open, intro],
+            [login, goto, { ...intro, target: { ...intro.target, name: 'Awards' } }, open],
+            [login, goto, { ...intro, target: { ...intro.target, exact: false } }, open],
+            [login, goto, intro, open, open],
+            [login, goto, intro, { ...open, target: { ...open.target, role: 'link' } }],
+            ...['View award', 'open', 'Download certificate', 'Download award', 'Download'].map((name) =>
+                [login, goto, intro, { ...open, target: { ...open.target, name } }])
+        ]) {
+            expect(() => validateContract({ ...certificates, steps }, catalog, 'P32')).toThrow(/trusted P32|P32 requires/);
+        }
+    });
+
     it('keeps the run-scoped P25 notification lifecycle constructible', () => {
         const button = (name) => ({ kind: 'role', role: 'button', name, exact: true });
         const emailPreference = { kind: 'label', name: 'Email', exact: true };
