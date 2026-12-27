@@ -1,0 +1,80 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it, vi } from 'vitest';
+
+const dashboard = readFileSync(new URL('../../parent-dashboard.html', import.meta.url), 'utf8');
+
+function loadDashboardFunctions(first, next, exports, deps) {
+    const start = dashboard.indexOf(`        async function ${first}(`);
+    const end = dashboard.indexOf(`        ${next}`, start + 1);
+    return new Function(...Object.keys(deps), dashboard.slice(start, end) + `\nreturn ${exports};`)(
+        ...Object.values(deps)
+    );
+}
+
+describe('Dashboard account-scoped hydration', () => {
+    it.each(['success', 'error'])('discards fee rendering from an inactive load on %s', async (outcome) => {
+        const old = Promise.withResolvers();
+        let active = true;
+        const card = { classList: { add: vi.fn(), remove: vi.fn() } };
+        const list = { innerHTML: '' };
+        const load = loadDashboardFunctions('loadParentTeamFees', 'function queueParentDashboardHydration', 'loadParentTeamFees', {
+            document: { getElementById: (id) => id === 'team-fees-card' ? card : list },
+            listParentTeamFeeRecipients: (id) => id === 'first' ? old.promise : Promise.resolve('current'),
+            renderParentTeamFees: (fees) => fees,
+            paymentsEnabled: true,
+            console: { warn: vi.fn() }
+        });
+
+        const pending = load('first', [], () => active);
+        active = false;
+        await load('second', [], () => true);
+        expect(list.innerHTML).toBe('current');
+        if (outcome === 'success') old.resolve('previous');
+        else old.reject(new Error('unavailable'));
+        await pending;
+        expect(list.innerHTML).toBe('current');
+        expect(card.classList.remove).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the current schedule unchanged when a superseded RSVP read finishes', async () => {
+        const old = Promise.withResolvers();
+        const started = Promise.withResolvers();
+        const event = { id: 'game', teamId: 'team', childId: 'child', isDbGame: true };
+        const hydrate = loadDashboardFunctions('hydrateParentDashboardData', 'async function ensureParentTeamAccess', `{
+            hydrateParentDashboardData,
+            advance: () => ++parentDashboardHydrationRun,
+            schedule: () => allScheduleEvents
+        }`, {
+            parentDashboardHydrationRun: 1,
+            allScheduleEvents: [],
+            allPracticePacketSessions: [],
+            buildCombinedSchedule: async () => [{ ...event }],
+            hydrateRideshareOffersForSchedule: async () => {},
+            hydrateAssignmentClaimsForSchedule: async () => {},
+            parseTeamGameKey: (key) => key.split('::'),
+            getMyRsvps: (_team, _game, viewer) => {
+                if (viewer !== 'first') return Promise.resolve(['current']);
+                started.resolve();
+                return old.promise;
+            },
+            buildAvailabilityNoteRows: (rows) => rows,
+            resolveMyRsvpByChildForGame: (_events, _team, _game, rows) => ({ child: rows[0] }),
+            applyRsvpHydration: vi.fn(),
+            buildPracticePacketSessions: async () => [],
+            initPlayerFilter: vi.fn(),
+            setScheduleFilter: vi.fn(),
+            renderScheduleFromControls: vi.fn(),
+            renderPracticePackets: vi.fn()
+        });
+
+        const pending = hydrate.hydrateParentDashboardData([], 'first', 1, () => true);
+        await started.promise;
+        const currentRun = hydrate.advance();
+        await hydrate.hydrateParentDashboardData([], 'second', currentRun, () => true);
+        const expected = { ...event, myRsvp: 'current', availabilityNotes: ['current'] };
+        expect(hydrate.schedule()).toEqual([expected]);
+        old.resolve(['previous']);
+        await pending;
+        expect(hydrate.schedule()).toEqual([expected]);
+    });
+});

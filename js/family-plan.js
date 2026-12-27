@@ -466,8 +466,8 @@ export async function loadFamilyPlanState(user, { deps = {}, entitlementReader =
 }
 
 export async function renderFamilyPlanSection(container, user, options = {}) {
-    if (!container) return;
-    const { deps = {}, entitlementReader = readAccountPremiumEntitlement } = options;
+    const { deps = {}, entitlementReader = readAccountPremiumEntitlement, active = () => true } = options;
+    if (!container || !active()) return;
 
     try {
         const playerLinks = normalizePlayerLinks(options.playerLinks || options.linkedPlayers || []);
@@ -476,6 +476,7 @@ export async function renderFamilyPlanSection(container, user, options = {}) {
             playerLinks,
             linkedPlayers: playerLinks
         };
+        if (!active()) return;
         container.innerHTML = buildFamilyPlanSectionMarkup(state);
 
         const addButton = container.querySelector('#family-plan-add-member-btn');
@@ -570,6 +571,7 @@ export async function renderFamilyPlanSection(container, user, options = {}) {
         });
 
     } catch (error) {
+        if (!active()) return;
         console.error('[family-plan] Unable to load Family Plan section:', error);
         container.innerHTML = '<div class="p-6 rounded-2xl border border-amber-200 bg-amber-50 text-sm text-amber-800">Family Plan could not be loaded right now.</div>';
     }

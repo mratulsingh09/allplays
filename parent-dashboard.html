@@ -407,7 +407,7 @@
         import { applyRsvpHydration } from './js/rsvp-hydration.js?v=1';
         import { handleParentTeamFeeCheckoutClick, renderParentTeamFees } from './js/parent-dashboard-fees.js?v=7';
         import { initiateTeamFeeCheckout } from './js/stripe-service.js?v=10';
-        import { renderFamilyPlanSection } from './js/family-plan.js?v=16';
+        import { renderFamilyPlanSection } from './js/family-plan.js?v=17';
         import { buildAppJoinUrl } from './js/join-code.js?v=3';
         import { buildAvailabilityNoteRows, formatAvailabilityCutoff, isAvailabilityLocked, normalizeAvailabilityPreferences } from './js/availability-preferences.js?v=1';
 
@@ -668,11 +668,14 @@
             await handleRequestTeamSelection();
         }
 
-        async function refreshParentMembershipRequestList(userId) {
+        async function refreshParentMembershipRequestList(userId, active = () => userId === currentUserId) {
             try {
-                parentMembershipRequests = await listMyParentMembershipRequests(userId);
+                const requests = await listMyParentMembershipRequests(userId);
+                if (!active()) return;
+                parentMembershipRequests = requests;
                 renderParentMembershipRequests();
             } catch (err) {
+                if (!active()) return;
                 console.warn('[parent-dashboard] Failed to load parent membership requests:', err);
                 parentMembershipRequests = [];
                 const listEl = document.getElementById('parent-membership-request-list');
@@ -686,15 +689,16 @@
             return `${teamId || ''}::${playerId || ''}`;
         }
 
-        async function loadParentCertificateLinks(children = []) {
+        async function loadParentCertificateLinks(children, active) {
             certificatesByPlayerKey.clear();
             const lookups = (children || [])
                 .filter((child) => child?.teamId && child?.playerId)
                 .map(async (child) => {
                     try {
                         const certificates = await listCertificatesForPlayer(child.teamId, child.playerId, { status: 'published', limit: 5 });
-                        certificatesByPlayerKey.set(parentCertificateKey(child.teamId, child.playerId), certificates);
+                        if (active()) certificatesByPlayerKey.set(parentCertificateKey(child.teamId, child.playerId), certificates);
                     } catch (error) {
+                        if (!active()) return;
                         console.warn('[parent-dashboard] Failed to load certificates for child:', error);
                         certificatesByPlayerKey.set(parentCertificateKey(child.teamId, child.playerId), []);
                     }
@@ -783,12 +787,14 @@
             return assignmentClaimsByEvent.get(getEventClaimsKey(teamId, eventId)) || {};
         }
 
-        async function refreshAssignmentClaimsForEvent(teamId, gameId) {
+        async function refreshAssignmentClaimsForEvent(teamId, gameId, active = () => true) {
             const key = getEventClaimsKey(teamId, gameId);
             try {
                 const claims = await getAssignmentClaims(teamId, gameId);
+                if (!active()) return;
                 assignmentClaimsByEvent.set(key, claims);
             } catch (err) {
+                if (!active()) return;
                 console.warn('Unable to load assignment claims for event:', teamId, gameId, err);
                 assignmentClaimsByEvent.set(key, {});
             }
@@ -988,7 +994,7 @@
             openScheduleDayModal(activeDayModal.year, activeDayModal.month, activeDayModal.day);
         }
 
-        async function refreshRideshareForEvent(teamId, gameId, legacyGameId = '') {
+        async function refreshRideshareForEvent(teamId, gameId, legacyGameId = '', active = () => true) {
             const key = getEventRideKey(teamId, gameId);
             try {
                 const matchingEvents = allScheduleEvents.filter((event) => event.teamId === teamId && event.id === gameId);
@@ -998,14 +1004,16 @@
                     childIds: resolveChildChoices(teamId).map((child) => child.childId),
                     canManageTeamRequests: currentUser?.isAdmin === true || matchingEvents.some((event) => event.isTeamAdmin === true)
                 });
+                if (!active()) return;
                 rideshareOffersByEvent.set(key, offers);
             } catch (err) {
+                if (!active()) return;
                 console.warn('Unable to load rideshare offers for event:', teamId, gameId, err);
                 rideshareOffersByEvent.set(key, []);
             }
         }
 
-        async function hydrateRideshareOffersForSchedule(events = []) {
+        async function hydrateRideshareOffersForSchedule(events, active) {
             const uniqueEvents = Array.from(new Map(
                 (events || [])
                     .filter((ev) => canShowRideshareForEvent(ev))
@@ -1016,11 +1024,11 @@
                     }])
             ).values());
             await Promise.all(uniqueEvents.map(async ({ teamId, gameId, legacyGameId }) => {
-                await refreshRideshareForEvent(teamId, gameId, legacyGameId);
+                await refreshRideshareForEvent(teamId, gameId, legacyGameId, active);
             }));
         }
 
-        async function hydrateAssignmentClaimsForSchedule(events = []) {
+        async function hydrateAssignmentClaimsForSchedule(events, active) {
             const uniqueEvents = Array.from(new Map(
                 (events || [])
                     .filter((ev) => ev?.isDbGame && !ev?.isCancelled && ev?.teamId && ev?.id)
@@ -1028,7 +1036,7 @@
                     .map((ev) => [getEventClaimsKey(ev.teamId, ev.id), { teamId: ev.teamId, gameId: ev.id }])
             ).values());
             await Promise.all(uniqueEvents.map(({ teamId, gameId }) =>
-                refreshAssignmentClaimsForEvent(teamId, gameId)
+                refreshAssignmentClaimsForEvent(teamId, gameId, active)
             ));
         }
 
@@ -1548,12 +1556,24 @@
             try {
                 document.addEventListener('click', handlePacketClick);
                 const loadingSchedule = document.getElementById('schedule-list').innerHTML;
+                const accountPanels = ['my-players-list', 'team-chats-list', 'family-plan-card', 'team-fees-list', 'parent-membership-request-list']
+                    .map(id => document.getElementById(id))
+                    .filter(Boolean)
+                    .map(panel => [panel, panel.innerHTML]);
                 onAuthStateChanged(auth, user => {
                     const generation = ++authGeneration;
                     parentDashboardHydrationRun++;
                     allPracticePacketSessions = [];
                     allScheduleEvents = [];
                     teamChildrenByTeamId.clear();
+                    rideshareOffersByEvent.clear();
+                    assignmentClaimsByEvent.clear();
+                    certificatesByPlayerKey.clear();
+                    parentMembershipRequests = [];
+                    document.getElementById('team-fees-card')?.classList.add('hidden');
+                    for (const [panel, loading] of accountPanels) {
+                        panel.innerHTML = user ? loading : '';
+                    }
                     closePracticePacketPreview();
                     closeScheduleDayModal();
                     document.getElementById('schedule-list').innerHTML = loadingSchedule;
@@ -1602,14 +1622,14 @@
                 const [data] = await Promise.all([
                     getParentDashboardData(user.uid),
                     loadRequestAccessOptions(),
-                    refreshParentMembershipRequestList(user.uid)
+                    refreshParentMembershipRequestList(user.uid, active)
                 ]);
                 if (!active()) return;
                 familyShareChildren = data.children || [];
                 updateShareLinkControlsReady();
                 await loadShareLinks();
                 if (!active()) return;
-                await loadParentCertificateLinks(data.children);
+                await loadParentCertificateLinks(data.children, active);
                 if (!active()) return;
                 renderPlayers(data.children, data.dashboardState || null);
                 void loadRegistrationApplicationsPage(registration, null);
@@ -1644,9 +1664,9 @@
                 const unreadCounts = await getUnreadChatCounts(user.uid, teamIds, { conversationLookupByTeam });
                 if (!active()) return;
                 renderTeamChats(data.children, unreadCounts);
-                await renderFamilyPlanSection(document.getElementById('family-plan-card'), user, { playerLinks: data.children || [] });
+                await renderFamilyPlanSection(document.getElementById('family-plan-card'), user, { playerLinks: data.children || [], active });
                 if (!active()) return;
-                await loadParentTeamFees(user.uid, data.children);
+                await loadParentTeamFees(user.uid, data.children, active);
                 if (!active()) return;
                 queueParentDashboardHydration(data.children, user.uid, active);
                 if (accessControlsReady) return;
@@ -1713,13 +1733,14 @@
             }
         }
 
-        async function loadParentTeamFees(userId, children) {
+        async function loadParentTeamFees(userId, children, active) {
             const card = document.getElementById('team-fees-card');
             const list = document.getElementById('team-fees-list');
             if (!card || !list) return;
 
             try {
                 const fees = await listParentTeamFeeRecipients(userId, children || []);
+                if (!active()) return;
                 const html = renderParentTeamFees(fees, { paymentsEnabled });
                 if (!html) {
                     card.classList.add('hidden');
@@ -1729,6 +1750,7 @@
                 list.innerHTML = html;
                 card.classList.remove('hidden');
             } catch (error) {
+                if (!active()) return;
                 console.warn('[parent-dashboard] Failed to load team fees:', error);
                 card.classList.remove('hidden');
                 list.innerHTML = `<div class="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">Team fees could not be loaded right now.</div>`;
@@ -1753,26 +1775,27 @@
         }
 
         async function hydrateParentDashboardData(children, userId, runId, active) {
+            const current = () => active() && runId === parentDashboardHydrationRun;
             const combinedSchedule = await buildCombinedSchedule(children);
-            if (runId !== parentDashboardHydrationRun) return;
+            if (!current()) return;
 
             allScheduleEvents = combinedSchedule;
             await Promise.all([
-                hydrateRideshareOffersForSchedule(allScheduleEvents),
-                hydrateAssignmentClaimsForSchedule(allScheduleEvents)
+                hydrateRideshareOffersForSchedule(combinedSchedule, current),
+                hydrateAssignmentClaimsForSchedule(combinedSchedule, current)
             ]);
-            if (runId !== parentDashboardHydrationRun) return;
+            if (!current()) return;
 
             // Fetch my RSVPs for tracked DB events (games + practices).
             const uniqueGameKeys = [...new Set(
-                allScheduleEvents
+                combinedSchedule
                     .filter((event) => event.isDbGame && !event.isCancelled && event.teamId && event.id)
                     .map((event) => `${event.teamId}::${event.id}`)
             )];
             const unsummarizedByTeam = new Map();
             uniqueGameKeys.forEach((key) => {
                 const [teamId, gameId] = parseTeamGameKey(key);
-                const shouldLoadSummary = allScheduleEvents.some((event) => event.teamId === teamId && event.id === gameId && event.isTeamAdmin && !event.rsvpSummary);
+                const shouldLoadSummary = combinedSchedule.some((event) => event.teamId === teamId && event.id === gameId && event.isTeamAdmin && !event.rsvpSummary);
                 if (!shouldLoadSummary) return;
                 if (!unsummarizedByTeam.has(teamId)) unsummarizedByTeam.set(teamId, []);
                 unsummarizedByTeam.get(teamId).push(gameId);
@@ -1786,24 +1809,25 @@
                     summaryMapsByTeam.set(teamId, new Map());
                 }
             }));
-            if (runId !== parentDashboardHydrationRun) return;
+            if (!current()) return;
 
             await Promise.all(uniqueGameKeys.map(async (key) => {
                 const [teamId, gameId] = parseTeamGameKey(key);
                 try {
-                    const linkedPlayerIds = allScheduleEvents
+                    const linkedPlayerIds = combinedSchedule
                         .filter((event) => event?.teamId === teamId && event?.id === gameId)
                         .map((event) => event?.childId || event?.playerId || '')
                         .filter(Boolean);
                     const rsvps = await getMyRsvps(teamId, gameId, userId, linkedPlayerIds);
-                    const eventForPrefs = allScheduleEvents.find((event) => event.teamId === teamId && event.id === gameId);
+                    if (!current()) return;
+                    const eventForPrefs = combinedSchedule.find((event) => event.teamId === teamId && event.id === gameId);
                     const availabilityNotes = buildAvailabilityNoteRows(rsvps, eventForPrefs?.availabilityPreferences, !!eventForPrefs?.isTeamAdmin);
-                    const myRsvpByChild = resolveMyRsvpByChildForGame(allScheduleEvents, teamId, gameId, rsvps, userId);
+                    const myRsvpByChild = resolveMyRsvpByChildForGame(combinedSchedule, teamId, gameId, rsvps, userId);
                     const summary = summaryMapsByTeam.get(teamId)?.get(gameId) || null;
-                    applyRsvpHydration(allScheduleEvents, teamId, gameId, {
+                    applyRsvpHydration(combinedSchedule, teamId, gameId, {
                         summary
                     });
-                    allScheduleEvents.forEach((event) => {
+                    combinedSchedule.forEach((event) => {
                         if (event?.teamId !== teamId || event?.id !== gameId) return;
                         const childId = event?.childId || event?.playerId || '';
                         if (!childId) return;
@@ -1816,7 +1840,6 @@
                     // Ignore per-game RSVP read failures.
                 }
             }));
-            const current = () => active() && runId === parentDashboardHydrationRun;
             if (!current()) return;
             const packets = await buildPracticePacketSessions(children, current);
             if (!current()) return;
