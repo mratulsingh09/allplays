@@ -5,7 +5,15 @@ import {
   getDefaultStatConfigForSport,
   getStatConfigPresetOptions
 } from './adapters/legacyTeamCreation';
-import { clearAppDataCache, getTeamsSummaryBootstrapCacheKey } from './appDataCache';
+import {
+  clearAppDataCache,
+  getParentHomeSecondaryCacheKey,
+  getParentScheduleScopeCacheKey,
+  getParentScheduleSummaryCacheKey,
+  getTeamsSummaryBootstrapCacheKey,
+  invalidateCachedAppData,
+  publicTeamsListingCachePrefix
+} from './appDataCache';
 import {
   configureDiamondTeam,
   type DiamondCaptureMode,
@@ -119,7 +127,12 @@ export async function createTeamForApp(user: AuthUser | null, input: CreateTeamF
     throw new Error('Team could not be created.');
   }
 
-  clearAppDataCache(getTeamsSummaryBootstrapCacheKey(user.uid));
+  // Team access changed; discard the creator's scope and the snapshots built from it.
+  invalidateCachedAppData(getParentScheduleScopeCacheKey(user.uid));
+  invalidateCachedAppData(getTeamsSummaryBootstrapCacheKey(user.uid));
+  invalidateCachedAppData(getParentScheduleSummaryCacheKey(user.uid));
+  invalidateCachedAppData(getParentHomeSecondaryCacheKey(user.uid));
+  clearAppDataCache(publicTeamsListingCachePrefix);
 
   let defaultStatConfigCreated = false;
   let defaultStatConfigError: string | null = null;

@@ -17,31 +17,16 @@
   <meta name="robots" content="noindex,nofollow">
     <link rel="icon" type="image/png" href="img/logo_small.png">
     <title>Track Game - ALL PLAYS</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script>
-        tailwind.config = {
-            theme: {
-                extend: {
-                    colors: {
-                        primary: {
-                            50: '#eef2ff',
-                            100: '#e0e7ff',
-                            500: '#6366f1',
-                            600: '#4f46e5',
-                            700: '#4338ca',
-                            800: '#3730a3',
-                            900: '#312e81'
-                        }
-                    }
-                }
-            }
-        }
-    </script>
+    <link rel="stylesheet" href="css/tailwind.generated.css?v=1">
     <style>
         body {
             font-family: 'Montserrat', 'Roboto', sans-serif;
             background: #f4f4f4;
             font-size: 14px;
+        }
+
+        .scoreboard-title {
+            overflow-wrap: anywhere;
         }
 
         .stat-btn {
@@ -112,12 +97,12 @@
     <div class="p-2">
         <!-- Game Tracking Header -->
         <div class="bg-blue-600 text-white p-3 rounded-lg mb-3 shadow-md">
-            <div class="flex justify-between items-center mb-2">
-                <div>
+            <div class="flex justify-between items-center gap-2 mb-2">
+                <div class="scoreboard-title min-w-0">
                     <h1 class="font-bold text-lg" id="game-title">Loading...</h1>
                     <div class="text-sm opacity-90" id="game-meta"></div>
                 </div>
-                <div class="text-right">
+                <div class="text-right shrink-0 whitespace-nowrap">
                     <div class="text-3xl font-mono font-bold mb-1">
                         <span id="home-score">0</span> - <span id="away-score">0</span>
                     </div>
@@ -248,7 +233,7 @@
                         </div>
                     </div>
                     <div class="flex items-center">
-                        <input type="checkbox" id="sendEmailCheckbox" checked
+                        <input type="checkbox" id="sendEmailCheckbox"
                             class="h-4 w-4 text-blue-600 border-gray-300 rounded">
                         <label for="sendEmailCheckbox" class="ml-2 text-sm font-medium text-gray-700">Send game summary
                             email</label>
@@ -275,15 +260,15 @@
 
     <script type="module">
         import { getTeamScorePair } from './js/season-record.js';
-        import { getGameDayTeamContext, getGame, getPlayers, getConfigs, logStatEvent, updatePlayerStats, updateGame, getMyRsvp, collection, getDocs, deleteDoc, query } from './js/db.js?v=4433217';
+        import { getGameDayTeamContext, getGame, getPlayers, getConfigs, logStatEvent, updatePlayerStats, updateGame, getMyRsvp, collection, getDocs, deleteDoc, query } from './js/db.js?v=4433223';
         import { db } from './js/firebase.js?v=4433197';
-        import { writeBatch, runTransaction, doc, setDoc, addDoc } from './js/firebase.js?v=4433197';
-        import { renderHeader, renderFooter, getUrlParams, escapeHtml } from './js/utils.js?v=443393';
-        import { checkAuth } from './js/auth.js?v=4433222';
+        import { writeBatch, runTransaction, serverTimestamp, doc, setDoc, addDoc } from './js/firebase.js?v=4433197';
+        import { renderHeader, renderFooter, getUrlParams, escapeHtml } from './js/utils.js?v=443399';
+        import { checkAuth } from './js/auth.js?v=4433228';
         import { isAISummaryEnabled, applyAISummaryAvailability } from './js/track-ai-summary.js';
         import { resolveSummaryRecipient } from './js/live-tracker-email.js?v=1';
-        import { hasScorekeepingTeamAccess } from './js/team-access.js?v=44338';
-        import { commitStandardTrackerFinishData, resetStandardTrackerData } from './js/track-finish.js?v=7';
+        import { hasScorekeepingTeamAccess } from './js/team-access.js?v=44339';
+        import { commitStandardTrackerFinishData, resetStandardTrackerData } from './js/track-finish.js?v=8';
         import { getPrivatePlayerStatIds } from './js/stat-leaderboards.js?v=4';
         import { getLiveStatsEpoch, readLiveStatsForWrite } from './js/live-aggregate-stats.js?v=2';
         import { getApp } from './js/vendor/firebase-app.js';
@@ -662,11 +647,13 @@
                 currentConfig.columns.forEach(col => {
                     const isPoints = col.toUpperCase() === 'PTS' || col.toUpperCase() === 'POINTS';
                     const statKey = col.toLowerCase();
+                    const savedCount = gameState.opponentStats[opp.id]?.[statKey];
+                    const count = Number.isSafeInteger(savedCount) && savedCount >= 0 ? savedCount : 0;
 
                     if (isPoints) {
                         rowHTML += `<td class="stat-cell-wide p-1">
                             <div class="flex flex-col items-center gap-1">
-                                <div class="font-bold text-sm text-red-600" id="stat-${opp.id}-${statKey}">0</div>
+                                <div class="font-bold text-sm text-red-600" id="stat-${opp.id}-${statKey}">${count}</div>
                                 <div class="flex gap-0.5">
                                     <button class="stat-btn bg-red-50 text-red-600 border border-red-300 rounded w-5 h-5 text-xs font-bold hover:bg-red-100"
                                         onclick="incrementStat('${opp.id}', '${statKey}', 1, true)">1</button>
@@ -680,7 +667,7 @@
                     } else {
                         rowHTML += `<td class="stat-cell p-1">
                             <div class="flex flex-col items-center gap-1">
-                                <div class="font-bold text-sm text-red-600" id="stat-${opp.id}-${statKey}">0</div>
+                                <div class="font-bold text-sm text-red-600" id="stat-${opp.id}-${statKey}">${count}</div>
                                 <div class="flex gap-0.5">
                                     <button class="stat-btn bg-orange-50 text-orange-600 border border-orange-300 rounded w-5 h-5 text-xs font-bold hover:bg-orange-100"
                                         onclick="incrementStat('${opp.id}', '${statKey}', 1, true)">+</button>
@@ -1269,6 +1256,14 @@ Write the match report now:`;
         const finishBtn = document.getElementById('finish-btn');
         const cancelBtn = document.getElementById('cancel-finish');
         const finishForm = document.getElementById('finish-form');
+        const saveFinishBtn = finishForm.querySelector('button[type="submit"]');
+        let finishSubmissionActive = false;
+
+        function setFinishSubmissionActive(active) {
+            finishSubmissionActive = active;
+            saveFinishBtn.disabled = active;
+            cancelBtn.disabled = active;
+        }
         const aiSummaryButton = document.getElementById('generateAISummary');
         const aiSummaryLoading = document.getElementById('aiSummaryLoading');
         const aiSummaryEnabled = isAISummaryEnabled();
@@ -1280,6 +1275,8 @@ Write the match report now:`;
         });
 
         finishBtn.addEventListener('click', () => {
+            if (finishSubmissionActive) return;
+            document.getElementById('sendEmailCheckbox').checked = false;
             document.getElementById('finalHomeScore').value = homeScore;
             document.getElementById('finalAwayScore').value = awayScore;
 
@@ -1309,20 +1306,25 @@ Write the match report now:`;
         }
 
         cancelBtn.addEventListener('click', () => {
+            if (finishSubmissionActive) return;
             modal.classList.add('hidden');
         });
 
         finishForm.addEventListener('submit', async (e) => {
             e.preventDefault();
+            if (finishSubmissionActive) return;
             const finalHome = parseInt(document.getElementById('finalHomeScore').value);
             const finalAway = parseInt(document.getElementById('finalAwayScore').value);
             const summary = document.getElementById('gameSummary').value;
             const sendEmail = document.getElementById('sendEmailCheckbox').checked;
+            setFinishSubmissionActive(true);
 
             try {
                 const latestGame = await getGame(currentTeamId, currentGameId);
                 if (isCancelledGame(latestGame || currentGame)) {
                     alert('Cancelled games cannot be completed. Restore or reschedule the game before saving stats.');
+                    // The unsaved-activity prompt may keep the scorer here.
+                    setFinishSubmissionActive(false);
                     window.location.href = `edit-schedule.html#teamId=${currentTeamId}`;
                     return;
                 }
@@ -1336,6 +1338,7 @@ Write the match report now:`;
                     teamId: currentTeamId,
                     gameId: currentGameId,
                     currentUserUid: currentUser.uid,
+                    serverTimestamp,
                     gameLog: gameState.gameLog,
                     players,
                     playerStatsByPlayerId: gameState.playerStats,
@@ -1374,6 +1377,7 @@ Write the match report now:`;
             } catch (error) {
                 console.error('Error finishing game:', error);
                 alert('Error finishing game: ' + error.message);
+                if (!isFinishing) setFinishSubmissionActive(false);
             }
         });
 

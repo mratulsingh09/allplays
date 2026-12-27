@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createMemoryRouter, MemoryRouter, Route, RouterProvider, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isTeamSettingsDraftDirty, TeamSettings } from './TeamSettings';
@@ -58,6 +58,7 @@ const managedModel = {
     description: '',
     zip: '66210',
     isPublic: true,
+    isExplicitlyPublic: true,
     active: true,
     leagueUrl: 'https://league.example.test/standings',
     bracketUrl: null,
@@ -88,6 +89,7 @@ const managedModel = {
 
 const loadedDraft = {
   name: 'Bears',
+  description: '',
   sport: 'Basketball',
   zip: '66210',
   isPublic: true,
@@ -102,6 +104,7 @@ describe('isTeamSettingsDraftDirty', () => {
 
     for (const [field, value] of [
       ['name', 'Lady Bears'],
+      ['description', 'Season notes'],
       ['sport', 'Soccer'],
       ['zip', '66211'],
       ['leagueUrl', 'https://league.example.test/new'],
@@ -154,6 +157,7 @@ describe('TeamSettings', () => {
 
     expect(await screen.findByText('Only team staff can edit this team.')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Save team' })).toBeNull();
+    expect(screen.queryByRole('textbox', { name: 'Public description' })).toBeNull();
   });
 
   it('shows a retry path when the initial team settings load fails', async () => {
@@ -171,6 +175,7 @@ describe('TeamSettings', () => {
 
     expect(await screen.findByText('Team settings unavailable')).toBeTruthy();
     expect(screen.getByText('Unable to load team settings.')).toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: 'Public description' })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
 
@@ -200,7 +205,7 @@ describe('TeamSettings', () => {
 
     fireEvent.change(nameInput, { target: { value: 'Lady Bears' } });
     fireEvent.change(screen.getByPlaceholderText('Basketball'), { target: { value: 'Soccer' } });
-    fireEvent.change(screen.getByPlaceholderText('66210'), { target: { value: '66210-1234' } });
+    fireEvent.change(screen.getByPlaceholderText('e.g. 66210'), { target: { value: '66210-1234' } });
     fireEvent.change(screen.getByPlaceholderText('https://league.example.com/standings'), { target: { value: 'https://league.example.test/new' } });
     fireEvent.change(screen.getByPlaceholderText('https://youtu.be/... or https://twitch.tv/...'), { target: { value: 'https://youtu.be/LJNfHqRRhBI' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save team' }));
@@ -209,7 +214,6 @@ describe('TeamSettings', () => {
       name: 'Lady Bears',
       sport: 'Soccer',
       zip: '66210-1234',
-      isPublic: true,
       leagueUrl: 'https://league.example.test/new',
       streamUrl: 'https://youtu.be/LJNfHqRRhBI',
       photoFile: null
@@ -290,38 +294,91 @@ describe('TeamSettings', () => {
     expect(screen.queryByRole('region', { name: trayName })).toBeNull();
   });
 
-  it('keeps the dirty mobile draft and retry action when saving fails', async () => {
-    const saveAttempt = createDeferred<void>();
-    teamDetailServiceMocks.updateTeamSettingsForApp.mockReturnValueOnce(saveAttempt.promise);
-
-    render(
+  function renderEditor() {
+    return render(
       <MemoryRouter initialEntries={['/teams/team-1/edit']}>
         <Routes>
           <Route path="/teams/:teamId/edit" element={<TeamSettings auth={auth} />} />
+          <Route path="/teams/:teamId" element={<div>Team detail page</div>} />
         </Routes>
       </MemoryRouter>
     );
+  }
 
-    expect(await screen.findByRole('heading', { name: 'Edit team' })).toBeTruthy();
-    const nameInput = screen.getByPlaceholderText('Team name') as HTMLInputElement;
-    fireEvent.change(nameInput, { target: { value: 'Lady Bears' } });
-
-    const tray = screen.getByRole('region', { name: /Team settings with unsaved changes/i });
-    const saveButton = within(tray).getByRole('button', { name: 'Save team' });
-    fireEvent.click(saveButton);
-
-    await waitFor(() => expect(saveButton).toBeDisabled());
-    fireEvent.click(saveButton);
-    expect(teamDetailServiceMocks.updateTeamSettingsForApp).toHaveBeenCalledTimes(1);
-
-    await act(async () => {
-      saveAttempt.reject(new Error('Save unavailable.'));
+  it('preloads full multiline text and omits reverted fields on a photo-only save', async () => {
+    const stored = `${'x'.repeat(1050)}\nTail`;
+    teamDetailServiceMocks.loadParentTeamDetailBootstrap.mockResolvedValue({
+      ...managedModel,
+      team: { ...managedModel.team, description: stored }
     });
+    const { container } = renderEditor();
+    const description = await screen.findByRole('textbox', { name: 'Public description' });
+    const trayName = /Team settings with unsaved changes/i;
+    expect(description).toHaveValue(stored);
+    expect(description).toHaveAccessibleDescription('On public teams, anyone can read this. Leave out private player details.');
+    fireEvent.change(description, { target: { value: '' } });
+    expect(screen.getByRole('region', { name: trayName })).toBeTruthy();
+    fireEvent.change(description, { target: { value: stored } });
+    expect(screen.queryByRole('region', { name: trayName })).toBeNull();
 
-    expect(await screen.findByText('Save unavailable.')).toBeTruthy();
-    expect(nameInput.value).toBe('Lady Bears');
-    expect(screen.getByRole('region', { name: /Team settings with unsaved changes/i })).toBeTruthy();
-    expect(within(screen.getByRole('region', { name: /Team settings with unsaved changes/i })).getByRole('button', { name: 'Save team' })).toBeEnabled();
+    const visibility = screen.getByRole('checkbox', { name: /Public team/i });
+    fireEvent.click(visibility);
+    fireEvent.click(visibility);
+    const photoFile = new File(['photo'], 'team.png', { type: 'image/png' });
+    fireEvent.change(container.querySelector('input[type="file"]')!, { target: { files: [photoFile] } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save team' }));
+    expect(await screen.findByText('Team detail page')).toBeTruthy();
+    const payload = teamDetailServiceMocks.updateTeamSettingsForApp.mock.calls[0][2];
+    expect(payload.photoFile).toBe(photoFile);
+    expect(payload).not.toHaveProperty('description');
+    expect(payload).not.toHaveProperty('isPublic');
+  });
+
+  it.each([true, false])('writes an explicit visibility change from %s and clears the description', async (initial) => {
+    teamDetailServiceMocks.loadParentTeamDetailBootstrap.mockResolvedValue({
+      ...managedModel,
+      team: { ...managedModel.team, isPublic: initial, isExplicitlyPublic: initial, description: 'Old text' }
+    });
+    renderEditor();
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Public description' }), { target: { value: '' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: /Public team/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save team' }));
+    expect(await screen.findByText('Team detail page')).toBeTruthy();
+    expect(teamDetailServiceMocks.updateTeamSettingsForApp.mock.calls[0][2]).toMatchObject({
+      description: '',
+      isPublic: !initial
+    });
+  });
+
+  it.each([false, true])('deduplicates pending saves and retries the same draft (desktop: %s)', async (desktop) => {
+    shellLayoutMocks.isDesktopWeb = desktop;
+    const saveAttempt = createDeferred<void>();
+    teamDetailServiceMocks.updateTeamSettingsForApp.mockReturnValueOnce(saveAttempt.promise);
+    renderEditor();
+    const description = await screen.findByRole('textbox', { name: 'Public description' });
+    const draft = `${'x'.repeat(1050)}\nNext line & <b>boots</b>`;
+    fireEvent.change(description, { target: { value: draft } });
+    const saveButton = screen.getByRole('button', { name: 'Save team' });
+    const form = saveButton.closest('form')!;
+    act(() => {
+      fireEvent.submit(form);
+      fireEvent.submit(form);
+    });
+    expect(saveButton).toBeDisabled();
+    expect(teamDetailServiceMocks.updateTeamSettingsForApp).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('Team detail page')).toBeNull();
+
+    await act(async () => saveAttempt.reject(new Error('Save unavailable.')));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Save unavailable.');
+    expect(description).toHaveValue(draft);
+    expect(saveButton).toBeEnabled();
+    fireEvent.click(saveButton);
+    expect(await screen.findByText('Team detail page')).toBeTruthy();
+    expect(teamDetailServiceMocks.updateTeamSettingsForApp).toHaveBeenCalledTimes(2);
+    const [first, second] = teamDetailServiceMocks.updateTeamSettingsForApp.mock.calls;
+    expect(second[2]).toEqual(first[2]);
+    expect(second[2].description).toBe(draft);
+    expect(second[2]).not.toHaveProperty('isPublic');
   });
 
   it('keeps one inline save action on desktop and does not render the mobile tray', async () => {
@@ -342,12 +399,14 @@ describe('TeamSettings', () => {
     expect(screen.getAllByRole('button', { name: 'Save team' })).toHaveLength(1);
   });
 
-  it('defaults legacy teams without visibility set to public on save', async () => {
+  it('leaves legacy visibility unset, even when bootstrap defaults to public', async () => {
     teamDetailServiceMocks.loadParentTeamDetailBootstrap.mockResolvedValue({
       ...managedModel,
       team: {
         ...managedModel.team,
-        isPublic: undefined
+        isPublic: true,
+        isExplicitlyPublic: false,
+        description: undefined
       }
     });
 
@@ -361,6 +420,8 @@ describe('TeamSettings', () => {
     );
 
     expect(await screen.findByRole('heading', { name: 'Edit team' })).toBeTruthy();
+    expect(screen.getByRole('checkbox', { name: /Public team/ })).not.toBeChecked();
+    expect(screen.getByRole('textbox', { name: 'Public description' })).toHaveValue('');
     fireEvent.change(screen.getByPlaceholderText('Team name'), { target: { value: 'Legacy Bears' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save team' }));
 
@@ -368,7 +429,6 @@ describe('TeamSettings', () => {
       name: 'Legacy Bears',
       sport: 'Basketball',
       zip: '66210',
-      isPublic: true,
       leagueUrl: 'https://league.example.test/standings',
       streamUrl: 'https://www.youtube.com/watch?v=LJNfHqRRhBI',
       photoFile: null
@@ -433,6 +493,9 @@ describe('TeamSettings', () => {
 
     expect(await screen.findByRole('heading', { name: 'Edit team' })).toBeTruthy();
     expect(teamDetailServiceMocks.loadParentTeamDetailBootstrap).toHaveBeenCalledTimes(1);
+    expect(teamDetailServiceMocks.loadParentTeamDetailBootstrap).toHaveBeenCalledWith('team-1', auth.user, {
+      includeOverviewSchedule: false
+    });
     expect(teamDetailServiceMocks.loadParentTeamDetail).not.toHaveBeenCalled();
   });
 });

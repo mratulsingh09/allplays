@@ -429,10 +429,15 @@ export function PrivateAiChat({ auth, launchSearch }: { auth: AuthState; launchS
       }
       await refreshConversations(false, nextConversationId);
       if (sentAttachment) {
-        setStatus({
-          tone: 'success',
-          message: `AI processed ${sentAttachment.name}. The attachment was cleared from the composer.`
-        });
+        setStatus(result.assistantMessage.error === true
+          ? {
+              tone: 'error',
+              message: 'AI could not process the attachment. The attachment was cleared from the composer. Attach it again to retry.'
+            }
+          : {
+              tone: 'success',
+              message: `AI processed ${sentAttachment.name}. The attachment was cleared from the composer.`
+            });
       }
     } catch (error: any) {
       setMessages((current) => current.filter((message) => message.id !== optimisticUser.id));
@@ -1873,7 +1878,10 @@ function StatusBanner({ status }: { status: ChatStatus }) {
       : 'border-gray-200 bg-gray-50 text-gray-700';
 
   return (
-    <div className={`mx-2 mb-2 rounded-xl border px-3 py-2 text-sm font-bold ${classes}`}>
+    <div
+      role={status.tone === 'error' ? 'alert' : 'status'}
+      className={`mx-2 mb-2 break-words rounded-xl border px-3 py-2 text-sm font-bold ${classes}`}
+    >
       {status.message}
     </div>
   );

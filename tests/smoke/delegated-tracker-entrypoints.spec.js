@@ -31,7 +31,8 @@ const LEGACY_ENGINE_TRACKERS = [
     TRACKERS[0]
 ];
 
-function buildDbStub({ scorekeeping, gameStatus = 'scheduled', sport = 'Basketball', trackingEngine = null }) {
+function buildDbStub({ scorekeeping, gameStatus = 'scheduled', sport = 'Basketball', trackingEngine = null,
+    opponent = 'Rockets', homeScore = 0, awayScore = 0 }) {
     return `
 const team = {
     id: 'team-1',
@@ -57,7 +58,9 @@ export async function getTeam() {
 export async function getGame() {
     return {
         id: 'game-1',
-        opponent: 'Rockets',
+        opponent: ${JSON.stringify(opponent)},
+        homeScore: ${homeScore},
+        awayScore: ${awayScore},
         date: '2026-08-10T19:00:00.000Z',
         status: '${gameStatus}',
         liveStatus: '${gameStatus}',
@@ -246,5 +249,78 @@ for (const tracker of LEGACY_ENGINE_TRACKERS) {
 
         expect(pageErrors).toEqual([]);
         await expect(page).toHaveURL(/\/edit-schedule\.html#teamId=team-1$/);
+    });
+}
+
+for (const [width, nameKind, opponent] of [
+    [390, '64 unbroken characters', 'W'.repeat(64)],
+    [640, '32 spaced characters', 'Northwest Regional Academy Lions'],
+    [640, '32 unbroken characters', 'W'.repeat(32)],
+    [768, '64 unbroken characters', 'W'.repeat(64)],
+    [1024, '64 unbroken characters', 'W'.repeat(64)],
+    [1280, '100 unbroken characters', 'W'.repeat(100)],
+    [1440, '100 unbroken characters', 'W'.repeat(100)],
+    [1920, 'a short name', 'Rockets']
+]) {
+    test(`standard tracker keeps scores and Finish usable at ${width}px with ${nameKind}`, async ({ page, baseURL }, testInfo) => {
+        await page.route('https://www.googletagmanager.com/**', (route) => route.abort());
+        await page.setViewportSize({ width, height: 800 });
+        const tracker = LEGACY_ENGINE_TRACKERS[0];
+        const title = page.locator(tracker.ready);
+        const home = page.locator('#home-score');
+        const away = page.locator('#away-score');
+        const finish = page.getByRole('button', { name: 'Finish', exact: true });
+        const modal = page.locator('#finish-modal');
+        const cancel = modal.getByRole('button', { name: 'Cancel', exact: true });
+
+        for (const [homeScore, awayScore] of [[0, 0], [101, 100]]) {
+            await installScenario(page, { scorekeeping: true, opponent, homeScore, awayScore });
+            if (homeScore === 0) {
+                await page.goto(`${baseURL}${tracker.path}`, { waitUntil: 'domcontentloaded' });
+            } else {
+                await page.reload({ waitUntil: 'domcontentloaded' });
+            }
+            await expect(title).toHaveText(`vs. ${opponent}`);
+            await expect(home).toHaveText(String(homeScore));
+            await expect(away).toHaveText(String(awayScore));
+
+            const layout = await title.evaluate((element) => {
+                const row = element.parentElement.parentElement;
+                const titleBox = element.getBoundingClientRect();
+                const homeBox = row.querySelector('#home-score').getBoundingClientRect();
+                const awayBox = row.querySelector('#away-score').getBoundingClientRect();
+                return {
+                    titleFits: element.scrollWidth <= element.clientWidth,
+                    titleClearOfScore: titleBox.right < homeBox.left,
+                    scoreOnOneLine: homeBox.top === awayBox.top,
+                    scoreInsideRow: awayBox.right <= row.getBoundingClientRect().right,
+                    noPageOverflow: document.documentElement.scrollWidth === window.innerWidth
+                };
+            });
+            expect(layout).toEqual({
+                titleFits: true,
+                titleClearOfScore: true,
+                scoreOnOneLine: true,
+                scoreInsideRow: true,
+                noPageOverflow: true
+            });
+            await expect(finish).toBeInViewport({ ratio: 1 });
+
+            if ((width === 390 || width === 1024) && homeScore === 101) {
+                await testInfo.attach('scoreboard', {
+                    body: await finish.locator('../..').screenshot(),
+                    contentType: 'image/png'
+                });
+            }
+            for (const activate of [() => finish.click(), () => finish.press('Enter')]) {
+                await activate();
+                await expect(modal.getByRole('heading', { name: 'Finish Game' })).toBeVisible();
+                await expect(modal.locator('#finalHomeScore')).toHaveValue(String(homeScore));
+                await expect(modal.locator('#finalAwayScore')).toHaveValue(String(awayScore));
+                await cancel.click();
+                await expect(modal).toBeHidden();
+            }
+            await page.unroute(/\/js\/db\.js(?:\?v=\d+)?$/);
+        }
     });
 }

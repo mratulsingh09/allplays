@@ -222,6 +222,44 @@ describe('useAuth profile hydration', () => {
     expect(result.current.isCoach).toBe(true);
   });
 
+  it('does not let a stale retry observation or enrichment supersede a different account', async () => {
+    const observers: Array<(user: unknown) => void> = [];
+    authServiceMocks.observeFirebaseUser.mockImplementation((callback) => {
+      observers.push(callback);
+      return vi.fn();
+    });
+    const snapshot = (uid: string, parentLinkStatus: string, parentOf: unknown[] = []) => ({
+      user: { uid, roles: [], parentOf },
+      profile: {},
+      profileHydration: 'success',
+      parentLinkStatus
+    });
+    authServiceMocks.hydrateFirebaseUser
+      .mockResolvedValueOnce(snapshot('user-1', 'pending'))
+      .mockResolvedValueOnce(snapshot('user-2', 'ready'));
+
+    const { result } = renderHook(() => useAuth());
+    await act(async () => { observers[0]({ uid: 'user-1' }); });
+    expect(result.current.parentLinkStatus).toBe('pending');
+    const first = authServiceMocks.hydrateFirebaseUser.mock.calls[0][1];
+
+    let refresh!: ReturnType<typeof result.current.refresh>;
+    act(() => { refresh = result.current.refresh(); });
+    expect(result.current.loading).toBe(true);
+    await act(async () => {
+      observers[0]({ uid: 'user-2' });
+      first.onAccessEnriched(snapshot('user-1', 'ready', [{ teamId: 'old', playerId: 'old' }]));
+    });
+    await act(async () => {
+      observers[1]({ uid: 'user-1' });
+      expect(await refresh).toBeNull();
+    });
+    expect(authServiceMocks.hydrateFirebaseUser).toHaveBeenCalledTimes(2);
+    expect(result.current).toMatchObject({
+      user: { uid: 'user-2', parentOf: [] }, loading: false, parentLinkStatus: 'ready'
+    });
+  });
+
   it('ignores post-timeout enrichment after the consumer signs out', async () => {
     authServiceMocks.observeFirebaseUser.mockImplementation((callback: (user: unknown) => void) => {
       callback({ uid: 'user-1' });
