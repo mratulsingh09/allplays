@@ -1,3 +1,4 @@
+import { friendMessageRoute } from '../smoke/helpers/parent-friend-lifecycle.js';
 import { readFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -128,11 +129,16 @@ describe('parent coverage cleanup execution', () => {
         expect(tracker.shouldExecute({ action: 'click', mutationId: 'synthetic-upload' })).toBe(true);
     });
 
-    it('restores exactly one pending or accepted peer friendship state', () => {
-        expect(runnerSource).toContain("actorCredentials('peer').email");
-        expect(runnerSource).toContain("name: 'Cancel request', exact: true");
-        expect(runnerSource).toContain("name: 'Remove friend', exact: true");
-        expect(runnerSource).toContain('if (visible.length !== 1)');
+    it('requires the exact team and one matching direct recipient before following a friend link', () => {
+        const allowed = (hash) => friendMessageRoute(new URL('https://example.test/app/#' + hash), 'team', 'peer');
+        expect(allowed('/messages/team?compose=user%3Apeer&recipientName=Parent')).toBe(true);
+        expect(allowed('/messages/team?compose=user%3Apeer2')).toBe(false);
+        expect(allowed('/messages/team?compose=user%3Apeer&compose=user%3Aother')).toBe(false);
+        expect(allowed('/messages/other?compose=user%3Apeer')).toBe(false);
+        expect(allowed('/messages/team')).toBe(false);
+        const restoration = runnerSource.slice(runnerSource.indexOf('async function countVisibleRestorationTargets'),
+            runnerSource.indexOf('async function assertRelationshipRestored'));
+        expect(restoration).not.toContain('rounded-xl');
     });
 
     it('never writes raw Playwright messages into the uploaded report', () => {
