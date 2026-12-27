@@ -95,6 +95,17 @@ describe('accountDeletionService', () => {
     expect(mocks.callable).toHaveBeenCalledTimes(2);
   });
 
+  it('does not retry deletion when Google reauthentication is cancelled', async () => {
+    const popupError = Object.assign(new Error('Popup closed'), { code: 'auth/popup-closed-by-user' });
+    mocks.callable.mockResolvedValueOnce({
+      data: { success: false, status: 'requires-recent-auth', provider: 'google', completionTargetDays: 30 }
+    });
+    mocks.reauthenticateCurrentUserForDeletion.mockRejectedValueOnce(popupError);
+
+    await expect(requestAccountDeletion('web-app')).rejects.toBe(popupError);
+    expect(mocks.callable).toHaveBeenCalledTimes(1);
+  });
+
   it('cancels deletion when provider reauthentication selects a different account', async () => {
     mocks.callable.mockResolvedValueOnce({
       data: {

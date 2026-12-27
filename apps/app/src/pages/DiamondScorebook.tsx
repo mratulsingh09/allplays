@@ -1339,7 +1339,8 @@ function getDefaultDestination(
   return 'stay';
 }
 
-function defaultRunnerCause(result: string, to: RunnerDestination): DiamondRunnerAdvanceCause {
+function defaultRunnerCause(result: string, from: RunnerMoveDraft['from'], to: RunnerDestination): DiamondRunnerAdvanceCause {
+  if (result === 'strikeout' && from === 'batter' && to === 'out') return 'other';
   if (isDiamondDroppedThirdStrikeAdvance(result, to)) return 'other';
   if (result === 'walk' || result === 'intentional_walk') return 'walk';
   if (result === 'hit_by_pitch') return 'hit_by_pitch';
@@ -1389,7 +1390,7 @@ function buildRunnerMoves(snapshot: DiamondScorebookSnapshot, result: string): R
       (droppedThirdStrike.disallowWhenFirstOccupiedWithFewerThanTwoOuts && snapshot.bases.first && snapshot.inning.outs < 2))
       ? 'out'
       : getDefaultDestination(result, 'batter', occupiedBases);
-  const batterCause = defaultRunnerCause(result, batterDestination);
+  const batterCause = defaultRunnerCause(result, 'batter', batterDestination);
   const moves: RunnerMoveDraft[] = batter
     ? [
         {
@@ -1414,7 +1415,7 @@ function buildRunnerMoves(snapshot: DiamondScorebookSnapshot, result: string): R
     const runner = snapshot.bases[base];
     if (!runner) return;
     const destination = getDefaultDestination(result, base, occupiedBases);
-    const cause = defaultRunnerCause(result, destination);
+    const cause = defaultRunnerCause(result, base, destination);
     moves.push({
       key: `${base}:${runner.playerId}`,
       label: `${base[0]!.toUpperCase()}${base.slice(1)} · ${playerLabel(runner)}`,
@@ -1479,7 +1480,7 @@ function retargetCorrectionOutcome(pending: PendingPlay, option: OutcomeOption):
   const occupiedBases = new Set(pending.runnerMoves.flatMap((move) => (move.from === 'batter' ? [] : [move.from])));
   const runnerMoves = pending.runnerMoves.map((move): RunnerMoveDraft => {
     const to = getDefaultDestination(option.result, move.from, occupiedBases);
-    const cause = defaultRunnerCause(option.result, to);
+    const cause = defaultRunnerCause(option.result, move.from, to);
     return {
       ...move,
       to,
@@ -1548,7 +1549,7 @@ function buildPendingPlateAppearanceCorrection(
       from: 'batter',
       to: readString(batterAdvance.to) as RunnerDestination,
       cause: (readString(batterAdvance.cause) ||
-        defaultRunnerCause(result, readString(batterAdvance.to) as RunnerDestination)) as DiamondRunnerAdvanceCause,
+        defaultRunnerCause(result, 'batter', readString(batterAdvance.to) as RunnerDestination)) as DiamondRunnerAdvanceCause,
       ...(readString(batterAdvance.outKind) ? { outKind: readString(batterAdvance.outKind) as DiamondOutKind } : {}),
       ...(typeof batterAdvance.countsRun === 'boolean' ? { countsRun: batterAdvance.countsRun } : {}),
       ...(typeof batterAdvance.earned === 'boolean' ? { earned: batterAdvance.earned } : {}),
@@ -1569,7 +1570,7 @@ function buildPendingPlateAppearanceCorrection(
           playerId: runnerId,
           from,
           to,
-          cause: (readString(advance.cause) || defaultRunnerCause(result, to)) as DiamondRunnerAdvanceCause,
+          cause: (readString(advance.cause) || defaultRunnerCause(result, from, to)) as DiamondRunnerAdvanceCause,
           ...(readString(advance.outKind) ? { outKind: readString(advance.outKind) as DiamondOutKind } : {}),
           ...(typeof advance.countsRun === 'boolean' ? { countsRun: advance.countsRun } : {}),
           ...(typeof advance.earned === 'boolean' ? { earned: advance.earned } : {}),
@@ -7276,7 +7277,7 @@ function PlayReviewModal({
                           value={move.to}
                           onChange={(event) => {
                             const to = event.target.value as RunnerDestination;
-                            const cause = defaultRunnerCause(pending.result, to);
+                            const cause = defaultRunnerCause(pending.result, move.from, to);
                             updateRunnerMove(move.key, {
                               to,
                               cause,

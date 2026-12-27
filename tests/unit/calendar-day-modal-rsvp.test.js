@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { addCalendarLoadedRange, createLatestCalendarRangeLoader, getMissingCalendarLoadRanges } from '../../js/calendar-load-window.js';
+import { addCalendarLoadedRange, createLatestCalendarRangeLoader, DEFAULT_CALENDAR_GAME_LOAD_CONCURRENCY, getMissingCalendarLoadRanges, mapWithConcurrency } from '../../js/calendar-load-window.js';
+
+import { mergeGlobalCalendarIcsEvents } from '../../js/calendar-ics-sync.js';
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
@@ -132,8 +134,8 @@ const Blob = deps.Blob;
             'const { getDefaultSchedulePrintOptions, printSchedule, promptSchedulePrintOptions } = deps.schedulePrint;'
         )
         .replace(
-            /import \{ addCalendarLoadedRange, createLatestCalendarRangeLoader, getMissingCalendarLoadRanges \} from '\.\/js\/calendar-load-window\.js\?v=\d+';/,
-            'const { addCalendarLoadedRange, createLatestCalendarRangeLoader, getMissingCalendarLoadRanges } = deps.calendarLoadWindow;'
+            /import \{ addCalendarLoadedRange, createLatestCalendarRangeLoader, DEFAULT_CALENDAR_GAME_LOAD_CONCURRENCY, getMissingCalendarLoadRanges, mapWithConcurrency \} from '\.\/js\/calendar-load-window\.js\?v=\d+';/,
+            'const { addCalendarLoadedRange, createLatestCalendarRangeLoader, DEFAULT_CALENDAR_GAME_LOAD_CONCURRENCY, getMissingCalendarLoadRanges, mapWithConcurrency } = deps.calendarLoadWindow;'
         )
         .replace(
             /import \{ fetchLegacyCalendarFeed \} from '\.\/js\/calendar-feed-loading\.js\?v=\d+';/,
@@ -143,7 +145,23 @@ const Blob = deps.Blob;
             /import \{ functions, httpsCallable \} from '\.\/js\/firebase\.js\?v=\d+';/,
             'const { functions, httpsCallable } = deps.firebase;'
         )
-        .replace(/\binit\(\);\s*$/, 'await init();');
+        .replace(/\binit\(\);\s*$/, `
+            if (deps.observeTeamEvents) {
+                const original = loadTeamEvents;
+                loadTeamEvents = async (team, ...args) => {
+                    const settled = deps.observeTeamEvents(team.id);
+                    try {
+                        return await original(team, ...args);
+                    } finally {
+                        settled();
+                    }
+                };
+            }
+            const eventKeys = () => allEvents.map(({ teamId, id }) => teamId + '/' + id).sort();
+            deps.inspectCalendar?.(eventKeys);
+            await init();
+            return { loadCalendarRange, eventKeys };
+        `);
 }
 
 const runCalendarModule = new AsyncFunction('deps', readCalendarModuleSource());
@@ -452,7 +470,9 @@ function createDeps(submitRecorder, overrides = {}) {
         calendarLoadWindow: {
             addCalendarLoadedRange,
             createLatestCalendarRangeLoader,
-            getMissingCalendarLoadRanges
+            DEFAULT_CALENDAR_GAME_LOAD_CONCURRENCY,
+            getMissingCalendarLoadRanges,
+            mapWithConcurrency
         },
         calendarFeed: {
             async fetchLegacyCalendarFeed(_calendarUrl, fetchCalendar) {
@@ -475,12 +495,13 @@ function createDeps(submitRecorder, overrides = {}) {
     };
 }
 
-async function bootCalendar(overrides = {}) {
+async function bootCalendar(overrides = {}, configure = () => {}) {
     const submitRecorder = { calls: [] };
     const env = createEnvironment();
     const deps = createDeps(submitRecorder, overrides);
 
-    await runCalendarModule({
+    configure(deps);
+    const calendar = await runCalendarModule({
         ...deps,
         window: env.window,
         document: env.document,
@@ -489,7 +510,7 @@ async function bootCalendar(overrides = {}) {
         Blob: globalThis.Blob
     });
 
-    return { ...env, ...deps, submitRecorder };
+    return { ...env, ...deps, ...calendar, submitRecorder };
 }
 
 async function flushCalendarHydration() {
@@ -1004,5 +1025,139 @@ describe('calendar day modal RSVP refresh', () => {
         expect(html).toContain('vs. Tracked Opponent');
         expect(html).not.toContain('Tigers vs Tracked Opponent');
         expect(html).not.toContain('Availability opens after this event is tracked in the schedule.');
+    });
+});
+
+function deferredFeed() {
+    let resolve;
+    const promise = new Promise((done) => { resolve = done; });
+    return { promise, resolve };
+}
+
+describe('calendar range event processing', () => {
+    it('bounds whole team tasks, publishes stored events first, and merges every team without duplicates', async () => {
+        const limit = DEFAULT_CALENDAR_GAME_LOAD_CONCURRENCY;
+        const teams = Array.from({ length: limit + 2 }, (_, index) => ({
+            id: `team-${index}`,
+            name: `Team ${index}`,
+            calendarUrls: [`https://example.test/feed-${index}.ics`]
+        }));
+        const feeds = new Map(teams.map((team) => [team.calendarUrls[0], deferredFeed()]));
+        const started = [];
+        const finished = [];
+        let peak = 0;
+        const date = new Date();
+        const stored = { id: 'stored', type: 'game', date: date.toISOString(), calendarEventUid: 'tracked' };
+        const external = { uid: 'external', dtstart: date, summary: 'External fixture' };
+        const events = [{ uid: 'tracked', dtstart: date }, external, external];
+        let readKeys;
+        const calendar = bootCalendar({ parentTeams: teams, parentOf: [], games: [stored], trackedUids: ['tracked'] }, (deps) => {
+            deps.calendarIcsSync.mergeGlobalCalendarIcsEvents = mergeGlobalCalendarIcsEvents;
+            deps.calendarFeed.fetchLegacyCalendarFeed = (url) => feeds.get(url).promise;
+            deps.observeTeamEvents = (teamId) => {
+                started.push(teamId);
+                peak = Math.max(peak, started.length - finished.length);
+                return () => finished.push(teamId);
+            };
+            // Read the published state while init is blocked on these feeds.
+            deps.inspectCalendar = (eventKeys) => { readKeys = eventKeys; };
+        });
+        try {
+            await flushCalendarHydration();
+            expect(started).toEqual(teams.slice(0, limit).map(({ id }) => id));
+            expect(finished).toEqual([]);
+            expect(readKeys()).toEqual(started.map((id) => `${id}/stored`).sort());
+
+            for (const [index, expectedStarted] of [[1, limit + 1], [0, limit + 2]]) {
+                feeds.get(teams[index].calendarUrls[0]).resolve(events);
+                await flushCalendarHydration();
+                expect(started).toHaveLength(expectedStarted);
+            }
+            expect(finished).toEqual([teams[1].id, teams[0].id]);
+        } finally {
+            feeds.forEach((feed) => feed.resolve(events));
+            await calendar;
+        }
+
+        expect(peak).toBe(limit);
+        expect(finished.sort()).toEqual(teams.map(({ id }) => id).sort());
+        expect((await calendar).eventKeys()).toEqual(teams.flatMap(({ id }) => [`${id}/external`, `${id}/stored`]).sort());
+    });
+
+    it('reuses month A on an A–B–A trip without errors or duplicate events', async () => {
+        const now = new Date();
+        const game = (offset, id) => ({ id, date: new Date(now.getFullYear(), now.getMonth() + offset, 15, 12).toISOString() });
+        const games = [game(0, 'month-a'), game(1, 'month-b')];
+        const getGames = vi.fn(async (_teamId, { startDate, endDate }) => games.filter(({ date }) => {
+            const eventDate = new Date(date);
+            return eventDate >= startDate && eventDate <= endDate;
+        }));
+        const consoleError = vi.spyOn(console, 'error');
+        try {
+            const { window, eventKeys } = await bootCalendar({
+                parentTeams: [{ id: 'team-1', name: 'Team 1' }],
+                parentOf: []
+            }, (deps) => { deps.db.getGames = getGames; });
+            await window.setView('calendar');
+            expect(eventKeys()).toEqual(['team-1/month-a']);
+            await window.navMonth(1);
+            const reads = getGames.mock.calls.length;
+            expect(reads).toBeGreaterThan(1);
+            expect(eventKeys()).toEqual(['team-1/month-a', 'team-1/month-b']);
+            await window.navMonth(-1);
+            expect(getGames).toHaveBeenCalledTimes(reads);
+            expect(eventKeys()).toEqual(['team-1/month-a', 'team-1/month-b']);
+            expect(consoleError).not.toHaveBeenCalled();
+        } finally {
+            consoleError.mockRestore();
+        }
+    });
+
+    it('drains active team events before loading only the latest pending range', async () => {
+        const months = [0, 1, 2].map((month) => ({
+            startDate: new Date(2020, month, 1),
+            endDate: new Date(2020, month + 1, 0, 23, 59, 59, 999)
+        }));
+        const [a, b, c] = months;
+        const reads = [];
+        const aFeed = deferredFeed();
+        const cFeed = deferredFeed();
+        const fetchFeed = vi.fn().mockResolvedValueOnce([]).mockReturnValueOnce(aFeed.promise).mockReturnValueOnce(cFeed.promise);
+        const { loadCalendarRange, eventKeys } = await bootCalendar({
+            parentTeams: [{ id: 'team-1', name: 'Team 1', calendarUrls: ['https://example.test/feed.ics'] }],
+            parentOf: []
+        }, (deps) => {
+            deps.db.getGames = async (_teamId, { startDate }) => {
+                reads.push(startDate);
+                return [];
+            };
+            deps.calendarFeed.fetchLegacyCalendarFeed = fetchFeed;
+        });
+        reads.length = 0;
+        const active = loadCalendarRange(a);
+        const settled = vi.fn();
+        const completion = active.then(() => settled(eventKeys()));
+        try {
+            await flushCalendarHydration();
+            expect(reads).toEqual([a.startDate]);
+            expect(fetchFeed).toHaveBeenCalledTimes(2);
+            expect(loadCalendarRange(b)).toBe(active);
+            expect(loadCalendarRange(c)).toBe(active);
+            await flushCalendarHydration();
+            expect(reads).toEqual([a.startDate]);
+            expect(settled).not.toHaveBeenCalled();
+
+            aFeed.resolve([]);
+            await flushCalendarHydration();
+            expect(reads).toEqual([a.startDate, c.startDate]);
+            expect(fetchFeed).toHaveBeenCalledTimes(3);
+            expect(settled).not.toHaveBeenCalled();
+        } finally {
+            aFeed.resolve([]);
+            cFeed.resolve([{ uid: 'latest', dtstart: c.startDate, summary: 'Latest fixture' }]);
+            await completion;
+        }
+        expect(settled).toHaveBeenCalledOnce();
+        expect(settled).toHaveBeenCalledWith(['team-1/latest']);
     });
 });

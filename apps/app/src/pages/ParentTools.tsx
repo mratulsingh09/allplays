@@ -128,9 +128,15 @@ function ParentToolsSession({ auth }: { auth: AuthState }) {
     const visibleTools = hasLinkedPlayers ? tools : tools.filter((tool) => tool.id === 'access');
     const visibleToolIds = new Set(visibleTools.map((tool) => tool.id));
     const isLockedDeepLink = Boolean(activeTool && !visibleToolIds.has(activeTool));
+    const checkingLinks = auth.loading || auth.parentLinkStatus === 'pending';
+    const linkCheckFailed = !checkingLinks && auth.parentLinkStatus === 'failed';
+    const showLinkCheck = isLockedDeepLink && (checkingLinks || linkCheckFailed);
     const redirectState = location.state as ParentToolsRedirectState | null;
-    const accessLockedMessage = activeTool === 'access' ? redirectState?.accessLockedMessage : undefined;
-    const [visitedTools, setVisitedTools] = useState<ParentToolId[]>(() => activeTool ? [activeTool] : ['access']);
+    const accessLockedMessage = activeTool === 'access' && !hasLinkedPlayers && !checkingLinks && !linkCheckFailed
+        ? redirectState?.accessLockedMessage : undefined;
+    const [visitedTools, setVisitedTools] = useState<ParentToolId[]>(() =>
+        activeTool ? (isLockedDeepLink ? [] : [activeTool]) : ['access']
+    );
     const [toolRefreshVersions, setToolRefreshVersions] = useState<Record<ParentToolId, number>>(initialToolRefreshVersions);
     const [staleTools, setStaleTools] = useState<Set<ParentToolId>>(() => new Set());
     const navRef = useRef<HTMLElement | null>(null);
@@ -183,7 +189,7 @@ function ParentToolsSession({ auth }: { auth: AuthState }) {
         if (nextScrollLeft !== nav.scrollLeft) {
             nav.scrollLeft = nextScrollLeft;
         }
-    }, [activeTool]);
+    }, [activeTool, showLinkCheck]);
 
     useEffect(() => {
         visitedToolsRef.current = visitedTools;
@@ -194,7 +200,7 @@ function ParentToolsSession({ auth }: { auth: AuthState }) {
     }, [staleTools]);
 
     useEffect(() => {
-        if (!activeTool) return;
+        if (!activeTool || isLockedDeepLink) return;
         setVisitedTools((current) => (current.includes(activeTool) ? current : [...current, activeTool]));
 
         if (!staleToolsRef.current.has(activeTool)) return;
@@ -213,7 +219,7 @@ function ParentToolsSession({ auth }: { auth: AuthState }) {
             ...current,
             [activeTool]: current[activeTool] + 1
         }));
-    }, [activeTool]);
+    }, [activeTool, isLockedDeepLink]);
 
     const handleAccessChanged = useCallback(() => {
         const currentActiveTool = activeToolRef.current;
@@ -227,9 +233,15 @@ function ParentToolsSession({ auth }: { auth: AuthState }) {
     }, []);
 
     if (!activeTool) return <Navigate to="/parent-tools/access" replace />;
-    if (isLockedDeepLink) {
+    if (isLockedDeepLink && !showLinkCheck) {
         return <Navigate to="/parent-tools/access" replace state={{ accessLockedMessage: 'Link a player in Access to unlock the rest of Parent Tools.' }} />;
     }
+
+    const description = hasLinkedPlayers
+        ? 'Access, household invites, payments, calendars, sharing, registration, and awards.'
+        : checkingLinks || linkCheckFailed
+            ? 'Manage player access for your account.'
+            : 'Start with Access. Link a player to unlock the rest of Parent Tools.';
 
     return (
         <div className="parent-tools-page space-y-3">
@@ -241,18 +253,18 @@ function ParentToolsSession({ auth }: { auth: AuthState }) {
                     <div className="min-w-0 flex-1">
                         <div className="app-label">Parent tools</div>
                         <h1 className="truncate text-xl font-black leading-tight text-gray-950">Family workflows</h1>
-                        <p className="mt-0.5 truncate text-xs font-semibold text-gray-600">{hasLinkedPlayers ? 'Access, household invites, payments, calendars, sharing, registration, and awards.' : 'Start with Access. Link a player to unlock the rest of Parent Tools.'}</p>
+                        <p className="mt-0.5 truncate text-xs font-semibold text-gray-600">{description}</p>
                     </div>
                 </div>
             </section>
-
+            {showLinkCheck && <ParentLinkCheck key={location.key} failed={linkCheckFailed} refresh={auth.refresh} />}
             {accessLockedMessage ? (
                 <section className="app-card border border-amber-200 bg-amber-50/80 p-4 text-sm font-semibold text-amber-900" role="status">
                     {accessLockedMessage}
                 </section>
             ) : null}
 
-            <nav ref={navRef} className="parent-tools-nav sticky top-24 z-30 -mx-1 overflow-x-auto bg-gray-50/95 py-2 backdrop-blur" aria-label="Family tools">
+            {!showLinkCheck && <nav ref={navRef} className="parent-tools-nav sticky top-24 z-30 -mx-1 overflow-x-auto bg-gray-50/95 py-2 backdrop-blur" aria-label="Family tools">
                 <div className="grid min-w-max gap-1 rounded-2xl border border-gray-200 bg-white p-1 shadow-sm" style={{ gridTemplateColumns: `repeat(${visibleTools.length}, minmax(0, 1fr))` }}>
                     {visibleTools.map((tool) => {
                         const Icon = tool.icon;
@@ -271,9 +283,9 @@ function ParentToolsSession({ auth }: { auth: AuthState }) {
                         );
                     })}
                 </div>
-            </nav>
+            </nav>}
 
-            {visibleTools.map((tool) => (
+            {!showLinkCheck && visibleTools.map((tool) => (
                 <KeepAliveTool key={tool.id} active={activeTool === tool.id} mounted={visitedTools.includes(tool.id)}>
                     <Suspense fallback={<ParentToolPanelFallback />}>
                         <ParentToolPanel
@@ -286,6 +298,45 @@ function ParentToolsSession({ auth }: { auth: AuthState }) {
                 </KeepAliveTool>
             ))}
         </div>
+    );
+}
+
+function ParentLinkCheck({ failed, refresh }: { failed: boolean; refresh: AuthState['refresh'] }) {
+    const [timedOut, setTimedOut] = useState(false);
+    const [attempt, setAttempt] = useState(0);
+    const retryBlocked = useRef(false);
+    const canRetry = failed || timedOut;
+
+    useEffect(() => {
+        if (failed) return;
+        const timer = window.setTimeout(() => setTimedOut(true), 10_000);
+        return () => window.clearTimeout(timer);
+    }, [attempt, failed]);
+
+    useEffect(() => {
+        if (canRetry) retryBlocked.current = false;
+    }, [canRetry, attempt]);
+
+    function retry() {
+        if (!canRetry || retryBlocked.current) return;
+        retryBlocked.current = true;
+        setTimedOut(false);
+        setAttempt((current) => current + 1);
+        void refresh();
+    }
+
+    return (
+        <section className="app-card space-y-3 p-4">
+            <p role="status" className="text-sm font-semibold text-gray-700">
+                {canRetry ? 'Could not confirm player links.' : 'Checking player links…'}
+            </p>
+            {canRetry || attempt > 0 ? (
+                <div className="flex flex-wrap gap-2">
+                    <button type="button" className="ghost-button" disabled={!canRetry} onClick={retry}>Retry</button>
+                    <Link to="/parent-tools/access" className="ghost-button">Go to Access</Link>
+                </div>
+            ) : null}
+        </section>
     );
 }
 
