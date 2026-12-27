@@ -174,9 +174,10 @@ export function createFriendLifecycle({
         case 'Add friend': {
             const primary = await cleanPair();
             await button(primary, 'Add friend').click();
-            await expect(pageFor('primary').getByRole('status').filter({ hasText: /^Friend request sent\.$/ })).toBeVisible(timeout);
+            // The request can persist even if the UI never confirms its refresh.
             record(step);
             progress.relationship = 'requested';
+            await expect(pageFor('primary').getByRole('status').filter({ hasText: /^Friend request sent\.$/ })).toBeVisible(timeout);
             break;
         }
         case 'Accept': {

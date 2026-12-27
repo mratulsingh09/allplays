@@ -64,7 +64,7 @@ async function fixture(context, scenario = '') {
                 await act(target.id);
                 await render();
                 document.querySelector('[role=status]').textContent = {
-                    add: 'Friend request sent.', accept: 'Friend request accepted.',
+                    add: ${JSON.stringify(scenario === 'lost-add-status' ? 'Unable to refresh.' : 'Friend request sent.')}, accept: 'Friend request accepted.',
                     decline: 'Friend request declined.', remove: 'Friend removed.'
                 }[target.id] || '';
             };
@@ -113,3 +113,11 @@ for (const scenario of ['friends', 'duplicate']) {
         expect(clicks).toEqual([]);
     });
 }
+
+test('P26 restores a request even when its success status never appears', async ({ context }) => {
+    test.setTimeout(45_000);
+    const { run, clicks, restore } = await fixture(context, 'lost-add-status');
+    await expect(run(add)).rejects.toThrow(/Friend request sent/);
+    expect(await restore()).toEqual([]);
+    expect(clicks).toEqual(['primary:add', 'peer:decline']);
+});
