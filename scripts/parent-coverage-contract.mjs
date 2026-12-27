@@ -324,12 +324,14 @@ const workflowCoverageRequirements = new Map(Object.entries({
         { action: 'click', phase: 'cleanup', actor: 'primary', target: /save/i }
     ],
     P26: [
-        { action: 'click', actor: 'primary', target: /^add friend$/i },
-        { action: 'click', actor: 'peer', target: /^accept$/i },
-        { action: 'fill', actor: 'primary', target: /^message$/i, value: /\{RUN_MARKER\}/ },
-        { action: 'click', actor: 'primary', target: /^send message$/i },
-        { actions: ['expectVisible', 'expectText'], actor: 'peer', target: /\{RUN_MARKER\}|message/i, value: /\{RUN_MARKER\}/ },
-        { action: 'click', phase: 'cleanup', actor: 'primary', target: /^delete$/i },
+        { action: 'login', actor: 'primary' },
+        { action: 'login', actor: 'peer' },
+        { action: 'click', actor: 'primary', target: /^Add friend$/ },
+        { action: 'click', actor: 'peer', target: /^Accept$/ },
+        { action: 'fill', actor: 'primary', target: /^Message$/, value: /^\{RUN_MARKER\}$/ },
+        { action: 'click', actor: 'primary', target: /^Send message$/ },
+        { actions: ['expectVisible', 'expectText'], actor: 'peer', target: /^\{RUN_MARKER\}$/ },
+        { action: 'click', phase: 'cleanup', actor: 'primary', target: /^Delete$/, scope: '{RUN_MARKER}' },
         { action: 'restoreFriendship', phase: 'cleanup', actor: 'primary' }
     ],
     P27: [
@@ -425,7 +427,7 @@ const reversibleClickInversePairs = new Map(Object.entries({
     P23: [['send message', 'delete'], ['mute notifications', 'unmute notifications']],
     P24: [['send', 'delete message'], ['upload', 'remove attachment']],
     P25: [['send message', 'delete message']],
-    P26: [['add friend', 'remove'], ['accept', 'remove'], ['send message', 'delete']],
+    P26: [['send message', 'delete']],
     P28: [['create share', 'revoke share']],
     P33: [['upload', 'remove media']], P34: [
         ['upload', 'remove image'], ['publish', 'delete post'], ['send', 'delete comment'], ['like', 'unlike'],
@@ -469,8 +471,8 @@ const mutationTargetCapabilities = new Map(Object.entries({
         peer: /^(?:notification|notifications|preference|preferences|mute|email|push|sms|save|mark read)$/i
     },
     P26: {
-        primary: /^(?:add friend|remove|message|send message|delete)$/i,
-        peer: /^(?:accept|remove|message|send message|delete)$/i
+        primary: /^(?:Add friend|Message|Send message|Delete)$/,
+        peer: /^Accept$/
     },
     P27: {
         primary: /^(?:household|invite|email|relation|create invite|send invite|revoke (?:invite|access) for \{LIFECYCLE_EMAIL\})$/i,
@@ -619,6 +621,10 @@ function parentCoverageActionConstraint(workflowId, capability, action) {
         if (exactTargetsByActor && Object.keys(exactTargetsByActor).length > 0) {
             constraint.target.byActor = exactTargetsByActor;
         }
+    }
+    if (workflowId === 'P26' && action === 'click') {
+        constraint.target.roles = ['button'];
+        constraint.scope = 'Only Delete uses {RUN_MARKER}; omit scope on forward steps. Add friend and Accept share one restoreFriendship.';
     }
     if (action === 'restoreFriendship') constraint.actor = 'primary';
     if (action === 'restoreHouseholdAccess') constraint.actor = 'primary';
@@ -946,6 +952,16 @@ export function assertParentCoverageStepCapability(workflowId, step, phase = 'ex
             step.target?.exact !== true
         )) {
             throw new Error(`${phase} click targets must be exact semantic buttons or links`);
+        }
+        if (workflowId === 'P26') {
+            const validClick = step.action === 'click' && step.target.role === 'button' && (
+                phase === 'cleanup'
+                    ? targetName === 'Delete' && step.scope === '{RUN_MARKER}'
+                    : ['Add friend', 'Accept', 'Send message'].includes(targetName) && step.scope === undefined
+            );
+            const validFill = phase === 'execution' && step.action === 'fill' &&
+                step.value === '{RUN_MARKER}' && step.scope === undefined;
+            if (!validClick && !validFill) throw new Error('invalid P26 action or entity scope');
         }
         const exactControlKinds = exactTarget ? [exactTarget.kind] : ['label', 'testId'];
         if (exactControlTargetActions.has(step.action) && !['rememberControl', 'restoreControl', 'expectUploadDenied'].includes(step.action) && (
@@ -1411,6 +1427,15 @@ export function validateContract(contract, catalog, expectedWorkflowId = '') {
             throw new Error(`contract must exercise ordered trusted ${contract.workflowId} ${requirement.actor || ''} ${behavior} workflow behavior`);
         }
         coverageCursor += relativeIndex + 1;
+    }
+    if (contract.workflowId === 'P26') {
+        const receipt = contract.steps.find((step) => step.target?.name === '{RUN_MARKER}');
+        if (contract.steps.length !== 7 || cleanupSteps.length !== 2 ||
+            receipt?.target?.kind !== 'text' || receipt.target.exact !== true || receipt.scope !== undefined ||
+            (receipt.action === 'expectText' && receipt.value !== '{RUN_MARKER}') ||
+            contract.steps[4].mutationId !== contract.steps[5].mutationId) {
+            throw new Error('P26 needs only the ordered QA pair lifecycle and exact direct message receipt');
+        }
     }
     const executionActions = new Set(contract.steps.map(({ action }) => action));
     if (!['expectVisible', 'expectHidden', 'expectText', 'expectNoText', 'expectRoute'].some((action) => executionActions.has(action))) {

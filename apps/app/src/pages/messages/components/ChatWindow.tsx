@@ -277,6 +277,26 @@ function getUserParticipantId(participantId: unknown) {
   return normalizedId.includes(':') ? '' : normalizedId;
 }
 
+// Identify the effective audience, not a requested compose URL or fallback heading.
+export function activeDirectPeer(
+  viewer: string,
+  conversationId: string,
+  conversation: ChatConversation | null,
+  target: ChatTargetType,
+  recipients: string[]
+) {
+  if (!viewer) return undefined;
+  if (isDefaultTeamConversation(conversationId)) {
+    if (target !== 'individuals' || recipients.length !== 1) return undefined;
+    const peer = getUserParticipantId(recipients[0]);
+    return peer && peer !== viewer ? peer : undefined;
+  }
+  if (conversation?.id !== conversationId || conversation.type !== 'direct') return undefined;
+  const ids = (conversation.participantIds || []).map(getUserParticipantId);
+  if (ids.length !== 2 || !ids.includes(viewer)) return undefined;
+  return ids.find((id) => id && id !== viewer);
+}
+
 export function getChatThreadHeading({
   conversation,
   currentUserId,
@@ -1900,7 +1920,15 @@ export function ChatWindow({
   }
 
   return (
-    <div className={`chat-window ${embedded ? 'chat-window-embedded' : 'chat-window-mobile'}`}>
+    <div
+      className={`chat-window ${embedded ? 'chat-window-embedded' : 'chat-window-mobile'}`}
+      data-direct-peer={loadingContext || loadingMessages ? undefined : activeDirectPeer(
+        auth.user?.uid || '', effectiveConversationId, selectedConversation, selectedRecipientTarget, selectedRecipientIds
+      )}
+      data-chat-team={teamId}
+      data-chat-viewer={auth.user?.uid}
+      data-chat-thread={isDefaultTeamConversation(effectiveConversationId) ? 'draft' : 'existing'}
+    >
       <section className={`chat-topbar ${embedded ? 'rounded-xl' : 'safe-top sticky top-0'} ${!embedded && !isDesktopWeb ? 'pr-28' : ''} z-20 border border-gray-200 bg-white/95 px-3 py-3 shadow-app backdrop-blur`}>
         <div className="flex items-center gap-2">
           {!embedded ? (
@@ -2525,7 +2553,7 @@ const MessageBubble = memo(function MessageBubble({
   }
 
   return (
-    <div className={`message-bubble group flex items-end gap-2 ${isOwn ? 'justify-end' : 'justify-start'}`}>
+    <div data-message-owner={isOwn ? 'self' : 'other'} className={`message-bubble group flex items-end gap-2 ${isOwn ? 'justify-end' : 'justify-start'}`}>
       {!isOwn ? <MessageAvatar message={message} label={senderLabel} /> : null}
       <div className={`relative max-w-[74%] ${isOwn ? 'items-end' : 'items-start'}`}>
         <div className={`mb-1 flex items-center gap-2 text-[11px] font-bold text-gray-500 ${isOwn ? 'justify-end' : 'justify-start'}`}>

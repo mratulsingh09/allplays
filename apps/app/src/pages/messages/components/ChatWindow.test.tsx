@@ -5,7 +5,7 @@ import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { APP_BACK_DISMISS_EVENT } from '../../../lib/nativeBackButton';
-import { findExistingDirectConversationId, getChatThreadHeading, getDirectConversationLookupIds, getReverseDirectConversationId, Sheet, sendLazyAllPlaysChatAnswer } from './ChatWindow';
+import { activeDirectPeer, findExistingDirectConversationId, getChatThreadHeading, getDirectConversationLookupIds, getReverseDirectConversationId, Sheet, sendLazyAllPlaysChatAnswer } from './ChatWindow';
 
 const chatAiServiceMocks = vi.hoisted(() => ({
   sendAllPlaysChatAnswer: vi.fn()
@@ -167,6 +167,17 @@ describe('Chat composer audience lifecycle', () => {
 
     expect(draftHeading).toEqual({ isDirect: true, primary: 'Jamie Friend', secondary: 'Direct message · Bears' });
     expect(storedHeading).toEqual(draftHeading);
+  });
+
+  it('identifies only the active one-to-one audience, never a fallback or group', () => {
+    const direct = { id: 'dm', type: 'direct' as const, participantIds: ['user:peer', 'me'] };
+    expect(activeDirectPeer('me', 'dm', direct, 'full_team', [])).toBe('peer');
+    expect(activeDirectPeer('me', 'other', direct, 'individuals', ['user:peer'])).toBeUndefined();
+    expect(activeDirectPeer('me', 'dm', { ...direct, type: 'group' }, 'full_team', [])).toBeUndefined();
+    expect(activeDirectPeer('me', 'dm', { ...direct, participantIds: ['other', 'peer'] }, 'full_team', [])).toBeUndefined();
+    expect(activeDirectPeer('me', '', null, 'individuals', ['user:peer'])).toBe('peer');
+    expect(activeDirectPeer('me', '', null, 'full_team', [])).toBeUndefined();
+    expect(activeDirectPeer('me', '', null, 'individuals', ['user:peer', 'user:other'])).toBeUndefined();
   });
 
   it('reuses a direct conversation that the friend originally started', () => {

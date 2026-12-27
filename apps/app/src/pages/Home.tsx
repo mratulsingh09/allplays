@@ -1865,7 +1865,10 @@ function FriendsSection({
   };
 
   return (
-    <section className="home-section-content space-y-3">
+    <section
+      className="home-section-content space-y-3"
+      data-friends-viewer={!loading && !searching && !social.friendshipsError ? auth.user?.uid : undefined}
+    >
       <div className="app-card overflow-hidden">
         <div className="border-b border-gray-100 px-4 py-3">
           <div className="app-label">Social</div>
@@ -2037,7 +2040,12 @@ function FriendCard({
   };
 
   return (
-    <div className="rounded-xl border border-gray-200 bg-white p-3">
+    <div
+      className="rounded-xl border border-gray-200 bg-white p-3"
+      data-friend-user={friend.userId}
+      data-friend-key={friend.id}
+      data-friend-team={friend.sharedTeamIds[0]}
+    >
       <div className="flex items-start gap-3">
         {friend.status === 'accepted' ? (
           <Link to={`/people/${encodeURIComponent(friend.userId)}`} aria-label={`View ${friend.name}'s profile`} className="flex-none rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 focus-visible:ring-offset-2">
