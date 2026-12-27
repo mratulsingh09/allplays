@@ -15,6 +15,10 @@ const trackerSource = readFileSync(new URL('../../track-live.html', import.meta.
 const legacyTrackerSource = readFileSync(new URL('../../js/live-tracker.js', import.meta.url), 'utf8');
 const appTrackerSource = readFileSync(new URL('../../apps/app/src/lib/scheduleService.ts', import.meta.url), 'utf8');
 
+it('uses a neutral home team name in the initial overlay markup', () => {
+    expect(html).toMatch(/id="home-team-name"[^>]*>–<\/div>/);
+});
+
 function extractFunction(sourceText, name) {
     const start = sourceText.indexOf(`function ${name}(`);
     const signatureEnd = sourceText.indexOf('\n', start);

@@ -142,6 +142,20 @@ function expectLayoutInsideViewport(layout) {
     });
 }
 
+test.describe('overlay before JavaScript runs', () => {
+    test.use({ javaScriptEnabled: false });
+
+    for (const viewport of [{ width: 390, height: 844 }, { width: 1280, height: 720 }]) {
+        test(`shows an unloaded home team name at ${viewport.width}px`, async ({ page }) => {
+            await page.setViewportSize(viewport);
+            await page.goto('/live-game-overlay.html?demo=1', { waitUntil: 'domcontentloaded' });
+            await expect(page.locator('#home-team-name')).toBeVisible();
+            await expect(page.locator('#home-team-name')).toHaveText('–');
+            await expect(page.locator('.score-team[data-side="home"] .team-side')).toHaveText('Home');
+        });
+    }
+});
+
 test('interactive overlay demo keeps the video primary while live moments update the broadcast UI', async ({ page, baseURL }) => {
     const pageErrors = collectPageErrors(page);
     await page.setViewportSize({ width: 1440, height: 900 });
