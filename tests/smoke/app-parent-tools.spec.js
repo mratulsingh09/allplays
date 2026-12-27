@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { restoreHouseholdAccess } from './helpers/parent-coverage-runner.js';
 
 test.skip(
     process.env.SMOKE_SUITE === 'production',
@@ -42,6 +43,8 @@ function appUrl(baseURL, hashPath) {
     return url.toString();
 }
 
+const p27RunMarker = 'P27 run [1]';
+
 const parentHouseholdServiceMock = `
     export async function loadParentHouseholdInviteModel(user) {
         window.__parentToolLoadCounts.household += 1;
@@ -50,13 +53,18 @@ const parentHouseholdServiceMock = `
         )) throw new Error('Household loaded without the linked player.');
         return {
             linkedPlayers: [{ teamId: 'team-1', teamName: 'Bears', playerId: 'player-1', playerName: 'Pat Star', playerNumber: '9' }],
-            members: [...(window.__householdPending || []), ...(window.__householdRevoked ? [] : [{
+            linkedContacts: window.__p27Fixture ? [{
+                id: 'contact-1', teamId: 'team-1', playerId: 'player-1',
+                email: 'caregiver@example.com', playerName: 'Pat Star'
+            }] : [],
+            members: [...(window.__householdPending || []), ...(window.__householdRevoked ||
+                (window.__p27Fixture && sessionStorage.getItem('p27-revoked')) ? [] : [{
                 id: 'member-1',
                 displayName: 'Casey Caregiver',
                 email: 'caregiver@example.com',
-                status: 'active',
+                status: window.__p27Fixture || 'active',
                 organizerUserId: 'user-1',
-                relation: 'Caregiver',
+                relation: window.__p27Relation || 'Caregiver',
                 teamName: 'Bears',
                 playerName: 'Pat Star',
                 playerNumber: '9'
@@ -78,6 +86,7 @@ const parentHouseholdServiceMock = `
         window.__householdRevocations.push('member-1');
         if (window.__householdRevocationShouldFail) throw new Error('Unable to revoke household access.');
         window.__householdRevoked = true;
+        if (window.__p27Fixture) sessionStorage.setItem('p27-revoked', 'true');
         return { success: true };
     }
 `;
@@ -870,6 +879,60 @@ test('mobile household panel confirms revocation and removes the caregiver membe
     await expect(page.getByText('Casey Caregiver')).toHaveCount(0);
     await expect(page.getByText('Pat Star')).toHaveCount(1);
 });
+
+for (const status of ['active', 'pending']) {
+    test(`P27 runner revokes the ${status} membership while leaving its duplicate linked contact`, async ({ page, baseURL }) => {
+        await mockParentToolsModules(page);
+        await page.addInitScript(({ fixtureStatus, relation }) => {
+            window.__p27Fixture = fixtureStatus;
+            window.__p27Relation = relation;
+        }, { fixtureStatus: status, relation: p27RunMarker });
+        const url = appUrl(baseURL, '/parent-tools/household');
+        await page.goto(url, { waitUntil: 'domcontentloaded' });
+        const email = 'caregiver@example.com';
+        await expect(page.getByText(email, { exact: true })).toHaveCount(2);
+
+        await restoreHouseholdAccess(page, email, new URL('/', url).href, () =>
+            page.reload({ waitUntil: 'domcontentloaded' }), p27RunMarker);
+
+        await expect(page.getByText(email, { exact: true })).toHaveCount(1);
+        await expect(page.getByRole('button', { name: `Copy ${email}`, exact: true })).toBeVisible();
+    });
+}
+
+for (const { description, marker, relation, error } of [
+    {
+        description: 'the matching email is on a non-run membership',
+        marker: p27RunMarker,
+        relation: 'Caregiver',
+        error: 'bounded household restoration target is unavailable or ambiguous'
+    },
+    {
+        description: 'the run marker is blank',
+        marker: ' ',
+        relation: p27RunMarker,
+        error: 'run-scoped household restoration marker is unavailable'
+    }
+]) {
+    test(`P27 runner leaves household access alone when ${description}`, async ({ page, baseURL }) => {
+        await mockParentToolsModules(page);
+        await page.addInitScript((fixtureRelation) => {
+            window.__p27Fixture = 'active';
+            window.__p27Relation = fixtureRelation;
+        }, relation);
+        const url = appUrl(baseURL, '/parent-tools/household');
+        await page.goto(url, { waitUntil: 'domcontentloaded' });
+        const email = 'caregiver@example.com';
+        await expect(page.getByText(email, { exact: true })).toHaveCount(2);
+
+        await expect(restoreHouseholdAccess(page, email, new URL('/', url).href, () =>
+            page.reload({ waitUntil: 'domcontentloaded' }), marker)).rejects.toThrow(error);
+
+        await expect(page.getByRole('dialog', { name: 'Revoke household access?', exact: true })).not.toBeVisible();
+        await expect(page.getByRole('button', { name: /^Revoke .+ access to .+$/ })).toBeVisible();
+        expect(await page.evaluate(() => window.__householdRevocations || [])).toEqual([]);
+    });
+}
 
 test('mobile household panel preserves membership when revocation fails', async ({ page, baseURL }) => {
     await mockParentToolsModules(page);

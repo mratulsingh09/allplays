@@ -1,3 +1,4 @@
+import { createFinishSummaryDraft } from '../../js/track-finish-summary.js';
 import * as aggregateStats from '../../js/live-aggregate-stats.js';
 import * as aggregatePersistence from '../../js/live-aggregate-persistence.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -40,7 +41,8 @@ function createGoalSportDomHarness() {
       <span id="timer"></span>
       <div id="liveBadge" class="hidden"></div>
       <div id="finish-modal" class="hidden"></div>
-      <form id="finish-form"></form>
+      <form id="finish-form"><button type="submit"></button></form>
+      <input id="update-report-summary" type="checkbox">
       <input id="finalHomeScore">
       <input id="finalAwayScore">
       <input id="sendEmailCheckbox" type="checkbox">
@@ -67,6 +69,7 @@ function createGoalSportDomHarness() {
   const alert = vi.fn();
 
   Object.assign(dom.window, {
+    createFinishSummaryDraft,
     __aggregateStats: aggregateStats, __aggregatePersistence: aggregatePersistence,
     __goalSportHelpers: { applyGoalSportScore, buildGoalSportEvent, resolveGoalSportScorer },
     __noteHelpers: {

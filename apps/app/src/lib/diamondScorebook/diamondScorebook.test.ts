@@ -3866,6 +3866,84 @@ describe('Diamond rules and canonical contracts', () => {
 });
 
 describe('Diamond command ledger', () => {
+  it.each([
+    ['baseball-nfhs', 'full'],
+    ['fastpitch-nfhs', 'quick']
+  ] as const)('omits blank lineup fields from %s %s event states and checkpoints', (profile, captureMode) => {
+    const game = harness(profile, captureMode);
+    game.submit('activate', { initialScorerUid: SCORER, captureMode });
+    game.submit('set_lineup', {
+      side: 'home',
+      entries: [{ slot: 1, playerId: 'legacy-home', displayName: 'Returning Player', jerseyNumber: '05' }]
+    });
+    const persisted = JSON.parse(JSON.stringify(game.ledger)) as DiamondLedger;
+    expect(replayDiamondLedger(persisted).state).toStrictEqual(persisted.state);
+    game.ledger = persisted;
+
+    for (const side of ['away', 'home'] as const) {
+      const entries = [
+        { slot: 5, playerId: `${side}-zero`, displayName: '', jerseyNumber: '0' },
+        { slot: 1, playerId: `${side}-no-number`, displayName: ' Guest ' },
+        { slot: 3, playerId: `${side}-spaces`, displayName: '   ', jerseyNumber: '   ' },
+        { slot: 2, playerId: `${side}-empty`, displayName: 'Another Guest', jerseyNumber: '' },
+        { slot: 4, playerId: `${side}-numbered`, jerseyNumber: ' 007 ', battingRole: 'regular' as const },
+        { slot: 6, playerId: `${side}-id-only` }
+      ];
+      const original = structuredClone(entries);
+      const saved = game.submit('set_lineup', { side, entries });
+      expect(saved.event?.payload).toStrictEqual({ side, entries: original });
+      const after = saved.event!.after;
+      for (const state of [after, createDiamondCheckpoint(game.ledger).state]) {
+        const order = state.lineups[side].battingOrder;
+        expect(
+          order.map(({ slot, activePlayerId, starterPlayerId, battingRole }) => ({
+            slot,
+            activePlayerId,
+            starterPlayerId,
+            battingRole
+          }))
+        ).toEqual(
+          [...original]
+            .sort((a, b) => a.slot - b.slot)
+            .map(({ slot, playerId }) => ({
+              slot,
+              activePlayerId: playerId,
+              starterPlayerId: playerId,
+              battingRole: 'regular'
+            }))
+        );
+        expect(order.map((entry) => Object.prototype.hasOwnProperty.call(entry, 'jerseyNumber'))).toEqual([
+          false,
+          false,
+          false,
+          true,
+          true,
+          false
+        ]);
+        expect(order.map((entry) => Object.prototype.hasOwnProperty.call(entry, 'displayName'))).toEqual([
+          true,
+          true,
+          false,
+          false,
+          false,
+          false
+        ]);
+        expect(order.map((entry) => entry.jerseyNumber)).toEqual([undefined, undefined, undefined, '007', '0', undefined]);
+        expect(order[0].displayName).toBe('Guest');
+      }
+      const updated = game.submit('set_defensive_alignment', {
+        side,
+        assignments: [{ position: 'P', playerId: `${side}-no-number` }]
+      });
+      expect(updated.event!.before.lineups[side].battingOrder).toStrictEqual(after.lineups[side].battingOrder);
+    }
+    game.submit('start', {});
+    const checkpoint = createDiamondCheckpoint(game.ledger);
+    expect(checkpoint.state.lifecycle).toBe('active');
+    expect(replayDiamondLedger(game.ledger).state).toStrictEqual(checkpoint.state);
+    expect(game.ledger.events.slice(0, persisted.events.length)).toStrictEqual(persisted.events);
+  });
+
   it('accepts a command once, returns the original result for an identical retry, and rejects conflicts/stale writers', () => {
     const game = harness();
     const activate = game.command('activate', { initialScorerUid: SCORER, captureMode: 'full' });

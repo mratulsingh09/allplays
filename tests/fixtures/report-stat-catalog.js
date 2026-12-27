@@ -1,0 +1,49 @@
+// Test boundary for the named Firestore catalog (ASCII fixture names and IDs).
+export function catalogEntries(rows, constraints) {
+  const byId = ([a], [b]) => a < b ? -1 : a > b ? 1 : 0;
+  if (!constraints.length) return rows.slice().sort(byId);
+  if (constraints.length !== 1 || constraints[0].field !== 'name' || constraints[0].direction !== 'asc') {
+    throw new Error('Unexpected catalog query constraints');
+  }
+  return rows.filter(([, data]) => Object.hasOwn(data, 'name')).sort((a, b) =>
+    a[1].name < b[1].name ? -1 : a[1].name > b[1].name ? 1 : byId(a, b)
+  );
+}
+
+const alpha = {
+  name: 'Alpha', baseType: 'Basketball', columns: [' PTS ', ' ', 'Synthetic Long Label'],
+  statDefinitions: [
+    { id: 'effort', label: ' Internal effort ', scope: ' PLAYER ', visibility: ' PRIVATE ' },
+    { id: 'turnovers', label: ' Team losses ', scope: ' TEAM ', visibility: ' PUBLIC ' }
+  ]
+};
+const zulu = { name: 'Zulu', baseType: 'Basketball', columns: ['REB'] };
+const hockey = { name: 'Hockey', baseType: 'Hockey', columns: ['GOALS'] };
+const catalog = [['z-alpha', alpha], ['a-zulu', zulu], ['missing', { columns: ['STL'] }]];
+const winners = {
+  alpha: [['points', 'PTS'], ['stat', 'Stat'], ['synthetic long label', 'Synthetic Long Label']],
+  zulu: [['reb', 'REB']],
+  hockey: [['points', 'GOALS']],
+  none: [['points', 'POINTS'], ['reb', 'REB']]
+};
+/** @type {[string, [string, Record<string, unknown>][], Record<string, string>, keyof typeof winners][]} */
+
+const cases = [
+  ['name beats ID order', catalog, {}, 'alpha'],
+  ['equal names use ID order', [['z-alpha', alpha], ['a-zulu', { ...zulu, name: 'Alpha' }]], {}, 'zulu'],
+  ['missing name is excluded even for the explicit target', catalog, { statTrackerConfigId: 'missing' }, 'alpha'],
+  ['missing name alone is empty', [catalog[2]], { statTrackerConfigId: 'missing' }, 'none'],
+  ['explicit second entry beats the sport match', catalog, { statTrackerConfigId: 'a-zulu' }, 'zulu'],
+  ['explicit empty columns beat the sport match', [...catalog, ['empty', { ...zulu, columns: [] }]], { statTrackerConfigId: 'empty' }, 'none'],
+  ['nonmatching ID falls back to team sport', catalog, { statTrackerConfigId: 'unknown' }, 'alpha'],
+  ['game sport beats team sport', [...catalog, ['hockey', hockey]], { sport: 'Hockey' }, 'hockey'],
+  ['sole usable catalog entry can have another sport', [['hockey', hockey]], {}, 'hockey'],
+  ['sole unusable entry uses stored fields', [['empty', { ...hockey, columns: [] }]], {}, 'none'],
+  ['multiple nonmatches do not pick the only usable entry', [['hockey', hockey], ['empty', { ...hockey, columns: [] }]], {}, 'none'],
+  ['empty catalog uses stored fields', [], {}, 'none']
+];
+
+export const reportCatalogCases = cases.map(([name, rows, game, winner]) => ({
+  name, rows, game: { statTrackerConfigId: '', ...game }, fields: winners[winner],
+  teamLabel: winner === 'alpha' ? 'Team losses' : 'TURNOVERS'
+}));
