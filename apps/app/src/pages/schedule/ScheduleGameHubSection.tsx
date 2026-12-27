@@ -1,4 +1,4 @@
-import { Suspense, createContext, lazy, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { Suspense, createContext, lazy, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ChevronDown, ClipboardCheck, ExternalLink, FileText, Radio, RefreshCw, Share2, Users, Video, type LucideIcon } from 'lucide-react';
 import {
@@ -2807,6 +2807,7 @@ function GameDaySubstitutionPanel({ auth, event }: { auth: AuthState; event: Par
 const LINEUP_PICKER_RSVP_ORDER = { going: 0, maybe: 1, not_responded: 2, not_going: 3 };
 
 function GameHubLineupBuilderPanel({ auth, event, onGamePlanSaved }: { auth: AuthState; event: ParentScheduleEvent; onGamePlanSaved: (gamePlan: Record<string, any>) => void }) {
+  const publishNoticeId = useId();
   const eventRef = useRef(event);
   const [gameDayService, setGameDayService] = useState<ScheduleGameDayServiceModule | null>(null);
   const [lineupBuilderModule, setLineupBuilderModule] = useState<GameDayLineupBuilderModule | null>(null);
@@ -3052,7 +3053,7 @@ function GameHubLineupBuilderPanel({ auth, event, onGamePlanSaved }: { auth: Aut
             ))}
           </select>
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex max-w-full flex-wrap items-start gap-2">
           <button
             type="button"
             className="min-h-11 rounded-full border border-gray-200 bg-white px-4 text-sm font-black text-gray-700 shadow-sm disabled:opacity-60"
@@ -3061,14 +3062,20 @@ function GameHubLineupBuilderPanel({ auth, event, onGamePlanSaved }: { auth: Aut
           >
             {aiLoading ? 'Suggesting lineup' : 'AI suggest'}
           </button>
-          <button
-            type="button"
-            className="min-h-11 rounded-full bg-primary-600 px-4 text-sm font-black text-white shadow-sm transition hover:bg-primary-700 disabled:opacity-60"
-            onClick={publishLineup}
-            disabled={!auth.user || !hasDraft || event.isCancelled || publishing || saving}
-          >
-            {publishing ? 'Publishing lineup' : 'Publish lineup'}
-          </button>
+          <div className="flex w-48 max-w-full flex-col items-start gap-1">
+            <button
+              type="button"
+              className="min-h-11 rounded-full bg-primary-600 px-4 text-sm font-black text-white shadow-sm transition hover:bg-primary-700 disabled:opacity-60"
+              aria-describedby={publishNoticeId}
+              onClick={publishLineup}
+              disabled={!auth.user || !hasDraft || event.isCancelled || publishing || saving}
+            >
+              {publishing ? 'Publishing lineup' : 'Publish lineup'}
+            </button>
+            <p id={publishNoticeId} className="text-xs font-semibold text-gray-700">
+              Publishing posts a message to team chat.
+            </p>
+          </div>
         </div>
       </div>
       <div className="mt-3 text-sm font-semibold text-gray-700">{statusCopy}</div>
