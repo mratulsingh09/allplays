@@ -18,7 +18,7 @@ import {
   signInWithGoogleAccount,
   signUpWithEmail
 } from '../lib/authService';
-import type { AuthState } from '../lib/types';
+import type { AuthState, AuthUser } from '../lib/types';
 import { completeAuthNavigation, getDocumentAuthNextRoute, getSafeAuthNextRoute } from '../lib/authNextRoute';
 import { isNativeRuntime } from '../lib/nativeRuntime';
 import { openPublicUrl } from '../lib/publicActions';
@@ -27,6 +27,12 @@ import { Capacitor } from '@capacitor/core';
 type AuthMode = 'login' | 'signup';
 
 const TERMS_AGREEMENT_REQUIRED = 'Please agree to the Terms and Privacy Policy to continue.';
+
+// A successful credential exchange can finish ahead of profile hydration.
+// Only choose a route here; the auth observer still owns session state.
+function getSuccessfulSignInRoute(user: AuthUser | null) {
+  return user ? getRouteForUser(user) : '/home';
+}
 
 export function AuthPage({ auth }: { auth: AuthState }) {
   const [searchParams] = useSearchParams();
@@ -257,9 +263,7 @@ export function AuthPage({ auth }: { auth: AuthState }) {
       const hydrated = inviteCode ? null : await hydrateFirebaseUser(credential.user).catch(() => null);
       const refreshedUser = await auth.refresh();
       const postLoginRoute =
-        inviteCode || requestedNextRoute
-          ? postAuthRoute
-          : getRouteForUser(hydrated?.user || refreshedUser || auth.user || (credential.user as AuthState['user']));
+        inviteCode || requestedNextRoute ? postAuthRoute : getSuccessfulSignInRoute(hydrated?.user ?? refreshedUser);
       if (!authPageActiveRef.current || !isBrowserAuthRouteActive()) {
         return;
       }
@@ -312,7 +316,7 @@ export function AuthPage({ auth }: { auth: AuthState }) {
               : '/verify-pending'
             : inviteCode
               ? postAuthRoute
-              : requestedNextRoute || getRouteForUser(hydrated?.user || refreshedUser || auth.user || (result.user as AuthState['user']));
+              : requestedNextRoute || getSuccessfulSignInRoute(hydrated?.user ?? refreshedUser);
         if (!authPageActiveRef.current || !isBrowserAuthRouteActive()) {
           return;
         }
@@ -352,7 +356,7 @@ export function AuthPage({ auth }: { auth: AuthState }) {
               : '/verify-pending'
             : inviteCode
               ? postAuthRoute
-              : requestedNextRoute || getRouteForUser(hydrated?.user || refreshedUser || auth.user || (result.user as AuthState['user']));
+              : requestedNextRoute || getSuccessfulSignInRoute(hydrated?.user ?? refreshedUser);
         if (!authPageActiveRef.current || !isBrowserAuthRouteActive()) {
           return;
         }
