@@ -18,7 +18,16 @@ describe('staged verified-email policy rules', () => {
     expect(firestoreRules).toContain('match /securityPolicies/{policyId}');
     expect(firestoreRules).toContain('allow create: if isVerifiedForSensitiveWrite() &&\n                       request.resource.data.ownerId == request.auth.uid &&\n                       hasNoClientCalendarCredentialFields(request.resource.data);');
     expect(firestoreRules).toContain('allow create: if isVerifiedForSensitiveWrite() &&\n                           canAccessChatConversation');
-    expect(firestoreRules.match(/allow update: if isVerifiedForSensitiveWrite\(\) &&\n                           canAccessChatConversation/g)).toHaveLength(3);
+    const nestedChat = firestoreRules.slice(
+      firestoreRules.indexOf('match /chatMessages/{messageId} {', firestoreRules.indexOf('match /chatConversations/{conversationId} {')),
+      firestoreRules.indexOf('// Server-only dedup log')
+    );
+    const nestedUpdates = nestedChat.match(/allow update: if [^;]+;/g) ?? [];
+    expect(nestedUpdates).toHaveLength(3);
+    for (const update of nestedUpdates) {
+      expect(update).toContain('allow update: if isVerifiedForSensitiveWrite() &&');
+      expect(update).toContain('canAccessChatConversation(teamId, conversationId, parentConversationData())');
+    }
     expect(firestoreRules).toContain('allow delete: if (resource == null && isOwnRsvpNoteId() && isParentForTeam(teamId)) ||\n                           (isVerifiedForSensitiveWrite() &&');
     expect(firestoreRules).toContain('allow create: if isGlobalAdmin() ||\n                    (isOwner(userId) && isOwnerUserCreatePayloadValid(request.resource.data));');
     expect(firestoreRules).toContain('allow create: if isVerifiedForSensitiveWrite() &&\n                       ((isGlobalAdmin() && isPublicUserProfilePayloadValid');

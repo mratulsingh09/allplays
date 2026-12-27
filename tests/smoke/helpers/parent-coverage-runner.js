@@ -1,3 +1,4 @@
+import { createFriendLifecycle } from './parent-friend-lifecycle.js';
 import { randomUUID } from 'node:crypto';
 import { createRideRunner } from './parent-coverage-ride.js';
 import { expect } from '@playwright/test';
@@ -618,6 +619,12 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         return true;
     }
 
+    const runFriendStep = contract.workflowId === 'P26' && createFriendLifecycle({
+        actors, credentials: actorCredentials, appBaseUrl, variables, navigate: withControlledNavigation,
+        guard: (page) => assertAllowedPage(page, appBaseUrl, 'P26'),
+        guardLink: (link, page) => assertClickNavigationAllowed(link, page, appBaseUrl, 'P26'),
+        record: mutationTracker.record
+    });
     async function hydratedProfilePhoto(page) {
         const current = new URL(page.url());
         assertProtectedApp(current, new URL(buildAppSmokeUrl(appBaseUrl)), true);
@@ -788,6 +795,7 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
             await assertAllowedPage(page, appBaseUrl);
             return;
         }
+        if (runFriendStep) return runFriendStep(step, phase);
         if (step.action === 'goto') {
             await withControlledNavigation(page, () => page.goto(
                 buildAppSmokeUrl(appBaseUrl, interpolateTemplate(step.route, variables)),
@@ -881,31 +889,6 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
             if (!runtime.signedIn || actor !== 'primary') throw new Error('P21 requires the primary driver');
             await ride.execute(page, step, phase);
             markMutationCompleted();
-            return;
-        }
-        if (step.action === 'restoreFriendship') {
-            const peerEmail = actorCredentials('peer').email;
-            const restorationNames = ['Cancel request', 'Remove friend'];
-            const anchors = page.getByText(peerEmail, { exact: true });
-            await expect(anchors).toHaveCount(1, { timeout: 20_000 });
-            const container = anchors.locator(
-                'xpath=ancestor-or-self::*[self::article or self::li or self::tr or @role="row" or @role="listitem" or @data-testid][1]'
-            );
-            await expect(container).toHaveCount(1, { timeout: 20_000 });
-            const candidates = [
-                container.getByRole('button', { name: 'Cancel request', exact: true }),
-                container.getByRole('button', { name: 'Remove friend', exact: true })
-            ];
-            const visible = [];
-            for (const candidate of candidates) {
-                if (await candidate.count() === 1 && await candidate.isVisible()) visible.push(candidate);
-            }
-            if (visible.length !== 1) {
-                throw new Error('bounded friendship restoration target is unavailable or ambiguous');
-            }
-            await clickCleanupTarget(page, visible[0]);
-            await assertAllowedPage(page, appBaseUrl, contract.workflowId);
-            await assertRelationshipRestored(page, peerEmail, restorationNames, contract.workflowId);
             return;
         }
         if (step.action === 'restoreHouseholdAccess') {
