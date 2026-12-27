@@ -4867,13 +4867,14 @@ service cloud.firestore {
                              parentConversationData(),
                              request.resource.data
                            );
+          // Short-circuit incompatible mutations before the conversation access check.
           allow update: if isVerifiedForSensitiveWrite() &&
-                           canAccessChatConversation(teamId, conversationId, parentConversationData()) &&
                            resource.data.senderId == request.auth.uid &&
                            request.resource.data.diff(resource.data).affectedKeys()
                                .hasAll(['text', 'editedAt']) &&
                            request.resource.data.diff(resource.data).affectedKeys()
                                .hasOnly(['text', 'editedAt']) &&
+                           canAccessChatConversation(teamId, conversationId, parentConversationData()) &&
                            isNestedChatMessageEditTargetValid(
                              teamId,
                              conversationId,
@@ -4882,15 +4883,15 @@ service cloud.firestore {
                            ) &&
                            isNestedChatMessageEditValid(request.resource.data);
           allow update: if isVerifiedForSensitiveWrite() &&
-                           canAccessChatConversation(teamId, conversationId, parentConversationData()) &&
                            request.resource.data.diff(resource.data).affectedKeys()
                                .hasOnly(['deleted']) &&
                            request.resource.data.deleted == true &&
+                           canAccessChatConversation(teamId, conversationId, parentConversationData()) &&
                            (resource.data.senderId == request.auth.uid ||
                             isTeamOwnerOrAdmin(teamId));
           allow update: if isVerifiedForSensitiveWrite() &&
-                           canAccessChatConversation(teamId, conversationId, parentConversationData()) &&
-                           isSelfChatReactionUpdate();
+                           isSelfChatReactionUpdate() &&
+                           canAccessChatConversation(teamId, conversationId, parentConversationData());
         }
       }
 

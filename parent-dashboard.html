@@ -301,7 +301,7 @@
                         class="w-full bg-indigo-600 text-white py-2 rounded-lg text-sm font-medium hover:bg-indigo-700 transition">
                         Send Invitation
                     </button>
-                    <div id="co-parent-invite-status" class="text-sm mt-2 hidden"></div>
+                    <div id="co-parent-invite-status" class="text-sm mt-2" aria-live="polite"></div>
                 </div>
             </div>
         </div>
@@ -492,7 +492,6 @@
                 const element = document.getElementById(id);
                 if (element) element.textContent = '';
             }
-            document.getElementById('co-parent-invite-status')?.classList.add('hidden');
             const emailInput = document.getElementById('co-parent-email-input');
             if (emailInput) emailInput.value = '';
             const sendBtn = document.getElementById('send-co-parent-invite-btn');
@@ -518,7 +517,6 @@
                 if (statusEl) {
                     statusEl.textContent = 'Please enter an email address.';
                     statusEl.className = 'text-sm mt-2 text-red-600';
-                    statusEl.classList.remove('hidden');
                 }
                 return;
             }
@@ -528,7 +526,6 @@
                 if (statusEl) {
                     statusEl.textContent = 'Please enter a valid email address.';
                     statusEl.className = 'text-sm mt-2 text-red-600';
-                    statusEl.classList.remove('hidden');
                 }
                 return;
             }
@@ -538,10 +535,7 @@
                     sendBtn.disabled = true;
                     sendBtn.textContent = 'Sending...';
                 }
-                if (statusEl) {
-                    statusEl.classList.add('hidden');
-                    statusEl.textContent = '';
-                }
+                if (statusEl) statusEl.textContent = '';
 
                 const createCoParentInvite = httpsCallable(functions, 'createCoParentInvite');
                 const response = await createCoParentInvite({
@@ -555,21 +549,27 @@
                 const inviteUrl = buildAppJoinUrl(inviteCode, 'coparent', window.location.origin);
 
                 if (statusEl) {
+                    const reuseMessage = 'Existing invite reused. No new email was sent.';
+                    const message = invite.reused === true
+                        ? reuseMessage
+                        : `Co-parent invite created and queued for ${escapeHtml(coParentEmail)}.`;
                     statusEl.innerHTML = inviteUrl
-                        ? `Co-parent invite created and queued for ${escapeHtml(coParentEmail)}. You can also share this link: <a class="underline font-medium break-all" href="${escapeHtml(inviteUrl)}">${escapeHtml(inviteUrl)}</a><br><span class="text-xs text-gray-600">Join code: <span class="font-mono font-semibold">${escapeHtml(inviteCode)}</span></span>`
-                        : 'Co-parent invite created. Share the invite code with the co-parent.';
+                        ? `${message} You can also share this link: <a class="underline font-medium break-all" href="${escapeHtml(inviteUrl)}">${escapeHtml(inviteUrl)}</a><br><span class="text-xs text-gray-600">Join code: <span class="font-mono font-semibold">${escapeHtml(inviteCode)}</span></span>`
+                        : invite.reused === true
+                            ? reuseMessage
+                            : 'Co-parent invite created. Share the invite code with the co-parent.';
                     statusEl.className = 'text-sm mt-2 text-green-600';
-                    statusEl.classList.remove('hidden');
                 }
                 if (emailInput) emailInput.value = ''; // Clear email input on success
 
             } catch (error) {
                 if (!active()) return;
-                console.error('Error sending co-parent invite:', error);
                 if (statusEl) {
-                    statusEl.textContent = error?.message || 'Failed to send invitation.';
+                    const errorCode = String(error?.code || '').replace(/^functions\//, '');
+                    statusEl.textContent = errorCode === 'resource-exhausted'
+                        ? 'Too many co-parent invites. Please wait and try again.'
+                        : 'Failed to send invitation. Please try again.';
                     statusEl.className = 'text-sm mt-2 text-red-600';
-                    statusEl.classList.remove('hidden');
                 }
             } finally {
                 if (active() && sendBtn) {

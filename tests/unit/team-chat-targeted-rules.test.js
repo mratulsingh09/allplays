@@ -336,7 +336,7 @@ describe('targeted team chat Firestore rules', () => {
         const targetedChatStart = rules.indexOf('match /chatMessages/{messageId} {', conversationsStart);
         const targetedChatEnd = rules.indexOf('// Server-only dedup log', targetedChatStart);
         const targetedChatBlock = rules.slice(targetedChatStart, targetedChatEnd);
-        expect(targetedChatBlock).toContain('isSelfChatReactionUpdate();');
+        expect(targetedChatBlock).toContain('isSelfChatReactionUpdate() &&\n                           canAccessChatConversation(teamId, conversationId, parentConversationData());');
     });
 
     it('rejects cross-user reaction tampering and multi-reaction rewrites by construction', () => {
