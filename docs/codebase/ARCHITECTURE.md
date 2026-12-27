@@ -140,6 +140,8 @@ it never changes the active conversation or chat composer recipients.
 
 React/Capacitor game wrap-up includes summary and practice focus in its completion patch only when this run successfully generates both. The optional email recap uses only the generated summary from that successful save, not the open screen’s snapshot.
 
+My Teams may render streamed cards or the previous list while loading, but Fees and Add player only auto-open after the current load completes fresh discovery and enrichment with no incomplete source.
+
 My Teams computes card totals separately from family summaries: only complete current roster and schedule reads can publish numbers, and those numbers are scoped to the current viewer and chooser load.
 
 ## 5) Deployment and Trust Flow
