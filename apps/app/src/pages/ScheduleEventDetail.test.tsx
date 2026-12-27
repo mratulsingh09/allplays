@@ -6861,6 +6861,11 @@ describe('ScheduleEventDetail lineup builder', () => {
     expect(publishButton.disabled).toBe(false);
     expect(scheduleServiceMocks.loadAutoFilledLineupDraftPreviewForApp).toHaveBeenCalledTimes(1);
 
+    const chatNotice = 'Publishing posts a message to team chat.';
+    expect(screen.getByText(chatNotice)).toBeVisible();
+    expect(publishButton).toHaveAccessibleDescription(chatNotice);
+    expect(scheduleServiceMocks.publishGamePlanForApp).not.toHaveBeenCalled();
+
     fireEvent.click(publishButton);
     await screen.findByText('Lineup published as v1. Team chat notified.');
     expect(submittedDrafts).toEqual([starters, starters]);
