@@ -42,6 +42,8 @@ describe('agent regression guidance', () => {
         expect(skill).toContain('a fully populated valid list saves at the limit and fails with one extra item');
         expect(skill).toContain('Use the emulator when rules enforce the limit');
         expect(skill).toContain("each new regression's name in the normal suite output");
+        expect(skill).toContain("search tests/unit contents for the old function name and source filename");
+        expect(skill).toContain("Include matching source-extraction tests in the focused run and check helper dependencies and return shapes without weakening assertions");
     });
 
     it('binds sensitive-state migrations to every reader sanitizer container', () => {
