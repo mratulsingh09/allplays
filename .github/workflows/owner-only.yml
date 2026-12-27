@@ -58,22 +58,41 @@ jobs:
                     commits(last: 1) { nodes { commit { status { context(name: "owner-only") { state } } } } }
                   }
                 }
-                closed: pullRequests(states: CLOSED, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
-                  nodes {
-                    headRefOid
-                    commits(last: 1) { nodes { commit { status { context(name: "owner-only") { state } } } } }
-                  }
-                }
               }
             }' > pulls.json
+
+          # Closed without merging, newest change first, page by page back to a week ago. Runs
+          # come at least every half hour, so nothing older can still have a pass.
+          week_ago=$(jq -nr 'now - 7 * 86400 | todate')
+          cursor=""
+          : > closed.json
+          while :; do
+            gh api graphql -f owner="${REPO%/*}" -f name="${REPO#*/}" ${cursor:+-f cursor="$cursor"} -f query='
+              query($owner: String!, $name: String!, $cursor: String) {
+                repository(owner: $owner, name: $name) {
+                  pullRequests(states: CLOSED, first: 50, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes {
+                      headRefOid
+                      updatedAt
+                      commits(last: 1) { nodes { commit { status { context(name: "owner-only") { state } } } } }
+                    }
+                  }
+                }
+              }' > page.json
+            cat page.json >> closed.json
+            cursor=$(jq -r --arg since "$week_ago" '.data.repository.pullRequests
+              | if .pageInfo.hasNextPage and .nodes[-1].updatedAt > $since then .pageInfo.endCursor else "" end' page.json)
+            [ -n "$cursor" ] || break
+          done
 
           # Pull requests that share a head commit also share its status, so there is one
           # answer per commit. Otherwise a copy could block the owner's pull request.
           # A closed one counts for nothing. Its commit only loses a pass that is still there.
-          jq -rs --arg repo "$REPO" --arg ids "$ALLOWED_AUTHOR_IDS" '
+          jq -rn --slurpfile open pulls.json --slurpfile closed closed.json --arg repo "$REPO" --arg ids "$ALLOWED_AUTHOR_IDS" '
             def state: .commits.nodes[0].commit | .status.context.state // "NONE";
-            [(.[].data.repository.closed.nodes[] | {sha: .headRefOid, current: state, open: false, allowed: false}),
-             (.[].data.repository.pullRequests.nodes[] | {
+            [($closed[].data.repository.pullRequests.nodes[] | {sha: .headRefOid, current: state, open: false, allowed: false}),
+             ($open[].data.repository.pullRequests.nodes[] | {
               sha: .headRefOid,
               current: state,
               open: true,
@@ -84,7 +103,7 @@ jobs:
             | select(any(.open) or .[0].current == "SUCCESS")
             | {sha: .[0].sha, current: .[0].current, wanted: (if any(.allowed) then "SUCCESS" else "FAILURE" end)}
             | select(.current != .wanted)
-            | [.sha, (.wanted | ascii_downcase)] | @tsv' pulls.json > changes.tsv
+            | [.sha, (.wanted | ascii_downcase)] | @tsv' > changes.tsv
 
           while IFS=$'\t' read -r sha state; do
             description="Not opened by the owner from this repository"
