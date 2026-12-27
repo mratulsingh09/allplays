@@ -20,7 +20,9 @@ import {
 vi.mock('@playwright/test', () => {
     const expect = (locator) => ({
         toHaveCount: async (count) => { if (count !== 1) throw new Error('unexpected target count'); },
-        toBeVisible: (options) => locator.assertVisible(options)
+        toBeVisible: (options) => locator.assertVisible(options),
+        toBeHidden: (options) => locator.assertHidden(options),
+        toBeEnabled: (options) => locator.assertEnabled(options)
     });
     expect.poll = (read) => ({
         toContain: async (expected) => {
@@ -536,5 +538,201 @@ describe('P37 deletion transition', () => {
         expect(f.click).not.toHaveBeenCalled();
         f.abort();
         expect(f.runtime.runtimeIssues()).toHaveLength(1);
+    });
+});
+
+
+describe('P13 profile photo persistence', () => {
+    const base = 'http://localhost:4173/app/';
+    const settings = base + '#/profile/settings';
+    const remove = { kind: 'role', role: 'button', name: 'Remove', exact: true };
+    const save = { kind: 'role', role: 'button', name: 'Save profile', exact: true };
+    const upload = {
+        action: 'uploadSyntheticImage', target: { kind: 'label', name: 'Choose photo', exact: true },
+        mutationId: 'photo', commitMutation: true
+    };
+    const hidden = { action: 'expectHidden', target: remove };
+    const visible = { action: 'expectVisible', target: remove };
+    const commit = { action: 'click', target: save, mutationId: 'photo' };
+    const cleanup = [{ action: 'click', target: remove, mutationId: 'photo' }, commit];
+
+    async function fixture({ existing = false, failsToPersist = '', fleeting = false, saveFails = '' } = {}) {
+        const events = [];
+        const page = Object.assign(new EventEmitter(), { url: () => settings });
+        let persisted = existing;
+        let hydrated = false;
+        let preview = false;
+        let previewPending = false;
+        let savePending = false;
+        let saved = false;
+        const banner = { nodeName: 'SPAN', textContent: 'Profile saved.' };
+        const form = { querySelectorAll: () => saved ? [banner] : [] };
+        let notifySave;
+        let observer;
+        const finishSave = () => {
+            if (!savePending) throw new Error('missing fresh save');
+            savePending = false;
+            events.push('save finished');
+            const phase = preview ? 'upload' : 'cleanup';
+            if (saveFails === phase) return;
+            if (failsToPersist !== phase) persisted = preview;
+            saved = !fleeting;
+            notifySave?.([{ addedNodes: [banner] }]);
+        };
+        page.waitForFunction = async (read, handle) => {
+            expect(handle).toBe(observer);
+            if (savePending) finishSave();
+            if (!await handle.evaluate(read)) throw new Error('missing fresh save');
+            return { dispose: async () => {} };
+        };
+        page.getByLabel = (name, options) => {
+            expect([name, options]).toEqual(['Choose photo', { exact: true }]);
+            return {
+                async assertEnabled() {
+                    if (!hydrated) {
+                        hydrated = true;
+                        preview = persisted;
+                        events.push('hydrate');
+                    }
+                },
+                async setInputFiles() {
+                    events.push('upload');
+                    previewPending = true;
+                }
+            };
+        };
+        page.getByRole = (_role, { name }) => ({
+            getAttribute: async () => null,
+            count: async () => Number(preview),
+            async evaluateHandle(install) {
+                expect(name).toBe('Save profile');
+                vi.stubGlobal('MutationObserver', class {
+                    constructor(callback) { this.callback = callback; }
+                    observe(target) {
+                        expect(target).toBe(form);
+                        notifySave = this.callback;
+                    }
+                    disconnect() { notifySave = undefined; }
+                });
+                try {
+                    const state = install({ closest: () => form });
+                    observer = { evaluate: async (read) => read(state), dispose: async () => {} };
+                    return observer;
+                } finally {
+                    vi.unstubAllGlobals();
+                }
+            },
+            async assertVisible() {
+                if (previewPending) {
+                    preview = true;
+                    previewPending = false;
+                    events.push('preview');
+                }
+                if (!preview) throw new Error('no photo after reload');
+            },
+            async assertHidden() {
+                if (preview) throw new Error('photo still present after reload');
+            },
+            async click() {
+                if (name === 'Remove') {
+                    events.push('remove');
+                    preview = false;
+                    saved = false;
+                } else {
+                    events.push('save');
+                    savePending = true;
+                    if (fleeting || saveFails) finishSave();
+                }
+            }
+        });
+        page.getByText = (text, options) => {
+            expect([text, options]).toEqual(['Profile saved.', { exact: true }]);
+            return {
+                async assertHidden() {
+                    if (saved) throw new Error('stale save confirmation');
+                },
+                async assertVisible() {
+                    if (savePending) finishSave();
+                    if (!saved) throw new Error('missing fresh save');
+                }
+            };
+        };
+        page.reload = async () => {
+            if (savePending) throw new Error('reloaded before save finished');
+            events.push('reload');
+            hydrated = preview = saved = false;
+        };
+        const browser = { newContext: async () => ({ newPage: async () => page, close: async () => {} }) };
+        const contract = {
+            workflowId: 'P13', actors: ['primary'],
+            steps: [hidden, upload, commit, visible], cleanupSteps: cleanup
+        };
+        const runtime = await createParentCoverageRuntime(browser, contract, base);
+        return {
+            events,
+            run: async () => {
+                for (const step of contract.steps) await runtime.executeStep(step);
+            },
+            cleanup: () => executeParentCoverageCleanup(runtime, cleanup),
+            persisted: () => persisted
+        };
+    }
+
+    it('does not upload or remove an existing photo revealed by delayed hydration', async () => {
+        const f = await fixture({ existing: true });
+        await expect(f.run()).rejects.toThrow(/initially empty/);
+        expect(await f.cleanup()).toEqual([]);
+        expect(f.events).toEqual(['hydrate']);
+        expect(f.persisted()).toBe(true);
+    });
+
+    it('waits for preview and both saves, then verifies both persisted states after hydration', async () => {
+        const f = await fixture();
+        await f.run();
+        expect(f.persisted()).toBe(true);
+        expect(await f.cleanup()).toEqual([]);
+        expect(f.persisted()).toBe(false);
+        expect(f.events).toEqual([
+            'hydrate', 'upload', 'preview', 'save', 'save finished', 'reload', 'hydrate',
+            'remove', 'save', 'save finished', 'reload', 'hydrate'
+        ]);
+    });
+
+    it('verifies both persisted states even if save confirmations disappear before polling', async () => {
+        const f = await fixture({ fleeting: true });
+        await f.run();
+        expect(f.persisted()).toBe(true);
+        expect(await f.cleanup()).toEqual([]);
+        expect(f.persisted()).toBe(false);
+        expect(f.events.filter(event => event === 'reload')).toHaveLength(2);
+    });
+
+    it('does not reload or report success when the upload save actually fails', async () => {
+        const f = await fixture({ saveFails: 'upload' });
+        await expect(f.run()).rejects.toThrow(/missing fresh save/);
+        expect(f.events).not.toContain('reload');
+        expect(f.persisted()).toBe(false);
+    });
+
+    it('reports a failed cleanup save even though Remove hid the preview', async () => {
+        const f = await fixture({ saveFails: 'cleanup' });
+        await f.run();
+        expect(await f.cleanup()).toEqual([
+            expect.objectContaining({ error: expect.objectContaining({ message: 'missing fresh save' }) })
+        ]);
+        expect(f.events.filter(event => event === 'reload')).toHaveLength(1);
+        expect(f.persisted()).toBe(true);
+    });
+
+    it('rejects successful upload status without persisted photo', async () => {
+        await expect((await fixture({ failsToPersist: 'upload' })).run()).rejects.toThrow(/no photo after reload/);
+    });
+
+    it('rejects successful cleanup status when the photo returns after hydration', async () => {
+        const f = await fixture({ failsToPersist: 'cleanup' });
+        await f.run();
+        expect(await f.cleanup()).toEqual([
+            expect.objectContaining({ error: expect.objectContaining({ message: 'photo still present after reload' }) })
+        ]);
     });
 });
