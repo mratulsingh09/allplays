@@ -212,7 +212,7 @@ describe('live game overlay page', () => {
         expect(html).toContain('id="away-team-photo"');
         expect(html).toContain('data-score-hidden="false"');
         expect(html).toMatch(/\.panel-tab\s*\{[^}]*min-width:\s*44px;/);
-        expect(html).toContain('js/live-game-overlay.js?v=99');
+        expect(html).toContain('js/live-game-overlay.js?v=100');
     });
 
     it('does not present placeholder score or waiting copy as the loaded game state', () => {
@@ -248,7 +248,7 @@ describe('live game overlay page', () => {
         expect(source).toContain("import('./live-game-state.js?v=71')");
         expect(source).toContain('stateTools.applyResetEventState');
         expect(source).toContain('reconcileOverlayLiveEvents');
-        expect(source).toContain("from './live-game-overlay-model.js?v=36'");
+        expect(source).toContain("from './live-game-overlay-model.js?v=37'");
         expect(source).toContain("import('./live-game-video.js?v=443322')");
         expect(source).not.toContain('loadPublicGameResetIdentity');
         expect(source).toContain('resolvePublicProjectionVideoOptions');
@@ -264,7 +264,7 @@ describe('live game overlay page', () => {
         expect(source).toContain('syncLiveClockAnchor');
         expect(source).toContain("import('./auth.js?v=4433228')");
         expect(source).toContain("import('./live-game-chat.js?v=4')");
-        expect(currentLiveGameSource).toContain("from './live-game-overlay-model.js?v=36'");
+        expect(currentLiveGameSource).toContain("from './live-game-overlay-model.js?v=37'");
         expect(currentLiveGameSource).toContain("from './live-game-video.js?v=443322'");
         expect(currentLiveGameSource).toContain("from './live-game-chat.js?v=4'");
         expect(modelSource).toContain("from './game-replay-video.js?v=3'");

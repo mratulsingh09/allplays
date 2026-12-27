@@ -530,7 +530,8 @@ function normalizeChatMessage(message = {}, index = 0) {
 }
 
 function scoreboardNames(team, game) {
-    const managed = toText(team.name || (game.isHome === false ? game.awayTeamName : game.homeTeamName), 'Home');
+    const gameManagedName = game.isHome === false ? game.awayTeamName : game.homeTeamName;
+    const managed = toText(team.name) || toText(gameManagedName, '–');
     const opponent = toText(game.opponent || game.opponentTeamName || (game.isHome === false ? game.homeTeamName : game.awayTeamName), 'Opponent');
     const venueAway = getTeamScorePair({ ...game, homeScore: 0, awayScore: 1 }).teamScore === 1;
     return venueAway

@@ -127,6 +127,13 @@ describe('manual score sides in the overlay', () => {
 });
 
 describe('live game overlay model', () => {
+    it('uses a dash for an unknown managed team name and preserves known names', () => {
+        expect(createOverlayState({ game: { opponent: 'Sporting Blue' } }).homeName).toBe('–');
+        expect(createOverlayState({ game: { opponent: 'Sporting Blue', isHome: false } }).awayName).toBe('–');
+        expect(createOverlayState({ game: { homeTeamName: 'Game Falcons' } }).homeName).toBe('Game Falcons');
+        expect(createOverlayState({ team: { name: 'QA Falcons' } }).homeName).toBe('QA Falcons');
+    });
+
     it('uses the ordered statsheet completion lifecycle without accepting contradictions', () => {
         expect(hasCompletedReplayLifecycle({ status: 'completed', liveStatus: 'scheduled' })).toBe(true);
         expect(hasCompletedReplayLifecycle({ status: 'completed', liveStatus: 'final' })).toBe(true);

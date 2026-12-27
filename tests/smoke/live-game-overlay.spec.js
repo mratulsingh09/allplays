@@ -2455,6 +2455,25 @@ test('a delayed recorded replay joins the current timeline instead of restarting
     expect(pageErrors).toEqual([]);
 });
 
+for (const viewport of [{ width: 390, height: 844 }, { width: 1280, height: 720 }]) {
+    test(`keeps the home team name neutral while team details load at ${viewport.width}px`, async ({ page }) => {
+        await page.setViewportSize(viewport);
+        await page.addInitScript(() => {
+            window.__OVERLAY_DELAY_TEAM_CONTEXT__ = true;
+            window.__OVERLAY_ACTION_TEST_GAME__ = { homeTeamName: undefined, videoUrl: null };
+        });
+        await stubRealOverlayModules(page);
+
+        await page.goto('/live-game-overlay.html?teamId=team-1&gameId=game-1', { waitUntil: 'domcontentloaded' });
+        await expect(page.locator('#home-score')).toHaveText('3');
+        await expect(page.locator('#home-team-name')).toHaveText('–');
+        await expect(page.locator('.score-team[data-side="home"] .team-side')).toHaveText('Home');
+
+        await page.evaluate(() => window.__OVERLAY_RELEASE_TEAM_CONTEXT__());
+        await expect(page.locator('#home-team-name')).toHaveText('Current Academy');
+    });
+}
+
 test('optional team context retries a transient first read before applying stream settings', async ({ page, baseURL }) => {
     const pageErrors = collectPageErrors(page);
     await page.addInitScript(() => { window.__OVERLAY_FAIL_TEAM_CONTEXT_ONCE__ = true; });
