@@ -5060,7 +5060,7 @@ describe('DiamondScorebook', () => {
     const away = screen.getByRole('group', { name: 'Away · Wolves' });
     const enqueue = vi.mocked(fixture.client.enqueue);
     let persisted: ReturnType<typeof fixture.client.readQueue> = [];
-    enqueue.mockImplementation((command) => (persisted = [{ command, queuedAt: '2026-09-05T12:00:00.000Z' }]));
+    enqueue.mockImplementation((command, identity) => (persisted = [{ ...identity, command, queuedAt: '2026-09-05T12:00:00.000Z' }]));
     vi.mocked(fixture.client.readQueue).mockImplementation(() => persisted);
     fixture.submitCommand.mockImplementationOnce(async (command) => {
       await submit(command);
@@ -5077,7 +5077,7 @@ describe('DiamondScorebook', () => {
     const sent = fixture.submitCommand.mock.calls[0][0];
     expect(persisted.map(({ command }) => command)).toStrictEqual([sent]);
     const accepted = await fixture.client.load(ready.teamId, ready.gameId);
-    expect(accepted.lineups.away.at(-1)).toMatchObject({
+    expect(accepted.lineups.away.find(({ name }) => name === 'Away Guest')).toMatchObject({
       playerId: 'manual:12345678-1234-4234-9234-123456789abc',
       name: 'Away Guest',
       number: null
