@@ -194,17 +194,17 @@ function validP13Contract() {
         workflowId: 'P13', title: catalog.workflows[12].title, actors: ['primary'],
         mutatesProduction: true, cleanupRequired: true,
         steps: [
-            { action: 'expectHidden', target: remove },
+            { action: 'expectHidden', target: { ...remove } },
             {
                 action: 'uploadSyntheticImage', target: { kind: 'label', name: 'Choose photo', exact: true },
                 mutationId: 'profile-image', commitMutation: true
             },
-            { action: 'click', target: save, mutationId: 'profile-image' },
-            { action: 'expectVisible', target: remove }
+            { action: 'click', target: { ...save }, mutationId: 'profile-image' },
+            { action: 'expectVisible', target: { ...remove } }
         ],
         cleanupSteps: [
-            { action: 'click', target: remove, mutationId: 'profile-image' },
-            { action: 'click', target: save, mutationId: 'profile-image' }
+            { action: 'click', target: { ...remove }, mutationId: 'profile-image' },
+            { action: 'click', target: { ...save }, mutationId: 'profile-image' }
         ]
     });
 }
@@ -988,6 +988,53 @@ describe('parent coverage contract boundary', () => {
         }, catalog, 'P12')).toThrow(/exact mutated control|exactly match/);
     });
 
+    it.each([
+        ['stale upload locator', (c) => c.steps[1].target.name = 'Profile image'],
+        ['stale remove locator', (c) => c.steps[0].target.name = 'Remove image'],
+        ['stale save locator', (c) => c.steps[2].target.name = 'Save'],
+        ['wrong actor', (c) => { c.actors.push('peer'); c.steps[0].actor = 'peer'; }],
+        ['scoped absence', (c) => c.steps[0].scope = '{RUN_MARKER}'],
+        ['late absence', (c) => c.steps.splice(2, 0, c.steps.shift())],
+        ['early verification', (c) => c.steps.splice(2, 0, c.steps.splice(3, 1)[0])],
+        ['duplicate upload', (c) => c.steps.splice(2, 0, structuredClone(c.steps[1]))],
+        ['missing save', (c) => c.steps.splice(2, 1)],
+        ['missing cleanup save', (c) => c.cleanupSteps.pop()],
+        ['reordered cleanup', (c) => c.cleanupSteps.reverse()]
+    ])('rejects unsafe P13 sequence: %s', (_name, change) => {
+        const contract = validP13Contract();
+        change(contract);
+        expect(() => validateContract(contract, catalog, 'P13')).toThrow();
+    });
+
+    it('keeps the run-marker scope mandatory for the P14 photo inverse', () => {
+        const label = (name) => ({ kind: 'label', name, exact: true });
+        const button = (name) => ({ kind: 'role', role: 'button', name, exact: true });
+        const name = label('Name');
+        const remove = button('Remove image');
+        const save = button('Save');
+        const mutationId = 'child-profile';
+        const contract = validContract({
+            workflowId: 'P14', title: catalog.workflows[13].title, actors: ['primary'],
+            mutatesProduction: true, cleanupRequired: true,
+            steps: [
+                { action: 'expectHidden', target: remove },
+                { action: 'rememberControl', target: name, option: 'original-name' },
+                { action: 'fill', target: name, value: '{RUN_MARKER}', mutationId },
+                { action: 'uploadSyntheticImage', target: label('Photo'), mutationId, commitMutation: true },
+                { action: 'click', target: save, mutationId },
+                { action: 'expectVisible', target: { kind: 'text', name: 'Saved', exact: true } }
+            ],
+            cleanupSteps: [
+                { action: 'click', target: remove, mutationId, scope: '{RUN_MARKER}' },
+                { action: 'restoreControl', target: name, option: 'original-name', mutationId },
+                { action: 'click', target: save, mutationId }
+            ]
+        });
+        expect(validateContract(contract, catalog, 'P14').workflowId).toBe('P14');
+        delete contract.cleanupSteps[0].scope;
+        expect(() => validateContract(contract, catalog, 'P14')).toThrow(/inverse cleanup must be bound/);
+    });
+
     it('binds uploaded and clicked mutations to a completed operation and exact entity scope', () => {
         const profileImage = validP13Contract();
         expect(validateContract(profileImage, catalog, 'P13').workflowId).toBe('P13');
@@ -1003,7 +1050,7 @@ describe('parent coverage contract boundary', () => {
                 const { commitMutation, ...withoutCommit } = step;
                 return withoutCommit;
             })
-        }, catalog, 'P13')).toThrow(/exactly one trusted completed forward operation/);
+        }, catalog, 'P13')).toThrow(/P13 requires one primary photo sequence/);
 
         const task = validP20Contract();
         expect(() => validateContract({

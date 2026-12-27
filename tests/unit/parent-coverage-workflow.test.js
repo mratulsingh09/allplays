@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
@@ -40,6 +41,35 @@ describe('parent coverage workflow trust boundary', () => {
         expect(validation).toContain('[[ "$(jq -r \'.files[0].filename // ""\' <<<"$commit_json")" == "$expected_path" ]]');
         expect(source).toContain('Download declarative contract as untrusted data');
         expect(source).toContain('Validate contract boundary');
+    });
+
+    it.each([['P13', 0], ['P36', 1]])('matches a P13 request against a %s-only commit', (fileId, status) => {
+        const validation = workflow.jobs['run-contract'].steps.find(
+            (step) => step.name === 'Validate immutable request'
+        ).run;
+        const sha = 'a'.repeat(40);
+        const response = JSON.stringify({ parents: [{}], files: [{ filename: `tests/parent-census/contracts/${fileId}.json` }] });
+        const result = spawnSync('bash', ['-c', `
+            gh() {
+                case "$*" in
+                    *git/ref/heads/*) printf '%s' "$CONTRACT_SHA" ;;
+                    *commits/*) printf '%s' "$FAKE_COMMIT" ;;
+                    *) return 2 ;;
+                esac
+            }
+            ${validation}
+        `], {
+            encoding: 'utf8',
+            env: {
+                PATH: process.env.PATH, WORKFLOW_ID: 'P13', CONTRACT_SHA: sha,
+                CONTRACT_REF: 'paulbot/parent-coverage-census-20261227',
+                CONTRACT_DIGEST: 'b'.repeat(64), GITHUB_REPOSITORY: 'synthetic/allplays',
+                FAKE_COMMIT: response
+            }
+        });
+        expect(result.error).toBeUndefined();
+        expect(result.stderr).toBe('');
+        expect(result.status).toBe(status);
     });
 
     it('does not paste workflow-dispatch inputs directly into shell', () => {
