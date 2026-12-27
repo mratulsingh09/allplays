@@ -87,27 +87,7 @@ function validP20Contract() {
 }
 
 function validP21Contract() {
-    const button = (name) => ({ kind: 'role', role: 'button', name, exact: true });
-    return validContract({
-        workflowId: 'P21', title: catalog.workflows[20].title, actors: ['primary'],
-        mutatesProduction: true, cleanupRequired: true,
-        steps: [
-            { action: 'click', target: button('Offer Ride') },
-            {
-                action: 'fill', target: { kind: 'label', name: 'Note', exact: true },
-                value: '{RUN_MARKER}', mutationId: 'ride-create'
-            },
-            { action: 'click', target: button('Save'), mutationId: 'ride-create', commitMutation: true },
-            { action: 'click', target: button('Close'), mutationId: 'ride-close', scope: '{RUN_MARKER}', commitMutation: true },
-            { action: 'click', target: button('Reopen'), mutationId: 'ride-reopen', scope: '{RUN_MARKER}', commitMutation: true },
-            { action: 'expectText', target: { kind: 'text', name: '{RUN_MARKER}', exact: true }, value: '{RUN_MARKER}' }
-        ],
-        cleanupSteps: [
-            { action: 'click', target: button('Close'), mutationId: 'ride-reopen', scope: '{RUN_MARKER}' },
-            { action: 'click', target: button('Reopen'), mutationId: 'ride-close', scope: '{RUN_MARKER}' },
-            { action: 'click', target: button('Close'), mutationId: 'ride-create', scope: '{RUN_MARKER}' }
-        ]
-    });
+    return JSON.parse(readFileSync('tests/parent-census/examples/P21.json', 'utf8'));
 }
 
 function validP23Contract() {
@@ -223,7 +203,7 @@ describe('parent coverage contract boundary', () => {
         expect(context.actionFields.click).toContain('mutationId');
         expect(context.actionConstraints.click).toMatchObject({
             phases: ['execution', 'cleanup'],
-            target: { kinds: ['role'], roles: ['button', 'link'], exact: true }
+            target: { kinds: ['role'], roles: ['button'], exact: true }
         });
         const p21Targets = new RegExp(
             context.mutationTargetPatterns.primary.pattern,
@@ -236,7 +216,8 @@ describe('parent coverage contract boundary', () => {
         expect(p21Targets.test('Close offer')).toBe(false);
         expect(p21Targets.test('Create offer')).toBe(false);
         expect(context.orderedEvidence.map(({ action }) => action).filter(Boolean)).toEqual([
-            'click', 'fill', 'click', 'click', 'click', 'click'
+            'login', 'goto', 'expectVisible', 'expectVisible', 'click', 'fill', 'click', 'click',
+            'click', 'expectVisible', 'click', 'click', 'click'
         ]);
         expect(context.reversibleClickInverses).toContainEqual(['save', 'close']);
         expect(context.reversibleClickInverses).toContainEqual(['close', 'reopen']);
@@ -1151,6 +1132,38 @@ describe('parent coverage contract boundary', () => {
             ...contract,
             cleanupSteps: contract.cleanupSteps.slice(1)
         }, catalog, 'P36')).toThrow(/same mutationId|trusted target-specific inverse/);
+    });
+
+    it('allows optional ride settings only in the marked creation form', () => {
+        const ride = validP21Contract();
+        ride.steps.splice(5, 0,
+            { action: 'fill', target: { kind: 'label', name: 'Seats', exact: true }, value: '2', mutationId: 'ride-create' },
+            { action: 'select', target: { kind: 'label', name: 'Direction', exact: true }, option: 'To event', mutationId: 'ride-create' }
+        );
+        expect(validateContract(ride, catalog, 'P21')).toBe(ride);
+        ride.steps[5].value = '13';
+        expect(() => validateContract(ride, catalog, 'P21')).toThrow(/P21/);
+    });
+
+    it('rejects unsafe P21 routes, targets, order, evidence and extra actions', () => {
+        for (const change of [
+            (s) => { s[1].route = '/schedule/{TEAM_ID}/{EVENT_ID}'; },
+            (s) => s.splice(4, 1),
+            (s) => { s[5].value = 'prefix {RUN_MARKER}'; },
+            (s) => { s[5].mutationId = 'ride-close'; },
+            (s) => { s[6].target.role = 'link'; },
+            (s) => { [s[7], s[8]] = [s[8], s[7]]; },
+            (s, c) => { s[7].scope = c[1].scope = 'another'; },
+            (s) => { s[9].target.name = 'Your offer'; },
+            (s) => { delete s[9].scope; },
+            (s) => { s[9].target = { kind: 'text', name: 'Close', exact: true }; },
+            (s) => s.splice(5, 0, s[4]),
+            (s, c) => c.push(c[2])
+        ]) {
+            const contract = validP21Contract();
+            change(contract.steps, contract.cleanupSteps);
+            expect(() => validateContract(contract, catalog, 'P21')).toThrow();
+        }
     });
 
     it('makes multi-operation rideshare coverage possible and unwinds it in reverse', () => {

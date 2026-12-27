@@ -1766,6 +1766,7 @@ describe('ScheduleEventDetail nav visibility', () => {
       children: []
     });
 
+    scheduleServiceMocks.loadParentScheduleRideOffers.mockResolvedValue([]);
     const availabilityRender = renderScheduleEventDetailWithLocation('/schedule/team-1/game-1?childId=player-1&section=availability');
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: 'Availability' })).toBeTruthy();
@@ -1993,6 +1994,19 @@ describe('ScheduleEventDetail rideshare permissions', () => {
     cleanup();
   });
 
+  it('identifies the driver and exact note on a deep-linked ride', async () => {
+    scheduleServiceMocks.loadParentScheduleRideOffers.mockResolvedValueOnce([{
+      id: 'mine', sourceGameId: 'game-1', driverUserId: auth.user!.uid, driverName: 'Driver',
+      seatCapacity: 3, seatCountConfirmed: 0, direction: 'to', note: 'QA note', status: 'open', requests: []
+    }]);
+    renderScheduleEventDetailWithLocation('/schedule/team-1/game-1?section=rideshare');
+    const note = await screen.findByText('QA note');
+    expect(note.hasAttribute('data-ride-note')).toBe(true);
+    expect(note.closest('article')?.dataset.rideId).toBe('mine');
+    expect(note.closest('article')?.dataset.rideOwner).toBe('true');
+    expect(note.closest('section')?.dataset.rideReady).toBe('true');
+  });
+
   it('lets team admins manage non-owned rideshare requests from the rideshare tab', async () => {
     renderScheduleEventDetail({
       ...auth,
@@ -2014,6 +2028,7 @@ describe('ScheduleEventDetail rideshare permissions', () => {
     fireEvent.click(screen.getAllByRole('button', { name: 'Rideshare' })[0]);
 
     expect(await screen.findByRole('button', { name: 'Close' })).toBeTruthy();
+    expect(screen.getByText('Dana Driver').closest('article')?.dataset.rideOwner).toBe('false');
     expect(screen.getByRole('button', { name: 'Confirm' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Waitlist' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Decline' })).toBeTruthy();
