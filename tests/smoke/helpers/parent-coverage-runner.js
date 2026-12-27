@@ -255,7 +255,11 @@ export async function clickAndExpectGoogleAuth(page, target, timeout = 20_000) {
     });
 }
 
-export async function restoreHouseholdAccess(page, email, appBaseUrl, reload) {
+export async function restoreHouseholdAccess(page, email, appBaseUrl, reload, runMarker) {
+    const marker = runMarker?.trim();
+    if (!marker) throw new Error('run-scoped household restoration marker is unavailable');
+    const escapedMarker = marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const relation = page.getByText(new RegExp(`^${escapedMarker}\\s+for\\s+`, 'i'));
     await assertAllowedPage(page, appBaseUrl, 'P27');
     const household = page.locator('section').filter({
         has: page.getByRole('heading', {
@@ -264,9 +268,9 @@ export async function restoreHouseholdAccess(page, email, appBaseUrl, reload) {
     });
     const revoke = household.locator('.rounded-xl').filter({
         has: page.getByText(email, { exact: true })
-    }).getByRole('button', { name: /^Revoke .+ access to .+$/ }).filter({ visible: true });
+    }).filter({ has: relation }).getByRole('button', { name: /^Revoke .+ access to .+$/ }).filter({ visible: true });
     // Count actual controls, not email occurrences: a linked contact may have
-    // the same email, and two revocable memberships must remain ambiguous.
+    // the same email, and two matching revoke controls must remain ambiguous.
     await expect(revoke, 'bounded household restoration target is unavailable or ambiguous')
         .toHaveCount(1, { timeout: 20_000 });
     await revoke.click();
@@ -684,7 +688,7 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         }
         if (step.action === 'restoreHouseholdAccess') {
             await restoreHouseholdAccess(page, actorCredentials('lifecycle').email, appBaseUrl, () =>
-                withControlledNavigation(page, () => page.reload({ waitUntil: 'domcontentloaded' })));
+                withControlledNavigation(page, () => page.reload({ waitUntil: 'domcontentloaded' })), variables.RUN_MARKER);
             return;
         }
         const target = await locatorFor(page, step.target, variables, step.scope);

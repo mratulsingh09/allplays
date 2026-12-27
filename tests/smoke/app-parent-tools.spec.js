@@ -43,6 +43,8 @@ function appUrl(baseURL, hashPath) {
     return url.toString();
 }
 
+const p27RunMarker = 'P27 run [1]';
+
 const parentHouseholdServiceMock = `
     export async function loadParentHouseholdInviteModel(user) {
         window.__parentToolLoadCounts.household += 1;
@@ -62,7 +64,7 @@ const parentHouseholdServiceMock = `
                 email: 'caregiver@example.com',
                 status: window.__p27Fixture || 'active',
                 organizerUserId: 'user-1',
-                relation: 'Caregiver',
+                relation: window.__p27Relation || 'Caregiver',
                 teamName: 'Bears',
                 playerName: 'Pat Star',
                 playerNumber: '9'
@@ -881,17 +883,54 @@ test('mobile household panel confirms revocation and removes the caregiver membe
 for (const status of ['active', 'pending']) {
     test(`P27 runner revokes the ${status} membership while leaving its duplicate linked contact`, async ({ page, baseURL }) => {
         await mockParentToolsModules(page);
-        await page.addInitScript((fixtureStatus) => { window.__p27Fixture = fixtureStatus; }, status);
+        await page.addInitScript(({ fixtureStatus, relation }) => {
+            window.__p27Fixture = fixtureStatus;
+            window.__p27Relation = relation;
+        }, { fixtureStatus: status, relation: p27RunMarker });
         const url = appUrl(baseURL, '/parent-tools/household');
         await page.goto(url, { waitUntil: 'domcontentloaded' });
         const email = 'caregiver@example.com';
         await expect(page.getByText(email, { exact: true })).toHaveCount(2);
 
         await restoreHouseholdAccess(page, email, new URL('/', url).href, () =>
-            page.reload({ waitUntil: 'domcontentloaded' }));
+            page.reload({ waitUntil: 'domcontentloaded' }), p27RunMarker);
 
         await expect(page.getByText(email, { exact: true })).toHaveCount(1);
         await expect(page.getByRole('button', { name: `Copy ${email}`, exact: true })).toBeVisible();
+    });
+}
+
+for (const { description, marker, relation, error } of [
+    {
+        description: 'the matching email is on a non-run membership',
+        marker: p27RunMarker,
+        relation: 'Caregiver',
+        error: 'bounded household restoration target is unavailable or ambiguous'
+    },
+    {
+        description: 'the run marker is blank',
+        marker: ' ',
+        relation: p27RunMarker,
+        error: 'run-scoped household restoration marker is unavailable'
+    }
+]) {
+    test(`P27 runner leaves household access alone when ${description}`, async ({ page, baseURL }) => {
+        await mockParentToolsModules(page);
+        await page.addInitScript((fixtureRelation) => {
+            window.__p27Fixture = 'active';
+            window.__p27Relation = fixtureRelation;
+        }, relation);
+        const url = appUrl(baseURL, '/parent-tools/household');
+        await page.goto(url, { waitUntil: 'domcontentloaded' });
+        const email = 'caregiver@example.com';
+        await expect(page.getByText(email, { exact: true })).toHaveCount(2);
+
+        await expect(restoreHouseholdAccess(page, email, new URL('/', url).href, () =>
+            page.reload({ waitUntil: 'domcontentloaded' }), marker)).rejects.toThrow(error);
+
+        await expect(page.getByRole('dialog', { name: 'Revoke household access?', exact: true })).not.toBeVisible();
+        await expect(page.getByRole('button', { name: /^Revoke .+ access to .+$/ })).toBeVisible();
+        expect(await page.evaluate(() => window.__householdRevocations || [])).toEqual([]);
     });
 }
 
