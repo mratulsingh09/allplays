@@ -1,5 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { readFile } from "node:fs/promises";
+import { commitStandardTrackerFinishData } from "../../js/track-finish.js";
+import { getLiveStatsEpoch } from "../../js/live-aggregate-stats.js";
 import { buildDiamondStatConfigSnapshotHash } from "../../js/diamond-stat-presentation.js";
 
 const STORE_KEY = "__gamePostGameStatEditorStore";
@@ -512,7 +514,7 @@ async function installMocks(
             localStorage.setItem(STORE_KEY, JSON.stringify(store));
         }
 
-        function createSnapshot(entries) {
+        function createSnapshot(entries, metadata = { fromCache: false, hasPendingWrites: false }) {
             const docs = entries.map(([id, data, path]) => ({
                 id,
                 ref: { path },
@@ -522,6 +524,7 @@ async function installMocks(
             }));
             return {
                 docs,
+                metadata,
                 size: docs.length,
                 forEach(callback) {
                     docs.forEach((doc) => callback(doc));
@@ -570,7 +573,7 @@ async function installMocks(
                     store.config.id,
                     store.config,
                     'teams/' + store.team.id + '/statTrackerConfigs/' + store.config.id
-                ]] : []);
+                ]] : [], store.configMetadata);
             }
 
             if (path.endsWith('/events')) {
@@ -579,7 +582,10 @@ async function installMocks(
                 if (store.game?.trackingEngine === 'diamond-v2') {
                     throw new Error('Diamond reports must not read the legacy event collection.');
                 }
-                return createSnapshot([]);
+                if (store.denyEvents && !window.__GAME_TEST_AUTH_UID__) throw new Error('permission-denied');
+                return createSnapshot((store.periodEvents || []).map((data, id) => [
+                    String(id), data, path + '/' + id
+                ]), store.eventMetadata);
             }
 
             return createSnapshot([]);
@@ -625,6 +631,14 @@ async function installMocks(
 
         export async function getDocs(ref) {
             const store = loadStore();
+            if (ref.path.endsWith('/events') && store.holdNextPeriodEvents) {
+                store.holdNextPeriodEvents = false;
+                saveStore(store);
+                const snapshot = buildSnapshot(ref.path);
+                return new Promise(resolve => {
+                    window.__RELEASE_PERIOD_EVENTS__ = () => resolve(snapshot);
+                });
+            }
             if (ref.path.endsWith('/privatePlayerStats')) {
                 const snapshot = buildSnapshot(ref.path);
                 const shouldHold = store.holdNextPrivatePlayerStatsRead === true;
@@ -3093,4 +3107,167 @@ test("legacy replay controls do not offer a write for noncanonical uppercase lif
   });
   await expect.poll(() => pageErrors).toEqual([]);
   await expect(page.locator("#replay-video-admin")).toBeHidden();
+});
+
+function periodScoreScenario() {
+  const scenario = createScenario();
+  Object.assign(scenario.game, {
+    isHome: false, scoreOrientation: "venue", homeScore: 14, awayScore: 18,
+    opponent: undefined, opponentTeamName: "Visitors <&>"
+  });
+  scenario.team.name = "<Tracked> " + "LongLabel".repeat(8);
+  delete scenario.game.statTrackerConfigId;
+  scenario.periodEvents = [[3, 3, -2, -3, 0], [2, 3, -2, -1], [3, -3], [2, 2, -2, -1]]
+    .flatMap((quarter, index) => quarter.map(points => {
+      const statKey = points ? "PTS" : "REB";
+      const value = Math.abs(points) || 1;
+      return {
+        period: "Q" + (index + 1), statKey, type: "stat", isOpponent: points < 0,
+        value, timestamp: 2000, text: (points < 0 ? "Opp #8" : "#4") + " " + statKey + " +" + value,
+      };
+    }));
+  return scenario;
+}
+
+for (const width of [320, 1280]) {
+  test(`basketball period scores match the away report and outlast play filters (${width}px)`, async ({ page }) => {
+    const scenario = periodScoreScenario();
+    if (width === 320) {
+      // Use long, wrappable names to isolate report-column overflow from the header.
+      scenario.team.name = "<Tracked> Basketball Club";
+      scenario.game.opponentTeamName = "Visitors <&> Junior Basketball Association";
+    }
+    await page.setViewportSize({ width, height: 900 });
+    await installMocks(page, scenario, width === 320 ? { anonymousAuth: true } : {});
+    await page.goto("/game.html#teamId=team-1&gameId=game-1");
+    const table = page.getByRole("table", { name: "Scoring by period" });
+    await expect(table.getByRole("columnheader")).toHaveText(["Team", "Q1", "Q2", "Q3", "Q4", "Total"]);
+    const cells = table.getByRole("cell");
+    const scores = ["6", "5", "3", "4", "18", "5", "3", "3", "3", "14"];
+    await expect(cells).toHaveText(scores);
+    await expect(table.getByRole("rowheader")).toHaveText([scenario.team.name, scenario.game.opponentTeamName]);
+    await expect(page.locator("#game-header h1")).toContainText(scenario.game.opponentTeamName);
+    const region = page.getByRole("region", { name: "Scoring by period" });
+    await region.focus();
+    await expect(region).toBeFocused();
+    if (width === 320) {
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+      const bounds = await region.boundingBox();
+      expect(bounds.x + bounds.width).toBeLessThanOrEqual(width);
+      expect(await region.evaluate(el => el.scrollWidth - el.clientWidth)).toBeGreaterThan(0);
+      expect(await region.evaluate(el => el.scrollLeft)).toBe(0);
+      await page.keyboard.press("ArrowRight");
+      await expect.poll(() => region.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
+      for (let i = 0; i < 8; i += 1) await page.keyboard.press("ArrowRight");
+      await expect.poll(() => region.evaluate(el => el.scrollWidth - el.scrollLeft - el.clientWidth)).toBeLessThanOrEqual(1);
+      const total = await table.getByRole("columnheader", { name: "Total" }).boundingBox();
+      expect(total.x + total.width).toBeLessThanOrEqual(bounds.x + bounds.width);
+      expect(await page.evaluate(() => window.scrollX)).toBe(0);
+    }
+    for (const [filter, count] of [["Q1", 5], ["Q2", 4], ["Q3", 2], ["Q4", 4], ["all", 15]]) {
+      await page.locator(`[data-pbp-filter="${filter}"]`).click();
+      await expect(page.locator("#game-log > div > div")).toHaveCount(count);
+      await expect(cells).toHaveText(scores);
+    }
+  });
+}
+
+test("basketball period scores require current, complete and authorized evidence", async ({ page }) => {
+  const scenario = periodScoreScenario();
+  scenario.denyEvents = true;
+  await installMocks(page, scenario, { controllableAuth: true });
+  await page.goto("/game.html#teamId=team-1&gameId=game-1");
+  const table = page.getByRole("table", { name: "Scoring by period" });
+  const apply = changes => page.evaluate(({ key, changes }) => {
+    const store = JSON.parse(localStorage.getItem(key));
+    Object.assign(store, changes);
+    localStorage.setItem(key, JSON.stringify(store));
+    window.__GAME_AUTH_CALLBACK__(null);
+    window.__GAME_AUTH_CALLBACK__({ uid: "coach-1" });
+  }, { key: STORE_KEY, changes });
+  const expectNoTable = async changes => {
+    await apply(changes);
+    await expect(page.locator("#game-log > div > div")).toHaveCount(15);
+    await expect(table).toHaveCount(0);
+  };
+  await expect(table).toBeVisible();
+  await expectNoTable({ eventMetadata: { fromCache: true, hasPendingWrites: false } });
+  await expectNoTable({ eventMetadata: { fromCache: false, hasPendingWrites: true } });
+  await expectNoTable({ eventMetadata: null });
+
+  const freshEvents = { fromCache: false, hasPendingWrites: false };
+  const trackerFinal = { ...scenario.game, scoreOrientation: "team-opponent", homeScore: 18, awayScore: 14 };
+  const explicitFinal = { ...trackerFinal, homeScore: 2, awayScore: 1, teamScore: "18", opponentScore: "14" };
+  await apply({ eventMetadata: freshEvents, game: trackerFinal });
+  await expect(table.getByRole("cell")).toHaveText(["6", "5", "3", "4", "18", "5", "3", "3", "3", "14"]);
+  await apply({ game: explicitFinal });
+  await expect(table).toBeVisible();
+  await expectNoTable({ game: { ...explicitFinal, sport: "Soccer" } });
+  await expectNoTable({ game: { ...explicitFinal, status: "cancelled" } });
+  await expectNoTable({ game: { ...explicitFinal, status: "scheduled", liveStatus: "scheduled" } });
+  await expectNoTable({ game: explicitFinal, team: { ...scenario.team, sport: undefined } });
+  await expectNoTable({ game: { ...trackerFinal, awayScore: undefined }, team: { ...scenario.team, sport: "bAsKeTbAlL" } });
+
+  const shutout = scenario.periodEvents.map(event => event.isOpponent ? { ...event, statKey: "REB", text: "Opp #8 REB +1" } : event);
+  await apply({ game: { ...trackerFinal, awayScore: 0 }, periodEvents: shutout });
+  await expect(table.getByRole("row").last().getByRole("cell")).toHaveText(["0", "0", "0", "0", "0"]);
+
+  await apply({ holdNextPeriodEvents: true });
+  await page.waitForFunction(() => typeof window.__RELEASE_PERIOD_EVENTS__ === "function");
+  await expect(table).toHaveCount(0);
+  await page.evaluate(() => {
+    window.__GAME_AUTH_CALLBACK__(null);
+    window.__RELEASE_PERIOD_EVENTS__();
+  });
+  await expect(page.locator("main")).toContainText(/error loading game|permission/i);
+  await expect(table).toHaveCount(0);
+  await page.reload();
+  await expect(table).toBeVisible();
+});
+
+test("configured basketball period scores use tracker Finish events and reject a later same-ID edit", async ({ page }) => {
+  const scenario = createScenario();
+  scenario.config = { id: "cfg-1", columns: ["PTS", "Baskets"], scoringColumn: "Baskets", updatedAt: { seconds: 1 } };
+  const recorded = { Baskets: [[2, 1], [1, 2], [3, 1], [2, 1]], PTS: [[1, 2], [3, 1], [2, 1], [2, 1]] };
+  const gameLog = Object.entries(recorded).flatMap(([statKey, quarters]) => quarters.flatMap((sides, period) =>
+    sides.map((value, side) => ({
+      text: (side ? "Opp #8" : "#4") + " " + statKey + " +" + value,
+      ts: 2000, period: "Q" + (period + 1), clock: "1:00",
+      undoData: { statKey, value, type: "stat", isOpponent: Boolean(side) },
+    }))
+  ));
+  scenario.periodEvents = [];
+  await commitStandardTrackerFinishData({
+    teamId: scenario.team.id, gameId: scenario.game.id, currentUserUid: "coach-1",
+    expectedEpoch: getLiveStatsEpoch(scenario.game), gameLog,
+    finalHome: 8, finalAway: 5, statTrackerConfig: scenario.config,
+    doc: (_db, ...segments) => ({ path: segments.join("/") }),
+    runTransaction: (_db, run) => run({
+      get: async () => ({ data: () => scenario.game }),
+      set: (_ref, data) => scenario.periodEvents.push(data),
+      update: (_ref, patch) => Object.assign(scenario.game, patch),
+    }),
+  });
+  expect(scenario.periodEvents).toHaveLength(16);
+  await installMocks(page, scenario, { controllableAuth: true });
+  await page.goto("/game.html#teamId=team-1&gameId=game-1");
+  const table = page.getByRole("table", { name: "Scoring by period" });
+  const scores = ["2", "1", "3", "2", "8", "1", "2", "1", "1", "5"];
+  const apply = changes => page.evaluate(({ key, changes }) => {
+    const store = JSON.parse(localStorage.getItem(key));
+    Object.assign(store, changes);
+    localStorage.setItem(key, JSON.stringify(store));
+    window.__GAME_AUTH_CALLBACK__(null);
+    window.__GAME_AUTH_CALLBACK__({ uid: "coach-1" });
+  }, { key: STORE_KEY, changes });
+  await expect(table.getByRole("cell")).toHaveText(scores);
+  await apply({ configMetadata: { fromCache: true, hasPendingWrites: false } });
+  await expect(page.locator("#game-log > div > div")).toHaveCount(16);
+  await expect(table).toHaveCount(0);
+  await apply({ configMetadata: { fromCache: false, hasPendingWrites: false } });
+  await expect(table.getByRole("cell")).toHaveText(scores);
+  await apply({ config: { ...scenario.config, scoringColumn: "PTS", updatedAt: { seconds: 3 } } });
+  await expect(page.locator("#game-log > div > div")).toHaveCount(16);
+  await expect(table).toHaveCount(0);
+  await expect(page.locator("#game-header .font-mono")).toHaveText(["8", "5"]);
 });

@@ -380,6 +380,148 @@ export function renderTeamPerformanceGraphs({
     `;
 }
 
+const BASKETBALL_PERIODS = ['Q1', 'Q2', 'Q3', 'Q4', 'OT'];
+const BASKETBALL_POINTS_KEYS = ['PTS', 'POINTS', 'GOALS'];
+const BASKETBALL_STAT_KEYS = ['REB', 'AST', 'STL', 'BLK', 'TO', 'PF', 'FOULS', 'FGM', 'FGA'];
+const normalizePeriodStat = value => typeof value === 'string' ? value.trim().toUpperCase() : '';
+
+function readPeriodInteger(value, pattern) {
+    const number = typeof value === 'string' && pattern.test(value.trim()) ? Number(value) : value;
+    return Number.isSafeInteger(number) ? number : NaN;
+}
+
+function periodTimestampMs(value) {
+    if (typeof value === 'number') return value;
+    if (!value || typeof value !== 'object') return NaN;
+    if (typeof value.toMillis === 'function') return value.toMillis();
+    if (value instanceof Date) return value.getTime();
+    const nanos = value.nanoseconds ?? 0;
+    if (!Number.isSafeInteger(value.seconds) || !Number.isInteger(nanos) || nanos < 0 || nanos >= 1e9) return NaN;
+    return value.seconds * 1000 + nanos / 1e6;
+}
+
+function getBasketballPeriodScores(events, { configId, config, teamFinal, opponentFinal }) {
+    const finals = [teamFinal, opponentFinal].map(value => readPeriodInteger(value, /^\d+$/));
+    if (finals.some(value => !Number.isSafeInteger(value) || value < 0)) return null;
+
+    const expectedConfigId = String(configId ?? '').trim();
+    let scoringKeys = BASKETBALL_POINTS_KEYS;
+    let configEditedAt = null;
+    let configuredColumns = [];
+    if (expectedConfigId) {
+        if (String(config?.id ?? '').trim() !== expectedConfigId || !Array.isArray(config.columns)) return null;
+        configuredColumns = config.columns.map(normalizePeriodStat).filter(Boolean);
+        const configured = normalizePeriodStat(config.scoringColumn);
+        const key = configured && configuredColumns.includes(configured)
+            ? configured : configuredColumns.find(column => BASKETBALL_POINTS_KEYS.includes(column));
+        if (!key) return null;
+        scoringKeys = [key];
+        // Config IDs are mutable; a later edit cannot identify the historical scoring key.
+        if (Object.hasOwn(config, 'updatedAt')) {
+            configEditedAt = periodTimestampMs(config.updatedAt);
+            if (!Number.isFinite(configEditedAt)) return null;
+        }
+    }
+
+    // Only interpret signed stat lines, not matching words buried in notes or names.
+    const knownKeys = new Set([...BASKETBALL_POINTS_KEYS, ...BASKETBALL_STAT_KEYS, ...configuredColumns]);
+    const statPatterns = new Map();
+    const parseStatText = (text, explicitKey) => {
+        if (!statPatterns.has(explicitKey)) {
+            const keys = [...new Set([...knownKeys, explicitKey].filter(Boolean))];
+            const pattern = keys.map(key => key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+            statPatterns.set(explicitKey, new RegExp(
+                `^(?:\\(opp\\)\\s*|Opp\\s+.+?\\s+|#\\S*\\s+)?(?:([+-]\\S+?)\\s*(${pattern})|(${pattern})\\s+([+-]\\S+?))$`, 'i'
+            ));
+        }
+        const match = statPatterns.get(explicitKey).exec(text);
+        return match && { key: normalizePeriodStat(match[2] || match[3]), delta: readPeriodInteger(match[1] || match[4], /^[+-]\d+$/) };
+    };
+
+    const sums = BASKETBALL_PERIODS.map(() => [0, 0]);
+    const evidencedPeriods = new Set();
+    let scored = false;
+    for (const event of events) {
+        const period = normalizePeriodStat(event?.period);
+        const index = BASKETBALL_PERIODS.indexOf(period);
+        const type = normalizePeriodStat(event?.type);
+        const explicitKey = normalizePeriodStat(event?.statKey);
+        const typeKey = knownKeys.has(type) ? type : '';
+        const texts = [event?.text, event?.message].filter(text => typeof text === 'string').map(text => text.trim());
+        const parsedTexts = texts.flatMap(text => {
+            const stat = parseStatText(text, explicitKey);
+            return stat ? [{ ...stat, opponent: /^(?:\(opp\)|Opp\s)/i.test(text) }] : [];
+        });
+        const key = explicitKey || typeKey || parsedTexts[0]?.key;
+        if (type === 'STAT' && !key) return null;
+        if (configEditedAt !== null && key) {
+            const timestamp = periodTimestampMs(event.timestamp);
+            if (!Number.isFinite(timestamp) || timestamp <= configEditedAt) return null;
+        }
+        const delta = event?.value == null ? parsedTexts[0]?.delta : readPeriodInteger(event.value, /^[+-]?\d+$/);
+        if (!scoringKeys.includes(key)) {
+            const validNonScoringStat = key && Number.isSafeInteger(delta) && delta !== 0
+                && (event.value != null || parsedTexts.every(stat => stat.key === key && stat.delta === delta));
+            const transition = texts.some(text => /^Period changed:\s*(Q[1-4]|OT)\s*→\s*(Q[1-4]|OT)$/i.exec(text)?.[2]?.toUpperCase() === period);
+            if (index >= 0 && (validNonScoringStat || transition)) evidencedPeriods.add(period);
+            continue;
+        }
+        if (index < 0 || (explicitKey && typeKey && explicitKey !== typeKey)) return null;
+        if (!Number.isSafeInteger(delta) || !delta || parsedTexts.some(stat => stat.key !== key || stat.delta !== delta)) return null;
+
+        const sides = [];
+        if (event.isOpponent != null) {
+            if (typeof event.isOpponent !== 'boolean') return null;
+            sides.push(event.isOpponent);
+        }
+        if (event.side != null) {
+            const side = normalizePeriodStat(event.side);
+            if (side !== 'TEAM' && side !== 'OPPONENT') return null;
+            sides.push(side === 'OPPONENT');
+        }
+        const legacySides = parsedTexts.map(stat => stat.opponent);
+        if (sides.length) {
+            if (texts.some(text => /^\(opp\)(?=\s|$)/i.test(text)) || legacySides.includes(true)) sides.push(true);
+        } else {
+            sides.push(...legacySides);
+        }
+        if (!sides.length || sides.some(side => side !== sides[0])) return null;
+
+        const sideIndex = sides[0] ? 1 : 0;
+        sums[index][sideIndex] += delta;
+        if (!Number.isSafeInteger(sums[index][sideIndex])) return null;
+        evidencedPeriods.add(period);
+        scored = true;
+    }
+    if (!scored || BASKETBALL_PERIODS.slice(0, 4).some(period => !evidencedPeriods.has(period))) return null;
+    if (finals.some((total, side) => sums.some(pair => pair[side] < 0)
+        || sums.reduce((sum, pair) => sum + pair[side], 0) !== total)) return null;
+
+    const periods = BASKETBALL_PERIODS.filter(period => evidencedPeriods.has(period));
+    return { periods, rows: finals.map((total, side) => [...sums.slice(0, periods.length).map(pair => pair[side]), total]) };
+}
+
+function renderBasketballPeriodScores(events, options) {
+    const scores = options && getBasketballPeriodScores(events, options);
+    if (!scores) return '';
+    const headers = [...scores.periods, 'Total'].map(label =>
+        `<th scope="col" class="px-2 py-2 text-right">${label}</th>`).join('');
+    const rows = scores.rows.map((cells, side) => `
+        <tr class="border-t border-gray-200">
+            <th scope="row" class="px-2 py-2 text-left break-words">${escapeHtml(side ? options.opponentName : options.teamName)}</th>
+            ${cells.map((score, column) => `<td class="px-2 py-2 text-right tabular-nums ${column === cells.length - 1 ? 'font-bold' : ''}">${score}</td>`).join('')}
+        </tr>`).join('');
+    return `
+        <div role="region" aria-label="Scoring by period" tabindex="0"
+            class="min-w-0 overflow-x-auto rounded-2xl border border-gray-200 bg-white p-3 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-600">
+            <table class="w-full table-fixed text-sm text-gray-900" style="min-width: 18rem">
+                <caption class="pb-2 text-left text-lg font-bold">Scoring by period</caption>
+                <thead><tr><th scope="col" class="w-1/3 px-2 py-2 text-left">Team</th>${headers}</tr></thead>
+                <tbody>${rows}</tbody>
+            </table>
+        </div>`;
+}
+
 export function renderGameVisualsMarkup({
     teamName = 'Team',
     opponentName = 'Opponent',
@@ -388,8 +530,10 @@ export function renderGameVisualsMarkup({
     statsMap = {},
     statKeys = [],
     statLabels = {},
-    events = []
+    events = [],
+    periodScoring = null
 } = {}) {
+    const periodTable = renderBasketballPeriodScores(Array.isArray(events) ? events : [], periodScoring);
     const totals = [];
     (Array.isArray(statKeys) ? statKeys : []).forEach((key) => {
         let sum = 0;
@@ -441,7 +585,7 @@ export function renderGameVisualsMarkup({
     });
 
     const hasTimeline = scoringPoints.length >= 2;
-    if (!hasTimeline && totals.length === 0) return '';
+    if (!hasTimeline && totals.length === 0 && !periodTable) return '';
 
     const hasAuthoritativeTeamScore = teamScore != null && teamScore !== '' && Number.isFinite(Number(teamScore));
     const hasAuthoritativeOppScore = opponentScore != null && opponentScore !== '' && Number.isFinite(Number(opponentScore));
@@ -532,8 +676,9 @@ export function renderGameVisualsMarkup({
         `;
     }
 
-    const gridCols = leftCard && rightCard ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1';
-    return `<div class="grid ${gridCols} gap-6">${leftCard}${rightCard}</div>`;
+    const scoringCards = periodTable ? `<div class="grid min-w-0 grid-cols-1 gap-6">${leftCard}${periodTable}</div>` : leftCard;
+    const gridCols = scoringCards && rightCard ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1';
+    return `<div class="grid ${gridCols} gap-6">${scoringCards}${rightCard}</div>`;
 }
 
 export function renderPlayerTrendChartMarkup({
