@@ -7900,6 +7900,46 @@ describe('team schedule game windowing (#2034)', () => {
     vi.mocked(getDoc).mockResolvedValue(playerSnapshot('p1', { id: 'p1', name: 'Kid One', active: true }) as any);
   });
 
+  it.each([
+    [undefined, 'QA Opponent', 'QA Opponent'],
+    [null, 'QA Opponent', 'QA Opponent'],
+    ['', 'QA Opponent', 'QA Opponent'],
+    ['QA Opponents', 'QA Opponent', 'QA Opponents'],
+    [undefined, undefined, 'TBD']
+  ])('uses opponent %s and linked label %s consistently in list and exact detail', async (opponent, opponentTeamName, expected) => {
+    const game = {
+      id: 'qa-label-gap',
+      type: 'game',
+      date: new Date('2026-08-15T18:00:00.000Z'),
+      status: 'completed',
+      opponent,
+      opponentTeamName,
+      isHome: false,
+      awayTeamName: 'Team One'
+    };
+    vi.mocked(getGame).mockResolvedValue(game as any);
+    const detail = await loadParentScheduleEventDetail(parentUser, {
+      teamId: 'team-1',
+      eventId: game.id,
+      hydrateDetails: false,
+      expandStaffPlayers: false
+    });
+    expect(getGame).toHaveBeenCalledWith('team-1', game.id);
+    expect(getGames).not.toHaveBeenCalled();
+
+    vi.mocked(getGames).mockResolvedValue([game] as any);
+    const list = await loadParentSchedule(parentUser, {
+      hydrateDetails: false,
+      expandStaffPlayers: false,
+      includePastGames: true
+    });
+    for (const result of [list, detail]) {
+      expect(result.events).toEqual([
+        expect.objectContaining({ id: game.id, teamId: 'team-1', opponent: expected })
+      ]);
+    }
+  });
+
   it('windows games to a recent startDate by default', async () => {
     await loadParentSchedule(parentUser, { hydrateDetails: false, expandStaffPlayers: false });
     expect(getGames).toHaveBeenCalledTimes(1);
