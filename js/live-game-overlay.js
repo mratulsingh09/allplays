@@ -944,8 +944,16 @@ function renderLineup() {
     const state = uiState.game;
     if (!state) return;
     const options = { excludePlayingTime: shouldExcludePlayingTime(state), linkPlayers: true };
-    renderLineupList(elements.onFieldList, getOverlayLineup(state, 'onCourt'), 'No on-field lineup has been posted yet.', options);
-    renderLineupList(elements.benchList, getOverlayLineup(state, 'bench'), 'No bench lineup has been posted yet.', options);
+    // A normalized empty group is not proof that a live lineup was never posted.
+    const canConfirmAbsence = uiState.optionalPlayersStatus === 'ready' && state.game.isPublicProjection !== true;
+    const emptyText = (group, notPosted) => {
+        const source = state.game.liveLineup?.[group];
+        return uiState.isDemo || uiState.isReplay || (canConfirmAbsence && Array.isArray(source) && source.length === 0)
+            ? notPosted
+            : 'Lineup information is unavailable.';
+    };
+    renderLineupList(elements.onFieldList, getOverlayLineup(state, 'onCourt'), emptyText('onCourt', 'No on-field lineup has been posted yet.'), options);
+    renderLineupList(elements.benchList, getOverlayLineup(state, 'bench'), emptyText('bench', 'No bench lineup has been posted yet.'), options);
 }
 
 function renderLeaders() {
