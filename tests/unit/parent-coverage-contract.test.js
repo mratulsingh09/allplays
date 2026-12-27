@@ -994,6 +994,7 @@ describe('parent coverage contract boundary', () => {
         ['stale save locator', (c) => c.steps[2].target.name = 'Save'],
         ['wrong actor', (c) => { c.actors.push('peer'); c.steps[0].actor = 'peer'; }],
         ['scoped absence', (c) => c.steps[0].scope = '{RUN_MARKER}'],
+        ['run-marker-scoped cleanup Remove', (c) => c.cleanupSteps[0].scope = '{RUN_MARKER}'],
         ['late absence', (c) => c.steps.splice(2, 0, c.steps.shift())],
         ['early verification', (c) => c.steps.splice(2, 0, c.steps.splice(3, 1)[0])],
         ['duplicate upload', (c) => c.steps.splice(2, 0, structuredClone(c.steps[1]))],
@@ -1043,7 +1044,7 @@ describe('parent coverage contract boundary', () => {
             cleanupSteps: profileImage.cleanupSteps.map((step, index) => index === 0
                 ? { ...step, scope: 'Existing profile image' }
                 : step)
-        }, catalog, 'P13')).toThrow(/created-entity cleanup must be scoped to the run marker/);
+        }, catalog, 'P13')).toThrow(/unscoped cleanup Remove/);
         expect(() => validateContract({
             ...profileImage,
             steps: profileImage.steps.map((step) => {

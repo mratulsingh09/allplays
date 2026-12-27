@@ -1123,10 +1123,11 @@ function validateP13PhotoSequence(contract, cleanupSteps) {
         !button(steps[at - 1], 'expectHidden', 'Remove') || steps[at - 1].scope !== undefined ||
         steps[at + 1] !== save || !button(save, 'click', 'Save profile') || save.scope !== undefined ||
         !button(steps[at + 2], 'expectVisible', 'Remove') || steps[at + 2].scope !== undefined ||
-        !button(remove, 'click', 'Remove') || !button(cleanupSave, 'click', 'Save profile') ||
+        !button(remove, 'click', 'Remove') || remove.scope !== undefined ||
+        !button(cleanupSave, 'click', 'Save profile') ||
         cleanupSave.scope !== undefined ||
         [save, remove, cleanupSave].some((step) => step.mutationId !== upload.mutationId)) {
-        throw new Error('P13 requires one primary photo sequence: unscoped hidden Remove, Choose photo upload, Save profile, and visible Remove, then cleanup Remove and Save profile');
+        throw new Error('P13 requires one primary photo sequence: unscoped hidden Remove, Choose photo upload, Save profile, and visible Remove, then unscoped cleanup Remove and Save profile');
     }
     return remove;
 }
