@@ -494,7 +494,8 @@ async function stubRealOverlayModules(page) {
                 }
                 return team;
             }
-            export async function getGame() {
+            export async function getGame(_teamId, gameId) {
+                if (gameId === 'fixture-private-denied') throw new Error('Fixture read denied');
                 if (window.__OVERLAY_DELAY_GAME__) {
                     await new Promise((resolve) => { window.__OVERLAY_RELEASE_GAME__ = resolve; });
                 }
@@ -4222,3 +4223,64 @@ test('names link to existing player and team pages only when they have one', asy
     await expect(page.locator('#home-team-name')).toHaveText('Vipers');
     await expect(page.locator('.legacy-link')).toHaveCount(0);
 });
+
+for (const projected of [true, false]) {
+    test.describe(`legacy baseball final (${projected ? 'public phone' : 'signed-in desktop'})`, () => {
+        test.use({ timezoneId: projected ? 'Pacific/Auckland' : 'America/Chicago',
+            viewport: projected ? { width: 390, height: 844 } : { width: 1280, height: 720 } });
+
+        test('keeps the committed pair after a late play and reconnect', async ({ page, context, baseURL }, testInfo) => {
+            const pageErrors = collectPageErrors(page);
+            await page.route('**/*', route => new URL(route.request().url()).origin === new URL(baseURL).origin
+                ? route.continue() : route.abort());
+            await stubRealOverlayModules(page);
+            await page.addInitScript(({ projected }) => {
+                if (projected) window.__OVERLAY_AUTH_USER__ = null;
+                window.__OVERLAY_ACTION_TEST_GAME__ = {
+                    status: 'completed', liveStatus: 'live', isHome: false, sport: 'Baseball',
+                    isPublicProjection: projected, hasRecordedReplay: false, videoUrl: null,
+                    opponent: 'An Exceptionally Long Fixture Opponent Name',
+                    scoreOrientation: projected ? 'venue' : 'team-opponent',
+                    homeScore: projected ? 1 : 3, awayScore: projected ? 3 : 1,
+                    ...(projected ? {} : { liveBaseballState: {} })
+                };
+            }, { projected });
+            await page.goto('/live-game-overlay.html?teamId=team-1&gameId=game-1', { waitUntil: 'domcontentloaded' });
+            if (projected) await page.locator('[data-panel="plays"]').click();
+            await expect(page.locator('#event-list')).toContainText('Waiting');
+            const opponent = 'An Exceptionally Long Fixture Opponent Name';
+            const expectFinal = async () => {
+                await expect(page.locator('#home-team-name')).toHaveText(projected ? opponent : 'Current Academy');
+                await expect(page.locator('#away-team-name')).toHaveText(projected ? 'Current Academy' : opponent);
+                await expect(page.locator('#home-score')).toHaveText(projected ? '1' : '3');
+                await expect(page.locator('#away-score')).toHaveText(projected ? '3' : '1');
+            };
+            await expectFinal();
+            await context.setOffline(true);
+            await page.evaluate(() => window.__OVERLAY_GAME_ERROR__(new Error('Fixture offline')));
+            await expect(page.locator('#connection-message')).toContainText('Live score refresh is delayed');
+            await expectFinal();
+            await context.setOffline(false);
+            await page.evaluate(() => {
+                window.__OVERLAY_EVENT_CALLBACK__([{
+                    id: 'fixture-late-play', type: 'baseball', baseballAction: 'single',
+                    description: 'Late fixture single', scoreOrientation: 'team-opponent',
+                    homeScore: 2, awayScore: 0, createdAt: 1000
+                }]);
+                window.__OVERLAY_GAME_CALLBACK__(window.__OVERLAY_ACTION_TEST_GAME__);
+            });
+            await expect(page.locator('#event-list')).toContainText('Late fixture single');
+            await expect(page.locator('#connection-message')).toBeHidden();
+            await expectFinal();
+            await testInfo.attach('final-score', { body: await page.screenshot(), contentType: 'image/png' });
+            expect(pageErrors).toEqual([]);
+
+            if (projected) {
+                await page.goto('/live-game-overlay.html?teamId=team-1&gameId=fixture-private-denied');
+                await expect(page.locator('#video-fallback-title')).toHaveText('Game could not be loaded');
+                await expect(page.locator('#home-score')).toHaveText('–');
+                expect(await page.evaluate(() => window.__OVERLAY_LIVE_SUBSCRIPTIONS__)).toBeUndefined();
+            }
+        });
+    });
+}
