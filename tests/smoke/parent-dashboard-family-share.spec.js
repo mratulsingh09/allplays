@@ -64,6 +64,7 @@ export async function createFamilyShareToken(ownerUserId, tokenChildren, label, 
         label,
         extraCalendarUrls: clone(extraCalendarUrls)
     });
+    if (window.createShareToken) return window.createShareToken(ownerUserId);
     window.__familyShareWorkflow.createdToken = {
         id: 'token-created',
         label,
@@ -75,6 +76,7 @@ export async function createFamilyShareToken(ownerUserId, tokenChildren, label, 
 }
 export async function listFamilyShareTokens(ownerUserId) {
     window.__familyShareWorkflow.listCalls.push(ownerUserId);
+    if (window.listShareTokens) return window.listShareTokens(ownerUserId);
     return window.__familyShareWorkflow.createdToken ? [clone(window.__familyShareWorkflow.createdToken)] : [];
 }
 export async function revokeFamilyShareToken() {}
@@ -347,6 +349,93 @@ test('parent dashboard creates family share links with hydrated children and ext
     ]);
     await expect.poll(() => page.evaluate(() => window.__familyShareWorkflow.listCalls.length)).toBeGreaterThanOrEqual(2);
 });
+
+test('Family Share resets the draft and keeps only the current account list', async ({ page, baseURL }) => {
+    await mockParentDashboardModules(page);
+    await page.addInitScript(() => {
+        window.listShareTokens = (uid) => uid === 'parent-1'
+            ? new Promise(resolve => { window.releaseOldShareList = resolve; })
+            : [{ id: 'current-link', label: 'Current family link', createdAt: '2026-07-05' }];
+    });
+    await page.goto(`${baseURL}/parent-dashboard.html`, { waitUntil: 'domcontentloaded' });
+    const list = page.locator('#share-links-list');
+    const form = page.locator('#share-link-form');
+    const newButton = page.locator('#new-share-link-btn');
+    const label = page.locator('#share-link-label');
+    const calendar = page.locator('#share-form-calendar-input');
+    await expect(list).toContainText('Loading share links...');
+    await newButton.click();
+    await label.fill('First account draft');
+    await calendar.fill('https://example.test/added.ics');
+    await page.locator('#share-form-calendar-add-btn').click();
+    await calendar.fill('https://example.test/unsubmitted.ics');
+    await expect(page.locator('#share-form-calendar-list')).toContainText('added.ics');
+
+    const duringSwitch = await page.evaluate(() => {
+        window.switchViewer('parent-2');
+        return document.getElementById('share-links-list').textContent;
+    });
+    await expect(form).toHaveClass(/hidden/);
+    expect(duringSwitch).toBe('');
+    await expect(newButton).toHaveAttribute('aria-expanded', 'false');
+    await expect(list).toContainText('Current family link');
+
+    await page.evaluate(async () => {
+        window.releaseOldShareList([{ id: 'old-link', label: 'Previous family link', createdAt: '2026-07-05' }]);
+        await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    await expect(list).toContainText('Current family link');
+    await expect(list).not.toContainText('Previous family link');
+    await newButton.click();
+    await expect(label).toHaveValue('');
+    await expect(calendar).toHaveValue('');
+    await expect(page.locator('#share-form-calendar-list')).toBeEmpty();
+});
+
+for (const delayedStep of ['create', 'refresh']) {
+    test(`Family Share ignores an earlier account's delayed ${delayedStep}`, async ({ page, baseURL }) => {
+        await mockParentDashboardModules(page);
+        await page.addInitScript((step) => {
+            let initial = true;
+            window.createShareToken = () => step === 'create'
+                ? new Promise(resolve => { window.releaseShareWork = () => resolve('old-link'); })
+                : 'old-link';
+            window.listShareTokens = (uid) => {
+                if (uid !== 'parent-1') return [{ id: 'current-link', label: 'Current family link', createdAt: '2026-07-05' }];
+                if (initial) {
+                    initial = false;
+                    return [];
+                }
+                return new Promise(resolve => { window.releaseShareWork = () => resolve([]); });
+            };
+        }, delayedStep);
+        await page.goto(`${baseURL}/parent-dashboard.html`, { waitUntil: 'domcontentloaded' });
+        const list = page.locator('#share-links-list');
+        const createButton = page.locator('#create-share-link-btn');
+        await expect(list).toContainText('No active share links yet');
+        await page.locator('#new-share-link-btn').click();
+        await createButton.click();
+        await expect.poll(() => page.evaluate(() => typeof window.releaseShareWork)).toBe('function');
+        await expect(createButton).toBeDisabled();
+
+        await page.evaluate(() => window.switchViewer('parent-2'));
+        await expect(list).toContainText('Current family link');
+        await page.locator('#new-share-link-btn').click();
+        await page.locator('#share-link-label').fill('Current draft');
+        await expect(createButton).toHaveText('Create Link');
+        await expect(createButton).toBeEnabled();
+        await page.evaluate(async () => {
+            window.releaseShareWork();
+            await new Promise(resolve => setTimeout(resolve, 0));
+        });
+        await expect(list).toContainText('Current family link');
+        await expect(page.locator('#share-link-label')).toHaveValue('Current draft');
+        await expect(createButton).toBeVisible();
+        await expect(createButton).toBeEnabled();
+        await expect(page.locator('#share-link-workflow-status')).toBeEmpty();
+        expect(await page.evaluate(() => window.__familyShareWorkflow.copied)).toEqual([]);
+    });
+}
 
 test('parent dashboard preserves linked replay evidence while mapping a statsheet-completed game', async ({ page, baseURL }) => {
     const pageErrors = [];

@@ -1154,6 +1154,13 @@
 
         // ── Family Share Links ─────────────────────────────────────────────────
         let familyShareChildren = [];
+        let shareLinkCreatePending = false;
+
+        function captureShareLinkAccount() {
+            const generation = authGeneration;
+            const user = currentUser;
+            return () => !!user && generation === authGeneration && auth.currentUser === user && currentUserId === user.uid;
+        }
         // In-progress calendar URLs for the creation form
         const shareFormCalendarUrls = [];
 
@@ -1220,7 +1227,10 @@
                 newBtn.disabled = !hasChildren;
                 newBtn.title = hasChildren ? '' : 'Share links are available after a linked player loads.';
             }
-            if (createBtn) createBtn.disabled = !hasChildren;
+            if (createBtn) {
+                createBtn.disabled = !hasChildren || shareLinkCreatePending;
+                createBtn.textContent = shareLinkCreatePending ? 'Creating...' : 'Create Link';
+            }
             if (summaryEl) {
                 summaryEl.textContent = hasChildren
                     ? `This link shares ${familyShareChildren.length} linked player${familyShareChildren.length === 1 ? '' : 's'} in a read-only family page.`
@@ -1298,12 +1308,15 @@
         }
 
         async function saveTokenCalendarUrls(tokenId, urls) {
+            const active = captureShareLinkAccount();
+            if (!active()) return;
             const saveBtn = document.getElementById(`token-cal-save-${tokenId}`);
             if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Saving…'; }
             try {
                 await updateFamilyShareTokenCalendars(tokenId, urls);
-                await loadShareLinks();
+                if (active()) await loadShareLinks();
             } catch (err) {
+                if (!active()) return;
                 console.error('[parent-dashboard] Failed to update share link calendars:', err);
                 alert('Could not save: ' + (err?.message || 'Unknown error'));
                 if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = 'Save'; }
@@ -1311,12 +1324,14 @@
         }
 
         async function loadShareLinks() {
-            if (!currentUserId) return;
+            const active = captureShareLinkAccount();
+            if (!active()) return;
             const listEl = document.getElementById('share-links-list');
             if (!listEl) return;
             listEl.innerHTML = '<div class="text-xs text-gray-400">Loading share links...</div>';
             try {
                 const tokens = await listFamilyShareTokens(currentUserId);
+                if (!active()) return;
                 if (!tokens.length) {
                     listEl.innerHTML = '<div class="rounded-xl border border-dashed border-gray-200 bg-gray-50 px-3 py-4 text-xs text-gray-500">No active share links yet. Create one when you want to send a read-only family page.</div>';
                     return;
@@ -1391,6 +1406,7 @@
                     `;
                 }).join('');
             } catch (err) {
+                if (!active()) return;
                 console.warn('[parent-dashboard] Failed to load share links:', err);
                 if (listEl) {
                     listEl.innerHTML = `
@@ -1413,7 +1429,10 @@
         };
 
         window.copyShareLink = function(url, btn) {
+            const active = captureShareLinkAccount();
+            if (!active()) return;
             navigator.clipboard.writeText(url).then(() => {
+                if (!active()) return;
                 const orig = btn.textContent;
                 btn.textContent = 'Copied!';
                 btn.classList.add('text-green-700', 'bg-green-50', 'border-green-200');
@@ -1424,16 +1443,18 @@
                     btn.classList.add('text-primary-700', 'bg-primary-50', 'border-primary-200');
                 }, 2000);
             }).catch(() => {
-                alert('Copy failed. Please copy the link manually.');
+                if (active()) alert('Copy failed. Please copy the link manually.');
             });
         };
 
         window.revokeShareLink = async function(tokenId) {
-            if (!confirm('Revoke this share link? Anyone using it will lose access.')) return;
+            const active = captureShareLinkAccount();
+            if (!active() || !confirm('Revoke this share link? Anyone using it will lose access.') || !active()) return;
             try {
                 await revokeFamilyShareToken(tokenId);
-                await loadShareLinks();
+                if (active()) await loadShareLinks();
             } catch (err) {
+                if (!active()) return;
                 console.error('[parent-dashboard] Failed to revoke share link:', err);
                 alert('Could not revoke link: ' + (err?.message || 'Unknown error'));
             }
@@ -1482,26 +1503,32 @@
             });
 
             createBtn?.addEventListener('click', async () => {
-                if (!currentUserId) return;
+                const active = captureShareLinkAccount();
+                if (!active() || shareLinkCreatePending) return;
                 if (!familyShareChildren.length) {
                     showShareLinkWorkflowStatus('No linked players are available to share yet.', 'error');
                     return;
                 }
                 const label = document.getElementById('share-link-label')?.value?.trim() || '';
-                const origText = createBtn.textContent;
-                createBtn.disabled = true;
-                createBtn.textContent = 'Creating...';
+                shareLinkCreatePending = true;
+                updateShareLinkControlsReady();
                 if (statusEl) { statusEl.classList.add('hidden'); statusEl.textContent = ''; }
                 try {
                     const tokenId = await createFamilyShareToken(currentUserId, familyShareChildren, label, [...shareFormCalendarUrls]);
+                    if (!active()) return;
                     const url = buildFamilyShareUrl(tokenId);
                     setShareLinkFormOpen(false);
                     resetShareLinkForm();
                     await loadShareLinks();
+                    if (!active()) return;
                     try { await navigator.clipboard.writeText(url); } catch (_) {}
+                    if (!active()) return;
                     showShareLinkWorkflowStatus('Link created and copied to clipboard.', 'success');
-                    setTimeout(hideShareLinkWorkflowStatus, 5000);
+                    setTimeout(() => {
+                        if (active()) hideShareLinkWorkflowStatus();
+                    }, 5000);
                 } catch (err) {
+                    if (!active()) return;
                     console.error('[parent-dashboard] Failed to create share link:', err);
                     if (statusEl) {
                         statusEl.className = 'text-xs rounded-lg px-3 py-2 bg-red-50 text-red-700 border border-red-200';
@@ -1509,9 +1536,10 @@
                         statusEl.classList.remove('hidden');
                     }
                 } finally {
-                    createBtn.disabled = false;
-                    createBtn.textContent = origText;
-                    updateShareLinkControlsReady();
+                    if (active()) {
+                        shareLinkCreatePending = false;
+                        updateShareLinkControlsReady();
+                    }
                 }
             });
         }
@@ -1535,6 +1563,11 @@
                     currentUser = user;
                     currentUserId = user?.uid || null;
                     familyShareChildren = [];
+                    shareLinkCreatePending = false;
+                    setShareLinkFormOpen(false);
+                    resetShareLinkForm();
+                    hideShareLinkWorkflowStatus();
+                    document.getElementById('share-links-list')?.replaceChildren();
                     updateShareLinkControlsReady();
                     const active = () => generation === authGeneration && auth.currentUser === user && currentUserId === user?.uid;
                     const registration = {
