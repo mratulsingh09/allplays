@@ -38,7 +38,8 @@ describe('Teams async operation contract', () => {
         expect(loadTeamsSource).toContain("getTeamsLoadErrorMessage(toAppServiceError(loadError, 'Unable to load teams.'), hasExistingTeams)");
         expect(loadTeamsSource).toContain("const appError = toAppServiceError(loadError, 'Unable to load teams.');");
         expect(loadTeamsSource).toContain('setTeamsLoadError(appError);');
-        expect(loadTeamsSource).toContain('onPartial: (partialHome) => applyTeamSummary(partialHome, true)');
+        expect(loadTeamsSource).toContain('if (streamOpen) applyTeamSummary(partialHome, true);');
+        expect(loadTeamsSource).toMatch(/\.finally\(\(\) => \{\s*streamOpen = false;/);
         expect(loadTeamsSource).toContain('mergeStreamedTeamSummary(current, fastHome)');
         expect(loadTeamsSource).toContain('if (!hasExistingTeams && !hasStreamedTeams) {');
         expect(loadTeamsSource).toContain('setHome(emptyHome());');
