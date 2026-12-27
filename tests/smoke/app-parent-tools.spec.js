@@ -43,11 +43,14 @@ function appUrl(baseURL, hashPath) {
 }
 
 const parentHouseholdServiceMock = `
-    export async function loadParentHouseholdInviteModel() {
+    export async function loadParentHouseholdInviteModel(user) {
         window.__parentToolLoadCounts.household += 1;
+        if (window.__requireColdHouseholdLink && !user.parentOf?.some(
+            (link) => link.teamId === 'team-1' && link.playerId === 'player-1'
+        )) throw new Error('Household loaded without the linked player.');
         return {
             linkedPlayers: [{ teamId: 'team-1', teamName: 'Bears', playerId: 'player-1', playerName: 'Pat Star', playerNumber: '9' }],
-            members: window.__householdRevoked ? [] : [{
+            members: [...(window.__householdPending || []), ...(window.__householdRevoked ? [] : [{
                 id: 'member-1',
                 displayName: 'Casey Caregiver',
                 email: 'caregiver@example.com',
@@ -57,11 +60,19 @@ const parentHouseholdServiceMock = `
                 teamName: 'Bears',
                 playerName: 'Pat Star',
                 playerNumber: '9'
-            }]
+            }])]
         };
     }
-    export async function createParentHouseholdMemberInvite() {
-        return { code: 'HOUSE123', inviteUrl: 'https://allplays.ai/accept-invite.html?code=HOUSE123' };
+    export async function createParentHouseholdMemberInvite(_user, details) {
+        window.__householdCreates.push(details);
+        if (window.__householdIssueDenied) throw new Error('Premium access is required to issue this invite.');
+        const code = 'SAFE2345';
+        const inviteUrl = 'https://allplays.ai/app/#/accept-invite?code=SAFE2345&type=household';
+        window.__householdPending = [{
+            ...details, id: 'new-invite', status: 'pending', organizerUserId: 'user-1',
+            accessCode: code, inviteUrl
+        }];
+        return { code, inviteUrl, email: details.email, emailSent: false };
     }
     export async function revokeParentHouseholdMemberAccess() {
         window.__householdRevocations.push('member-1');
@@ -215,8 +226,22 @@ const parentRegistrationsServiceMock = `
     export async function loadStaffRegistrationDetail() {
         return buildRegistrationDetail();
     }
-    export async function loadTeamRegistrationQueuePage() {
-        return { reviews: [], lastDoc: null, hasMore: false, totalWaitlisted: 0 };
+    export const VOLUNTEER_SCREENING_STATUSES = ['pending', 'submitted', 'cleared', 'flagged', 'expired', 'rejected'];
+    export function normalizeVolunteerScreeningStatus(value) {
+        return VOLUNTEER_SCREENING_STATUSES.includes(value) ? value : 'pending';
+    }
+    let screening = {
+        screeningRequired: true,
+        screeningProvider: 'Fixture provider',
+        screeningStatus: 'pending',
+        screeningProviderReference: 'FIXTURE-1'
+    };
+    export async function loadTeamRegistrationQueuePage(_teamId, _formId, options) {
+        const reviews = options?.status === 'waitlisted' ? [] : [{
+            id: 'review-1', status: 'pending', participantName: 'Fixture Volunteer',
+            participant: {}, guardian: {}, ...screening
+        }];
+        return { reviews, lastDoc: null, hasMore: false, totalWaitlisted: 0 };
     }
     export async function loadTeamRegistrationRosterPlayers() {
         return [];
@@ -232,6 +257,21 @@ const parentRegistrationsServiceMock = `
     }
     export async function acceptTeamRegistrationOfferForApp() {
         return { success: true };
+    }
+    export async function updateRegistrationScreeningForApp(_user, _teamId, _formId, _registrationId, options) {
+        screening = {
+            ...screening,
+            screeningStatus: options.status,
+            screeningProviderReference: options.providerReference,
+            screeningUpdatedByName: 'Fixture Manager'
+        };
+        return {
+            screeningStatus: screening.screeningStatus,
+            screeningProviderReference: screening.screeningProviderReference
+        };
+    }
+    export async function loadRegistrationScreeningForApp() {
+        return screening;
     }
 `;
 
@@ -255,7 +295,7 @@ const parentCertificatesServiceMock = `
     }
 `;
 
-async function mockParentToolsModules(page, { paymentsEnabled = false } = {}) {
+async function mockParentToolsModules(page, { paymentsEnabled = false, staff = false, coldHousehold = false } = {}) {
     await page.addInitScript(({ paymentsEnabled }) => {
         if (paymentsEnabled) {
             window.__ALLPLAYS_CONFIG__ = {
@@ -267,10 +307,12 @@ async function mockParentToolsModules(page, { paymentsEnabled = false } = {}) {
         window.__teamFeeCheckoutCalls = [];
         window.__sharedUrls = [];
         window.__accessRequests = [];
+        window.__cancelledAccessRequests = [];
         window.__publicTeamLoads = 0;
         window.__playerLoads = [];
         window.__downloads = [];
         window.__familyCreates = [];
+        window.__householdCreates = [];
         window.__householdRevoked = false;
         window.__householdRevocations = [];
         window.__householdRevocationShouldFail = false;
@@ -298,11 +340,25 @@ async function mockParentToolsModules(page, { paymentsEnabled = false } = {}) {
     }, { paymentsEnabled });
 
     await page.route(/\/src\/lib\/useAuth\.ts(\?.*)?$/, async (route) => {
+        const reactUrl = coldHousehold
+            ? (await (await route.fetch()).text()).match(/"(\/[^"]*\/deps\/react\.js\?[^"]+)"/)?.[1]
+            : null;
+        if (coldHousehold && !reactUrl) throw new Error('Cannot resolve Vite React dependency for the auth fixture');
         await route.fulfill({
             status: 200,
             contentType: 'application/javascript',
             body: `
+                ${coldHousehold ? `import React from '${reactUrl}';` : ''}
                 export function useAuth() {
+                    let linkResult = 'linked';
+                    ${coldHousehold ? `
+                    const [result, setResult] = React.useState('pending');
+                    linkResult = result;
+                    React.useEffect(() => {
+                        window.__resolveHouseholdLink = (result = 'linked') => setResult(result);
+                        return () => { delete window.__resolveHouseholdLink; };
+                    }, []);
+                    ` : ''}
                     window.__triggerSameUserRehydrate = () => {
                         window.location.hash = '/parent-tools/calendar?rehydrate=' + Date.now();
                     };
@@ -310,20 +366,25 @@ async function mockParentToolsModules(page, { paymentsEnabled = false } = {}) {
                         uid: 'user-1',
                         email: 'parent@example.com',
                         displayName: 'Pat Parent',
-                        roles: ['parent'],
-                        parentOf: [{ teamId: 'team-1', playerId: 'player-1', playerName: 'Pat Star', teamName: 'Bears' }]
+                        roles: ${staff ? "['coach']" : "['parent']"},
+                        coachOf: ${staff ? "['team-1']" : '[]'},
+                        parentOf: linkResult === 'linked' ? [{ teamId: 'team-1', playerId: 'player-1', playerName: 'Pat Star', teamName: 'Bears' }] : []
                     };
                     return {
                         user,
                         profile: { parentOf: user.parentOf },
+                        parentLinkStatus: ['linked', 'empty'].includes(linkResult) ? 'ready' : linkResult,
                         loading: false,
                         error: null,
                         roles: user.roles,
-                        isParent: true,
-                        isCoach: false,
+                        isParent: ${!staff},
+                        isCoach: ${staff},
                         isAdmin: false,
                         isPlatformAdmin: false,
-                        refresh: async () => {},
+                        refresh: async () => {
+                            window.__resolveHouseholdLink?.('pending');
+                            return user;
+                        },
                         signOut: async () => {}
                     };
                 }
@@ -348,6 +409,10 @@ async function mockParentToolsModules(page, { paymentsEnabled = false } = {}) {
                     return 'shared';
                 }
                 export async function exportCalendarIcsFile(filename, text) {
+                    if (window.__failNextCalendarExport) {
+                        window.__failNextCalendarExport = false;
+                        throw new Error('Calendar download interrupted.');
+                    }
                     window.__downloads.push({ filename, text });
                     return 'downloaded';
                 }
@@ -360,10 +425,17 @@ async function mockParentToolsModules(page, { paymentsEnabled = false } = {}) {
             status: 200,
             contentType: 'application/javascript',
             body: `
+                const playersByTeam = {
+                    'team-1': [{ id: 'player-1', name: 'Pat Star', number: '9', photoUrl: null }],
+                    'team-2': [
+                        { id: 'player-2', name: 'Cam Comet', number: '22', photoUrl: null },
+                        { id: 'player-3', name: 'Sam Comet', number: '31', photoUrl: null }
+                    ]
+                };
+                let requests = [{ id: 'user-1__player-1', teamId: 'team-1', teamName: 'Bears', playerId: 'player-1', playerName: 'Pat Star', relation: 'Parent', status: 'pending' }];
                 export async function loadParentAccessModel() {
-                    return {
-                        requests: [{ id: 'request-1', teamId: 'team-1', teamName: 'Bears', playerId: 'player-1', playerName: 'Pat Star', relation: 'Parent', status: 'pending' }]
-                    };
+                    window.__accessLoads = (window.__accessLoads || 0) + 1;
+                    return { requests };
                 }
                 export async function discoverParentAccessTeams(options = {}) {
                     window.__publicTeamLoads += 1;
@@ -377,17 +449,25 @@ async function mockParentToolsModules(page, { paymentsEnabled = false } = {}) {
                 }
                 export async function loadParentAccessPlayers(teamId) {
                     window.__playerLoads.push(String(teamId));
-                    if (String(teamId) === 'team-2') {
-                        return [
-                            { id: 'player-2', name: 'Cam Comet', number: '22', photoUrl: null },
-                            { id: 'player-3', name: 'Sam Comet', number: '31', photoUrl: null }
-                        ];
-                    }
-                    return [{ id: 'player-1', name: 'Pat Star', number: '9', photoUrl: null }];
+                    return playersByTeam[teamId] || [];
                 }
                 export async function submitParentAccessRequest(teamId, playerId, relation) {
                     window.__accessRequests.push({ teamId, playerId, relation });
+                    requests = [...requests, {
+                        id: 'user-1__' + playerId,
+                        teamId,
+                        teamName: teamId === 'team-2' ? 'Comets' : 'Bears',
+                        playerId,
+                        playerName: playersByTeam[teamId].find((player) => player.id === playerId).name,
+                        relation,
+                        status: 'pending'
+                    }];
                     return { success: true };
+                }
+                export async function cancelParentAccessRequest(teamId, requestId) {
+                    window.__cancelledAccessRequests.push({ teamId, requestId });
+                    requests = requests.filter((request) => request.teamId !== teamId || request.id !== requestId);
+                    return { success: true, requestId };
                 }
             `
         });
@@ -626,6 +706,22 @@ async function mockParentToolsModules(page, { paymentsEnabled = false } = {}) {
     });
 }
 
+test('mobile registration review saves volunteer screening and refreshes the same applicant', async ({ page, baseURL }) => {
+    await mockParentToolsModules(page, { staff: true });
+    await page.goto(appUrl(baseURL, '/teams/team-1/registrations/form-1'), { waitUntil: 'domcontentloaded' });
+
+    const panel = page.getByTestId('registration-screening-panel');
+    await expect(panel.getByText('Provider: Fixture provider')).toBeVisible();
+    await panel.getByLabel('Screening status').selectOption('cleared');
+    await panel.getByLabel('Screening provider reference').fill('');
+    await panel.getByRole('button', { name: 'Save screening' }).click();
+
+    await expect(panel.getByText('Updated by Fixture Manager')).toBeVisible();
+    await expect(panel.getByText('cleared', { exact: true }).filter({ visible: true })).toBeVisible();
+    await expect(panel.getByLabel('Screening provider reference')).toHaveValue('');
+    await expect(page.getByRole('heading', { name: 'Fixture Volunteer' })).toBeVisible();
+});
+
 test('parent tools hub completes access, fees, calendars, share, registration, and awards flows', async ({ page, baseURL }) => {
     await mockParentToolsModules(page, { paymentsEnabled: true });
     await page.goto(appUrl(baseURL, '/parent-tools/access'), { waitUntil: 'domcontentloaded' });
@@ -635,7 +731,15 @@ test('parent tools hub completes access, fees, calendars, share, registration, a
     await expect(page.getByRole('button', { name: 'Request access without a code' })).toBeVisible();
     await expect.poll(() => page.evaluate(() => window.__publicTeamLoads)).toBe(0);
     await expect.poll(() => page.evaluate(() => window.__playerLoads.length)).toBe(0);
-    await expect(page.getByText('Pat Star')).toBeVisible();
+    // P09 scopes cleanup to the nearest semantic container of the exact player text.
+    const requestCard = (playerName) => page.getByText(playerName, { exact: true })
+        .locator('xpath=ancestor-or-self::article[1]');
+    const existingRequest = requestCard('Pat Star');
+    const newRequest = requestCard('Sam Comet');
+    const cancelRequest = { name: 'Cancel request', exact: true };
+    await expect(existingRequest.getByText('pending', { exact: true })).toBeVisible();
+    await expect(newRequest).toHaveCount(0);
+
     await page.getByRole('button', { name: 'Request access without a code' }).click();
     await expect.poll(() => page.evaluate(() => window.__publicTeamLoads)).toBe(0);
     await page.getByRole('button', { name: 'Browse' }).click();
@@ -645,8 +749,8 @@ test('parent tools hub completes access, fees, calendars, share, registration, a
     await expect.poll(() => page.evaluate(() => window.__publicTeamLoads)).toBe(2);
     await page.getByLabel('Team', { exact: true }).selectOption('team-2');
     await expect.poll(() => page.evaluate(() => window.__playerLoads)).toEqual(['team-2']);
-    const playerChooser = page.getByLabel('Player');
-    const sendRequestButton = page.getByRole('button', { name: /Send request/ });
+    const playerChooser = page.getByLabel('Player', { exact: true });
+    const sendRequestButton = page.getByRole('button', { name: 'Send request', exact: true });
     await expect(playerChooser).toBeVisible();
     await expect(playerChooser.getByRole('option', { name: '#22 Cam Comet' })).toHaveCount(1);
     await expect(playerChooser.getByRole('option', { name: '#31 Sam Comet' })).toHaveCount(1);
@@ -658,6 +762,13 @@ test('parent tools hub completes access, fees, calendars, share, registration, a
     await expect.poll(() => page.evaluate(() => window.__accessRequests)).toEqual([]);
     await sendRequestButton.click();
     await expect.poll(() => page.evaluate(() => window.__accessRequests.at(-1))).toEqual({ teamId: 'team-2', playerId: 'player-3', relation: 'Parent' });
+    await expect(newRequest.getByText('pending', { exact: true })).toBeVisible();
+    await newRequest.getByRole('button', cancelRequest).click();
+    await expect.poll(() => page.evaluate(() => window.__cancelledAccessRequests)).toEqual([{ teamId: 'team-2', requestId: 'user-1__player-3' }]);
+    await expect(page.getByText('Access request cancelled.')).toBeVisible();
+    await expect(newRequest).toHaveCount(0);
+    await expect(existingRequest.getByText('pending', { exact: true })).toBeVisible();
+    await expect(existingRequest.getByRole('button', cancelRequest)).toBeEnabled();
 
     await page.getByRole('navigation', { name: 'Family tools' }).getByRole('link', { name: 'Fees' }).click();
     await expect(page.getByText('Team dues')).toBeVisible();
@@ -718,6 +829,27 @@ test('parent tools hub completes access, fees, calendars, share, registration, a
     await page.getByRole('button', { name: 'Share' }).last().click();
     await expect.poll(() => page.evaluate(() => window.__sharedUrls.at(-1)?.url)).toBe('https://allplays.ai/certificates.html#teamId=team-1&certificateId=cert-1');
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
+});
+
+test('parent calendar Retry restarts an interrupted ICS export', async ({ page, baseURL }) => {
+    const pageErrors = [];
+    page.on('pageerror', (error) => pageErrors.push(error.message));
+    await mockParentToolsModules(page);
+    await page.goto(appUrl(baseURL, '/parent-tools/calendar'), { waitUntil: 'domcontentloaded' });
+    await expect(page.getByRole('heading', { name: 'Keep calendars updated' })).toBeVisible();
+    expect(pageErrors).toEqual([]);
+
+    await page.evaluate(() => { window.__failNextCalendarExport = true; });
+    await page.getByRole('button', { name: 'Download .ics', exact: true }).click();
+    await expect(page.getByText('Calendar download interrupted.')).toBeVisible();
+    const loadsBeforeRetry = await page.evaluate(() => window.__parentToolLoadCounts.calendar);
+    await page.getByRole('button', { name: 'Retry', exact: true }).click();
+
+    await expect.poll(() => page.evaluate(() => window.__downloads.map(({ filename }) => filename)))
+        .toEqual(['all-plays-family-schedule.ics']);
+    await expect(page.getByText('Calendar download started.')).toBeVisible();
+    expect(await page.evaluate(() => window.__parentToolLoadCounts.calendar)).toBe(loadsBeforeRetry);
+    expect(pageErrors).toEqual([]);
 });
 
 test('mobile household panel confirms revocation and removes the caregiver membership', async ({ page, baseURL }) => {
@@ -1215,3 +1347,105 @@ test('registration history belongs to the current parent across account changes'
     await expect(page.getByText('Current family', { exact: true })).toBeVisible();
     expect(pageErrors).toEqual([]);
 });
+
+for (const width of [390, 1280]) {
+    test(`cold Household deep link waits in place at ${width}px`, async ({ page, baseURL }) => {
+        await page.setViewportSize({ width, height: 844 });
+        await mockParentToolsModules(page, { coldHousehold: true });
+        await page.route(/\/src\/lib\/usePremiumFeatureAccess\.ts(\?.*)?$/, (route) => route.fulfill({
+            contentType: 'application/javascript',
+            body: "export function usePremiumFeatureAccess() { return { state: 'unlocked' }; }"
+        }));
+        await page.addInitScript(() => {
+            window.__requireColdHouseholdLink = true;
+            window.__householdRouteHistory = [location.hash];
+            for (const method of ['pushState', 'replaceState']) {
+                const original = history[method];
+                history[method] = function (...args) {
+                    const before = location.hash;
+                    const result = original.apply(this, args);
+                    if (location.hash !== before || method === 'pushState') {
+                        window.__householdRouteHistory.push(location.hash);
+                    }
+                    return result;
+                };
+            }
+        });
+        const url = appUrl(baseURL, '/parent-tools/household');
+        await page.goto(url, { waitUntil: 'domcontentloaded' });
+
+        await expect(page.getByText('Checking player links…')).toBeVisible();
+        await expect(page.getByRole('link', { name: 'Back to Home' })).toBeVisible();
+        await expect(page).toHaveURL(url);
+        expect(await page.evaluate(() => window.__parentToolLoadCounts.household)).toBe(0);
+
+        await page.evaluate(() => window.__resolveHouseholdLink());
+        await expect(page.getByRole('button', { name: 'Create invite', exact: true })).toBeEnabled();
+        await expect(page.getByRole('combobox').first().locator('option:checked')).toContainText('Pat Star');
+        await expect(page.getByText('Link a player in Access to unlock the rest of Parent Tools.')).toHaveCount(0);
+        expect(await page.evaluate(() => [window.__householdRouteHistory, window.__accessLoads || 0]))
+            .toEqual([['#/parent-tools/household'], 0]);
+    });
+}
+
+test('failed Household lookup supports keyboard retry and does not reopen a route the parent left', async ({ page, baseURL }) => {
+    await mockParentToolsModules(page, { coldHousehold: true });
+    await page.goto(appUrl(baseURL, '/parent-tools/household'), { waitUntil: 'domcontentloaded' });
+    await expect(page.getByText('Checking player links…')).toBeVisible();
+    await page.evaluate(() => window.__resolveHouseholdLink('failed'));
+    await expect(page.getByText('Could not confirm player links.')).toBeVisible();
+    const retry = page.getByRole('button', { name: 'Retry' });
+    await retry.focus();
+    await page.keyboard.press('Enter');
+    await expect(retry).toBeDisabled();
+    await expect(page.getByText('Checking player links…')).toBeVisible();
+    await page.getByRole('link', { name: 'Go to Access' }).click();
+    await expect(page).toHaveURL(appUrl(baseURL, '/parent-tools/access'));
+    await expect(page.getByRole('heading', { name: 'Access requests' })).toBeVisible();
+    await page.evaluate(() => window.__resolveHouseholdLink());
+    await expect(page.getByRole('link', { name: 'Household' })).toBeVisible();
+    await expect(page).toHaveURL(appUrl(baseURL, '/parent-tools/access'));
+    await expect(page.getByText('Link a player in Access to unlock the rest of Parent Tools.')).toHaveCount(0);
+    expect(await page.evaluate(() => window.__parentToolLoadCounts.household)).toBe(0);
+});
+
+for (const state of ['locked', 'allowed', 'server denied']) {
+    test(`household issuance: ${state}`, async ({ page, baseURL }) => {
+        await mockParentToolsModules(page);
+        await page.addInitScript((denied) => { window.__householdIssueDenied = denied; }, state === 'server denied');
+        await page.route(/\/src\/lib\/usePremiumFeatureAccess\.ts(\?.*)?$/, (route) => route.fulfill({
+            contentType: 'application/javascript',
+            body: `export function usePremiumFeatureAccess() { return {
+                state: '${state === 'locked' ? 'locked' : 'unlocked'}', feature: 'family-plan'
+            }; }`
+        }));
+        await page.goto(appUrl(baseURL, '/parent-tools/household'), { waitUntil: 'domcontentloaded' });
+        const create = page.getByRole('button', { name: 'Create invite', exact: true });
+        await expect(page.getByText('No pending household invites')).toBeVisible();
+        if (state === 'locked') {
+            await expect(create).toBeDisabled();
+            expect(await page.evaluate(() => window.__householdCreates)).toEqual([]);
+            return;
+        }
+
+        await page.getByRole('textbox', { name: 'Email' }).fill('invitee@example.test');
+        await page.getByRole('textbox', { name: 'Relation' }).fill('Caregiver');
+        await create.click();
+        if (state === 'server denied') {
+            await expect(page.getByText('Premium access is required to issue this invite.')).toBeVisible();
+            await expect(page.getByText('No pending household invites')).toBeVisible();
+            await expect(page.getByText('Invite created.')).toHaveCount(0);
+        } else {
+            await expect(page.getByText('Invite created.')).toBeVisible();
+            await expect(page.getByText('No pending household invites')).toHaveCount(0);
+            await expect(page.getByText('SAFE2345', { exact: true }).first()).toBeVisible();
+            await page.getByRole('button', { name: 'Copy link' }).click();
+            await expect.poll(() => page.evaluate(() => window.__copiedText)).toBe(
+                'https://allplays.ai/app/#/accept-invite?code=SAFE2345&type=household'
+            );
+        }
+        expect(await page.evaluate(() => window.__householdCreates)).toEqual([
+            { playerKey: 'team-1::player-1', displayName: '', email: 'invitee@example.test', relation: 'Caregiver' }
+        ]);
+    });
+}

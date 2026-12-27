@@ -588,8 +588,9 @@ describe('production exact-head validation reuse', () => {
         expect(workflow.jobs['prepare-deploy'].if).toContain(
             "needs.validation-source.outputs.change_impact != 'spec-only'"
         );
+        expect(workflow.jobs.deploy.needs).toEqual(['prepare-deploy', 'production-validation-gate', 'validate-production-smoke-config']);
         expect(workflow.jobs.deploy.if).toBe(
-            "!cancelled() && needs.prepare-deploy.result == 'success'"
+            "!cancelled() && needs.production-validation-gate.result == 'success' && needs.validate-production-smoke-config.result == 'success' && needs.prepare-deploy.result == 'success'"
         );
         expect(workflow.jobs['deploy-pages'].if).toBe(
             "always() && needs.prepare-deploy.result == 'success' && needs.deploy.result == 'success' && needs.deploy.outputs.application_verified == 'true' && vars.RELEASE_GITHUB_PAGES_DEPLOY_ENABLED == 'true'"
