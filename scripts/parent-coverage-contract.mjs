@@ -45,7 +45,6 @@ const actions = new Set([
     'expectHidden',
     'expectText',
     'expectNoText',
-    'expectUploadDenied',
     'expectRoute',
     'logout'
 ]);
@@ -107,7 +106,7 @@ const workflowCapabilities = new Map(Object.entries({
     P30: { mode: 'readOnly', routes: ['/parent-tools/fees'], actions: [] },
     P31: { mode: 'readOnly', routes: ['/parent-tools/registrations', '/parent-tools/registrations/{TEAM_ID}/{REGISTRATION_FORM_ID}'], actions: ['clickAndExpectStripeCheckout'] },
     P32: { mode: 'readOnly', routes: ['/parent-tools/certificates', '/teams/{TEAM_ID}/certificates'], actions: ['clickAndExpectDownload'] },
-    P33: { mode: 'reversible', routes: ['/teams/{TEAM_ID}/media'], actions: ['fill', 'click', 'uploadSyntheticImage', 'expectUploadDenied'] },
+    P33: { mode: 'reversible', routes: ['/teams/{TEAM_ID}/media'], actions: ['click', 'uploadSyntheticImage'] },
     P34: { mode: 'reversible', routes: ['/home', '/people/*'], actions: ['fill', 'click', 'uploadSyntheticImage'] },
     P35: { mode: 'reversible', routes: ['/ai'], actions: ['fill', 'click'] },
     P36: { mode: 'reversible', routes: ['/ai'], actions: ['fill', 'click', 'uploadSyntheticImage', 'uploadSyntheticDocument'] },
@@ -133,7 +132,7 @@ const exactSemanticTargetActions = new Set([
 const exactControlTargetActions = new Set([
     'fill', 'fillActorEmail', 'fillActorPassword', 'check', 'uncheck',
     'select', 'rememberControl', 'restoreControl', 'uploadSyntheticImage',
-    'uploadSyntheticDocument', 'expectUploadDenied'
+    'uploadSyntheticDocument'
 ]);
 const workflowCoverageRequirements = new Map(Object.entries({
     P01: [
@@ -368,11 +367,14 @@ const workflowCoverageRequirements = new Map(Object.entries({
         { action: 'clickAndExpectDownload', actor: 'primary', target: /download|certificate|award/i }
     ],
     P33: [
-        { actions: ['expectVisible', 'expectText'], actor: 'primary', target: /media|member|album/i },
-        { actions: ['expectHidden', 'expectNoText'], actor: 'primary', target: /create album|delete selected|manage upload permissions|bulk delete|moderate all media/i },
-        { action: 'uploadSyntheticImage', actor: 'primary', target: /^upload photos$/i },
-        { actions: ['expectVisible', 'expectText'], actor: 'primary', target: /\{RUN_MARKER\}\.png|photo uploaded|uploaded|media/i },
-        { action: 'click', phase: 'cleanup', actor: 'primary', target: /^delete \{RUN_MARKER\}\.png$/i }
+        { action: 'login', actor: 'primary' },
+        { action: 'goto', actor: 'primary', route: /^\/teams\/\{TEAM_ID\}\/media$/ },
+        { action: 'expectVisible', actor: 'primary', kind: 'text', target: /^Team media$/ },
+        { action: 'expectHidden', actor: 'primary', kind: 'role', role: 'button', target: /^Create album$/ },
+        { action: 'expectHidden', actor: 'primary', kind: 'role', role: 'button', target: /^Delete selected$/ },
+        { action: 'uploadSyntheticImage', actor: 'primary', kind: 'label', target: /^Upload photos$/ },
+        { action: 'expectVisible', actor: 'primary', kind: 'role', role: 'button', target: /^Delete \{RUN_MARKER\}\.png$/ },
+        { action: 'click', phase: 'cleanup', actor: 'primary', kind: 'role', role: 'button', target: /^Delete \{RUN_MARKER\}\.png$/, scope: '{RUN_MARKER}.png' }
     ],
     P34: [
         { action: 'fill', actor: 'primary', target: /post|social|caption/i, value: /\{RUN_MARKER\}/ },
@@ -502,7 +504,6 @@ const stepKeysByAction = new Map([
     ['click', ['action', 'actor', 'target', 'mutationId', 'scope', 'commitMutation']],
     ['clickAndExpectGoogleAuth', ['action', 'actor', 'target']],
     ['clickAndExpectRoute', ['action', 'actor', 'target', 'route', 'scope']],
-    ['expectUploadDenied', ['action', 'actor', 'target']],
     ['clickAndExpectDownload', ['action', 'actor', 'target']],
     ['clickAndExpectStripeCheckout', ['action', 'actor', 'target']],
     ['fill', ['action', 'actor', 'target', 'value', 'mutationId', 'scope', 'commitMutation']],
@@ -541,7 +542,8 @@ const exactWorkflowActionTargets = new Map([
         ['fill', { kind: 'placeholder', name: 'Label, like Grandma or babysitter' }]
     ])],
     ['P33', new Map([
-        ['uploadSyntheticImage', { kind: 'label', name: 'Upload photos' }]
+        ['uploadSyntheticImage', { kind: 'label', name: 'Upload photos' }],
+        ['click', { kind: 'role', name: 'Delete {RUN_MARKER}.png' }]
     ])],
     ['P35', new Map([
         ['fill', { kind: 'placeholder', name: 'Ask ALL PLAYS...' }]
@@ -581,7 +583,7 @@ function serializeAuthoringValue(value) {
 function parentCoverageActionPhases(action) {
     if (
         cleanupForbiddenActions.has(action) ||
-        ['rememberControl', 'redeemRunScopedHouseholdInvite', 'expectUploadDenied'].includes(action)
+        ['rememberControl', 'redeemRunScopedHouseholdInvite'].includes(action)
     ) return ['execution'];
     if (['restoreControl', 'restoreFriendship', 'restoreHouseholdAccess'].includes(action)) {
         return ['cleanup'];
@@ -600,7 +602,7 @@ function parentCoverageActionConstraint(workflowId, capability, action) {
             constraint.target = { kinds: ['role'], roles: ['button', 'link'], exact: true };
         } else if (
             exactControlTargetActions.has(action) &&
-            (capability.mode !== 'readOnly' || workflowId === 'P16' || action === 'expectUploadDenied')
+            (capability.mode !== 'readOnly' || workflowId === 'P16')
         ) {
             constraint.target = { kinds: ['label', 'testId'], exact: true };
         } else {
@@ -633,7 +635,11 @@ function parentCoverageActionConstraint(workflowId, capability, action) {
         constraint.actor = 'anonymous';
         constraint.option = 'primary';
     }
-    if (action === 'expectUploadDenied') constraint.actor = 'primary';
+    if (workflowId === 'P33') {
+        constraint.actor = 'primary';
+        constraint.phases = [action === 'click' ? 'cleanup' : 'execution'];
+        if (action === 'click') constraint.target.roles = ['button'];
+    }
     return constraint;
 }
 
@@ -646,7 +652,9 @@ export function parentCoverageAuthoringContext(workflowId) {
     const capability = workflowCapabilities.get(workflowId);
     if (!capability) throw new Error(`unknown parent coverage workflow ${workflowId}`);
 
-    const allowedActions = [...new Set([...baseWorkflowActions, ...capability.actions])];
+    const allowedActions = workflowId === 'P33'
+        ? [...new Set(workflowCoverageRequirements.get(workflowId).map(({ action }) => action))]
+        : [...new Set([...baseWorkflowActions, ...capability.actions])];
     const mutationTargets = mutationTargetCapabilities.get(workflowId) || {};
     const interactionTargets = readOnlyInteractionTargetCapabilities.get(workflowId) || {};
 
@@ -911,12 +919,14 @@ export function assertParentCoverageStepCapability(workflowId, step, phase = 'ex
     )) {
         throw new Error('run-scoped household invite redemption is restricted to P27 lifecycle from primary');
     }
-    if (step.action === 'expectUploadDenied' && (
-        workflowId !== 'P33' || phase !== 'execution' || (step.actor || defaultActor) !== 'primary' ||
-        !/^(?:manager upload|bulk upload)$/i.test(String(step.target?.name || '')) ||
-        !['label', 'testId'].includes(step.target?.kind) || step.target?.exact !== true
-    )) {
-        throw new Error('expectUploadDenied is restricted to the exact P33 disabled manager upload control');
+    if (workflowId === 'P33') {
+        const allowed = workflowCoverageRequirements.get('P33').some((rule) =>
+            rule.action === step.action && (rule.phase || 'execution') === phase &&
+            rule.actor === (step.actor || defaultActor) && rule.scope === step.scope &&
+            (!rule.route || rule.route.test(step.route)) &&
+            (!rule.target || (step.target?.kind === rule.kind && step.target.role === rule.role &&
+                step.target.exact === true && rule.target.test(step.target.name))));
+        if (!allowed) throw new Error('P33 requires the exact primary team media controls and scoped cleanup');
     }
     if (['rememberControl', 'restoreControl'].includes(step.action) && (
         !['label', 'testId'].includes(step.target?.kind) || step.target?.exact !== true
@@ -951,7 +961,7 @@ export function assertParentCoverageStepCapability(workflowId, step, phase = 'ex
             throw new Error(`${phase} click targets must be exact semantic buttons or links`);
         }
         const exactControlKinds = exactTarget ? [exactTarget.kind] : ['label', 'testId'];
-        if (exactControlTargetActions.has(step.action) && !['rememberControl', 'restoreControl', 'expectUploadDenied'].includes(step.action) && (
+        if (exactControlTargetActions.has(step.action) && !['rememberControl', 'restoreControl'].includes(step.action) && (
             !exactControlKinds.includes(step.target?.kind) || step.target?.exact !== expectedExact
         )) {
             throw new Error(`${phase} control mutations must use the exact trusted locator target`);
@@ -1063,7 +1073,7 @@ function validateStep(step, index, declaredActors, workflowId, phase = 'executio
         }
     }
 
-    if (['click', 'clickAndExpectGoogleAuth', 'clickAndExpectRoute', 'clickAndExpectDownload', 'clickAndExpectStripeCheckout', 'fill', 'fillActorEmail', 'fillActorPassword', 'check', 'uncheck', 'select', 'rememberControl', 'restoreControl', 'uploadSyntheticImage', 'uploadSyntheticDocument', 'expectVisible', 'expectHidden', 'expectText', 'expectNoText', 'expectUploadDenied'].includes(step.action)) {
+    if (['click', 'clickAndExpectGoogleAuth', 'clickAndExpectRoute', 'clickAndExpectDownload', 'clickAndExpectStripeCheckout', 'fill', 'fillActorEmail', 'fillActorPassword', 'check', 'uncheck', 'select', 'rememberControl', 'restoreControl', 'uploadSyntheticImage', 'uploadSyntheticDocument', 'expectVisible', 'expectHidden', 'expectText', 'expectNoText'].includes(step.action)) {
         validateLocator(step.target, `${label} target`);
     }
 
@@ -1438,6 +1448,10 @@ export function validateContract(contract, catalog, expectedWorkflowId = '') {
         if (requirement.scope && step.scope !== requirement.scope) return false;
         return true;
     };
+    // P33 has no optional actions. Reload and reconciliation belong to the trusted runner.
+    if (contract.workflowId === 'P33' && phasedSteps.length !== workflowCoverageRequirements.get('P33').length) {
+        throw new Error('P33 requires exactly one team media upload and cleanup sequence');
+    }
     let coverageCursor = 0;
     for (const requirement of workflowCoverageRequirements.get(contract.workflowId) || []) {
         const relativeIndex = phasedSteps.slice(coverageCursor).findIndex((step) => matchesCoverageRequirement(step, requirement));

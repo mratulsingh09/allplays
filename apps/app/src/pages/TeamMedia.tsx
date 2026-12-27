@@ -619,8 +619,13 @@ export function TeamMedia({ auth }: { auth: AuthState }) {
     );
   }
 
+  const readyContributor = model.team.id === teamId && model.canContribute && !model.canManage &&
+    activeFolder?.visibility === 'team' && activeFolder.itemsLoaded && activeFolder.itemsComplete &&
+    selectedMediaType === 'all' && activeFolder.items.length === visibleItems.length;
+
   return (
-    <div className="team-media-page space-y-3">
+    <div className="team-media-page space-y-3" data-media-team={model.team.id}
+      data-contributor-album={readyContributor ? activeFolder.id : undefined}>
       <section className="app-card overflow-hidden">
         <div className="flex items-center gap-3 px-3 py-3 sm:px-4">
           <Link to={`/teams/${encodeURIComponent(teamId)}`} className="ghost-button !h-9 !min-h-9 !w-9 !flex-none !p-0" aria-label="Back to team" title="Back to team">
@@ -1116,7 +1121,8 @@ function TeamMediaItemCard({
   };
 
   return (
-    <article className={`overflow-hidden rounded-xl border bg-white transition hover:border-primary-200 hover:shadow-app ${selected ? 'border-primary-500 ring-2 ring-primary-100' : 'border-gray-200'}`}>
+    <article data-own-photo={currentUserId && item.uploadedBy === currentUserId && item.type === 'photo' ? item.id : undefined}
+      className={`overflow-hidden rounded-xl border bg-white transition hover:border-primary-200 hover:shadow-app ${selected ? 'border-primary-500 ring-2 ring-primary-100' : 'border-gray-200'}`}>
       <div className="relative aspect-video bg-gray-100">
         {selectable ? (
           <label className="absolute left-2 top-2 z-10 flex items-center gap-2 rounded-full bg-white/95 px-2 py-1 text-[11px] font-black text-gray-700 shadow-sm">

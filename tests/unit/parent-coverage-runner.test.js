@@ -41,6 +41,18 @@ const runnerSource = readFileSync('tests/smoke/helpers/parent-coverage-runner.js
 const censusSource = readFileSync('tests/smoke/app-parent-coverage-census.spec.js', 'utf8');
 
 describe('parent coverage cleanup execution', () => {
+    it('rejects a missing P33 run marker before creating any browser context', async () => {
+        vi.stubEnv('PARENT_CENSUS_RUN_MARKER', '');
+        try {
+            const browser = { newContext: vi.fn() };
+            await expect(createParentCoverageRuntime(browser, { workflowId: 'P33' }, 'https://example.test/app/'))
+                .rejects.toThrow('P33 run marker unavailable');
+            expect(browser.newContext).not.toHaveBeenCalled();
+        } finally {
+            vi.unstubAllEnvs();
+        }
+    });
+
     it('attempts every restoration and retains every cleanup failure', async () => {
         const executeStep = vi.fn()
             .mockRejectedValueOnce(new Error('first secret failure'))
