@@ -1,4 +1,4 @@
-import { normalizeOverlayEvent } from './live-game-overlay-model.js?v=37';
+import { normalizeOverlayEvent } from './live-game-overlay-model.js?v=38';
 import { fingerprintReplayActions, isTrackedReplayScore } from './live-game-overlay-actions.js?v=5';
 
 // The overlay and player pages must fingerprint the same ordered, unfiltered list.
