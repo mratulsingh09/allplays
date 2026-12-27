@@ -2799,6 +2799,58 @@ describe('TeamDetail', () => {
     await waitFor(() => expect(teamDetailServiceMocks.loadParentTeamDetail).toHaveBeenCalledTimes(2));
     const status = await screen.findByText('Alex New added to roster.');
     expect(status.closest('[role="status"]')?.getAttribute('aria-live')).toBe('polite');
+    expect(screen.getByRole('link', { name: '2 Roster' })).toBeInTheDocument();
+    expect(screen.getAllByTestId('roster-player-row').some((row) => within(row).queryByText(/Alex New/))).toBe(true);
+  });
+
+  it('keeps the confirmed player and header count when an older roster refresh finishes late', async () => {
+    const managedModel = { ...model, canManageTeam: true };
+    const olderRefresh = createDeferred<typeof managedModel>();
+    const deactivatedModel = {
+      ...managedModel,
+      players: [],
+      inactivePlayers: [...managedModel.inactivePlayers, { ...managedModel.players[0], active: false }]
+    };
+    teamDetailServiceMocks.loadParentTeamDetail
+      .mockResolvedValueOnce(managedModel)
+      .mockReturnValueOnce(olderRefresh.promise)
+      .mockResolvedValueOnce({
+        ...deactivatedModel,
+        players: [{ ...managedModel.players[0], id: 'player-new', name: 'New Player', isLinked: false }]
+      });
+
+    render(
+      <MemoryRouter initialEntries={['/teams/team-1?tab=roster']}>
+        <Routes>
+          <Route path="/teams/:teamId" element={<TeamDetail auth={auth} />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Deactivate' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Deactivate Pat Star?' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Deactivate' }));
+    await waitFor(() => expect(teamDetailServiceMocks.loadParentTeamDetail).toHaveBeenCalledTimes(2));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add player' }));
+    fireEvent.change(screen.getByPlaceholderText('Player name'), { target: { value: 'New Player' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save player' }));
+
+    function expectConfirmedRoster() {
+      const activeRows = screen.getAllByTestId('roster-player-row');
+      expect(activeRows).toHaveLength(1);
+      expect(activeRows[0]).toHaveTextContent('New Player');
+      expect(activeRows[0]).not.toHaveTextContent('Pat Star');
+      expect(screen.getByRole('link', { name: '1 Roster' })).toBeInTheDocument();
+    }
+
+    expect(await screen.findByText('New Player added to roster.')).toBeInTheDocument();
+    expectConfirmedRoster();
+
+    await act(async () => olderRefresh.resolve(deactivatedModel));
+
+    expect(screen.getByText('Pat Star deactivated.')).toBeInTheDocument();
+    expectConfirmedRoster();
   });
 
   it('warns before adding a player whose jersey number is already on the active roster (#5365)', async () => {

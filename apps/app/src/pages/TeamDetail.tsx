@@ -190,6 +190,8 @@ function TeamDetailSession({ auth }: { auth: AuthState }) {
   // refusing to show anything.
   const [authoritativeSchedulePartial, setAuthoritativeSchedulePartial] = useState(false);
   const [authoritativeScheduleReloadVersion, setAuthoritativeScheduleReloadVersion] = useState(0);
+  const refreshRequestRef = useRef(0);
+  const refreshContextRef = useRef<{ reloadVersion: number; lastApplied: number } | null>(null);
   const authUserRef = useRef(auth.user);
   const activeTabRef = useRef(activeTab);
   const detailCollectionsLoadingRef = useRef(detailCollectionsLoading);
@@ -297,6 +299,8 @@ function TeamDetailSession({ auth }: { auth: AuthState }) {
 
   useEffect(() => {
     let cancelled = false;
+    // Team and user changes remount this session; reloads start a new context.
+    refreshContextRef.current = { reloadVersion, lastApplied: 0 };
     async function load() {
       if (!teamId) return;
       setLoading(true);
@@ -366,6 +370,7 @@ function TeamDetailSession({ auth }: { auth: AuthState }) {
     void load();
     return () => {
       cancelled = true;
+      refreshContextRef.current = null;
     };
   }, [authUserId, teamId, reloadVersion]);
 
@@ -628,7 +633,9 @@ function TeamDetailSession({ auth }: { auth: AuthState }) {
   }, [teamId, activeTab]);
 
   async function refreshTeamDetail() {
-    if (!teamId) return;
+    const context = refreshContextRef.current;
+    if (!teamId || !context || context.reloadVersion !== reloadVersion) return;
+    const request = ++refreshRequestRef.current;
     const nextModel = detailCollectionsLoaded || activeTab === 'more'
       ? await loadParentTeamDetail(teamId, auth.user, { includeDeferredData: false })
       : await loadParentTeamDetailBootstrap(teamId, auth.user, { includeOverviewSchedule: false });
@@ -641,14 +648,13 @@ function TeamDetailSession({ auth }: { auth: AuthState }) {
       sponsors: model?.sponsors || nextModel.sponsors,
       staffPermissions: model?.staffPermissions || nextModel.staffPermissions
     };
-    if (activeTab === 'more' && nextModel.canManageTeam) {
-      const staffPermissions = await loadTeamStaffPermissions(teamId, auth.user);
-      setModel({ ...mergedModel, staffPermissions });
-      setStaffPermissionsError('');
-      setStaffPermissionsLoading(false);
-      return;
-    }
-    setModel(mergedModel);
+    const staffPermissions = activeTab === 'more' && nextModel.canManageTeam
+      ? await loadTeamStaffPermissions(teamId, auth.user)
+      : mergedModel.staffPermissions;
+    // An earlier read must not roll back a refresh that has already applied.
+    if (refreshContextRef.current !== context || request < context.lastApplied) return;
+    context.lastApplied = request;
+    setModel({ ...mergedModel, staffPermissions });
     setStaffPermissionsError('');
     setStaffPermissionsLoading(false);
   }
