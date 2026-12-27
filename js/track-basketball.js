@@ -1,18 +1,19 @@
 import { getTeamScorePair } from './season-record.js';
 // Mobile-first basketball tracker, now backed by Firebase like track.html.
-import { getGameDayTeamContext, getGame, getPlayers, getConfigs, updateGame, getMyRsvp, collection, getDocs, deleteDoc, query } from './db.js?v=4433217';
+import { getGameDayTeamContext, getGame, getPlayers, getConfigs, updateGame, getMyRsvp, collection, getDocs, deleteDoc, query } from './db.js?v=4433223';
 import { db } from './firebase.js?v=4433197';
-import { getUrlParams, escapeHtml } from './utils.js?v=443393';
-import { checkAuth } from './auth.js?v=4433222';
-import { writeBatch, runTransaction, doc, setDoc, addDoc } from './firebase.js?v=4433197';
+import { getUrlParams, escapeHtml } from './utils.js?v=443399';
+import { checkAuth } from './auth.js?v=4433228';
+import { writeBatch, runTransaction, serverTimestamp, doc, setDoc, addDoc } from './firebase.js?v=4433197';
 import { getAI, getGenerativeModel, GoogleAIBackend } from './firebase-ai.js?v=1';
 import { getApp } from './vendor/firebase-app.js';
-import { canApplySubstitution, applySubstitution, canApplySubstitutionQueue, canApplyQueuedSubstitution, resolveFinalScoreForCompletion } from './live-tracker-integrity.js?v=4';
+import { canApplySubstitution, applySubstitution, canApplySubstitutionQueue, canApplyQueuedSubstitution, resolveFinalScoreForCompletion } from './live-tracker-integrity.js?v=5';
 import { resolveFinalScore, resolveSummaryRecipient } from './live-tracker-email.js?v=2';
-import { commitStandardTrackerFinishData, resetStandardTrackerData } from './track-finish.js?v=7';
+import { commitStandardTrackerFinishData, resetStandardTrackerData } from './track-finish.js?v=8';
 import { getLiveStatsEpoch, readLiveStatsForWrite, liveStatsMatchEpoch } from './live-aggregate-stats.js?v=2';
 import { getPrivatePlayerStatIds } from './stat-leaderboards.js?v=4';
-import { hasScorekeepingTeamAccess } from './team-access.js?v=44338';
+import { hasScorekeepingTeamAccess } from './team-access.js?v=44339';
+import { appendExcludePlayingTimeAiInstruction, filterPlayingTimeStatColumns, isPlayingTimeExcluded } from './playing-time-visibility.js?v=1';
 
 let currentTeamId = null;
 let currentGameId = null;
@@ -555,11 +556,14 @@ async function generateAISummary() {
     context += `Date: ${currentGame.date ? new Date(currentGame.date.seconds * 1000).toLocaleDateString() : new Date().toLocaleDateString()}\n`;
     context += `Sport: ${currentTeam.sport || (currentConfig?.baseType || 'Basketball')}\n\n`;
 
+    const excludePlayingTime = isPlayingTimeExcluded({ team: currentTeam, game: currentGame });
+    const summaryColumns = filterPlayingTimeStatColumns(currentConfig?.columns || [], excludePlayingTime);
+
     context += `${currentTeam.name.toUpperCase()} PLAYERS:\n`;
     roster.forEach(player => {
       context += `#${player.num || '-'} ${player.name}: `;
       const stats = [];
-      (currentConfig?.columns || []).forEach(col => {
+      summaryColumns.forEach(col => {
         const key = col.toLowerCase();
         const val = state.stats[player.id]?.[key] || 0;
         stats.push(`${col}:${val}`);
@@ -572,12 +576,12 @@ async function generateAISummary() {
 
     context += `\nOPPONENT PLAYERS:\n`;
     state.opp.forEach(opp => {
-      const hasAny = (currentConfig?.columns || []).some(col => (opp.stats?.[col.toLowerCase()] || 0) > 0);
+      const hasAny = summaryColumns.some(col => (opp.stats?.[col.toLowerCase()] || 0) > 0);
       const hasFouls = (opp.stats?.fouls || 0) > 0;
       if (!opp.name && !hasAny && !hasFouls) return;
       context += `${opp.name || 'Opponent'}: `;
       const stats = [];
-      (currentConfig?.columns || []).forEach(col => {
+      summaryColumns.forEach(col => {
         const key = col.toLowerCase();
         const val = opp.stats?.[key] || 0;
         if (val > 0) stats.push(`${col}:${val}`);
@@ -595,14 +599,14 @@ async function generateAISummary() {
       });
     }
 
-    const prompt = `You are a sports reporter writing a match report for a youth sports game. 
+    const prompt = appendExcludePlayingTimeAiInstruction(`You are a sports reporter writing a match report for a youth sports game. 
 Write a comprehensive but concise game summary in paragraph form (2-5 paragraphs).
 Make it engaging and professional, as if it would appear in a sports publication. Focus on the narrative, not just listing stats.
 
 GAME DATA:
 ${context}
 
-Write the match report now:`;
+Write the match report now:`, excludePlayingTime);
 
     const firebaseApp = getApp();
     const ai = getAI(firebaseApp, { backend: new GoogleAIBackend() });
@@ -695,28 +699,31 @@ function generateEmailRecap() {
 }
 
 async function saveAndComplete() {
-  const rawFinalHome = parseInt(els.homeFinal.value, 10);
-  const rawFinalAway = parseInt(els.awayFinal.value, 10);
-  const requestedHome = Number.isNaN(rawFinalHome) ? state.home : rawFinalHome;
-  const requestedAway = Number.isNaN(rawFinalAway) ? state.away : rawFinalAway;
-  const resolvedFinalScore = resolveFinalScoreForCompletion({
-    requestedHome,
-    requestedAway,
-    liveHome: state.home,
-    liveAway: state.away,
-    log: state.log,
-    scoreLogIsComplete: state.scoreLogIsComplete
-  });
-  let finalHome = resolvedFinalScore.home;
-  let finalAway = resolvedFinalScore.away;
-
-  if (resolvedFinalScore.reconciled && resolvedFinalScore.mismatch) {
-    addLog(`Score reconciled from ${requestedHome}-${requestedAway} to ${resolvedFinalScore.home}-${resolvedFinalScore.away} based on scoring events`);
-  }
-  const summary = els.notesFinal.value.trim();
-  const sendEmail = els.finishSendEmail?.checked;
+  if (isFinishing || els.finishSave.disabled) return;
+  els.finishSave.disabled = true;
 
   try {
+    const rawFinalHome = parseInt(els.homeFinal.value, 10);
+    const rawFinalAway = parseInt(els.awayFinal.value, 10);
+    const requestedHome = Number.isNaN(rawFinalHome) ? state.home : rawFinalHome;
+    const requestedAway = Number.isNaN(rawFinalAway) ? state.away : rawFinalAway;
+    const resolvedFinalScore = resolveFinalScoreForCompletion({
+      requestedHome,
+      requestedAway,
+      liveHome: state.home,
+      liveAway: state.away,
+      log: state.log,
+      scoreLogIsComplete: state.scoreLogIsComplete
+    });
+    let finalHome = resolvedFinalScore.home;
+    let finalAway = resolvedFinalScore.away;
+
+    if (resolvedFinalScore.reconciled && resolvedFinalScore.mismatch) {
+      addLog(`Score reconciled from ${requestedHome}-${requestedAway} to ${resolvedFinalScore.home}-${resolvedFinalScore.away} based on scoring events`);
+    }
+    const summary = els.notesFinal.value.trim();
+    const sendEmail = els.finishSendEmail?.checked;
+
     const latestGame = await getGame(currentTeamId, currentGameId);
     if (isCancelledGame(latestGame || currentGame)) {
       alert('Cancelled games cannot be completed. Restore or reschedule the game before saving stats.');
@@ -749,6 +756,7 @@ async function saveAndComplete() {
       teamId: currentTeamId,
       gameId: currentGameId,
       currentUserUid: currentUser.uid,
+      serverTimestamp,
       gameLog: state.log,
       players: roster,
       playerStatsByPlayerId: state.stats,
@@ -780,6 +788,8 @@ async function saveAndComplete() {
   } catch (error) {
     console.error('Error finishing game:', error);
     alert('Error finishing game: ' + error.message);
+  } finally {
+    if (!isFinishing) els.finishSave.disabled = false;
   }
 }
 

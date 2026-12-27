@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { afterAll, beforeAll, beforeEach, describe, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
     assertFails,
     assertSucceeds,
@@ -12,11 +12,15 @@ import {
     getDoc,
     getDocs,
     query,
+    runTransaction,
     serverTimestamp,
+    Timestamp,
     setDoc,
     updateDoc,
     where
 } from 'firebase/firestore';
+
+import { commitStandardTrackerFinishData, resetStandardTrackerData } from '../../js/track-finish.js';
 
 const rules = readFileSync(new URL('../../firestore.rules', import.meta.url), 'utf8');
 
@@ -138,12 +142,59 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('public canonical Firestor
         await testEnv?.cleanup();
     });
 
-    function authedDb(uid, email = `${uid}@example.com`, emailVerified = true) {
+    function fixtureEmail(uid) {
+        return `${uid}@example.com`;
+    }
+
+    function authedDb(uid, email = fixtureEmail(uid), emailVerified = true) {
         return testEnv.authenticatedContext(uid, {
             email,
             email_verified: emailVerified
         }).firestore();
     }
+
+    it('limits private recurring practice writes to managers of the selected team', async () => {
+        const teamPath = 'teams/practice-team';
+        const series = {
+            type: 'practice', visibility: 'private', isSeriesMaster: true,
+            date: new Date('2026-12-25T05:55Z'), end: new Date('2026-12-25T06:25Z'),
+            startTime: '23:55', endTime: '00:25', endDayOffset: 1,
+            recurrence: { freq: 'weekly', byDays: ['TH'], count: 3 },
+            overrides: {}, exDates: []
+        };
+        const roles = [
+            ['owner-1', true], ['team-admin-1', true], ['admin-1', true],
+            ['parent-1', false], ['self-player', false], ['second-parent', false],
+            ['scorekeeper-1', false], ['other-owner', false], ['newcomer', false], [null, false]
+        ];
+        await testEnv.withSecurityRulesDisabled(async (context) => {
+            const db = context.firestore();
+            await setDoc(doc(db, teamPath), {
+                ownerId: 'owner-1', isPublic: false, active: true, adminEmails: [fixtureEmail('team-admin-1')],
+                teamPermissions: { scorekeeping: { mode: 'selected', memberIds: ['scorekeeper-1'] } }
+            });
+            await setDoc(doc(db, 'teams/other-practice-team'), { ownerId: 'other-owner', isPublic: false, active: true });
+            for (const [uid, teamIds] of [
+                ['parent-1', ['practice-team']],
+                ['self-player', ['practice-team']],
+                ['second-parent', ['practice-team', 'other-practice-team']],
+                ['other-owner', []], ['newcomer', []]
+            ]) await setDoc(doc(db, `users/${uid}`), { parentTeamIds: teamIds }, { merge: true });
+            // Keep each role's updates meaningful after the authorized roles have written.
+            for (const [uid] of roles) await setDoc(doc(db, `${teamPath}/games/series-${uid || 'visitor'}`), series);
+        });
+
+        for (const [uid, manager] of roles) {
+            const db = uid ? authedDb(uid) : testEnv.unauthenticatedContext().firestore();
+            const assertAccess = manager ? assertSucceeds : assertFails;
+            await assertAccess(setDoc(doc(db, `${teamPath}/games/create-${uid || 'visitor'}`), series));
+            const existing = doc(db, `${teamPath}/games/series-${uid || 'visitor'}`);
+            await assertAccess(updateDoc(existing, { recurrence: { ...series.recurrence, count: 4 } }));
+            await assertAccess(updateDoc(existing, { overrides: { '2026-12-31': { endTime: '23:45', endDayOffset: 0 } } }));
+            await assertAccess(updateDoc(existing, { exDates: ['2027-01-07'] }));
+        }
+        await assertSucceeds(setDoc(doc(authedDb('other-owner'), 'teams/other-practice-team/games/series'), series));
+    });
 
     it('denies anonymous and unrelated reads of public canonical team and game documents', async () => {
         const anonymousDb = testEnv.unauthenticatedContext().firestore();
@@ -441,6 +492,126 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('public canonical Firestor
         await assertSucceeds(updateDoc(secondScorekeeperRef, {
             liveStatus: 'completed'
         }));
+    });
+
+    it.each([false, true])('saves a real delegated tracker finish under the rules (Beta=%s)', async includeTimeMs => {
+        const teamId = 'public-team';
+        const gameId = includeTimeMs ? 'game-2' : 'game-1';
+        const path = `teams/${teamId}/games/${gameId}`;
+        const uid = includeTimeMs ? 'confirmed-scorekeeper' : 'scorekeeper-1';
+        const db = authedDb(uid);
+        if (includeTimeMs) {
+            await testEnv.withSecurityRulesDisabled(async context => {
+                const admin = context.firestore();
+                await updateDoc(doc(admin, `teams/${teamId}`), {
+                    'teamPermissions.scorekeeping.mode': 'all_confirmed',
+                    'teamPermissions.scorekeeping.memberIds': []
+                });
+                await updateDoc(doc(admin, path), { status: 'live', liveStatus: 'live' });
+            });
+        }
+        const stat = includeTimeMs ? 'pts' : 'goals';
+        const finalHome = includeTimeMs ? 2 : 1;
+        const opponentStats = { opponent: { [stat]: 0 } };
+        const finish = {
+            db, doc, collection, runTransaction, serverTimestamp,
+            teamId, gameId, currentUserUid: uid, expectedEpoch: '', includeTimeMs,
+            finalHome, finalAway: 0, summary: 'Synthetic finish', opponentStats,
+            gameLog: [{ text: 'Recorded score', time: '00:05', period: '1',
+                undoData: { type: 'stat', playerId: 'player-1', statKey: stat, value: finalHome } }],
+            players: [{ id: 'player-1', name: 'Fixture player' }],
+            playerStatsByPlayerId: { 'player-1': { [stat]: finalHome, effort: 3, ...(includeTimeMs ? { time: 5000 } : {}) } },
+            columns: [stat, 'effort'],
+            statTrackerConfig: { statDefinitions: [{ acronym: 'effort', id: 'effort', visibility: 'private', scope: 'player' }] }
+        };
+        await assertFails(commitStandardTrackerFinishData({
+            ...finish, db: authedDb('parent-1'), currentUserUid: 'parent-1'
+        }));
+        const reportDb = authedDb('parent-1');
+        const gameRef = doc(reportDb, path);
+        const events = collection(reportDb, `${path}/events`);
+        const publicRef = doc(reportDb, `${path}/aggregatedStats/player-1`);
+        const privateRef = doc(db, `${path}/privatePlayerStats/player-1`);
+        expect((await getDoc(gameRef)).data().status).toBe(includeTimeMs ? 'live' : 'scheduled');
+        expect((await getDocs(events)).empty).toBe(true);
+        expect((await getDoc(publicRef)).exists()).toBe(false);
+        expect((await getDoc(privateRef)).exists()).toBe(false);
+
+        await assertSucceeds(commitStandardTrackerFinishData(finish));
+        const saved = (await getDoc(gameRef)).data();
+        expect(saved).toMatchObject({
+            status: 'completed', liveStatus: includeTimeMs ? 'live' : 'scheduled',
+            completedBy: uid, homeScore: finalHome, awayScore: 0,
+            scoreOrientation: 'team-opponent', summary: finish.summary, opponentStats
+        });
+        expect(saved.completedAt).toBeInstanceOf(Timestamp);
+        expect(saved).not.toHaveProperty('completedByName');
+        const plays = (await getDocs(events)).docs;
+        expect(plays.map(play => play.id)).toEqual(['finish-log-000001']);
+        expect(plays[0].data()).toMatchObject({ playerId: 'player-1', statKey: stat, value: finalHome });
+        const totals = (await getDoc(publicRef)).data();
+        expect(totals.stats).toEqual({ [stat]: finalHome });
+        expect(totals.timeMs).toBe(includeTimeMs ? 5000 : undefined);
+        expect((await getDoc(privateRef)).data().stats).toEqual({ effort: 3 });
+        await assertFails(getDoc(doc(reportDb, privateRef.path)));
+        if (!includeTimeMs) {
+            const secondUid = 'scorekeeper-2';
+            await assertSucceeds(commitStandardTrackerFinishData({
+                ...finish, db: authedDb(secondUid), currentUserUid: secondUid, summary: 'Retry'
+            }));
+            const retried = (await getDoc(gameRef)).data();
+            expect(retried.summary).toBe('Retry');
+            expect(retried.completedBy).toBe(uid);
+            expect(retried.completedAt.isEqual(saved.completedAt)).toBe(true);
+            expect((await getDocs(events)).docs.map(play => play.id)).toEqual(['finish-log-000001']);
+        }
+    });
+
+    it('requires valid historic attribution when only liveStatus was completed', async () => {
+        const db = authedDb('scorekeeper-1');
+        const gameRef = doc(db, 'teams/public-team/games/game-1');
+        const ownerRef = doc(authedDb('owner-1'), gameRef.path);
+        const finish = {
+            db, doc, runTransaction, serverTimestamp, teamId: 'public-team', gameId: 'game-1',
+            currentUserUid: 'scorekeeper-1', expectedEpoch: '', finalHome: 0, finalAway: 0
+        };
+        await assertSucceeds(updateDoc(ownerRef, { liveStatus: 'completed' }));
+        await assertFails(commitStandardTrackerFinishData(finish));
+        expect((await getDoc(gameRef)).data()).toMatchObject({ status: 'scheduled', liveStatus: 'completed' });
+
+        const original = { completedBy: 'owner-1', completedAt: Timestamp.fromMillis(1000), completedByName: 'Original scorer' };
+        await assertSucceeds(updateDoc(ownerRef, original));
+        await assertSucceeds(commitStandardTrackerFinishData(finish));
+        expect((await getDoc(gameRef)).data()).toMatchObject({ status: 'completed', liveStatus: 'completed', ...original });
+    });
+
+    it('blocks stale sessions after a manager reset and permits a fresh delegated finish', async () => {
+        const db = authedDb('scorekeeper-1');
+        const path = 'teams/public-team/games/game-1';
+        const gameRef = doc(db, path);
+        const events = collection(db, `${path}/events`);
+        const finish = {
+            db, doc, collection, runTransaction, serverTimestamp, teamId: 'public-team', gameId: 'game-1',
+            currentUserUid: 'scorekeeper-1', expectedEpoch: '', finalHome: 1, finalAway: 0,
+            gameLog: [{ text: 'Old play', time: '00:05', period: '1' }]
+        };
+        await assertSucceeds(commitStandardTrackerFinishData(finish));
+        const first = (await getDoc(gameRef)).data();
+        const reset = { ...finish, resetAt: 1000, resetEventId: 'fixture-reset', getDocs };
+        await assertFails(resetStandardTrackerData(reset));
+        await assertSucceeds(resetStandardTrackerData({ ...reset, db: authedDb('owner-1') }));
+        await expect(commitStandardTrackerFinishData(finish)).rejects.toThrow('reset changed');
+        expect((await getDocs(events)).empty).toBe(true);
+        expect((await getDoc(gameRef)).data()).toMatchObject({ status: 'scheduled', homeScore: 0 });
+
+        await assertSucceeds(commitStandardTrackerFinishData({
+            ...finish, db: authedDb('scorekeeper-2'), currentUserUid: 'scorekeeper-2',
+            expectedEpoch: 'id:fixture-reset', finalHome: 0, gameLog: []
+        }));
+        const fresh = (await getDoc(gameRef)).data();
+        expect(fresh).toMatchObject({ status: 'completed', homeScore: 0, completedBy: 'scorekeeper-2' });
+        expect(fresh.completedAt.toMillis()).toBeGreaterThan(first.completedAt.toMillis());
+        expect((await getDocs(events)).empty).toBe(true);
     });
 
     it('retains owner and administrator lifecycle authority denied to delegated scorekeepers', async () => {
