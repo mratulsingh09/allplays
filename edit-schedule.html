@@ -2245,7 +2245,10 @@
                     || liveStatus === 'cancelled'
                     || liveStatus === 'canceled';
             };
-            const isUpcomingScheduleEvent = (event) => event.date >= cutoff && !isCancelledScheduleEvent(event);
+            const isCompletedScheduleGame = (event) => event.source === 'db'
+                && event.eventType === 'game'
+                && getGameReplayLifecycle(event).isCompleted;
+            const isUpcomingScheduleEvent = (event) => event.date >= cutoff && !isCancelledScheduleEvent(event) && !isCompletedScheduleGame(event);
 
             const hiddenPracticeCount = allEvents.filter(event => event.isPractice && !isCancelledScheduleEvent(event)).length;
             console.log('Aggregated events', { total: allEvents.length, hiddenPracticeCount, showPractices });
@@ -2266,7 +2269,7 @@
                 filteredEvents = filteredEvents.filter(event => event.isPractice && isUpcomingScheduleEvent(event));
                 filteredEvents.sort((a, b) => a.date - b.date);
             } else if (scheduleViewFilter === 'past-all') {
-                filteredEvents = filteredEvents.filter(event => event.date < cutoff);
+                filteredEvents = filteredEvents.filter(event => event.date < cutoff || isCompletedScheduleGame(event));
                 filteredEvents.sort((a, b) => b.date - a.date);
             }
 
@@ -2281,7 +2284,7 @@
                 return;
             }
 
-            const nextUpcomingIndex = filteredEvents.findIndex(event => event.date >= cutoff);
+            const nextUpcomingIndex = filteredEvents.findIndex(isUpcomingScheduleEvent);
             container.innerHTML = practiceNotice + filteredEvents.map((event, index) => {
                 const cardHtml = (() => {
                 if (event.source === 'calendar') {
