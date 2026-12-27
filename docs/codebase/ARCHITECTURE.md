@@ -77,6 +77,11 @@ Both fee managers bind each cash payment draft to its displayed due and paid
 totals and latest audit ID. The shared Firestore transaction checks that
 snapshot on every attempt; reconciliation only reads server-confirmed balances.
 
+The private fee billing rules allow managers to replace only the `latest`
+offline summary with the current action, authenticated actor and commit time;
+legacy same-type writes remain compatible. Verify that the exact ruleset is
+active before releasing any client writer that relies on replacement.
+
 The MCP flow is intentionally narrower:
 
 ```text

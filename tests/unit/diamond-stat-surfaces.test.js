@@ -91,7 +91,7 @@ describe('legacy Diamond stat surface contracts', () => {
         expect(setupStart).toBeGreaterThan(-1);
         expect(setupSource.match(/if \(isDiamondV2Game\(game\) \|\| !canEditStats/g)).toHaveLength(2);
         expect(setupSource.match(/if \(!isAuthBoundActionCurrent\(actionContext\) \|\| isDiamondV2Game\(game\)\) return;/g)).toHaveLength(2);
-        expect(setupSource).toContain(`if (!diamondGame) {
+        expect(setupSource).toContain(`if (!diamondGame && legacyCatalogResolved) {
                     setupPostGameTeamStatEditor({`);
         expect(setupSource).toContain('setupPostGameStatEditor({');
     });

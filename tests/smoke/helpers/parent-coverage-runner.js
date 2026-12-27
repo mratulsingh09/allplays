@@ -256,6 +256,40 @@ export async function clickAndExpectGoogleAuth(page, target, timeout = 20_000) {
     });
 }
 
+export async function restoreHouseholdAccess(page, email, appBaseUrl, reload, runMarker) {
+    const marker = runMarker?.trim();
+    if (!marker) throw new Error('run-scoped household restoration marker is unavailable');
+    const escapedMarker = marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const relation = page.getByText(new RegExp(`^${escapedMarker}\\s+for\\s+`, 'i'));
+    await assertAllowedPage(page, appBaseUrl, 'P27');
+    const household = page.locator('section').filter({
+        has: page.getByRole('heading', {
+            name: /^(Active household access|Pending parent & caregiver invites)$/
+        })
+    });
+    const revoke = household.locator('.rounded-xl').filter({
+        has: page.getByText(email, { exact: true })
+    }).filter({ has: relation }).getByRole('button', { name: /^Revoke .+ access to .+$/ }).filter({ visible: true });
+    // Count actual controls, not email occurrences: a linked contact may have
+    // the same email, and two matching revoke controls must remain ambiguous.
+    await expect(revoke, 'bounded household restoration target is unavailable or ambiguous')
+        .toHaveCount(1, { timeout: 20_000 });
+    await revoke.click();
+    const dialog = page.getByRole('dialog', { name: 'Revoke household access?', exact: true });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('button', { name: 'Revoke access', exact: true }).click();
+    await expect(page.getByText('Household access revoked.', { exact: true })).toBeVisible({ timeout: 20_000 });
+    await expect(revoke).toHaveCount(0);
+
+    await reload();
+    await assertAllowedPage(page, appBaseUrl, 'P27');
+    // A real linked-player option proves the household model loaded; the UI
+    // also renders empty membership lists before loading or on load failure.
+    const linkedPlayer = page.getByRole('combobox', { name: 'Linked player', exact: true });
+    await expect(linkedPlayer.locator('option[value*="::"]').first()).toBeAttached({ timeout: 20_000 });
+    await expect(revoke).toHaveCount(0);
+}
+
 export async function createParentCoverageRuntime(browser, contract, appBaseUrl) {
     const actors = new Map();
     const rememberedControls = new Map();
@@ -732,26 +766,8 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
             return;
         }
         if (step.action === 'restoreHouseholdAccess') {
-            const lifecycleEmail = actorCredentials('lifecycle').email;
-            const restorationNames = ['Cancel invite', 'Revoke access'];
-            const anchors = page.getByText(lifecycleEmail, { exact: true });
-            await expect(anchors).toHaveCount(1, { timeout: 20_000 });
-            const container = anchors.locator(
-                'xpath=ancestor-or-self::*[self::article or self::li or self::tr or @role="row" or @role="listitem" or @data-testid][1]'
-            );
-            await expect(container).toHaveCount(1, { timeout: 20_000 });
-            const candidates = [
-                container.getByRole('button', { name: 'Cancel invite', exact: true }),
-                container.getByRole('button', { name: 'Revoke access', exact: true })
-            ];
-            const visible = [];
-            for (const candidate of candidates) {
-                if (await candidate.count() === 1 && await candidate.isVisible()) visible.push(candidate);
-            }
-            if (visible.length !== 1) throw new Error('bounded household restoration target is unavailable or ambiguous');
-            await clickCleanupTarget(page, visible[0]);
-            await assertAllowedPage(page, appBaseUrl, contract.workflowId);
-            await assertRelationshipRestored(page, lifecycleEmail, restorationNames, contract.workflowId);
+            await restoreHouseholdAccess(page, actorCredentials('lifecycle').email, appBaseUrl, () =>
+                withControlledNavigation(page, () => page.reload({ waitUntil: 'domcontentloaded' })), variables.RUN_MARKER);
             return;
         }
         if (contract.workflowId === 'P33') {

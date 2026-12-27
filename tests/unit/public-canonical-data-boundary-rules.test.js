@@ -196,6 +196,36 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('public canonical Firestor
         await assertSucceeds(setDoc(doc(authedDb('other-owner'), 'teams/other-practice-team/games/series'), series));
     });
 
+    it('retains classic Final stat permissions without trusting an unverified team-admin alias', async () => {
+        const teamPath = 'teams/public-team';
+        const finalPath = `${teamPath}/games/classic-final`;
+        const privatePath = `${teamPath}/games/classic-private-final`;
+        const alias = fixtureEmail('admin-alias');
+        const total = { stats: { pts: 12 } };
+        await testEnv.withSecurityRulesDisabled(async (context) => {
+            const db = context.firestore();
+            await updateDoc(doc(db, teamPath), { adminEmails: [alias] });
+            await setDoc(doc(db, finalPath), { type: 'game', status: 'completed', visibility: 'public' });
+            await setDoc(doc(db, privatePath), { type: 'game', status: 'completed', visibility: 'private' });
+            await setDoc(doc(db, `${finalPath}/privatePlayerStats/player-1`), { stats: { effort: 7 } });
+            await setDoc(doc(db, `${privatePath}/aggregatedStats/player-1`), total);
+        });
+
+        for (const [uid, email] of [['owner-1'], ['team-admin-1', alias], ['admin-1']]) {
+            const db = authedDb(uid, email);
+            await assertSucceeds(setDoc(doc(db, `${finalPath}/aggregatedStats/player-1`), total));
+            await assertSucceeds(setDoc(doc(db, `${finalPath}/teamStats/team`), { stats: { turnovers: 2 } }));
+        }
+        const visitor = testEnv.unauthenticatedContext().firestore();
+        expect((await assertSucceeds(getDoc(doc(visitor, `${finalPath}/aggregatedStats/player-1`)))).data()).toEqual(total);
+        await assertFails(getDoc(doc(visitor, `${privatePath}/aggregatedStats/player-1`)));
+        for (const db of [visitor, authedDb('parent-1'), authedDb('unrelated-1'), authedDb('email-only', alias, false)]) {
+            await assertFails(getDoc(doc(db, `${finalPath}/privatePlayerStats/player-1`)));
+            await assertFails(setDoc(doc(db, `${finalPath}/aggregatedStats/player-1`), { stats: { pts: 13 } }));
+            await assertFails(setDoc(doc(db, `${finalPath}/teamStats/team`), { stats: { turnovers: 3 } }));
+        }
+    });
+
     it('denies anonymous and unrelated reads of public canonical team and game documents', async () => {
         const anonymousDb = testEnv.unauthenticatedContext().firestore();
         const unrelatedDb = authedDb('unrelated-1');
