@@ -201,9 +201,37 @@ describe('TeamMedia bulk delete', () => {
     renderTeamMedia();
 
     await screen.findByText('Bears media');
+    expect(screen.queryByLabelText('Upload photos')).toBeNull();
+    expect(screen.queryByLabelText('Upload files')).toBeNull();
     expect(screen.queryByText('Bulk actions')).toBeNull();
     expect(screen.queryByLabelText('Select Photo one')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Delete selected' })).toBeNull();
+  });
+
+  it('identifies a fully loaded contributor album and only the signed-in parent’s own photo', async () => {
+    const model = createModel({ canManage: false, canContribute: true });
+    const folder = model.folders[0];
+    Object.assign(folder, { itemsLoaded: true, itemsComplete: true });
+    folder.items[1].uploadedBy = 'other';
+    parentToolsServiceMocks.loadTeamMediaForApp.mockResolvedValueOnce(model);
+    renderTeamMedia();
+
+    const input = await screen.findByLabelText('Upload photos');
+    expect(input.getAttribute('accept')).toBe('image/*');
+    expect(screen.getByLabelText('Upload files').getAttribute('type')).toBe('file');
+    expect(input.closest('[data-contributor-album]')?.getAttribute('data-contributor-album')).toBe('album-1');
+    expect(screen.getByText('Photo one').closest('article')?.getAttribute('data-own-photo')).toBe('photo-1');
+    expect(screen.getByText('Photo two').closest('[data-own-photo]')).toBeNull();
+    expect(screen.getByText('Roster PDF').closest('[data-own-photo]')).toBeNull();
+    for (const name of ['Create album', 'Delete selected']) expect(screen.queryByRole('button', { name })).toBeNull();
+  });
+
+  it('does not render upload inputs without an active album', async () => {
+    parentToolsServiceMocks.loadTeamMediaForApp.mockResolvedValueOnce(createModel({ canManage: false, canContribute: true, folders: [] }));
+    renderTeamMedia();
+    await screen.findByText('Bears media');
+    expect(screen.queryByLabelText('Upload photos')).toBeNull();
+    expect(screen.queryByLabelText('Upload files')).toBeNull();
   });
 
   it('keeps the current selection when bulk delete fails', async () => {

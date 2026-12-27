@@ -87,26 +87,7 @@ function validP20Contract() {
 }
 
 function validP21Contract() {
-    const button = (name) => ({ kind: 'role', role: 'button', name, exact: true });
-    return validContract({
-        workflowId: 'P21', title: catalog.workflows[20].title, actors: ['primary'],
-        mutatesProduction: true, cleanupRequired: true,
-        steps: [
-            {
-                action: 'fill', target: { kind: 'label', name: 'Note', exact: true },
-                value: '{RUN_MARKER}', mutationId: 'ride-create'
-            },
-            { action: 'click', target: button('Create offer'), mutationId: 'ride-create', commitMutation: true },
-            { action: 'click', target: button('Close offer'), mutationId: 'ride-close', scope: '{RUN_MARKER}', commitMutation: true },
-            { action: 'click', target: button('Reopen offer'), mutationId: 'ride-reopen', scope: '{RUN_MARKER}', commitMutation: true },
-            { action: 'expectText', target: { kind: 'text', name: '{RUN_MARKER}', exact: true }, value: '{RUN_MARKER}' }
-        ],
-        cleanupSteps: [
-            { action: 'click', target: button('Close offer'), mutationId: 'ride-reopen', scope: '{RUN_MARKER}' },
-            { action: 'click', target: button('Reopen offer'), mutationId: 'ride-close', scope: '{RUN_MARKER}' },
-            { action: 'click', target: button('Cancel'), mutationId: 'ride-create', scope: '{RUN_MARKER}' }
-        ]
-    });
+    return JSON.parse(readFileSync('tests/parent-census/examples/P21.json', 'utf8'));
 }
 
 function validP23Contract() {
@@ -222,16 +203,25 @@ describe('parent coverage contract boundary', () => {
         expect(context.actionFields.click).toContain('mutationId');
         expect(context.actionConstraints.click).toMatchObject({
             phases: ['execution', 'cleanup'],
-            target: { kinds: ['role'], roles: ['button', 'link'], exact: true }
+            target: { kinds: ['role'], roles: ['button'], exact: true }
         });
-        expect(new RegExp(
+        const p21Targets = new RegExp(
             context.mutationTargetPatterns.primary.pattern,
             context.mutationTargetPatterns.primary.flags
-        ).test('Create offer')).toBe(true);
+        );
+        expect(p21Targets.test('Offer Ride')).toBe(true);
+        expect(p21Targets.test('Save')).toBe(true);
+        expect(p21Targets.test('Close')).toBe(true);
+        expect(p21Targets.test('Reopen')).toBe(true);
+        expect(p21Targets.test('Close offer')).toBe(false);
+        expect(p21Targets.test('Create offer')).toBe(false);
         expect(context.orderedEvidence.map(({ action }) => action).filter(Boolean)).toEqual([
-            'fill', 'click', 'click', 'click', 'click'
+            'login', 'goto', 'expectVisible', 'expectVisible', 'click', 'fill', 'click', 'click',
+            'click', 'expectVisible', 'click', 'click', 'click'
         ]);
-        expect(context.reversibleClickInverses).toContainEqual(['create offer', 'cancel']);
+        expect(context.reversibleClickInverses).toContainEqual(['save', 'close']);
+        expect(context.reversibleClickInverses).toContainEqual(['close', 'reopen']);
+        expect(context.reversibleClickInverses).toContainEqual(['reopen', 'close']);
         expect(() => parentCoverageAuthoringContext('P99')).toThrow(/unknown parent coverage workflow/);
         expect(JSON.parse(JSON.stringify(context))).toEqual(context);
 
@@ -1202,6 +1192,38 @@ describe('parent coverage contract boundary', () => {
         }, catalog, 'P36')).toThrow(/same mutationId|trusted target-specific inverse/);
     });
 
+    it('allows optional ride settings only in the marked creation form', () => {
+        const ride = validP21Contract();
+        ride.steps.splice(5, 0,
+            { action: 'fill', target: { kind: 'label', name: 'Seats', exact: true }, value: '2', mutationId: 'ride-create' },
+            { action: 'select', target: { kind: 'label', name: 'Direction', exact: true }, option: 'To event', mutationId: 'ride-create' }
+        );
+        expect(validateContract(ride, catalog, 'P21')).toBe(ride);
+        ride.steps[5].value = '13';
+        expect(() => validateContract(ride, catalog, 'P21')).toThrow(/P21/);
+    });
+
+    it('rejects unsafe P21 routes, targets, order, evidence and extra actions', () => {
+        for (const change of [
+            (s) => { s[1].route = '/schedule/{TEAM_ID}/{EVENT_ID}'; },
+            (s) => s.splice(4, 1),
+            (s) => { s[5].value = 'prefix {RUN_MARKER}'; },
+            (s) => { s[5].mutationId = 'ride-close'; },
+            (s) => { s[6].target.role = 'link'; },
+            (s) => { [s[7], s[8]] = [s[8], s[7]]; },
+            (s, c) => { s[7].scope = c[1].scope = 'another'; },
+            (s) => { s[9].target.name = 'Your offer'; },
+            (s) => { delete s[9].scope; },
+            (s) => { s[9].target = { kind: 'text', name: 'Close', exact: true }; },
+            (s) => s.splice(5, 0, s[4]),
+            (s, c) => c.push(c[2])
+        ]) {
+            const contract = validP21Contract();
+            change(contract.steps, contract.cleanupSteps);
+            expect(() => validateContract(contract, catalog, 'P21')).toThrow();
+        }
+    });
+
     it('makes multi-operation rideshare coverage possible and unwinds it in reverse', () => {
         const rideshare = validP21Contract();
         expect(validateContract(rideshare, catalog, 'P21').workflowId).toBe('P21');
@@ -1211,10 +1233,16 @@ describe('parent coverage contract boundary', () => {
         }, catalog, 'P21')).toThrow(/unwind completed operations in reverse order/);
         expect(() => validateContract({
             ...rideshare,
-            steps: rideshare.steps.map((step) => step.action === 'click'
+            steps: rideshare.steps.map((step) => step.action === 'click' && step.mutationId
                 ? { ...step, mutationId: 'one-unsafe-group' }
                 : step)
         }, catalog, 'P21')).toThrow(/same mutationId|own completed operation|exactly one trusted completed/);
+        expect(() => validateContract({
+            ...rideshare,
+            steps: rideshare.steps.map((step) => step.mutationId === 'ride-close'
+                ? { ...step, target: { kind: 'role', role: 'button', name: 'Close offer', exact: true } }
+                : step)
+        }, catalog, 'P21')).toThrow(/outside the trusted P21\/primary mutation capability/);
     });
 
     it('requires actor-specific workflow evidence in the trusted order', () => {
@@ -1278,17 +1306,38 @@ describe('parent coverage contract boundary', () => {
         expect(() => validateContract(remembered, catalog, 'P12')).toThrow(/remembered controls must use exact/);
     });
 
-    it('requires P33 to prove a manager-only upload control is denied', () => {
-        const deniedUpload = {
-            action: 'expectUploadDenied',
-            actor: 'primary',
-            target: { kind: 'testId', name: 'Manager upload', exact: true }
-        };
-        expect(() => assertParentCoverageStepCapability('P33', deniedUpload, 'execution', 'primary')).not.toThrow();
-        expect(() => assertParentCoverageStepCapability('P33', {
-            ...deniedUpload,
-            target: { kind: 'testId', name: 'Upload', exact: true }
-        }, 'execution', 'primary')).toThrow(/exact P33 disabled manager upload control/);
+    it('requires real P33 manager boundaries, a persisted photo control and one exact inverse', () => {
+        const context = parentCoverageAuthoringContext('P33');
+        expect(context.allowedActions).not.toContain('expectUploadDenied');
+        expect(context.allowedActions).not.toContain('fill');
+        expect(context.actionConstraints.uploadSyntheticImage.target).toMatchObject({
+            kinds: ['label'], name: 'Upload photos', exact: true
+        });
+        expect(context.actionConstraints.click.phases).toEqual(['cleanup']);
+        const media = JSON.parse(readFileSync('tests/parent-census/P33.json', 'utf8'));
+        expect(validateContract(media, catalog, 'P33').workflowId).toBe('P33');
+        const { steps, cleanupSteps: [remove] } = media;
+        const upload = steps[5];
+        for (const name of ['Manager upload', 'Photo']) {
+            expect(() => assertParentCoverageStepCapability('P33', {
+                action: 'expectUploadDenied', target: { kind: 'testId', name, exact: true }
+            }, 'execution', 'primary')).toThrow();
+        }
+        expect(() => assertParentCoverageStepCapability('P33', remove, 'execution', 'primary')).toThrow();
+        expect(() => assertParentCoverageStepCapability('P33', upload, 'cleanup', 'primary')).toThrow();
+        for (const bad of [
+            ...steps.map((_, i) => steps.filter((_, index) => i !== index)),
+            [...steps, upload],
+            [...steps.slice(0, 5), { ...upload, scope: 'Other' }, steps[6]],
+            ...['{RUN_MARKER}.png', 'Photo uploaded', 'Team media'].map((name) => [
+                ...steps.slice(0, -1), { action: 'expectVisible', target: { kind: 'text', name, exact: true } }
+            ])
+        ]) expect(() => validateContract({ ...media, steps: bad }, catalog)).toThrow();
+        for (const patch of [
+            { scope: 'Existing photo' }, { scope: '{RUN_MARKER}' }, { mutationId: 'another' },
+            { target: { ...remove.target, name: 'Remove media' } },
+            { target: { ...remove.target, role: 'link' } }
+        ]) expect(() => validateContract({ ...media, cleanupSteps: [{ ...remove, ...patch }] }, catalog)).toThrow();
     });
 
     it('requires the exact ordered P32 parent award flow and publishes its authoring constraints', () => {

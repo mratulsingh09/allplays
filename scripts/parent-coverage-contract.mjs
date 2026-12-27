@@ -45,7 +45,6 @@ const actions = new Set([
     'expectHidden',
     'expectText',
     'expectNoText',
-    'expectUploadDenied',
     'expectRoute',
     'logout'
 ]);
@@ -107,7 +106,7 @@ const workflowCapabilities = new Map(Object.entries({
     P30: { mode: 'readOnly', routes: ['/parent-tools/fees'], actions: [] },
     P31: { mode: 'readOnly', routes: ['/parent-tools/registrations', '/parent-tools/registrations/{TEAM_ID}/{REGISTRATION_FORM_ID}'], actions: ['clickAndExpectStripeCheckout'] },
     P32: { mode: 'readOnly', routes: ['/parent-tools/certificates'], actions: ['clickAndExpectDownload'] },
-    P33: { mode: 'reversible', routes: ['/teams/{TEAM_ID}/media'], actions: ['fill', 'click', 'uploadSyntheticImage', 'expectUploadDenied'] },
+    P33: { mode: 'reversible', routes: ['/teams/{TEAM_ID}/media'], actions: ['click', 'uploadSyntheticImage'] },
     P34: { mode: 'reversible', routes: ['/home', '/people/*'], actions: ['fill', 'click', 'uploadSyntheticImage'] },
     P35: { mode: 'reversible', routes: ['/ai'], actions: ['fill', 'click'] },
     P36: { mode: 'reversible', routes: ['/ai'], actions: ['fill', 'click', 'uploadSyntheticImage', 'uploadSyntheticDocument'] },
@@ -133,7 +132,7 @@ const exactSemanticTargetActions = new Set([
 const exactControlTargetActions = new Set([
     'fill', 'fillActorEmail', 'fillActorPassword', 'check', 'uncheck',
     'select', 'rememberControl', 'restoreControl', 'uploadSyntheticImage',
-    'uploadSyntheticDocument', 'expectUploadDenied'
+    'uploadSyntheticDocument'
 ]);
 const p32Route = '/parent-tools/certificates';
 const p32Intro = 'Published certificates for linked players.';
@@ -287,12 +286,19 @@ const workflowCoverageRequirements = new Map(Object.entries({
         { action: 'click', phase: 'cleanup', actor: 'primary', target: /^release$/i }
     ],
     P21: [
-        { action: 'fill', actor: 'primary', target: /ride|seat|address|note/i, value: /\{RUN_MARKER\}/ },
-        { action: 'click', actor: 'primary', target: /offer ride|create offer/i },
-        { action: 'click', actor: 'primary', target: /close offer/i },
-        { action: 'click', actor: 'primary', target: /reopen offer/i },
-        { actions: ['expectVisible', 'expectText'], actor: 'primary', target: /open|available|\{RUN_MARKER\}/i },
-        { action: 'click', phase: 'cleanup', actor: 'primary', target: /close offer|cancel/i }
+        { action: 'login', actor: 'primary' },
+        { action: 'goto', actor: 'primary', route: /^\/schedule\/\{TEAM_ID\}\/\{EVENT_ID\}\?section=rideshare$/ },
+        { action: 'expectVisible', actor: 'primary', target: /^Rideshare$/ },
+        { action: 'expectVisible', actor: 'primary', target: /^Offer Ride$/ },
+        { action: 'click', actor: 'primary', target: /^Offer Ride$/ },
+        { action: 'fill', actor: 'primary', target: /^Note$/, value: /^\{RUN_MARKER\}$/ },
+        { action: 'click', actor: 'primary', target: /^Save$/ },
+        { action: 'click', actor: 'primary', target: /^Close$/, scope: '{RUN_MARKER}' },
+        { action: 'click', actor: 'primary', target: /^Reopen$/, scope: '{RUN_MARKER}' },
+        { action: 'expectVisible', actor: 'primary', target: /^Close$/, scope: '{RUN_MARKER}' },
+        { action: 'click', phase: 'cleanup', actor: 'primary', target: /^Close$/, scope: '{RUN_MARKER}' },
+        { action: 'click', phase: 'cleanup', actor: 'primary', target: /^Reopen$/, scope: '{RUN_MARKER}' },
+        { action: 'click', phase: 'cleanup', actor: 'primary', target: /^Close$/, scope: '{RUN_MARKER}' }
     ],
     P22: [
         { action: 'click', actor: 'peer', target: /^request spot$/i },
@@ -377,12 +383,14 @@ const workflowCoverageRequirements = new Map(Object.entries({
         { action: 'clickAndExpectDownload', actor: 'primary', target: /^Open$/ }
     ],
     P33: [
-        { actions: ['expectVisible', 'expectText'], actor: 'primary', target: /media|member|album/i },
-        { actions: ['expectHidden', 'expectNoText'], actor: 'primary', target: /manage upload permissions|bulk delete|moderate all media/i },
-        { action: 'expectUploadDenied', actor: 'primary', target: /manager upload|bulk upload/i },
-        { action: 'uploadSyntheticImage', actor: 'primary', target: /photo|image|upload/i },
-        { actions: ['expectVisible', 'expectText'], actor: 'primary', target: /allplays-parent-census|uploaded|media/i },
-        { action: 'click', phase: 'cleanup', actor: 'primary', target: /remove media|delete media/i }
+        { action: 'login', actor: 'primary' },
+        { action: 'goto', actor: 'primary', route: /^\/teams\/\{TEAM_ID\}\/media$/ },
+        { action: 'expectVisible', actor: 'primary', kind: 'text', target: /^Team media$/ },
+        { action: 'expectHidden', actor: 'primary', kind: 'role', role: 'button', target: /^Create album$/ },
+        { action: 'expectHidden', actor: 'primary', kind: 'role', role: 'button', target: /^Delete selected$/ },
+        { action: 'uploadSyntheticImage', actor: 'primary', kind: 'label', target: /^Upload photos$/ },
+        { action: 'expectVisible', actor: 'primary', kind: 'role', role: 'button', target: /^Delete \{RUN_MARKER\}\.png$/ },
+        { action: 'click', phase: 'cleanup', actor: 'primary', kind: 'role', role: 'button', target: /^Delete \{RUN_MARKER\}\.png$/, scope: '{RUN_MARKER}.png' }
     ],
     P34: [
         { action: 'fill', actor: 'primary', target: /post|social|caption/i, value: /\{RUN_MARKER\}/ },
@@ -428,8 +436,8 @@ const reversibleClickInversePairs = new Map(Object.entries({
     P13: [['upload', 'remove']],
     P14: [['upload', 'remove image'], ['upload image', 'remove image'], ['upload photo', 'remove photo']],
     P20: [['sign up', 'release']], P21: [
-        ['offer ride', 'cancel'], ['create offer', 'cancel'],
-        ['close offer', 'reopen offer'], ['reopen offer', 'close offer']
+        ['save', 'close'],
+        ['close', 'reopen'], ['reopen', 'close']
     ],
     P22: [['request spot', 'cancel'], ['confirm', 'cancel']],
     P23: [['send message', 'delete'], ['mute notifications', 'unmute notifications']],
@@ -437,7 +445,7 @@ const reversibleClickInversePairs = new Map(Object.entries({
     P25: [['send message', 'delete message']],
     P26: [['add friend', 'remove friend'], ['accept', 'remove friend'], ['send', 'delete message']],
     P28: [['create share', 'revoke share']],
-    P33: [['upload', 'remove media']], P34: [
+    P33: [['upload', 'delete {run_marker}.png']], P34: [
         ['upload', 'remove image'], ['publish', 'delete post'], ['send', 'delete comment'], ['like', 'unlike'],
         ['reaction', 'unlike'], ['moderate', 'unhide post'], ['hide post', 'unhide post']
     ],
@@ -461,7 +469,7 @@ const mutationTargetCapabilities = new Map(Object.entries({
         primary: /^(?:task|assignment|sign up|release|volunteer|save|cancel)$/i,
         peer: /^(?:task|assignment|sign up|release|volunteer|save|cancel)$/i
     },
-    P21: { primary: /^(?:ride|rideshare|seat|address|note|offer ride|create offer|close offer|reopen offer|save|cancel)$/i },
+    P21: { primary: /^(?:offer ride|seats|direction|note|save|close|reopen)$/i },
     P22: {
         primary: /^(?:confirm|waitlist|decline|cancel)$/i,
         peer: /^(?:request spot|cancel)$/i
@@ -487,7 +495,7 @@ const mutationTargetCapabilities = new Map(Object.entries({
         lifecycle: /^(?:invite code|accept invite|continue)$/i
     },
     P28: { primary: /^(?:label, like grandma or babysitter|create share|revoke share)$/i },
-    P33: { primary: /^(?:media|photo|image|upload|title|caption|share|remove media|delete media)$/i },
+    P33: { primary: /^(?:upload photos|delete \{RUN_MARKER\}\.png)$/i },
     P34: {
         primary: /^(?:social|post|write one short note|image|photo|upload|reaction|like|unlike|comment|moderate|hide post|unhide post|delete post|delete comment|remove image|send|publish)$/i,
         peer: /^(?:social|post|image|photo|upload|reaction|like|unlike|comment|moderate|hide post|unhide post|delete post|delete comment|remove image|send|publish)$/i
@@ -512,7 +520,6 @@ const stepKeysByAction = new Map([
     ['click', ['action', 'actor', 'target', 'mutationId', 'scope', 'commitMutation']],
     ['clickAndExpectGoogleAuth', ['action', 'actor', 'target']],
     ['clickAndExpectRoute', ['action', 'actor', 'target', 'route', 'scope']],
-    ['expectUploadDenied', ['action', 'actor', 'target']],
     ['clickAndExpectDownload', ['action', 'actor', 'target']],
     ['clickAndExpectStripeCheckout', ['action', 'actor', 'target']],
     ['fill', ['action', 'actor', 'target', 'value', 'mutationId', 'scope', 'commitMutation']],
@@ -549,6 +556,10 @@ const exactWorkflowActionTargets = new Map([
     ])],
     ['P28', new Map([
         ['fill', { kind: 'placeholder', name: 'Label, like Grandma or babysitter' }]
+    ])],
+    ['P33', new Map([
+        ['uploadSyntheticImage', { kind: 'label', name: 'Upload photos' }],
+        ['click', { kind: 'role', name: 'Delete {RUN_MARKER}.png' }]
     ])],
     ['P35', new Map([
         ['fill', { kind: 'placeholder', name: 'Ask ALL PLAYS...' }]
@@ -588,7 +599,7 @@ function serializeAuthoringValue(value) {
 function parentCoverageActionPhases(action) {
     if (
         cleanupForbiddenActions.has(action) ||
-        ['rememberControl', 'redeemRunScopedHouseholdInvite', 'expectUploadDenied'].includes(action)
+        ['rememberControl', 'redeemRunScopedHouseholdInvite'].includes(action)
     ) return ['execution'];
     if (['restoreControl', 'restoreFriendship', 'restoreHouseholdAccess'].includes(action)) {
         return ['cleanup'];
@@ -604,12 +615,12 @@ function parentCoverageActionConstraint(workflowId, capability, action) {
     };
     if (fields.includes('target')) {
         if (exactSemanticTargetActions.has(action)) {
-            constraint.target = { kinds: ['role'], roles: ['button', 'link'], exact: true };
+            constraint.target = { kinds: ['role'], roles: workflowId === 'P21' ? ['button'] : ['button', 'link'], exact: true };
         } else if (
             exactControlTargetActions.has(action) &&
-            (capability.mode !== 'readOnly' || workflowId === 'P16' || action === 'expectUploadDenied')
+            (capability.mode !== 'readOnly' || workflowId === 'P16')
         ) {
-            constraint.target = { kinds: ['label', 'testId'], exact: true };
+            constraint.target = { kinds: workflowId === 'P21' ? ['label'] : ['label', 'testId'], exact: true };
         } else {
             constraint.target = { kinds: [...locatorKinds], roles: [...allowedRoles] };
         }
@@ -648,7 +659,11 @@ function parentCoverageActionConstraint(workflowId, capability, action) {
         constraint.actor = 'anonymous';
         constraint.option = 'primary';
     }
-    if (action === 'expectUploadDenied') constraint.actor = 'primary';
+    if (workflowId === 'P33') {
+        constraint.actor = 'primary';
+        constraint.phases = [action === 'click' ? 'cleanup' : 'execution'];
+        if (action === 'click') constraint.target.roles = ['button'];
+    }
     return constraint;
 }
 
@@ -661,7 +676,9 @@ export function parentCoverageAuthoringContext(workflowId) {
     const capability = workflowCapabilities.get(workflowId);
     if (!capability) throw new Error(`unknown parent coverage workflow ${workflowId}`);
 
-    const allowedActions = [...new Set([...baseWorkflowActions, ...capability.actions])];
+    const allowedActions = workflowId === 'P33'
+        ? [...new Set(workflowCoverageRequirements.get(workflowId).map(({ action }) => action))]
+        : [...new Set([...baseWorkflowActions, ...capability.actions])];
     const mutationTargets = mutationTargetCapabilities.get(workflowId) || {};
     const interactionTargets = readOnlyInteractionTargetCapabilities.get(workflowId) || {};
 
@@ -870,8 +887,12 @@ function isBoundedRelationshipLifecycle(workflowId, executionGroup, cleanupGroup
 }
 
 function isNonProductionReversibleInteraction(workflowId, step) {
-    return workflowId === 'P16' && step.action === 'select' &&
-        /^(?:team|filter|calendar|date)$/i.test(String(step.target?.name || ''));
+    if (workflowId === 'P16' && step.action === 'select' &&
+        /^(?:team|filter|calendar|date)$/i.test(String(step.target?.name || ''))) {
+        return true;
+    }
+    return workflowId === 'P21' && step.action === 'click' &&
+        /^offer ride$/i.test(String(step.target?.name || ''));
 }
 
 export function workflowRouteAllowed(workflowId, route, resolved = false) {
@@ -937,12 +958,14 @@ export function assertParentCoverageStepCapability(workflowId, step, phase = 'ex
     )) {
         throw new Error('run-scoped household invite redemption is restricted to P27 lifecycle from primary');
     }
-    if (step.action === 'expectUploadDenied' && (
-        workflowId !== 'P33' || phase !== 'execution' || (step.actor || defaultActor) !== 'primary' ||
-        !/^(?:manager upload|bulk upload)$/i.test(String(step.target?.name || '')) ||
-        !['label', 'testId'].includes(step.target?.kind) || step.target?.exact !== true
-    )) {
-        throw new Error('expectUploadDenied is restricted to the exact P33 disabled manager upload control');
+    if (workflowId === 'P33') {
+        const allowed = workflowCoverageRequirements.get('P33').some((rule) =>
+            rule.action === step.action && (rule.phase || 'execution') === phase &&
+            rule.actor === (step.actor || defaultActor) && rule.scope === step.scope &&
+            (!rule.route || rule.route.test(step.route)) &&
+            (!rule.target || (step.target?.kind === rule.kind && step.target.role === rule.role &&
+                step.target.exact === true && rule.target.test(step.target.name))));
+        if (!allowed) throw new Error('P33 requires the exact primary team media controls and scoped cleanup');
     }
     if (['rememberControl', 'restoreControl'].includes(step.action) && (
         !['label', 'testId'].includes(step.target?.kind) || step.target?.exact !== true
@@ -977,7 +1000,7 @@ export function assertParentCoverageStepCapability(workflowId, step, phase = 'ex
             throw new Error(`${phase} click targets must be exact semantic buttons or links`);
         }
         const exactControlKinds = exactTarget ? [exactTarget.kind] : ['label', 'testId'];
-        if (exactControlTargetActions.has(step.action) && !['rememberControl', 'restoreControl', 'expectUploadDenied'].includes(step.action) && (
+        if (exactControlTargetActions.has(step.action) && !['rememberControl', 'restoreControl'].includes(step.action) && (
             !exactControlKinds.includes(step.target?.kind) || step.target?.exact !== expectedExact
         )) {
             throw new Error(`${phase} control mutations must use the exact trusted locator target`);
@@ -1089,7 +1112,7 @@ function validateStep(step, index, declaredActors, workflowId, phase = 'executio
         }
     }
 
-    if (['click', 'clickAndExpectGoogleAuth', 'clickAndExpectRoute', 'clickAndExpectDownload', 'clickAndExpectStripeCheckout', 'fill', 'fillActorEmail', 'fillActorPassword', 'check', 'uncheck', 'select', 'rememberControl', 'restoreControl', 'uploadSyntheticImage', 'uploadSyntheticDocument', 'expectVisible', 'expectHidden', 'expectText', 'expectNoText', 'expectUploadDenied'].includes(step.action)) {
+    if (['click', 'clickAndExpectGoogleAuth', 'clickAndExpectRoute', 'clickAndExpectDownload', 'clickAndExpectStripeCheckout', 'fill', 'fillActorEmail', 'fillActorPassword', 'check', 'uncheck', 'select', 'rememberControl', 'restoreControl', 'uploadSyntheticImage', 'uploadSyntheticDocument', 'expectVisible', 'expectHidden', 'expectText', 'expectNoText'].includes(step.action)) {
         validateLocator(step.target, `${label} target`);
     }
 
@@ -1132,6 +1155,35 @@ function validateStep(step, index, declaredActors, workflowId, phase = 'executio
         throw new Error(`${label} transient filter interaction cannot declare a production mutation`);
     }
     assertParentCoverageStepCapability(workflowId, step, phase, declaredActors[0]);
+}
+
+// Ordered evidence normally permits extra steps. P21 must have exactly one
+// creation form and three separate commits; only its default fields may vary.
+function validateRideSequence({ steps, cleanupSteps }) {
+    const save = steps.find((step) => step.target?.name === 'Save');
+    const fields = steps.filter((step) => ['fill', 'select'].includes(step.action));
+    const fieldNames = new Set(fields.map((step) => step.target.name));
+    const validFields = fields.every((step) =>
+        step.target.kind === 'label' && !step.scope && step.mutationId === save.mutationId &&
+        (step.action === 'fill' && step.target.name === 'Note' ||
+         step.action === 'fill' && step.target.name === 'Seats' && /^(?:[1-9]|1[0-2])$/.test(step.value) ||
+         step.action === 'select' && step.target.name === 'Direction' && ['To event', 'From event', 'Round trip'].includes(step.option))
+    );
+    const disclosure = steps.findIndex((step) => step.action === 'click' && step.target.name === 'Offer Ride');
+    const required = workflowCoverageRequirements.get('P21').length;
+    if (!validFields || fields.length !== fieldNames.size || steps.length + cleanupSteps.length !== required + fields.length - 1 ||
+        !fields.every((field, index) => steps[disclosure + 1 + index] === field) ||
+        cleanupSteps.length !== 3 || save.scope || steps.filter((step) => step.commitMutation).length !== 3) {
+        throw new Error('P21 requires exactly one marked creation and two status changes');
+    }
+    for (const step of [...steps, ...cleanupSteps]) {
+        if (!['click', 'expectVisible'].includes(step.action)) continue;
+        const role = step.target.name === 'Rideshare' ? 'heading' : 'button';
+        if (step.target.kind !== 'role' || step.target.role !== role || step.target.exact !== true ||
+            (step.scope && !['Close', 'Reopen'].includes(step.target.name))) {
+            throw new Error('P21 requires exact rideshare controls');
+        }
+    }
 }
 
 // The profile has one photo slot and never renders the uploaded filename.
@@ -1415,7 +1467,9 @@ export function validateContract(contract, catalog, expectedWorkflowId = '') {
                 if (createsRunEntity) {
                     const trustedRunScopes = contract.workflowId === 'P36' && /remove attachment/i.test(String(inverseStep.target?.name || ''))
                         ? new Set(['{RUN_MARKER}.png', '{RUN_MARKER}.pdf'])
-                        : new Set(['{RUN_MARKER}']);
+                        : contract.workflowId === 'P33' && /^delete \{RUN_MARKER\}\.png$/i.test(String(inverseStep.target?.name || ''))
+                            ? new Set(['{RUN_MARKER}.png'])
+                            : new Set(['{RUN_MARKER}']);
                     if (!trustedRunScopes.has(inverseStep.scope)) {
                         throw new Error(`reversible mutation ${mutationId} created-entity cleanup must be scoped to the run marker`);
                     }
@@ -1466,6 +1520,10 @@ export function validateContract(contract, catalog, expectedWorkflowId = '') {
         if (requirement.scope && step.scope !== requirement.scope) return false;
         return true;
     };
+    // P33 has no optional actions. Reload and reconciliation belong to the trusted runner.
+    if (contract.workflowId === 'P33' && phasedSteps.length !== workflowCoverageRequirements.get('P33').length) {
+        throw new Error('P33 requires exactly one team media upload and cleanup sequence');
+    }
     let coverageCursor = 0;
     for (const requirement of workflowCoverageRequirements.get(contract.workflowId) || []) {
         const relativeIndex = phasedSteps.slice(coverageCursor).findIndex((step) => matchesCoverageRequirement(step, requirement));
@@ -1475,6 +1533,7 @@ export function validateContract(contract, catalog, expectedWorkflowId = '') {
         }
         coverageCursor += relativeIndex + 1;
     }
+    if (contract.workflowId === 'P21') validateRideSequence(contract);
     const executionActions = new Set(contract.steps.map(({ action }) => action));
     if (!['expectVisible', 'expectHidden', 'expectText', 'expectNoText', 'expectRoute'].some((action) => executionActions.has(action))) {
         throw new Error(`contract must assert an observable trusted ${contract.workflowId} workflow outcome`);

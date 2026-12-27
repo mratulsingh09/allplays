@@ -529,6 +529,47 @@ function normalizeChatMessage(message = {}, index = 0) {
     };
 }
 
+// Keep the latest raw delivery separate from the merged document and event baseline.
+export function readOverlayScoreDocument(game) {
+    if (!game) return null;
+    return {
+        homeScore: Number.isFinite(game.homeScore) ? game.homeScore : null,
+        awayScore: Number.isFinite(game.awayScore) ? game.awayScore : null,
+        completed: ['completed', 'final'].includes(toText(game.status).toLowerCase()),
+        diamond: game.trackingEngine === 'diamond-v2',
+        projected: game.isPublicProjection === true,
+        legacy: !!game.liveBaseballState && typeof game.liveBaseballState === 'object'
+            && !Array.isArray(game.liveBaseballState),
+        resetAt: getTimestampMs(game.liveResetAt),
+        resetId: normalizeResetEventId(game.liveResetEventId)
+    };
+}
+
+export function overlayScoreDocumentMatchesEpoch(doc, state) {
+    if (!doc || doc.resetAt < state.lastAcknowledgedGameResetBoundaryMs) return false;
+    if (state.pendingGameResetBoundaryMs) {
+        return doc.resetAt >= state.pendingGameResetBoundaryMs &&
+            (!state.pendingGameResetEventId || doc.resetId === state.pendingGameResetEventId);
+    }
+    // A marker and its document can name the same reset with different times.
+    const markerId = state.lastResetEventId;
+    if (markerId && doc.resetId) return doc.resetId === markerId;
+    return doc.resetAt >= Math.max(state.lastResetAt, state.lastResetEventBoundaryMs);
+}
+
+export function selectOverlayFinalScore(doc, state) {
+    if (!doc?.completed || doc.diamond || doc.homeScore === null || doc.awayScore === null) return null;
+    const resetAt = state.lastResetEventBoundaryMs || state.lastResetAt;
+    const legacy = doc.projected ? state.events.some(event =>
+        event.type === 'baseball' && toText(event.baseballAction) &&
+        (!resetAt || (event.serverCreatedAtMs > 0 && event.serverCreatedAtMs >= resetAt)) &&
+        event.trackingEngine !== 'diamond-v2' && event.source !== 'badge-score-controller' &&
+        ![event.id, event.eventId].some(id => toText(id).startsWith('app-live-'))
+    ) : doc.legacy;
+    // scoreboardNames already follows the document orientation, including venue projections.
+    return legacy ? { homeScore: doc.homeScore, awayScore: doc.awayScore } : null;
+}
+
 function scoreboardNames(team, game) {
     const gameManagedName = game.isHome === false ? game.awayTeamName : game.homeTeamName;
     const managed = toText(team.name) || toText(gameManagedName, '–');
@@ -930,6 +971,11 @@ export function reconcileOverlayLiveEvents(state, incomingEvents = [], stateTool
     }
 
     return {
+        hasScoringHistory: visibleEvents.some(event =>
+            event.type !== 'lineup' &&
+            (!resetBoundaryMs || event.serverCreatedAtMs >= resetBoundaryMs) &&
+            (Number.isFinite(event.homeScore) || Number.isFinite(event.awayScore))
+        ),
         processedEventIds: visibleEvents.map((event) => event.id),
         newEventIds: visibleEvents.map((event) => event.id).filter((id) => !priorEventIds.has(id))
     };
