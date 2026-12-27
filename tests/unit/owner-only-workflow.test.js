@@ -19,16 +19,29 @@ const REPO = 'pauljsnider/allplays';
 function postedStatuses(...pages) {
     const directory = mkdtempSync(join(tmpdir(), 'owner-only-'));
     try {
-        const answers = pages.map((pulls) => JSON.stringify({ data: { repository: { pullRequests: { nodes: pulls.map((pull) => ({
+        const node = (pull) => ({
             headRefOid: pull.sha,
             headRepository: pull.repo ? { nameWithOwner: pull.repo } : null,
             author: pull.author ? { databaseId: pull.author } : null,
+            updatedAt: new Date(Date.now() - (pull.daysAgo || 0) * 86400000).toISOString(),
             commits: { nodes: [{ commit: { status: pull.current ? { context: { state: pull.current } } : null } }] }
-        })) } } } }));
+        });
+        const answers = pages.map((pulls) => JSON.stringify({ data: { repository: {
+            pullRequests: { nodes: pulls.filter((pull) => !pull.closed).map(node) }
+        } } }));
+        // Closed pull requests come 50 at a time, and the script has to ask for each page.
+        const closed = pages.flat().filter((pull) => pull.closed).map(node);
+        for (let page = 0; page === 0 || page * 50 < closed.length; page += 1) {
+            writeFileSync(join(directory, page ? `closed-page-${page}.json` : 'closed-.json'), JSON.stringify({ data: { repository: { pullRequests: {
+                pageInfo: { hasNextPage: (page + 1) * 50 < closed.length, endCursor: `page-${page + 1}` },
+                nodes: closed.slice(page * 50, (page + 1) * 50)
+            } } } }));
+        }
         writeFileSync(join(directory, 'answer.json'), answers.join('\n'));
         writeFileSync(join(directory, 'posted.txt'), '');
         const stub = `gh() {
-            if [[ "$2" == "graphql" ]]; then cat answer.json; else echo "$3 $5" >> posted.txt; fi
+            if [[ "$*" == *"states: CLOSED"* ]]; then cat "closed-$(sed -n 's/.* cursor=\\([a-z0-9-]*\\) .*/\\1/p' <<< "$*" | head -1).json"
+            elif [[ "$2" == "graphql" ]]; then cat answer.json; else echo "$3 $5" >> posted.txt; fi
         }\n`;
         writeFileSync(join(directory, 'script.sh'), stub + script);
         const result = spawnSync('bash', ['script.sh'], {
@@ -47,11 +60,19 @@ function postedStatuses(...pages) {
 
 describe('owner-only workflow', () => {
     it('starts from an event that uses the master version and that GitHub allows', () => {
-        expect(workflow).toMatch(/^  workflow_run:\n    workflows:\n      - pr-fast\n    types:\n      - requested\n      - completed$/m);
+        expect(workflow).toMatch(/^  workflow_run:\n    workflows:\n      - pr-fast\n      - pr-closed\n    types:\n      - requested\n      - completed$/m);
+        expect(workflow).toMatch(/^  schedule:.*\n    - cron: '11,41 \* \* \* \*'$/m);
         expect(workflow).not.toMatch(/^\s+pull_request(_target)?:/m);
         const prFast = readFileSync(new URL('../../.github/workflows/pr-fast.yml', import.meta.url), 'utf8');
         expect(prFast).toMatch(/^name: pr-fast$/m);
         expect(prFast).toMatch(/^  pull_request:\n    types:\n      - opened\n      - synchronize\n      - reopened\n/m);
+    });
+
+    it('looks again when a pull request closes, from a run that can do nothing itself', () => {
+        const prClosed = readFileSync(new URL('../../.github/workflows/pr-closed.yml', import.meta.url), 'utf8');
+        expect(prClosed).toMatch(/^name: pr-closed$/m);
+        expect(prClosed).toMatch(/^  pull_request:\n    types:\n      - closed\n\npermissions: \{\}$/m);
+        expect(prClosed).not.toMatch(/\buses:|\$\{\{|: write/);
     });
 
     it('never touches pull request code', () => {
@@ -85,6 +106,34 @@ describe('owner-only workflow', () => {
         const copy = { sha: 'aaa', author: OUTSIDER, repo: 'outsider/allplays' };
         expect(postedStatuses([mine, copy])).toEqual(['aaa state=success']);
         expect(postedStatuses([copy], [mine])).toEqual(['aaa state=success']);
+    });
+
+    it('takes back a pass when the last owner pull request for a commit closes', () => {
+        const mine = { sha: 'aaa', author: OWNER, repo: REPO, current: 'SUCCESS' };
+        const copy = { sha: 'aaa', author: OUTSIDER, repo: 'outsider/allplays', current: 'SUCCESS' };
+        expect(postedStatuses([{ ...mine, closed: true }, copy])).toEqual(['aaa state=failure']);
+        expect(postedStatuses([copy], [{ ...mine, closed: true }])).toEqual(['aaa state=failure']);
+        // Without any open pull request too, so that nobody finds the pass later.
+        expect(postedStatuses([{ ...mine, closed: true }])).toEqual(['aaa state=failure']);
+        // Another open pull request of the owner for the same commit keeps it.
+        expect(postedStatuses([{ ...mine, closed: true }, mine, copy])).toEqual([]);
+        // Opened again: it passes again.
+        expect(postedStatuses([{ ...mine, current: 'FAILURE' }])).toEqual(['aaa state=success']);
+    });
+
+    it('finds a leftover pass behind the newest 50, and stops after a week', () => {
+        const closed = (count, daysAgo) => Array.from({ length: count }, (_, n) => ({ sha: `old-${daysAgo}-${n}`, author: OWNER, repo: REPO, closed: true, daysAgo }));
+        const leftover = { sha: 'left', author: OWNER, repo: REPO, closed: true, current: 'SUCCESS', daysAgo: 2 };
+        expect(postedStatuses([...closed(70, 1), leftover])).toEqual(['left state=failure']);
+        expect(postedStatuses([...closed(120, 1), leftover])).toEqual(['left state=failure']);
+        expect(postedStatuses([...closed(50, 8), { ...leftover, daysAgo: 9 }])).toEqual([]);
+    });
+
+    it('leaves closed pull requests alone that have no pass', () => {
+        expect(postedStatuses([
+            { sha: 'c1', author: OWNER, repo: REPO, closed: true },
+            { sha: 'c2', author: OUTSIDER, repo: REPO, closed: true, current: 'FAILURE' }
+        ])).toEqual([]);
     });
 
     it('posts only what is missing or wrong, on every page', () => {
