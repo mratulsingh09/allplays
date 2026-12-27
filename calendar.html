@@ -693,13 +693,13 @@
                         });
                     }
                 }, DEFAULT_CALENDAR_GAME_LOAD_CONCURRENCY);
-                await Promise.all(calendarTeams.map(async (team) => {
+                await mapWithConcurrency(calendarTeams, async (team) => {
                     const games = [...(calendarGamesByTeam.get(team.id)?.values() || [])];
                     return loadTeamEvents(team, games, (events) => {
                         calendarEventsByTeam.set(team.id, events);
                         publishCalendarEvents();
                     });
-                }));
+                }, DEFAULT_CALENDAR_GAME_LOAD_CONCURRENCY);
                 publishCalendarEvents();
         });
 
