@@ -111,7 +111,7 @@ it('statsheet private columns remain private through standard reopen and finish'
     await batch.commit();
     const game = f.rows.get(f.gameRef.path);
     const reopened = { ...readLiveStatsForWrite(f.rows.get(f.publicRef.path), game), ...readLiveStatsForWrite(f.rows.get(f.privateRef.path), game) };
-    await commitStandardTrackerFinishData({ ...f, doc: (_db, path, id) => ({ path: `${path}/${id}` }), teamId: 't', gameId: 'g', expectedEpoch: 'id:sheet',
+    await commitStandardTrackerFinishData({ ...f, doc: (_db, path, id) => ({ path: `${path}/${id}` }), teamId: 't', gameId: 'g', expectedEpoch: 'id:sheet', currentUserUid: 'coach-1', serverTimestamp: () => 'server timestamp',
         players: [{ id: 'p', name: 'P' }], playerStatsByPlayerId: { p: reopened }, columns: config.columns, statTrackerConfig: config });
     expect(f.rows.get(f.privateRef.path).stats.pts).toBe(12);
     expect(f.rows.get(f.publicRef.path).stats).not.toHaveProperty('pts');

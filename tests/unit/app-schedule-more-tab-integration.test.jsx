@@ -415,6 +415,12 @@ afterEach(async () => {
     document.body.innerHTML = '';
 });
 
+function setClockBeforeRsvpFixtures() {
+    // Keep the May event open for RSVP without faking waitForText or React timers.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-05-20T12:00:00Z'));
+}
+
 describe('React app ScheduleEventDetail More tab integration', () => {
     it('parses only supported event detail sections and falls back to availability', () => {
         expect(parseEventDetailSection('game')).toBe('game');
@@ -440,6 +446,7 @@ describe('React app ScheduleEventDetail More tab integration', () => {
     });
 
     it('saves an edited RSVP note without reselecting the current response', async () => {
+        setClockBeforeRsvpFixtures();
         scheduleMocks.loadParentScheduleEventDetail.mockResolvedValue({
             events: [event({ myRsvp: 'going', myRsvpNote: 'Original note' })]
         });
@@ -587,6 +594,7 @@ describe('React app ScheduleEventDetail More tab integration', () => {
     });
 
     it('falls back to Availability when the route section is invalid', async () => {
+        setClockBeforeRsvpFixtures();
         scheduleMocks.loadParentScheduleEventDetail.mockResolvedValue({
             events: [event()]
         });
@@ -598,6 +606,7 @@ describe('React app ScheduleEventDetail More tab integration', () => {
     });
 
     it('keeps the requested section while falling back to the first event when the route childId is unknown', async () => {
+        setClockBeforeRsvpFixtures();
         scheduleMocks.loadParentScheduleEventDetail.mockResolvedValue({
             events: [
                 event({ childId: 'player-1', childName: 'Pat' }),
@@ -906,6 +915,7 @@ describe('React app ScheduleEventDetail More tab integration', () => {
         scheduleMocks.loadParentSchedule.mockResolvedValue({
             events: [
                 event({
+                    date: new Date(Date.now() - 24 * 60 * 60 * 1000),
                     homeScore: 4,
                     awayScore: 2,
                     canUpdateScore: true
@@ -952,7 +962,7 @@ describe('React app ScheduleEventDetail More tab integration', () => {
             scoreUpdatedBy: 'user-1'
         });
         scheduleMocks.loadParentSchedule.mockResolvedValue({
-            events: [event({ homeScore: 4, awayScore: 2, canUpdateScore: true })]
+            events: [event({ date: new Date(Date.now() - 24 * 60 * 60 * 1000), homeScore: 4, awayScore: 2, canUpdateScore: true })]
         });
 
         const { container } = await renderDetail('/schedule/team-1/game-1?childId=player-1');
@@ -977,6 +987,7 @@ describe('React app ScheduleEventDetail More tab integration', () => {
         scheduleMocks.loadParentSchedule.mockResolvedValue({
             events: [
                 event({
+                    date: new Date(Date.now() - 24 * 60 * 60 * 1000),
                     homeScore: 4,
                     awayScore: 2,
                     canUpdateScore: true
@@ -1019,7 +1030,7 @@ describe('React app ScheduleEventDetail More tab integration', () => {
         }));
         scheduleMocks.publishLiveScoreUpdateEvent.mockRejectedValue(new Error('live event failed'));
         scheduleMocks.loadParentSchedule.mockResolvedValue({
-            events: [event({ homeScore: 4, awayScore: 2, canUpdateScore: true })]
+            events: [event({ date: new Date(Date.now() - 24 * 60 * 60 * 1000), homeScore: 4, awayScore: 2, canUpdateScore: true })]
         });
 
         const { container } = await renderDetail('/schedule/team-1/game-1?childId=player-1');

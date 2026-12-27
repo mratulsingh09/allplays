@@ -81,6 +81,38 @@ describe('MCP review requests', () => {
         await expect(prepareWriteReview(db, context, input, now)).rejects.toMatchObject({ code: 'unavailable' });
         expect(db.records.size).toBe(0);
     });
+    it.each([
+        ['requested', 'expired'],
+        ['preparing', 'expired'],
+        ['prepared', 'expired'],
+        ['executing', 'executing'],
+        ['completed', 'completed'],
+        ['partial', 'partial'],
+        ['failed', 'failed']
+    ])('returns %s before expiry and %s at expiry with the same review link', async (reviewStatus, statusAtExpiry) => {
+        const db = fakeDb();
+        await prepareWriteReview(db, context, input, now);
+        const metadata = db.records.get(`users/${context.uid}/privateAiPendingActions/mcp_${requestId}`);
+        metadata.reviewStatus = reviewStatus;
+        const expiresAt = Date.parse(metadata.expiresAt);
+        const reviewUrl = `https://allplays.ai/app/#/ai/mcp/${requestId}`;
+
+        await expect(getWriteReviewStatus(db, context, { requestId }, expiresAt - 1)).resolves.toMatchObject({
+            status: reviewStatus, requestId, reviewUrl
+        });
+        await expect(getWriteReviewStatus(db, context, { requestId }, expiresAt)).resolves.toMatchObject({
+            status: statusAtExpiry, requestId, reviewUrl
+        });
+    });
+    it('returns not found for a missing review request', async () => {
+        await expect(getWriteReviewStatus(fakeDb(), context, { requestId }, now)).rejects.toMatchObject({ code: 'not_found' });
+    });
+    it('returns not found for a review request with mismatched ownership at the caller path', async () => {
+        const db = fakeDb();
+        await prepareWriteReview(db, context, input, now);
+        db.records.get(`users/${context.uid}/privateAiPendingActions/mcp_${requestId}`).userId = 'other';
+        await expect(getWriteReviewStatus(db, context, { requestId }, now)).rejects.toMatchObject({ code: 'not_found' });
+    });
     it('keeps status user scoped, expiry aware, and revalidates manager access', async () => {
         const db = fakeDb();
         await prepareWriteReview(db, context, input, now);

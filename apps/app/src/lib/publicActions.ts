@@ -78,9 +78,30 @@ export async function openPublicUrl(url: string) {
     throw new Error('Unsupported URL scheme.');
   }
 
-  const opened = window.open(normalizedUrl, '_blank', 'noopener,noreferrer');
-  if (!opened) {
+  // Opening with noopener can return null even when a tab opened. Reserve a
+  // blank tab first so only a blocked popup triggers same-tab navigation.
+  const tab = window.open('about:blank', '_blank');
+  if (!tab) {
     window.location.href = normalizedUrl;
+    return;
+  }
+
+  try {
+    tab.opener = null;
+    if (tab.opener !== null) {
+      throw new Error('Unable to isolate the new tab.');
+    }
+
+    const link = tab.document.createElement('a');
+    link.target = '_self';
+    link.rel = 'noopener noreferrer';
+    link.referrerPolicy = 'no-referrer';
+    link.href = normalizedUrl;
+    tab.document.body.appendChild(link);
+    link.click();
+  } catch (error) {
+    tab.close();
+    throw error;
   }
 }
 
@@ -119,8 +140,8 @@ export async function sharePublicUrl(input: SharePublicUrlInput): Promise<ShareP
   if (!input.url && !input.text) return 'failed';
   const shareText = input.clipboardText || appendUrlToShareText(input.text, input.url || '');
 
-  try {
-    if (isNativePluginAvailable('Share')) {
+  if (isNativePluginAvailable('Share')) {
+    try {
       await Share.share({
         title: input.title,
         text: shareText,
@@ -128,26 +149,27 @@ export async function sharePublicUrl(input: SharePublicUrlInput): Promise<ShareP
         dialogTitle: input.title
       });
       return 'shared';
+    } catch (error: any) {
+      if (error?.name === 'AbortError') return 'cancelled';
+      return 'failed';
     }
+  }
 
-    if (navigator.share) {
+  if (navigator.share) {
+    try {
       await navigator.share({
         title: input.title,
         text: shareText,
         ...(input.url ? { url: input.url } : {})
       });
       return 'shared';
+    } catch (error: any) {
+      if (error?.name === 'AbortError') return 'cancelled';
+      // Fall through to the robust copy fallback for non-cancellation browser share errors.
     }
-
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(shareText);
-      return 'copied';
-    }
-  } catch (error: any) {
-    if (error?.name === 'AbortError') return 'cancelled';
   }
 
-  return 'failed';
+  return copyPublicText(shareText);
 }
 
 export async function exportCalendarIcsFile(filename: string, icsText: string): Promise<ExportCalendarIcsResult> {
