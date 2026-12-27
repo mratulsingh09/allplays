@@ -9399,45 +9399,48 @@ describe('deleteScheduledGameForApp / deleteScheduledPracticeForApp / deleteSche
 });
 
 describe('completeGameWrapupForApp', () => {
-  it.each([false, true])('patches only the supplied fields and wrap-up attribution (native fallback: %s)', async (nativeFallback) => {
-    const user = { uid: 'staff-1' } as any;
-    const payload = {
-      homeScore: 51,
-      awayScore: 47,
-      postGameNotes: 'Synthetic wrap-up notes.',
-      status: 'completed',
-      liveStatus: 'completed',
-      practiceFeedItems: []
-    };
-    vi.mocked(updateGame).mockClear();
-    vi.mocked(updateGame).mockResolvedValue(undefined);
-    capacitorCoreMock.isNativePlatform.mockReturnValue(nativeFallback);
-    const fetchMock = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }));
-    vi.stubGlobal('fetch', fetchMock);
-    try {
-      if (nativeFallback) {
-        vi.mocked(getNativeAuthIdToken).mockResolvedValueOnce('native-token');
-        vi.mocked(updateGame).mockRejectedValueOnce(new Error('SDK unavailable'));
-      }
-      const result = await completeGameWrapupForApp('team-1', 'game-1', payload, user);
-      expect(result).toEqual({ ...payload, wrapupUpdatedBy: user.uid, wrapupUpdatedAt: expect.any(Date) });
-      expect(updateGame).toHaveBeenCalledExactlyOnceWith('team-1', 'game-1', result);
+  it.each([[false, false], [true, false], [false, true], [true, true]])(
+    'patches only supplied fields and wrap-up attribution (native fallback: %s, generated: %s)',
+    async (nativeFallback, generated) => {
+      const user = { uid: 'staff-1' } as any;
+      const payload = {
+        homeScore: 51,
+        awayScore: 47,
+        postGameNotes: 'Synthetic wrap-up notes.',
+        status: 'completed',
+        liveStatus: 'completed',
+        ...(generated ? { summary: 'Generated recap.', practiceFeedItems: [] } : {})
+      };
+      vi.mocked(updateGame).mockClear();
+      vi.mocked(updateGame).mockResolvedValue(undefined);
+      capacitorCoreMock.isNativePlatform.mockReturnValue(nativeFallback);
+      const fetchMock = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }));
+      vi.stubGlobal('fetch', fetchMock);
+      try {
+        if (nativeFallback) {
+          vi.mocked(getNativeAuthIdToken).mockResolvedValueOnce('native-token');
+          vi.mocked(updateGame).mockRejectedValueOnce(new Error('SDK unavailable'));
+        }
+        const result = await completeGameWrapupForApp('team-1', 'game-1', payload, user);
+        expect(result).toEqual({ ...payload, wrapupUpdatedBy: user.uid, wrapupUpdatedAt: expect.any(Date) });
+        expect(updateGame).toHaveBeenCalledExactlyOnceWith('team-1', 'game-1', result);
 
-      if (!nativeFallback) {
-        expect(fetchMock).not.toHaveBeenCalled();
-        return;
+        if (!nativeFallback) {
+          expect(fetchMock).not.toHaveBeenCalled();
+          return;
+        }
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+        expect(new URL(url).searchParams.getAll('updateMask.fieldPaths').sort()).toEqual(Object.keys(result).sort());
+        expect(init.method).toBe('PATCH');
+        const { fields } = JSON.parse(String(init.body));
+        expect(Object.keys(fields).sort()).toEqual(Object.keys(result).sort());
+      } finally {
+        capacitorCoreMock.isNativePlatform.mockReturnValue(false);
+        vi.unstubAllGlobals();
       }
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-      expect(new URL(url).searchParams.getAll('updateMask.fieldPaths').sort()).toEqual(Object.keys(result).sort());
-      expect(init.method).toBe('PATCH');
-      const { fields } = JSON.parse(String(init.body));
-      expect(Object.keys(fields).sort()).toEqual(Object.keys(result).sort());
-    } finally {
-      capacitorCoreMock.isNativePlatform.mockReturnValue(false);
-      vi.unstubAllGlobals();
     }
-  });
+  );
 });
 
 describe('adjustGameScore', () => {
