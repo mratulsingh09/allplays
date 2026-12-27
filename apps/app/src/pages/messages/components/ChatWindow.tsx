@@ -47,6 +47,7 @@ import {
   DEFAULT_TEAM_CONVERSATION_ID,
   MAX_CHAT_MEDIA_SIZE,
   buildChatAudienceMetadata,
+  buildEmailAudienceMetadata,
   buildChatMentionSuggestions,
   buildChatViewportSignature,
   buildChatMediaShareDetails,
@@ -82,6 +83,7 @@ import {
 import { validateChatAttachmentCount } from '../../../lib/adapters/legacyChatService';
 import { APP_BACK_DISMISS_EVENT } from '../../../lib/nativeBackButton';
 import { sharePublicUrl } from '../../../lib/publicActions';
+import { useAppForegroundState } from '../../../lib/useAppForegroundState';
 import { useShellLayout } from '../../../lib/useShellLayout';
 import { useViewLoadTimer } from '../../../lib/viewLoadTiming';
 import type { AuthState } from '../../../lib/types';
@@ -365,6 +367,7 @@ export function ChatWindow({
   preferredConversationId = '',
   initialRecipient = null,
   onInboxMuteChange,
+  isPaneVisible = true,
   embedded = false
 }: {
   auth: AuthState;
@@ -373,6 +376,7 @@ export function ChatWindow({
   preferredConversationId?: string;
   initialRecipient?: Pick<ChatRecipientOption, 'id' | 'name'> | null;
   onInboxMuteChange?: (conversationId: string, isMuted: boolean) => void;
+  isPaneVisible?: boolean;
   embedded?: boolean;
 }) {
   const navigate = useNavigate();
@@ -400,10 +404,15 @@ export function ChatWindow({
   const [aiThinking, setAiThinking] = useState(false);
   const [voiceListening, setVoiceListening] = useState(false);
   const [voiceSupported, setVoiceSupported] = useState(() => voiceRecognition.isNativeRuntime() || voiceRecognition.hasBrowserSupport());
+  const [emailAudienceOverride, setEmailAudienceOverride] = useState<{
+    teamId: string;
+    metadata: ChatAudienceMetadata;
+  } | null>(null);
   const [teamEmailSheetRequested, setTeamEmailSheetRequested] = useState(false);
   const {
     showConversationSheet,
     showAudienceSheet,
+    audienceReturnSheet,
     showMediaGallery,
     showAttachSheet,
     showLinkSheet,
@@ -614,9 +623,20 @@ export function ChatWindow({
     stickToLatestRef.current = true;
     setShowJumpToLatest(false);
   }, []);
+  const visibleChatRef = useRef({ isPaneVisible, teamId, conversationId: effectiveConversationId });
+  useLayoutEffect(() => {
+    // Check committed visibility without restarting the live message subscription.
+    visibleChatRef.current = { isPaneVisible, teamId, conversationId: effectiveConversationId };
+  }, [effectiveConversationId, isPaneVisible, teamId]);
   const handleMarkRead = useCallback(() => {
+    const visibleChat = visibleChatRef.current;
+    if (!visibleChat.isPaneVisible || visibleChat.teamId !== teamId || visibleChat.conversationId !== effectiveConversationId) return;
     maybeMarkRead(auth.user, teamId, true, effectiveConversationId);
   }, [auth.user, effectiveConversationId, teamId]);
+
+  const isAppForeground = useAppForegroundState();
+  const subscriptionTeamId = teamId;
+  const subscriptionConversationId = effectiveConversationId;
 
   const {
     messages,
@@ -629,11 +649,11 @@ export function ChatWindow({
     loadOlderMessages: loadOlderChatMessages,
     initialSnapshotLoadedRef
   } = useChatMessages({
-    teamId,
+    teamId: subscriptionTeamId,
     team,
     user: auth.user,
-    selectedConversationId: effectiveConversationId,
-    enabled: !loadingContext && staffConversationReady,
+    selectedConversationId: subscriptionConversationId,
+    enabled: isAppForeground && !loadingContext && staffConversationReady,
     onBeforeLiveUpdate: handleBeforeLiveUpdate,
     onLiveUpdateState: handleLiveUpdateState,
     onMessagesReset: handleMessagesReset,
@@ -718,6 +738,47 @@ export function ChatWindow({
     selectedRecipientIds
   }), [effectiveConversationId, selectedConversation, selectedRecipientIds, selectedRecipientTarget]);
   const audienceSummary = useMemo(() => getAudienceSummaryText(audienceMetadata, recipientOptions), [audienceMetadata, recipientOptions]);
+  const editingEmailAudience = audienceReturnSheet === 'email';
+  const emailOverride = emailAudienceOverride?.teamId === teamId ? emailAudienceOverride.metadata : null;
+  const hasContextualDirectAudience = Boolean(selectedConversation)
+    && !isDefaultTeamConversation(effectiveConversationId) && !isStaffConversation(selectedConversation);
+  const emailAudience = useMemo<ChatAudienceMetadata>(() => {
+    if (emailOverride) return emailOverride;
+    const metadata = buildEmailAudienceMetadata({
+      selectedConversation,
+      selectedConversationId: effectiveConversationId,
+      selectedRecipientTarget,
+      selectedRecipientIds,
+      recipientOptions
+    });
+    if (hasContextualDirectAudience) {
+      // The helper can return raw aliases when options are empty. Only use known IDs.
+      const optionIds = new Set(recipientOptions.map((option) => option.id));
+      return { ...metadata, recipientIds: metadata.recipientIds.filter((id) => optionIds.has(id)) };
+    }
+    if (isDefaultTeamConversation(effectiveConversationId) && selectedRecipientTarget === 'individuals') {
+      return { targetType: 'individuals', recipientIds: metadata.recipientIds, targetRole: null };
+    }
+    return metadata;
+  }, [effectiveConversationId, emailOverride, hasContextualDirectAudience, recipientOptions, selectedConversation, selectedRecipientIds, selectedRecipientTarget]);
+  const setEmailAudience = (targetType: ChatTargetType, recipientIds: string[]) => {
+    setEmailAudienceOverride({
+      teamId,
+      metadata: {
+        targetType,
+        recipientIds: targetType === 'individuals' ? [...recipientIds] : [],
+        targetRole: targetType === 'staff' ? 'staff' : null
+      }
+    });
+  };
+  useEffect(() => {
+    if (!editingEmailAudience || emailOverride || (hasContextualDirectAudience && !recipientOptionsLoaded)) return;
+    // Snapshot only once, after direct recipients can be resolved (including zero matches).
+    setEmailAudienceOverride((current) => current?.teamId === teamId ? current : {
+      teamId,
+      metadata: { ...emailAudience, recipientIds: [...emailAudience.recipientIds] }
+    });
+  }, [editingEmailAudience, emailAudience, emailOverride, hasContextualDirectAudience, recipientOptionsLoaded, teamId]);
   const mentionSuggestions = useMemo(
     () => buildChatMentionSuggestions(recipientOptions, text, 5, composerCursorPosition),
     [composerCursorPosition, recipientOptions, text]
@@ -950,6 +1011,7 @@ export function ChatWindow({
 
   useEffect(() => {
     currentTeamIdRef.current = teamId;
+    setEmailAudienceOverride((current) => current?.teamId === teamId ? current : null);
   }, [teamId]);
 
   useEffect(() => {
@@ -1258,9 +1320,13 @@ export function ChatWindow({
     };
   }, []);
 
+  const wasPaneVisibleRef = useRef(isPaneVisible);
   useEffect(() => {
+    const becameVisible = isPaneVisible && !wasPaneVisibleRef.current;
+    wasPaneVisibleRef.current = isPaneVisible;
+
     const handleReturn = () => {
-      if (!auth.user?.uid) return;
+      if (!auth.user?.uid || !isPaneVisible) return;
       const isPageVisible = document.visibilityState === 'visible' && !document.hidden;
       const isWindowFocused = document.hasFocus();
       if (shouldRetryChatLastReadOnViewReturn({
@@ -1271,16 +1337,17 @@ export function ChatWindow({
         hasMessages: messages.length > 0,
         hasLoadedSnapshot: initialSnapshotLoadedRef.current
       })) {
-        maybeMarkRead(auth.user, teamId, true, effectiveConversationId);
+        handleMarkRead();
       }
     };
+    if (becameVisible) handleReturn();
     document.addEventListener('visibilitychange', handleReturn);
     window.addEventListener('focus', handleReturn);
     return () => {
       document.removeEventListener('visibilitychange', handleReturn);
       window.removeEventListener('focus', handleReturn);
     };
-  }, [auth.user, effectiveConversationId, initialSnapshotLoadedRef, messages.length, teamId]);
+  }, [auth.user, handleMarkRead, initialSnapshotLoadedRef, isPaneVisible, messages.length, teamId]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -2093,13 +2160,21 @@ export function ChatWindow({
 
       {showAudienceSheet ? (
         <AudienceSheet
-          selectedTarget={selectedRecipientTarget}
-          selectedRecipientIds={selectedRecipientIds}
+          keyboardDismiss={editingEmailAudience}
+          selectedTarget={editingEmailAudience ? emailAudience.targetType : selectedRecipientTarget}
+          selectedRecipientIds={editingEmailAudience ? emailAudience.recipientIds : selectedRecipientIds}
           recipientOptions={recipientOptions}
           recipientOptionsLoading={recipientOptionsLoading}
           recipientOptionsError={recipientOptionsError}
-          onTargetChange={handleAudienceTargetChange}
-          onRecipientsChange={setSelectedRecipientIds}
+          onTargetChange={editingEmailAudience ? (target) => {
+            // Reselecting Selected members during a direct lookup must not freeze an empty snapshot.
+            if (target === 'individuals' && emailAudience.targetType === target) return;
+            setEmailAudience(target, emailAudience.recipientIds);
+            if (target === 'full_team') closeAudienceSheet();
+          } : handleAudienceTargetChange}
+          onRecipientsChange={editingEmailAudience
+            ? (ids) => setEmailAudience('individuals', ids)
+            : setSelectedRecipientIds}
           onRetryRecipientOptions={() => {
             void ensureRecipientOptionsLoaded().catch(() => undefined);
           }}
@@ -2134,17 +2209,12 @@ export function ChatWindow({
             auth={auth}
             teamId={teamId}
             profile={profile}
-            selectedConversation={selectedConversation}
-            selectedConversationId={effectiveConversationId}
-            selectedRecipientTarget={selectedRecipientTarget}
-            selectedRecipientIds={selectedRecipientIds}
+            emailAudienceMetadata={emailAudience}
             recipientOptions={recipientOptions}
             recipientOptionsLoading={recipientOptionsLoading}
             recipientOptionsError={recipientOptionsError}
             ensureRecipientOptionsLoaded={ensureRecipientOptionsLoaded}
-            setSelectedRecipientTarget={setSelectedRecipientTarget}
-            setSelectedRecipientIds={setSelectedRecipientIds}
-            switchConversation={switchConversation}
+            onAudienceChange={setEmailAudience}
             onEditAudience={editEmailAudience}
             onClose={closeTeamEmailSheet}
           />
@@ -2890,6 +2960,7 @@ function ConversationSheet({
 }
 
 export function AudienceSheet({
+  keyboardDismiss,
   selectedTarget,
   selectedRecipientIds,
   recipientOptions,
@@ -2900,6 +2971,7 @@ export function AudienceSheet({
   onRetryRecipientOptions,
   onClose
 }: {
+  keyboardDismiss?: boolean;
   selectedTarget: ChatTargetType;
   selectedRecipientIds: string[];
   recipientOptions: ChatRecipientOption[];
@@ -2941,7 +3013,7 @@ export function AudienceSheet({
   const needsSelectedRecipient = selectedTarget === 'individuals' && selectedRecipientIds.length === 0;
 
   return (
-    <Sheet title="Message audience" onClose={onClose}>
+    <Sheet title="Message audience" onClose={onClose} keyboardDismiss={keyboardDismiss}>
       <div className="space-y-2">
         {allTargetOptions.map((option) => (
           <button
@@ -3281,8 +3353,25 @@ function EditMessageModal({
   );
 }
 
-export function Sheet({ title, children, onClose, wide = false }: { title: string; children: React.ReactNode; onClose: () => void; wide?: boolean }) {
+export function Sheet({ title, children, onClose, wide = false, keyboardDismiss = false }: { title: string; children: React.ReactNode; onClose: () => void; wide?: boolean; keyboardDismiss?: boolean }) {
   const onCloseRef = useRef(onClose);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!keyboardDismiss) return;
+    const closeButton = closeButtonRef.current;
+    if (!closeButton?.closest('[role="dialog"]')?.contains(document.activeElement)) {
+      closeButton?.focus();
+    }
+    // Toggling a recipient can move its checkbox between lists and blur it.
+    const dismissOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      event.preventDefault();
+      onCloseRef.current();
+    };
+    document.addEventListener('keydown', dismissOnEscape);
+    return () => document.removeEventListener('keydown', dismissOnEscape);
+  }, [keyboardDismiss]);
 
   useEffect(() => {
     onCloseRef.current = onClose;
@@ -3309,7 +3398,7 @@ export function Sheet({ title, children, onClose, wide = false }: { title: strin
       <div className={`safe-bottom max-h-[88vh] w-full overflow-hidden rounded-t-2xl bg-white shadow-app-lg sm:rounded-2xl ${wide ? 'sm:max-w-4xl' : 'sm:max-w-lg'}`}>
         <div className="flex items-center justify-between border-b border-gray-200 px-4 py-3">
           <div className="text-base font-black text-gray-950">{title}</div>
-          <button type="button" className="ghost-button !h-9 !min-h-9 !w-9 !p-0" onClick={onClose} aria-label={`Close ${title}`}>
+          <button type="button" className="ghost-button !h-9 !min-h-9 !w-9 !p-0" ref={closeButtonRef} onClick={onClose} aria-label={`Close ${title}`}>
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>

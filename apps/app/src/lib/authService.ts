@@ -29,15 +29,23 @@ import {
 } from './adapters/legacyAuth';
 import { createLogger } from './logger';
 import { getPrimaryAppCheckHeaders } from './adapters/legacyFirebaseAppCheck';
+import { readMyParentMembershipRequests, readUserProfile, type AuthReadResult } from './adapters/authLinkReads';
 import { loadAuthProfileViaRest } from './adapters/legacyAuthProfileRest';
 import { raceFirstSuccessfulRead } from './adapters/legacyHedgedRead';
-import { clearAppDataCache } from './appDataCache';
+import {
+  clearAppDataCache,
+  getParentHomeSecondaryCacheKey,
+  getParentScheduleScopeCacheKey,
+  getParentScheduleSummaryCacheKey,
+  getTeamsSummaryBootstrapCacheKey,
+  invalidateCachedAppData
+} from './appDataCache';
 import { buildFirebaseSdkActionHref } from './appLinks';
-import { getSafeAuthNextRoute } from './authNextRoute';
+import { buildPendingInviteRoute, getVerificationContinuationRoute, isAcceptInviteRoute } from './authNextRoute';
 import { normalizeAppInviteType } from './inviteUrls';
 import { mergeOwnedTeamIds } from './teamAccess';
 import { callNativeFirebaseFunctionWithAuth } from './nativeCallable';
-import type { AuthUser, ProfileHydrationStatus, UserRole } from './types';
+import type { AuthUser, ParentLinkStatus, ProfileHydrationStatus, UserRole } from './types';
 
 export const firebaseAuth = auth;
 export const passwordResetConfirmationMessage = 'If an account exists for that email, a reset email has been queued.';
@@ -45,6 +53,7 @@ export const passwordResetConfirmationMessage = 'If an account exists for that e
 const pendingActivationCodeKey = 'pendingActivationCode';
 const pendingInviteCodeKey = 'allplays-app-pending-invite-code';
 const pendingInviteTypeKey = 'allplays-app-pending-invite-type';
+const verificationInviteKey = 'allplays-app-verification-invite';
 const authTimeoutMs = 15000;
 const nativeWebAuthBridgeTimeoutMs = 15000;
 const nativeWebAuthBridgeMaxAttempts = 2;
@@ -89,6 +98,7 @@ type HydratedUser = {
   user: AuthUser;
   profile: Record<string, unknown>;
   profileHydration: ProfileHydrationStatus;
+  parentLinkStatus: ParentLinkStatus;
 };
 
 type HydrateFirebaseUserOptions = {
@@ -1105,14 +1115,15 @@ async function cleanupFailedNewUser(user: FirebaseUser | null, context: string, 
 export async function hydrateFirebaseUser(user: FirebaseUser, options: HydrateFirebaseUserOptions = {}): Promise<HydratedUser> {
   let profile: Record<string, unknown> = {};
   let profileHydration: ProfileHydrationStatus = 'success';
+  let parentLinkStatus: ParentLinkStatus = 'pending';
+  let profileServerConfirmed = false;
   const dbModulePromise = loadLegacyAuthDb();
-  let membershipRequestsResult: PromiseSettledResult<unknown[]> | undefined;
+  let membershipRequestsResult: PromiseSettledResult<AuthReadResult<unknown[]>> | undefined;
   let ownedTeamsResult: PromiseSettledResult<Array<Record<string, unknown>>> | undefined;
-  const membershipRequestsTask = dbModulePromise
-    .then((dbModule) => dbModule.listMyParentMembershipRequests(user.uid))
+  const membershipRequestsTask = readMyParentMembershipRequests(user.uid)
     .then(
-      (value): PromiseSettledResult<unknown[]> => ({ status: 'fulfilled', value }),
-      (reason): PromiseSettledResult<unknown[]> => ({ status: 'rejected', reason })
+      (value): PromiseSettledResult<AuthReadResult<unknown[]>> => ({ status: 'fulfilled', value }),
+      (reason): PromiseSettledResult<AuthReadResult<unknown[]>> => ({ status: 'rejected', reason })
     )
     .then((result) => {
       membershipRequestsResult = result;
@@ -1140,13 +1151,17 @@ export async function hydrateFirebaseUser(user: FirebaseUser, options: HydrateFi
 
   try {
     const profileResult = await raceFirstSuccessfulRead({
-      primary: () => dbModulePromise.then((dbModule) => dbModule.getUserProfile(user.uid)),
-      fallback: () => loadAuthProfileViaRest({ auth, user, timeoutMs: profileHydrationTimeoutMs }),
+      primary: () => readUserProfile(user.uid),
+      fallback: async () => ({
+        value: await loadAuthProfileViaRest({ auth, user, timeoutMs: profileHydrationTimeoutMs }),
+        serverConfirmed: true
+      }),
       label: 'Profile load',
       fallbackDelayMs: profileRestHedgeDelayMs,
       primaryTimeoutMs: profileHydrationTimeoutMs
     });
-    profile = profileResult.value || {};
+    profile = profileResult.value.value || {};
+    profileServerConfirmed = profileResult.value.serverConfirmed;
     if (profileResult.source === 'fallback') {
       logger.warn('Loaded profile through authenticated REST after the SDK read was slow.', {
         error: profileResult.primaryError || new Error('Profile SDK read exceeded the REST hedge delay.')
@@ -1166,21 +1181,23 @@ export async function hydrateFirebaseUser(user: FirebaseUser, options: HydrateFi
   // signed-in shell wait.
   await accessEnrichmentDeadline;
 
-  const syncApprovedMemberships = async (result: PromiseSettledResult<unknown[]>): Promise<boolean> => {
+  const syncApprovedMemberships = async (result: PromiseSettledResult<AuthReadResult<unknown[]>>): Promise<void> => {
     try {
       if (result.status === 'rejected') throw result.reason;
       const { mergeApprovedParentMembershipRequests } = await loadLegacyParentMembershipUtils();
-      const parentRequestSync = mergeApprovedParentMembershipRequests(profile, result.value);
-      if (!parentRequestSync.changed) return false;
+      const parentRequestSync = mergeApprovedParentMembershipRequests(profile, result.value.value);
+      // Neither a cache hit nor an optimistic local write proves a link is absent.
+      const canConfirmEmpty = profileServerConfirmed && result.value.serverConfirmed;
+      parentLinkStatus = canConfirmEmpty || parentRequestSync.changed ? 'ready' : 'failed';
+      if (!parentRequestSync.changed) return;
       Object.assign(profile, parentRequestSync.userUpdate);
       const persistence = dbModulePromise
         .then((dbModule) => dbModule.updateUserProfile(user.uid, parentRequestSync.userUpdate))
         .catch((error) => logger.warn('Failed to persist approved parent membership sync.', { error }));
       void persistence;
-      return true;
     } catch (error) {
+      parentLinkStatus = 'failed';
       logger.warn('Failed to sync approved parent membership requests.', { error });
-      return false;
     }
   };
 
@@ -1213,7 +1230,8 @@ export async function hydrateFirebaseUser(user: FirebaseUser, options: HydrateFi
   const hydrated = {
     user: toAuthUser(user, profile),
     profile,
-    profileHydration
+    profileHydration,
+    parentLinkStatus
   };
 
   const publishAccessEnrichment = () => {
@@ -1224,7 +1242,8 @@ export async function hydrateFirebaseUser(user: FirebaseUser, options: HydrateFi
       callback({
         user: enrichedUser,
         profile: { ...profile },
-        profileHydration
+        profileHydration,
+        parentLinkStatus
       });
     } catch (error) {
       logger.warn('Failed to publish late auth access enrichment.', { error });
@@ -1233,7 +1252,8 @@ export async function hydrateFirebaseUser(user: FirebaseUser, options: HydrateFi
 
   if (!membershipRequestsResult) {
     void membershipRequestsTask.then(async (result) => {
-      if (await syncApprovedMemberships(result)) publishAccessEnrichment();
+      await syncApprovedMemberships(result);
+      publishAccessEnrichment();
     });
   }
   if (!ownedTeamsResult) {
@@ -1448,10 +1468,12 @@ export async function signInWithEmail(email: string, password: string) {
 
 export async function signUpWithEmail(email: string, password: string, activationCode: string, requestedVerificationNextRoute = '') {
   const normalizedEmail = requireValidAuthEmail(email);
-  const verificationNextRoute = getSafeAuthNextRoute(requestedVerificationNextRoute);
-  const [dbModule, { redeemAdminInviteAcceptance }, { executeEmailPasswordSignup }, { queueCurrentUserVerificationEmail }] =
-    await Promise.all([loadLegacyAuthDb(), loadLegacyAdminInvite(), loadLegacySignupFlow(), loadLegacyAuthEmail()]);
-
+  const [dbModule, { redeemAdminInviteAcceptance }, { executeEmailPasswordSignup }] = await Promise.all([
+    loadLegacyAuthDb(),
+    loadLegacyAdminInvite(),
+    loadLegacySignupFlow()
+  ]);
+  let verificationRequested = false;
   const nativeSignup = isNativeRuntime();
   const signupAuth = nativeSignup
     ? {
@@ -1502,20 +1524,10 @@ export async function signUpWithEmail(email: string, password: string, activatio
       markAccessCodeAsUsed: dbModule.markAccessCodeAsUsed,
       getTeam: dbModule.getTeam,
       getUserProfile: dbModule.getUserProfile,
-      sendVerificationEmail: nativeSignup
-        ? async () => {
-            const idToken = await getNativeAuthIdToken();
-            if (!idToken) {
-              throw new Error('Native Firebase auth did not return an ID token.');
-            }
-            if (verificationNextRoute) {
-              await queueCurrentUserVerificationEmail(idToken, verificationNextRoute);
-            } else {
-              await queueCurrentUserVerificationEmail(idToken);
-            }
-          }
-        : async () =>
-            verificationNextRoute ? queueCurrentUserVerificationEmail('', verificationNextRoute) : queueCurrentUserVerificationEmail(),
+      // Defer delivery until the shared flow returns this signup's authoritative invite.
+      sendVerificationEmail: async () => {
+        verificationRequested = true;
+      },
       signOut: nativeSignup
         ? async () => {
             clearNativeAuthSession();
@@ -1525,8 +1537,15 @@ export async function signUpWithEmail(email: string, password: string, activatio
         : firebaseSignOut
     }
   })) as UserCredential;
-  if (credential?.pendingFamilyInvite) {
-    rememberPendingInvite(credential.pendingFamilyInvite.code, credential.pendingFamilyInvite.type);
+  const { user, pendingFamilyInvite } = credential;
+  if (pendingFamilyInvite) {
+    rememberPendingInvite(pendingFamilyInvite.code, pendingFamilyInvite.type, user.uid);
+  }
+  if (verificationRequested) {
+    await queueVerificationForUser(user.uid, requestedVerificationNextRoute, pendingFamilyInvite, nativeSignup).catch((error: unknown) => {
+      // As in the shared signup flow, delivery failure must not undo account creation.
+      logger.warn('Unable to queue signup verification; recipient can retry from verification screen.', { error });
+    });
   }
   return credential;
 }
@@ -1607,7 +1626,7 @@ async function processGoogleResult(
       } catch (error: any) {
         if (error?.details?.reason !== 'email-verification-required' || !result.user.email) throw error;
         const pendingType = error.details.inviteType || readPendingInvite().type;
-        rememberPendingInvite(code, pendingType);
+        rememberPendingInvite(code, pendingType, result.user.uid);
         result.pendingFamilyInvite = { code, type: pendingType };
         await resendVerificationEmail().catch((verificationError: unknown) => {
           logger.warn('Unable to queue verification for pending invitation.', { error: verificationError });
@@ -1622,7 +1641,7 @@ async function processGoogleResult(
       profileUpdate.fullName = result.user.displayName || '';
     }
     if (!options.preserveMissingProfileFields || result.user.photoURL) {
-      profileUpdate.photoUrl = result.user.photoURL || '';
+      profileUpdate.photoUrl = result.user.photoURL || null;
     }
     await dbModule.updateUserProfile(result.user.uid, profileUpdate).catch((error: unknown) => {
       logger.warn('Unable to update provider lastLogin; continuing sign-in.', { error });
@@ -1671,7 +1690,7 @@ async function processGoogleResult(
       .updateUserProfile(result.user.uid, {
         email: result.user.email || '',
         fullName: result.user.displayName || '',
-        photoUrl: result.user.photoURL || '',
+        photoUrl: result.user.photoURL || null,
         createdAt: new Date(),
         lastLogin: new Date()
       })
@@ -1684,7 +1703,7 @@ async function processGoogleResult(
     window.sessionStorage.removeItem(pendingActivationCodeKey);
     const pendingType = normalizeAppInviteType(validation.type);
     if (error?.details?.reason === 'email-verification-required' && pendingType && result.user.email) {
-      rememberPendingInvite(validation.data?.code || code, pendingType);
+      rememberPendingInvite(validation.data?.code || code, pendingType, result.user.uid);
       result.pendingFamilyInvite = { code: validation.data?.code || code, type: pendingType };
       await dbModule
         .updateUserProfile(result.user.uid, {
@@ -1713,6 +1732,8 @@ export async function signInWithGoogleAccount(activationCode?: string | null) {
   const code = normalizeCode(activationCode);
   if (code) {
     window.sessionStorage.setItem(pendingActivationCodeKey, code);
+  } else {
+    window.sessionStorage.removeItem(pendingActivationCodeKey);
   }
 
   try {
@@ -1746,6 +1767,8 @@ export async function signInWithAppleAccount(activationCode?: string | null) {
   const code = normalizeCode(activationCode);
   if (code) {
     window.sessionStorage.setItem(pendingActivationCodeKey, code);
+  } else {
+    window.sessionStorage.removeItem(pendingActivationCodeKey);
   }
 
   try {
@@ -1803,31 +1826,51 @@ export async function sendResetEmail(email: string) {
   await queuePasswordResetEmail(requireValidAuthEmail(email));
 }
 
-export async function resendVerificationEmail(requestedVerificationNextRoute = '') {
+async function queueVerificationForUser(uid: string, requested: string, invite: UserCredential['pendingFamilyInvite'], native: boolean) {
   const { queueCurrentUserVerificationEmail } = await loadLegacyAuthEmail();
-  const verificationNextRoute = getSafeAuthNextRoute(requestedVerificationNextRoute);
-  const user = getCurrentFirebaseUser();
-  if (!user) {
-    const idToken = await getNativeAuthIdToken();
-    if (idToken) {
-      if (verificationNextRoute) {
-        await queueCurrentUserVerificationEmail(idToken, verificationNextRoute);
-      } else {
-        await queueCurrentUserVerificationEmail(idToken);
-      }
-      return;
-    }
-    throw new Error('No user is currently signed in.');
+  const idToken = native ? await getNativeAuthIdToken() : '';
+  if (native && !idToken) throw new Error('Native Firebase auth did not return an ID token.');
+  // Check again after async work. The callable uses web auth before any native token.
+  const webUser = getCurrentFirebaseUser();
+  if (!uid || getNativeAuthUserId() !== uid || (webUser && webUser.uid !== uid)) {
+    throw new Error('The signed-in account changed. Please try again.');
   }
 
-  if (typeof user.reload === 'function') {
-    await user.reload();
+  const route = getVerificationContinuationRoute(requested);
+  // A navigation URL alone cannot authorize including an invite in outgoing email.
+  const destination = isAcceptInviteRoute(route) ? '' : route;
+  const next = invite ? buildPendingInviteRoute(invite.code, normalizeAppInviteType(invite.type), destination) : destination;
+  if (next) await queueCurrentUserVerificationEmail(idToken || '', next);
+  else if (idToken) await queueCurrentUserVerificationEmail(idToken);
+  else await queueCurrentUserVerificationEmail();
+}
+
+function readVerificationInvite(): { uid: string; code: string; type: string } | undefined {
+  try {
+    const storage = window.localStorage;
+    const invite = JSON.parse(storage.getItem(verificationInviteKey) || 'null');
+    // Legacy writers can replace the code and type independently of this binding.
+    if (
+      invite?.uid &&
+      invite.code &&
+      invite.type &&
+      invite.code === storage.getItem(pendingInviteCodeKey) &&
+      invite.type === storage.getItem(pendingInviteTypeKey)
+    ) {
+      return invite;
+    }
+  } catch {
+    // Without a complete binding, resend only the ordinary continuation.
   }
-  if (verificationNextRoute) {
-    await queueCurrentUserVerificationEmail('', verificationNextRoute);
-  } else {
-    await queueCurrentUserVerificationEmail();
-  }
+}
+
+export async function resendVerificationEmail(requestedVerificationNextRoute = '') {
+  const user = getCurrentFirebaseUser();
+  const uid = user?.uid || getNativeAuthUserId();
+  if (!uid) throw new Error('No user is currently signed in.');
+  await user?.reload?.();
+  const invite = readVerificationInvite();
+  await queueVerificationForUser(uid, requestedVerificationNextRoute, invite?.uid === uid ? invite : undefined, !user);
 }
 
 async function refreshNativeFallbackVerification() {
@@ -1981,7 +2024,12 @@ export async function redeemInviteForUser(userId: string, code: string, authEmai
     markAccessCodeAsUsed: dbModule.markAccessCodeAsUsed
   });
   try {
-    return await processInvite(userId, normalizedCode, authEmail || null);
+    const result = await processInvite(userId, normalizedCode, authEmail || null);
+    invalidateCachedAppData(getParentScheduleScopeCacheKey(userId));
+    invalidateCachedAppData(getTeamsSummaryBootstrapCacheKey(userId));
+    invalidateCachedAppData(getParentScheduleSummaryCacheKey(userId));
+    invalidateCachedAppData(getParentHomeSecondaryCacheKey(userId));
+    return result;
   } catch (error: any) {
     if (error?.details?.reason === 'email-verification-required' && validatedInviteType) {
       error.details = { ...error.details, inviteType: validatedInviteType };
@@ -1990,22 +2038,35 @@ export async function redeemInviteForUser(userId: string, code: string, authEmai
   }
 }
 
-export function rememberPendingInvite(code: string, type = 'parent') {
+export function rememberPendingInvite(code: string, type = 'parent', uid?: string) {
   const normalizedCode = normalizeCode(code);
-  if (normalizedCode) {
+  if (!normalizedCode) return;
+  try {
+    window.localStorage.removeItem(verificationInviteKey);
     window.localStorage.setItem(pendingInviteCodeKey, normalizedCode);
     window.localStorage.setItem(pendingInviteTypeKey, type);
+    if (uid) window.localStorage.setItem(verificationInviteKey, JSON.stringify({ uid, code: normalizedCode, type }));
+  } catch {
+    // Signup still carries its own invite when storage is unavailable.
   }
 }
 
-export function readPendingInvite() {
-  return {
-    code: window.localStorage.getItem(pendingInviteCodeKey) || window.localStorage.getItem('inviteCode') || '',
-    type: window.localStorage.getItem(pendingInviteTypeKey) || window.localStorage.getItem('inviteType') || 'parent'
-  };
+export function readPendingInvite(uid?: string) {
+  const empty = { code: '', type: 'parent' };
+  try {
+    const bound = uid && readVerificationInvite();
+    if (bound) return bound.uid === uid ? { code: bound.code, type: bound.type } : empty;
+    return {
+      code: window.localStorage.getItem(pendingInviteCodeKey) || window.localStorage.getItem('inviteCode') || '',
+      type: window.localStorage.getItem(pendingInviteTypeKey) || window.localStorage.getItem('inviteType') || 'parent'
+    };
+  } catch {
+    return empty;
+  }
 }
 
 export function clearPendingInvite() {
+  window.localStorage.removeItem(verificationInviteKey);
   window.localStorage.removeItem(pendingInviteCodeKey);
   window.localStorage.removeItem(pendingInviteTypeKey);
   window.localStorage.removeItem('inviteCode');
