@@ -30,6 +30,8 @@ describe('game away score view regression', () => {
         })).toEqual({
             teamScore: 70,
             opponentScore: 55,
+            teamFinal: 70,
+            opponentFinal: 55,
             isWin: true,
             isLoss: false,
             isTie: false
@@ -38,7 +40,7 @@ describe('game away score view regression', () => {
         expect(resolveGameReportScoreView({
             isHome: false,
             teamScore: 61,
-            opponentScore: 58,
+            opponentScore: '58',
             scoreOrientation: 'team-opponent',
             homeScore: 70,
             awayScore: 55,
@@ -46,6 +48,8 @@ describe('game away score view regression', () => {
         })).toEqual({
             teamScore: 61,
             opponentScore: 58,
+            teamFinal: 61,
+            opponentFinal: '58',
             isWin: true,
             isLoss: false,
             isTie: false
