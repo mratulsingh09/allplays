@@ -4830,6 +4830,11 @@ service cloud.firestore {
       // remains teams/{teamId}/chatMessages for compatibility; targeted threads
       // store messages under their conversation record.
       match /chatConversations/{conversationId} {
+        // Staff can check for absence before creating the canonical conversation.
+        allow get: if resource == null &&
+                      isCanonicalStaffChatConversation(conversationId) &&
+                      exists(/databases/$(database)/documents/teams/$(teamId)) &&
+                      isTeamChatStaff(teamId);
         allow get: if canAccessChatConversation(teamId, conversationId, resource.data) ||
                       canReadCanonicalStaffChatConversationForRepair(teamId, conversationId, resource.data);
         allow list: if canListChatConversation(teamId, conversationId, resource.data);
@@ -4852,17 +4857,21 @@ service cloud.firestore {
         allow delete: if isTeamOwnerOrAdmin(teamId);
 
         match /chatMessages/{messageId} {
-          allow read: if canAccessChatConversation(teamId, conversationId, get(/databases/$(database)/documents/teams/$(teamId)/chatConversations/$(conversationId)).data);
+          function parentConversationData() {
+            return get(/databases/$(database)/documents/teams/$(teamId)/chatConversations/$(conversationId)).data;
+          }
+
+          allow read: if canAccessChatConversation(teamId, conversationId, parentConversationData());
           allow create: if isVerifiedForSensitiveWrite() &&
-                           canAccessChatConversation(teamId, conversationId, get(/databases/$(database)/documents/teams/$(teamId)/chatConversations/$(conversationId)).data) &&
+                           canAccessChatConversation(teamId, conversationId, parentConversationData()) &&
                            isNestedChatMessageCreateValid(
                              teamId,
                              conversationId,
-                             get(/databases/$(database)/documents/teams/$(teamId)/chatConversations/$(conversationId)).data,
+                             parentConversationData(),
                              request.resource.data
                            );
           allow update: if isVerifiedForSensitiveWrite() &&
-                           canAccessChatConversation(teamId, conversationId, get(/databases/$(database)/documents/teams/$(teamId)/chatConversations/$(conversationId)).data) &&
+                           canAccessChatConversation(teamId, conversationId, parentConversationData()) &&
                            resource.data.senderId == request.auth.uid &&
                            request.resource.data.diff(resource.data).affectedKeys()
                                .hasAll(['text', 'editedAt']) &&
@@ -4871,19 +4880,19 @@ service cloud.firestore {
                            isNestedChatMessageEditTargetValid(
                              teamId,
                              conversationId,
-                             get(/databases/$(database)/documents/teams/$(teamId)/chatConversations/$(conversationId)).data,
+                             parentConversationData(),
                              request.resource.data
                            ) &&
                            isNestedChatMessageEditValid(request.resource.data);
           allow update: if isVerifiedForSensitiveWrite() &&
-                           canAccessChatConversation(teamId, conversationId, get(/databases/$(database)/documents/teams/$(teamId)/chatConversations/$(conversationId)).data) &&
+                           canAccessChatConversation(teamId, conversationId, parentConversationData()) &&
                            request.resource.data.diff(resource.data).affectedKeys()
                                .hasOnly(['deleted']) &&
                            request.resource.data.deleted == true &&
                            (resource.data.senderId == request.auth.uid ||
                             isTeamOwnerOrAdmin(teamId));
           allow update: if isVerifiedForSensitiveWrite() &&
-                           canAccessChatConversation(teamId, conversationId, get(/databases/$(database)/documents/teams/$(teamId)/chatConversations/$(conversationId)).data) &&
+                           canAccessChatConversation(teamId, conversationId, parentConversationData()) &&
                            isSelfChatReactionUpdate();
         }
       }
