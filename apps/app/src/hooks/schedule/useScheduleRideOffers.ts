@@ -69,6 +69,7 @@ function getRideOffersErrorMessage(error: unknown, fallbackMessage: string) {
 
 export function useScheduleRideOffers() {
   const { auth, event, childEvents, updateEvents } = useScheduleEventDetailContext();
+  const [loadedEvent, setLoadedEvent] = useState<{ teamId: string; id: string } | null>(null);
   const [offers, setOffers] = useState<ScheduleRideOffer[]>([]);
   const [formOpen, setFormOpen] = useState(false);
   const [seatCapacity, setSeatCapacity] = useState('3');
@@ -126,6 +127,7 @@ export function useScheduleRideOffers() {
         getErrorMessage: (loadError) => getRideOffersErrorMessage(loadError, 'Unable to load rideshare offers.'),
         rethrow: false,
         onSuccess: (loaded) => {
+          setLoadedEvent({ teamId: currentEvent.teamId, id: currentEvent.id });
           setOffers(loaded);
           offersRef.current = loaded;
           syncSummary(loaded);
@@ -229,6 +231,8 @@ export function useScheduleRideOffers() {
 
   return {
     offers,
+    ready: loadedEvent?.teamId === event.teamId && loadedEvent?.id === event.id &&
+      !loading && !submitting && !loadError && !actionError,
     loading,
     formOpen,
     setFormOpen,

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { AuthState, AuthUser, ProfileHydrationStatus } from './types';
+import type { AuthState, AuthUser, ParentLinkStatus, ProfileHydrationStatus } from './types';
 import { clearAuthBootstrapHint, writeAuthBootstrapHint } from './authBootstrapHint';
 import { hydrateFirebaseUser, observeFirebaseUser, signOut } from './authService';
 import { createLogger } from './logger';
@@ -42,41 +42,51 @@ export function useAuth(): AuthState {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [profile, setProfile] = useState<Record<string, unknown> | null>(null);
   const [profileHydration, setProfileHydration] = useState<ProfileHydrationStatus | null>(null);
+  const [parentLinkStatus, setParentLinkStatus] = useState<ParentLinkStatus>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const hydrationGeneration = useRef(0);
+  const hydratedUid = useRef<string | null>(null);
+
+  const clearHydratedUser = useCallback(() => {
+    hydratedUid.current = null;
+    setUser(null);
+    setProfile(null);
+    setProfileHydration(null);
+    setParentLinkStatus(undefined);
+    clearAuthBootstrapHint();
+  }, []);
 
   const applyHydratedUser = useCallback((hydrated: HydratedAuthUser) => {
+    hydratedUid.current = hydrated.user.uid;
     setUser(hydrated.user);
     setProfile(hydrated.profile);
     setProfileHydration(hydrated.profileHydration);
+    setParentLinkStatus(hydrated.parentLinkStatus);
     writeAuthBootstrapHint(hydrated.user);
   }, []);
 
   const refresh = useCallback(async () => {
+    const generation = ++hydrationGeneration.current;
     setLoading(true);
     setError(null);
+    setParentLinkStatus('pending');
 
-    const currentUser = await new Promise<any>((resolve) => {
-      let unsubscribe: () => void = () => undefined;
-      unsubscribe = observeFirebaseUser((firebaseUser) => {
-        unsubscribe();
-        resolve(firebaseUser);
-      });
-    });
-
-    if (!currentUser) {
-      hydrationGeneration.current += 1;
-      setUser(null);
-      setProfile(null);
-      setProfileHydration(null);
-      clearAuthBootstrapHint();
-      setLoading(false);
-      return null;
-    }
-
-    const generation = ++hydrationGeneration.current;
     try {
+      let unsubscribe: () => void = () => undefined;
+      const currentUser = await new Promise<Parameters<typeof hydrateFirebaseUser>[0] | null>((resolve) => {
+        unsubscribe = observeFirebaseUser(resolve);
+      });
+      unsubscribe();
+      if (hydrationGeneration.current !== generation) return null;
+
+      if (!currentUser) {
+        clearHydratedUser();
+        setLoading(false);
+        return null;
+      }
+
+      if (hydratedUid.current && hydratedUid.current !== currentUser.uid) clearHydratedUser();
       let latestAccessEnrichment: HydratedAuthUser | null = null;
       const hydrated = await hydrateFirebaseUser(currentUser, {
         onAccessEnriched: (enriched) => {
@@ -87,20 +97,17 @@ export function useAuth(): AuthState {
       if (hydrationGeneration.current === generation && !latestAccessEnrichment) {
         applyHydratedUser(hydrated);
       }
-      return (latestAccessEnrichment || hydrated).user;
+      return hydrationGeneration.current === generation ? (latestAccessEnrichment || hydrated).user : null;
     } catch (hydrateError: any) {
       if (hydrationGeneration.current === generation) {
         setError(hydrateError?.message || 'Unable to load account profile.');
-        setUser(null);
-        setProfile(null);
-        setProfileHydration(null);
-        clearAuthBootstrapHint();
+        clearHydratedUser();
       }
       return null;
     } finally {
       if (hydrationGeneration.current === generation) setLoading(false);
     }
-  }, [applyHydratedUser]);
+  }, [applyHydratedUser, clearHydratedUser]);
 
   useEffect(() => {
     const unsubscribe = observeFirebaseUser(async (firebaseUser) => {
@@ -109,14 +116,13 @@ export function useAuth(): AuthState {
       setError(null);
 
       if (!firebaseUser) {
-        setUser(null);
-        setProfile(null);
-        setProfileHydration(null);
-        clearAuthBootstrapHint();
+        clearHydratedUser();
         setLoading(false);
         return;
       }
 
+      if (hydratedUid.current && hydratedUid.current !== firebaseUser.uid) clearHydratedUser();
+      setParentLinkStatus('pending');
       try {
         let latestAccessEnrichment: HydratedAuthUser | null = null;
         const hydrated = await hydrateFirebaseUser(firebaseUser, {
@@ -131,10 +137,7 @@ export function useAuth(): AuthState {
       } catch (hydrateError: any) {
         if (hydrationGeneration.current === generation) {
           setError(hydrateError?.message || 'Unable to load account profile.');
-          setUser(null);
-          setProfile(null);
-          setProfileHydration(null);
-          clearAuthBootstrapHint();
+          clearHydratedUser();
         }
       } finally {
         if (hydrationGeneration.current === generation) setLoading(false);
@@ -145,17 +148,14 @@ export function useAuth(): AuthState {
       hydrationGeneration.current += 1;
       unsubscribe();
     };
-  }, [applyHydratedUser]);
+  }, [applyHydratedUser, clearHydratedUser]);
 
   const signOutAndClear = useCallback(async () => {
     hydrationGeneration.current += 1;
     setError(null);
     const cleanup = signOut();
     const cacheCleanup = clearPerUserCaches();
-    setUser(null);
-    setProfile(null);
-    setProfileHydration(null);
-    clearAuthBootstrapHint();
+    clearHydratedUser();
     setLoading(false);
     try {
       const [signOutResult, cacheCleanupResult] = await Promise.allSettled([
@@ -174,14 +174,8 @@ export function useAuth(): AuthState {
       }
     } catch (signOutError: any) {
       logger.warn('Sign-out cleanup did not complete cleanly.', { error: signOutError });
-    } finally {
-      setUser(null);
-      setProfile(null);
-      setProfileHydration(null);
-      clearAuthBootstrapHint();
-      setLoading(false);
     }
-  }, []);
+  }, [clearHydratedUser]);
 
   return useMemo<AuthState>(() => {
     const roles = user?.roles || [];
@@ -189,6 +183,7 @@ export function useAuth(): AuthState {
       user,
       profile,
       profileHydration,
+      parentLinkStatus,
       loading,
       error,
       roles,
@@ -199,5 +194,5 @@ export function useAuth(): AuthState {
       refresh,
       signOut: signOutAndClear
     };
-  }, [error, loading, profile, profileHydration, refresh, signOutAndClear, user]);
+  }, [error, loading, parentLinkStatus, profile, profileHydration, refresh, signOutAndClear, user]);
 }

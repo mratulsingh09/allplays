@@ -1,3 +1,4 @@
+import { createRideRunner } from './parent-coverage-ride.js';
 import { expect } from '@playwright/test';
 import {
     assertParentCoverageStepCapability,
@@ -108,18 +109,37 @@ async function locatorFor(page, descriptor, variables, scope = '') {
     return baseLocator(container, descriptor, variables);
 }
 
-async function assertAllowedPage(page, appBaseUrl, workflowId = '') {
-    const current = new URL(page.url());
-    const allowed = new URL(appBaseUrl);
-    if (current.origin !== allowed.origin || !current.pathname.startsWith(allowed.pathname)) {
+function assertProtectedApp(current, allowed, exactPath = false) {
+    if (current.origin !== allowed.origin || (exactPath
+        ? current.pathname !== allowed.pathname
+        : !current.pathname.startsWith(allowed.pathname))) {
         throw new Error('contract attempted to leave the protected AllPlays app origin');
     }
+}
+
+async function assertAllowedPage(page, appBaseUrl, workflowId = '') {
+    const current = new URL(page.url());
+    assertProtectedApp(current, new URL(appBaseUrl));
     if (workflowId) {
         const route = current.hash.startsWith('#') ? current.hash.slice(1) : '/';
         if (!workflowRouteAllowed(workflowId, route || '/', true)) {
             throw new Error(`contract navigation left the trusted ${workflowId} route capability`);
         }
     }
+}
+
+function p37Route(current, appBaseUrl) {
+    assertProtectedApp(current, new URL(buildAppSmokeUrl(appBaseUrl)), true);
+    const [path, ...query] = current.hash.slice(1).split('?');
+    return { path, params: new URLSearchParams(query.join('?')) };
+}
+
+function p37DeletionRedirect(current, appBaseUrl, pending = false) {
+    const { path, params } = p37Route(current, appBaseUrl);
+    const markers = params.getAll('deleted');
+    if (path === '/auth' && markers.length === 1 && markers[0] === 'requested') return true;
+    if (pending && (path === '/profile/settings' || (path === '/auth' && !markers.length))) return false;
+    throw new Error('P37 navigation did not reach the marked deletion sign-in route');
 }
 
 async function assertClickNavigationAllowed(target, page, appBaseUrl, workflowId) {
@@ -136,12 +156,15 @@ async function assertClickNavigationAllowed(target, page, appBaseUrl, workflowId
     }
 }
 
-async function makeSyntheticImage(runMarker) {
+function makeSyntheticImage(runMarker, workflowId) {
     return {
         name: `${runMarker}.png`,
         mimeType: 'image/png',
         buffer: Buffer.from(
-            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nMcAAAAASUVORK5CYII=',
+            // The P13 preview and upload need a decodable PNG, as in the profile emulator smoke.
+            workflowId === 'P13'
+                ? 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOQrJgGAAHVASijfq9bAAAAAElFTkSuQmCC'
+                : 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nMcAAAAASUVORK5CYII=',
             'base64'
         )
     };
@@ -207,10 +230,14 @@ export async function clickAndExpectGoogleAuth(page, target, timeout = 20_000) {
             else resolve(popup);
         };
         const isGoogleAuthDestination = (url) => {
-            const destination = new URL(url);
-            return destination.protocol === 'https:'
-                && destination.hostname === 'accounts.google.com'
-                && !destination.port;
+            try {
+                const destination = new URL(url);
+                return destination.protocol === 'https:'
+                    && destination.hostname === 'accounts.google.com'
+                    && !destination.port;
+            } catch {
+                return false;
+            }
         };
         const onPopup = (popup) => {
             popup.waitForURL(isGoogleAuthDestination, { timeout })
@@ -228,52 +255,34 @@ export async function clickAndExpectGoogleAuth(page, target, timeout = 20_000) {
     });
 }
 
-const restorationContainerXPath =
-    'xpath=ancestor-or-self::*[self::article or self::li or self::tr or @role="row" or @role="listitem" or @data-testid or contains(@class,"rounded-xl")][1]';
+export async function restoreHouseholdAccess(page, email, appBaseUrl, reload) {
+    await assertAllowedPage(page, appBaseUrl, 'P27');
+    const household = page.locator('section').filter({
+        has: page.getByRole('heading', {
+            name: /^(Active household access|Pending parent & caregiver invites)$/
+        })
+    });
+    const revoke = household.locator('.rounded-xl').filter({
+        has: page.getByText(email, { exact: true })
+    }).getByRole('button', { name: /^Revoke .+ access to .+$/ }).filter({ visible: true });
+    // Count actual controls, not email occurrences: a linked contact may have
+    // the same email, and two revocable memberships must remain ambiguous.
+    await expect(revoke, 'bounded household restoration target is unavailable or ambiguous')
+        .toHaveCount(1, { timeout: 20_000 });
+    await revoke.click();
+    const dialog = page.getByRole('dialog', { name: 'Revoke household access?', exact: true });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('button', { name: 'Revoke access', exact: true }).click();
+    await expect(page.getByText('Household access revoked.', { exact: true })).toBeVisible({ timeout: 20_000 });
+    await expect(revoke).toHaveCount(0);
 
-export async function findScopedRestorationButtons(page, email, names, { allowAriaRevokePattern = false } = {}) {
-    const anchors = page.getByText(email, { exact: true });
-    const anchorCount = await anchors.count();
-    if (anchorCount === 0) return [];
-    const seenContainers = new Set();
-    const visible = [];
-    for (let index = 0; index < anchorCount; index += 1) {
-        const anchor = anchors.nth(index);
-        const container = anchor.locator(restorationContainerXPath);
-        if (await container.count() !== 1) continue;
-        const containerKey = typeof container.evaluate === 'function'
-            ? await container.evaluate((el) => el.outerHTML.slice(0, 200)).catch(() => `idx:${index}`)
-            : `idx:${index}`;
-        if (seenContainers.has(containerKey)) continue;
-        seenContainers.add(containerKey);
-        const matchers = [
-            ...names.map((name) => ({ name, exact: true })),
-            ...(allowAriaRevokePattern ? [{ name: /^Revoke .+ access to .+$/i }] : [])
-        ];
-        let matchedInContainer = false;
-        for (const matcher of matchers) {
-            const candidate = container.getByRole('button', matcher);
-            const candidateCount = await candidate.count();
-            for (let buttonIndex = 0; buttonIndex < candidateCount; buttonIndex += 1) {
-                const button = candidate.nth(buttonIndex);
-                if (await button.isVisible()) {
-                    visible.push(button);
-                    matchedInContainer = true;
-                }
-            }
-            if (matchedInContainer) break;
-        }
-    }
-    return visible;
-}
-
-export async function confirmHouseholdRevocationModal(page) {
-    const dialog = page.getByRole('dialog');
-    if (await dialog.count() !== 1 || !(await dialog.isVisible())) return false;
-    const confirmButton = dialog.getByRole('button', { name: 'Revoke access', exact: true });
-    if (await confirmButton.count() !== 1 || !(await confirmButton.isVisible())) return false;
-    await confirmButton.click();
-    return true;
+    await reload();
+    await assertAllowedPage(page, appBaseUrl, 'P27');
+    // A real linked-player option proves the household model loaded; the UI
+    // also renders empty membership lists before loading or on load failure.
+    const linkedPlayer = page.getByRole('combobox', { name: 'Linked player', exact: true });
+    await expect(linkedPlayer.locator('option[value*="::"]').first()).toBeAttached({ timeout: 20_000 });
+    await expect(revoke).toHaveCount(0);
 }
 
 export async function createParentCoverageRuntime(browser, contract, appBaseUrl) {
@@ -286,6 +295,11 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
     const secrets = getParentCoverageSecrets();
     const controlledNavigationDepth = new WeakMap();
     const controlledLifecycleClickWorkflows = new Set(['P02', 'P08', 'P37']);
+
+    const ride = contract.workflowId === 'P21'
+        ? createRideRunner(contract, variables, appBaseUrl, (page) =>
+            withControlledNavigation(page, () => page.reload({ waitUntil: 'domcontentloaded', timeout: 20_000 })))
+        : null;
 
     async function withControlledNavigation(page, operation) {
         controlledNavigationDepth.set(page, (controlledNavigationDepth.get(page) || 0) + 1);
@@ -343,12 +357,22 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         const runtime = {
             context,
             page,
-            issues: collectAppRuntimeIssues(page, secrets, {
-                includeApiFailures: true,
-                isControlledNavigation: () => (controlledNavigationDepth.get(page) || 0) > 0
-            }),
             signedIn: false
         };
+        runtime.issues = collectAppRuntimeIssues(page, secrets, {
+            includeApiFailures: true,
+            isControlledNavigation: () => {
+                if ((controlledNavigationDepth.get(page) || 0) > 0) return true;
+                // Signing out can abort in-flight requests after the hash changes,
+                // while the destination is still rendering.
+                if (!runtime.p37RenderDeadline || Date.now() >= runtime.p37RenderDeadline) return false;
+                try {
+                    return p37DeletionRedirect(new URL(page.url()), appBaseUrl);
+                } catch {
+                    return false;
+                }
+            }
+        });
         actors.set(actor, runtime);
         return runtime;
     }
@@ -380,20 +404,32 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         await expect(target).toBeHidden({ timeout: 20_000 });
     }
 
-    async function countVisibleRestorationTargets(page, email, names, options = {}) {
-        const visible = await findScopedRestorationButtons(page, email, names, options);
-        return visible.length;
+    async function countVisibleRestorationTargets(page, email, names) {
+        const anchors = page.getByText(email, { exact: true });
+        const count = await anchors.count();
+        if (count === 0) return 0;
+        if (count !== 1) throw new Error('bounded restoration subject is ambiguous');
+        const container = anchors.locator(
+            'xpath=ancestor-or-self::*[self::article or self::li or self::tr or @role="row" or @role="listitem" or @data-testid][1]'
+        );
+        await expect(container).toHaveCount(1, { timeout: 20_000 });
+        let visible = 0;
+        for (const name of names) {
+            const candidate = container.getByRole('button', { name, exact: true });
+            if (await candidate.count() === 1 && await candidate.isVisible()) visible += 1;
+        }
+        return visible;
     }
 
-    async function assertRelationshipRestored(page, email, names, workflowId, options = {}) {
+    async function assertRelationshipRestored(page, email, names, workflowId) {
         await expect.poll(
-            () => countVisibleRestorationTargets(page, email, names, options),
+            () => countVisibleRestorationTargets(page, email, names),
             { timeout: 20_000 }
         ).toBe(0);
         await withControlledNavigation(page, () => page.reload({ waitUntil: 'domcontentloaded' }));
         await assertAllowedPage(page, appBaseUrl, workflowId);
         await expect.poll(
-            () => countVisibleRestorationTargets(page, email, names, options),
+            () => countVisibleRestorationTargets(page, email, names),
             { timeout: 20_000 }
         ).toBe(0);
     }
@@ -402,7 +438,7 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         return contract.cleanupSteps.some((candidate) =>
             candidate.mutationId === step.mutationId &&
             candidate.action === 'click' &&
-            /^(?:save|save changes|update profile|update rsvp|submit)$/i.test(String(candidate.target?.name || ''))
+            /^(?:save|save changes|save profile|update profile|update rsvp|submit)$/i.test(String(candidate.target?.name || ''))
         );
     }
 
@@ -429,6 +465,53 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         return true;
     }
 
+    async function hydratedProfilePhoto(page) {
+        const current = new URL(page.url());
+        assertProtectedApp(current, new URL(buildAppSmokeUrl(appBaseUrl)), true);
+        if (current.hash !== '#/profile/settings') {
+            throw new Error('P13 photo controls require the Profile settings route');
+        }
+        const input = page.getByLabel('Choose photo', { exact: true });
+        await expect(input).toBeEnabled({ timeout: 20_000 });
+        if (page.url() !== current.href) throw new Error('P13 left Profile settings during hydration');
+        return page.getByRole('button', { name: 'Remove', exact: true });
+    }
+
+    async function saveAndVerifyProfilePhoto(page, target, removing) {
+        const saved = page.getByText('Profile saved.', { exact: true });
+        // Changing the photo clears the previous save status. Do not reuse it.
+        await expect(saved).toBeHidden({ timeout: 20_000 });
+        // Auth refresh can clear the confirmation before Playwright's next poll.
+        // Latch it in the form before clicking; reload still proves persistence.
+        const confirmation = await target.evaluateHandle((button) => {
+            const form = button.closest('form');
+            if (!form) throw new Error('P13 Save profile must belong to a form');
+            const state = { seen: false, stop: () => observer.disconnect() };
+            const isConfirmation = (node) => node.nodeName === 'SPAN' && node.textContent === 'Profile saved.';
+            const observer = new MutationObserver((records) => {
+                if ([...form.querySelectorAll('span')].some(isConfirmation) ||
+                    records.some(record => [...record.addedNodes].some(isConfirmation))) {
+                    state.seen = true;
+                    observer.disconnect();
+                }
+            });
+            observer.observe(form, { childList: true, subtree: true, characterData: true });
+            return state;
+        });
+        try {
+            await target.click();
+            const seen = await page.waitForFunction(state => state.seen, confirmation, { timeout: 20_000 });
+            await seen.dispose();
+        } finally {
+            await confirmation.evaluate(state => state.stop()).catch(() => {});
+            await confirmation.dispose();
+        }
+        await withControlledNavigation(page, () => page.reload({ waitUntil: 'domcontentloaded' }));
+        const remove = await hydratedProfilePhoto(page);
+        if (removing) await expect(remove).toBeHidden({ timeout: 20_000 });
+        else await expect(remove).toBeVisible({ timeout: 20_000 });
+    }
+
     async function executeStep(step, phase = 'execution') {
         assertParentCoverageStepCapability(contract.workflowId, step, phase, contract.actors[0]);
         const actor = step.actor || contract.actors[0];
@@ -437,6 +520,38 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         const markMutationCompleted = () => {
             mutationTracker.record(step, phase);
         };
+        const p37StepIndex = contract.workflowId === 'P37' && phase === 'execution' && actor === 'lifecycle'
+            ? contract.steps.indexOf(step)
+            : -1;
+        const p37Submit = contract.workflowId === 'P37' && step.action === 'click' && /^delete account$/i.test(step.target?.name);
+        const p37AuthAssertion = contract.workflowId === 'P37' && step.action === 'expectRoute' &&
+            /^\/auth(?:\?|$)/.test(step.route);
+        const p37NextAssertion = p37StepIndex >= 0 && p37StepIndex === runtime.p37NextStepIndex;
+        const p37VisibleAssertion = p37NextAssertion && runtime.p37Deletion === 'visible' &&
+            ['expectVisible', 'expectText'].includes(step.action);
+        if (p37AuthAssertion || p37VisibleAssertion) {
+            const expected = p37AuthAssertion ? 'route' : 'visible';
+            if (!p37NextAssertion || runtime.p37Deletion !== expected) {
+                throw new Error('P37 deletion assertions require a completed submit and must run in order');
+            }
+            // Consume this assertion even if the route or locator check fails.
+            runtime.p37Deletion = 'attempted';
+            try {
+                p37DeletionRedirect(new URL(page.url()), appBaseUrl);
+                if (p37VisibleAssertion) {
+                    const target = await locatorFor(page, step.target, variables, step.scope);
+                    if (step.action === 'expectText') {
+                        await expect(target).toContainText(interpolateTextTemplate(step.value, variables), { timeout: 20_000 });
+                    } else await expect(target).toBeVisible({ timeout: 20_000 });
+                    p37DeletionRedirect(new URL(page.url()), appBaseUrl);
+                    runtime.p37Deletion = 'route';
+                    runtime.p37NextStepIndex = p37StepIndex + 1;
+                }
+            } finally {
+                runtime.p37RenderDeadline = 0;
+            }
+            return;
+        }
         if (step.action === 'login') {
             const credentials = actorCredentials(actor);
             await withControlledNavigation(page, () => signInToApp(
@@ -536,6 +651,12 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         }
 
         await assertAllowedPage(page, appBaseUrl, contract.workflowId);
+        if (ride) {
+            if (!runtime.signedIn || actor !== 'primary') throw new Error('P21 requires the primary driver');
+            await ride.execute(page, step, phase);
+            markMutationCompleted();
+            return;
+        }
         if (step.action === 'restoreFriendship') {
             const peerEmail = actorCredentials('peer').email;
             const restorationNames = ['Cancel request', 'Remove friend'];
@@ -562,18 +683,8 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
             return;
         }
         if (step.action === 'restoreHouseholdAccess') {
-            const lifecycleEmail = actorCredentials('lifecycle').email;
-            const restorationNames = ['Cancel invite', 'Revoke access'];
-            const visible = await findScopedRestorationButtons(page, lifecycleEmail, restorationNames, {
-                allowAriaRevokePattern: true
-            });
-            if (visible.length !== 1) throw new Error('bounded household restoration target is unavailable or ambiguous');
-            await clickCleanupTarget(page, visible[0]);
-            await confirmHouseholdRevocationModal(page);
-            await assertAllowedPage(page, appBaseUrl, contract.workflowId);
-            await assertRelationshipRestored(page, lifecycleEmail, restorationNames, contract.workflowId, {
-                allowAriaRevokePattern: true
-            });
+            await restoreHouseholdAccess(page, actorCredentials('lifecycle').email, appBaseUrl, () =>
+                withControlledNavigation(page, () => page.reload({ waitUntil: 'domcontentloaded' })));
             return;
         }
         const target = await locatorFor(page, step.target, variables, step.scope);
@@ -589,6 +700,47 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         switch (step.action) {
         case 'click':
             await assertClickNavigationAllowed(target, page, appBaseUrl, contract.workflowId);
+            if (contract.workflowId === 'P13') {
+                const remove = await hydratedProfilePhoto(page);
+                if (phase === 'cleanup' && step.target.name === 'Remove') {
+                    if (runtime.p13Upload !== step.mutationId) {
+                        throw new Error('P13 cannot remove a photo without its own upload');
+                    }
+                    await target.click();
+                    await expect(remove).toBeHidden({ timeout: 20_000 });
+                    runtime.p13Removal = step.mutationId;
+                } else {
+                    const removing = phase === 'cleanup';
+                    if ((removing ? runtime.p13Removal : runtime.p13Upload) !== step.mutationId) {
+                        throw new Error('P13 cannot save without a staged photo change');
+                    }
+                    if (!removing) await expect(remove).toBeVisible({ timeout: 20_000 });
+                    await saveAndVerifyProfilePhoto(page, target, removing);
+                }
+                return;
+            }
+            if (p37Submit) {
+                const { path, params } = p37Route(new URL(page.url()), appBaseUrl);
+                const sections = params.getAll('section');
+                if (p37StepIndex < 0 || !runtime.signedIn || runtime.p37Deletion || path !== '/profile/settings' ||
+                    sections.length !== 1 || sections[0] !== 'security') {
+                    throw new Error('P37 submit requires the signed-in lifecycle actor on Security and runs only once');
+                }
+                runtime.p37Deletion = 'attempted';
+                await withControlledNavigation(page, async () => {
+                    await target.click({ timeout: 20_000 });
+                    await page.waitForURL(
+                        (url) => p37DeletionRedirect(url, appBaseUrl, true),
+                        { timeout: 20_000, waitUntil: 'domcontentloaded' }
+                    );
+                    p37DeletionRedirect(new URL(page.url()), appBaseUrl);
+                    runtime.signedIn = false;
+                    runtime.p37Deletion = 'visible';
+                    runtime.p37NextStepIndex = p37StepIndex + 1;
+                    runtime.p37RenderDeadline = Date.now() + 20_000;
+                });
+                return;
+            }
             if (phase === 'cleanup') await clickCleanupTarget(page, target);
             else if (controlledLifecycleClickWorkflows.has(contract.workflowId)) {
                 await withControlledNavigation(page, async () => {
@@ -601,7 +753,7 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
             markMutationCompleted();
             await assertAllowedPage(page, appBaseUrl, contract.workflowId);
             if (phase === 'cleanup') {
-                const isStateCommit = /^(?:save|save changes|update profile|update rsvp|submit)$/i
+                const isStateCommit = /^(?:save|save changes|save profile|update profile|update rsvp|submit)$/i
                     .test(String(step.target?.name || ''));
                 if (!isStateCommit && cleanupGroupHasStateCommit(step)) {
                     const pendingKey = `${actor}:${step.mutationId}`;
@@ -729,10 +881,18 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
             markMutationCompleted();
             break;
         }
-        case 'uploadSyntheticImage':
-            await target.setInputFiles(await makeSyntheticImage(variables.RUN_MARKER));
+        case 'uploadSyntheticImage': {
+            const image = makeSyntheticImage(variables.RUN_MARKER, contract.workflowId);
+            if (contract.workflowId === 'P13') {
+                const remove = await hydratedProfilePhoto(page);
+                // Check again after the ownership read, just before mutating the input.
+                if (await remove.count() !== 0) throw new Error('P13 requires an initially empty profile photo slot');
+            }
+            await target.setInputFiles(image);
             markMutationCompleted();
+            if (contract.workflowId === 'P13') runtime.p13Upload = step.mutationId;
             break;
+        }
         case 'uploadSyntheticDocument':
             await target.setInputFiles(await makeSyntheticDocument(variables.RUN_MARKER));
             markMutationCompleted();
@@ -761,7 +921,7 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         actors,
         executeStep,
         shouldExecuteCleanup(step) {
-            return mutationTracker.shouldExecute(step);
+            return mutationTracker.shouldExecute(step) || Boolean(ride?.needsReconciliation(step));
         },
         runtimeIssues() {
             return [...actors.values()].flatMap((runtime) => runtime.issues);
