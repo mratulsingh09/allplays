@@ -16,9 +16,10 @@ export async function getParentDashboardData() {
     window.__registrationWorkflow.bootstrapCalls += 1;
     return { children: clone(window.roster || children), dashboardState: null, registrationApplications: [] };
 }
-export async function listParentRegistrationApplicationsPage(_user, options = {}) {
+export async function listParentRegistrationApplicationsPage(user, options = {}) {
     const cursor = options.cursor || null;
     window.__registrationWorkflow.pageCalls.push(cursor);
+    if (window.registrationPage) return window.registrationPage(user.uid, cursor);
     const result = window.__registrationWorkflow.results.shift();
     if (result instanceof Error) throw result;
     return clone(result || { applications: [], errors: [], nextCursor: null, retryCursor: null });
@@ -255,6 +256,47 @@ test('parent dashboard appends and retries registration pages without rerunning 
         pageCalls: [null, { guardianEmail: 'page-1' }, { guardianEmail: 'page-1' }]
     });
 });
+
+for (const outcome of ['success', 'error']) {
+    test(`registration stays scoped to the active account after a delayed ${outcome}`, async ({ page }) => {
+        await mockParentDashboardModules(page);
+        await page.addInitScript(() => {
+            window.registrationRequests = [];
+            window.registrationPage = (uid, cursor) => new Promise((resolve, reject) => {
+                window.registrationRequests.push({ uid, cursor, resolve, reject });
+            });
+        });
+        await page.goto('/parent-dashboard.html');
+
+        const list = page.locator('#registration-applications-list');
+        const requestedPages = () => page.evaluate(() =>
+            window.registrationRequests.map(({ uid, cursor }) => ({ uid, cursor })));
+        await expect.poll(requestedPages).toEqual([{ uid: 'parent-1', cursor: null }]);
+        await page.evaluate(() => window.switchViewer('parent-2'));
+        await expect.poll(requestedPages).toEqual([
+            { uid: 'parent-1', cursor: null },
+            { uid: 'parent-2', cursor: null }
+        ]);
+        await page.evaluate((outcome) => {
+            const request = window.registrationRequests[0];
+            if (outcome === 'error') request.reject(new Error('temporary failure'));
+            else request.resolve({ applications: [], errors: [], nextCursor: null });
+        }, outcome);
+        await expect(list).toHaveText('Loading applications...');
+        await page.evaluate(() => window.registrationRequests[1].resolve({
+            applications: [{ id: 'current', playerName: 'Current Player', statusLabel: 'Pending' }],
+            errors: [],
+            nextCursor: { submittedByUserId: 'current-page' }
+        }));
+        await expect(list).toContainText('Current Player');
+        await expect(list.getByRole('button', { name: 'Retry' })).toHaveCount(0);
+        await list.getByRole('button', { name: 'Load more' }).click();
+        await expect.poll(requestedPages).toHaveLength(3);
+        expect((await requestedPages())[2]).toEqual({
+            uid: 'parent-2', cursor: { submittedByUserId: 'current-page' }
+        });
+    });
+}
 
 test('parent dashboard creates family share links with hydrated children and extra calendars', async ({ page, baseURL }) => {
     const pageErrors = [];

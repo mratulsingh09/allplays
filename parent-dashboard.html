@@ -417,13 +417,6 @@
         let allScheduleEvents = [];
         let currentUserId = null;
         let currentUser = null;
-        let registrationApplications = [];
-        let registrationNextCursor = null;
-        let registrationRetryCursor = null;
-        let registrationRetryAvailable = false;
-        let registrationErrors = [];
-        let registrationLoadInFlight = false;
-        let registrationUser = null;
         let allPracticePacketSessions = [];
         let practicePacketFilter = 'recent_upcoming';
         let scheduleViewFilter = 'upcoming-all';
@@ -1544,7 +1537,12 @@
                     familyShareChildren = [];
                     updateShareLinkControlsReady();
                     const active = () => generation === authGeneration && auth.currentUser === user && currentUserId === user?.uid;
-                    void loadDashboard(active);
+                    const registration = {
+                        user, active, applications: [], errors: [], inFlight: false,
+                        nextCursor: null, retryCursor: null, retryAvailable: false
+                    };
+                    renderRegistrationApplications(registration, { loading: !!user });
+                    void loadDashboard(active, registration);
                 });
                 // Allow checkAuth to populate user object fully
                 checkAuth((updatedUser) => {
@@ -1564,7 +1562,7 @@
             }
         }
 
-        async function loadDashboard(active) {
+        async function loadDashboard(active, registration) {
             try {
                 const user = await requireAuth();
                 if (!user || !active() || user !== currentUser) return;
@@ -1581,7 +1579,7 @@
                 await loadParentCertificateLinks(data.children);
                 if (!active()) return;
                 renderPlayers(data.children, data.dashboardState || null);
-                void loadInitialRegistrationApplications(user);
+                void loadRegistrationApplicationsPage(registration, null);
                 teamChildrenByTeamId.clear();
                 (data.children || []).forEach((child) => {
                     if (!child?.teamId) return;
@@ -2700,16 +2698,6 @@
             document.getElementById('packet-preview-modal')?.classList.add('hidden');
         }
 
-        async function loadInitialRegistrationApplications(user) {
-            registrationUser = user;
-            registrationApplications = [];
-            registrationNextCursor = null;
-            registrationRetryCursor = null;
-            registrationRetryAvailable = false;
-            registrationErrors = [];
-            await loadRegistrationApplicationsPage(null);
-        }
-
         function getRegistrationApplicationKey(application = {}) {
             return application.registrationKey || application.id || '';
         }
@@ -2738,36 +2726,39 @@
             });
         }
 
-        async function loadRegistrationApplicationsPage(cursor) {
-            if (!registrationUser || registrationLoadInFlight) return;
-            registrationLoadInFlight = true;
-            renderRegistrationApplications(registrationApplications, registrationErrors, { loading: true });
+        async function loadRegistrationApplicationsPage(registration, cursor) {
+            if (!registration.user || !registration.active() || registration.inFlight) return;
+            registration.inFlight = true;
+            renderRegistrationApplications(registration, { loading: true });
             try {
-                const page = await listParentRegistrationApplicationsPage(registrationUser, { cursor });
-                registrationApplications = mergeRegistrationApplications(
-                    registrationApplications,
+                const page = await listParentRegistrationApplicationsPage(registration.user, { cursor });
+                if (!registration.active()) return;
+                registration.applications = mergeRegistrationApplications(
+                    registration.applications,
                     page.applications || []
                 );
-                registrationErrors = page.errors || [];
-                registrationRetryAvailable = registrationErrors.length > 0;
-                registrationRetryCursor = registrationRetryAvailable
+                registration.errors = page.errors || [];
+                registration.retryAvailable = registration.errors.length > 0;
+                registration.retryCursor = registration.retryAvailable
                     ? (page.retryCursor ?? cursor)
                     : null;
-                registrationNextCursor = page.nextCursor || null;
+                registration.nextCursor = page.nextCursor || null;
             } catch (error) {
+                if (!registration.active()) return;
                 console.warn('[parent-dashboard] Failed to load registration applications:', error);
-                registrationErrors = [{
+                registration.errors = [{
                     message: 'Registration applications could not be loaded. Retry this registration page.'
                 }];
-                registrationRetryAvailable = true;
-                registrationRetryCursor = cursor;
+                registration.retryAvailable = true;
+                registration.retryCursor = cursor;
             } finally {
-                registrationLoadInFlight = false;
-                renderRegistrationApplications(registrationApplications, registrationErrors);
+                registration.inFlight = false;
+                if (registration.active()) renderRegistrationApplications(registration);
             }
         }
 
-        function renderRegistrationApplications(applications, errors = [], options = {}) {
+        function renderRegistrationApplications(registration, options = {}) {
+            const { applications, errors } = registration;
             const container = document.getElementById('registration-applications-list');
             if (!container) return;
             const errorHtml = errors.length > 0
@@ -2781,7 +2772,7 @@
                     ? `<div class="text-xs text-gray-500">Loading applications...</div>`
                     : `<div class="text-center py-4 text-gray-500 text-sm">No registration applications submitted yet.</div>`);
                 document.getElementById('registration-retry-btn')?.addEventListener('click', () => {
-                    void loadRegistrationApplicationsPage(registrationRetryCursor);
+                    void loadRegistrationApplicationsPage(registration, registration.retryCursor);
                 });
                 return;
             }
@@ -2817,15 +2808,15 @@
                     </div>
                 `;
             }).join('');
-            const loadMoreHtml = !registrationRetryAvailable && registrationNextCursor
+            const loadMoreHtml = !registration.retryAvailable && registration.nextCursor
                 ? `<button type="button" id="registration-load-more-btn" class="w-full rounded-lg border border-primary-200 px-3 py-2 text-sm font-semibold text-primary-700 hover:bg-primary-50 disabled:opacity-60" ${options.loading ? 'disabled' : ''}>${options.loading ? 'Loading...' : 'Load more'}</button>`
                 : '';
             container.innerHTML = errorHtml + applicationsHtml + loadMoreHtml;
             document.getElementById('registration-retry-btn')?.addEventListener('click', () => {
-                void loadRegistrationApplicationsPage(registrationRetryCursor);
+                void loadRegistrationApplicationsPage(registration, registration.retryCursor);
             });
             document.getElementById('registration-load-more-btn')?.addEventListener('click', () => {
-                void loadRegistrationApplicationsPage(registrationNextCursor);
+                void loadRegistrationApplicationsPage(registration, registration.nextCursor);
             });
         }
 
