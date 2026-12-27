@@ -2265,7 +2265,7 @@ export function DiamondScorebook({
   const backTarget = teamId && gameId ? `/schedule/${encodeURIComponent(teamId)}/${encodeURIComponent(gameId)}?section=game` : '/schedule';
 
   const refreshSnapshot = useCallback(
-    async (showLoading = false) => {
+    async (showLoading = false, acceptedRevision?: number) => {
       expireHandoffCandidates();
       if (!auth.user || !teamId || !gameId) {
         setLoading(false);
@@ -2275,7 +2275,17 @@ export function DiamondScorebook({
       if (showLoading) setLoading(true);
       try {
         const next = await client.load(teamId, gameId);
-        const previousInstanceId = snapshotRef.current?.instanceId || null;
+        const current = snapshotRef.current;
+        const previousInstanceId = current?.instanceId || null;
+        if (
+          current &&
+          next.teamId === current.teamId &&
+          next.gameId === current.gameId &&
+          next.instanceId === current.instanceId &&
+          next.revision < Math.max(current.revision, acceptedRevision ?? 0)
+        ) {
+          return null;
+        }
         setSnapshot(next);
         if (!previousInstanceId || previousInstanceId !== next.instanceId) {
           setControlMode(next.captureMode);
@@ -2572,7 +2582,7 @@ export function DiamondScorebook({
       } else {
         setSnapshot((current) => (current ? { ...current, revision: outcome.revision, authoritative: false } : current));
       }
-      const refreshed = await refreshSnapshot(false);
+      const refreshed = await refreshSnapshot(false, outcome.revision);
       setNotice(
         refreshed
           ? { tone: 'success', message: `${successMessage} Authoritative revision ${refreshed.revision}.` }

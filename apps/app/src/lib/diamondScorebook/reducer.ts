@@ -2362,16 +2362,20 @@ export function reduceDiamondEvent(state: DiamondGameState, action: DiamondReduc
         throw new DiamondDomainError('invalid-lineup', 'Lineup slots and players must be unique.');
       }
       const ordered = action.payload.entries
-        .map((entry) => ({
-          slot: entry.slot,
-          activePlayerId: entry.playerId,
-          starterPlayerId: entry.playerId,
-          displayName: entry.displayName?.trim() || undefined,
-          jerseyNumber: entry.jerseyNumber?.trim() || undefined,
-          battingRole: requireBattingRole(profile, entry.battingRole ?? 'regular', { initialLineup: true }),
-          starterReentriesUsed: 0,
-          substitutions: [] as string[]
-        }))
+        .map((entry) => {
+          const displayName = entry.displayName?.trim();
+          const jerseyNumber = entry.jerseyNumber?.trim();
+          return {
+            slot: entry.slot,
+            activePlayerId: entry.playerId,
+            starterPlayerId: entry.playerId,
+            ...(displayName ? { displayName } : {}),
+            ...(jerseyNumber ? { jerseyNumber } : {}),
+            battingRole: requireBattingRole(profile, entry.battingRole ?? 'regular', { initialLineup: true }),
+            starterReentriesUsed: 0,
+            substitutions: [] as string[]
+          };
+        })
         .sort((left, right) => left.slot - right.slot);
       validateBattingRoleCounts(ordered);
       next = {
