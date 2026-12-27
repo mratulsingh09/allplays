@@ -48,6 +48,18 @@ describe('helpKnowledgeIndex', () => {
     expect(communicationEntry?.text).not.toContain('mentioned user');
   });
 
+  it('indexes the announcement shortcut and retains the existing Team Email guidance', () => {
+    const communicationEntry = helpKnowledgeIndex.find((entry) => entry.id === 'communication');
+
+    expect(communicationEntry?.text).toContain(
+      'In Messages, open the team conversation and choose New announcement to open Team Email.'
+    );
+    expect(communicationEntry?.text).toContain(
+      'For full-team email, leave Also post to team chat checked to share it in chat too.'
+    );
+    expect(communicationEntry?.text).toContain('Drafts, reusable templates, send history, and attachments');
+  });
+
   it('indexes targeted conversation notification troubleshooting', () => {
     const communicationEntry = helpKnowledgeIndex.find((entry) => entry.id === 'communication');
 
