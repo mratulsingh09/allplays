@@ -1,4 +1,4 @@
-import { loadReplayActionSource } from './replay-action-source.js?v=3';
+import { loadReplayActionSource } from './replay-action-source.js?v=4';
 import {
     buildReplayActionUrl, createOverlayReplayActions,
     readReplayActionRequest, resolveReplayActionRequest
@@ -28,7 +28,7 @@ import {
     reconcileOverlayLiveEvents,
     resolvePublicProjectionVideoOptions,
     replaceOverlayChat
-} from './live-game-overlay-model.js?v=36';
+} from './live-game-overlay-model.js?v=37';
 import {
     buildReplaySessionState,
     collectReplayEventWindow,
