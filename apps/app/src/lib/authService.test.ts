@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { act, renderHook } from '@testing-library/react';
+import { useAuth } from './useAuth';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const authState = vi.hoisted(() => ({
@@ -14,6 +16,8 @@ const authState = vi.hoisted(() => ({
 
 const legacyAuthMocks = vi.hoisted(() => ({
   getUserProfile: vi.fn(),
+  readUserProfile: vi.fn(),
+  readMyParentMembershipRequests: vi.fn(),
   listMyParentMembershipRequests: vi.fn(),
   updateUserProfile: vi.fn(),
   getUserTeams: vi.fn(),
@@ -120,6 +124,11 @@ vi.mock('./firebaseAuthRuntime', () => ({
   signOut: webAuthRuntimeMocks.signOut,
   updatePassword: vi.fn(),
   verifyPasswordResetCode: vi.fn()
+}));
+
+vi.mock('./adapters/authLinkReads', () => ({
+  readUserProfile: legacyAuthMocks.readUserProfile,
+  readMyParentMembershipRequests: legacyAuthMocks.readMyParentMembershipRequests
 }));
 
 vi.mock('./adapters/legacyAuth', () => ({
@@ -829,6 +838,14 @@ describe('hydrateFirebaseUser', () => {
       coachOf: ['team-1']
     });
     legacyAuthMocks.listMyParentMembershipRequests.mockResolvedValue([]);
+    legacyAuthMocks.readUserProfile.mockReset().mockImplementation(async (uid) => ({
+      value: await legacyAuthMocks.getUserProfile(uid),
+      serverConfirmed: true
+    }));
+    legacyAuthMocks.readMyParentMembershipRequests.mockReset().mockImplementation(async (uid) => ({
+      value: await legacyAuthMocks.listMyParentMembershipRequests(uid),
+      serverConfirmed: true
+    }));
     legacyAuthMocks.getUserTeams.mockResolvedValue([]);
     profileRestMocks.loadAuthProfileViaRest.mockResolvedValue(null);
     parentMembershipMocks.mergeApprovedParentMembershipRequests.mockReturnValue({
@@ -1121,6 +1138,125 @@ describe('hydrateFirebaseUser', () => {
         profileHydration: 'success'
       })
     );
+  });
+
+  it.each(['approved', 'empty', 'pending-only', 'rejected', 'merge failed'] as const)(
+    'hands off a late %s membership result through the real auth hook',
+    async (outcome) => {
+      vi.useFakeTimers();
+      vi.mocked(Capacitor.isNativePlatform).mockReturnValueOnce(false);
+      authObserverMocks.onAuthStateChanged.mockImplementationOnce((_auth, observe) => {
+        observe({ uid: 'user-1' });
+        return vi.fn();
+      });
+      let resolveMembership!: (value: unknown[]) => void;
+      let rejectMembership!: (reason: Error) => void;
+      let resolveTeams!: (value: unknown[]) => void;
+      legacyAuthMocks.listMyParentMembershipRequests.mockImplementation(() => new Promise((resolve, reject) => {
+        resolveMembership = resolve;
+        rejectMembership = reject;
+      }));
+      legacyAuthMocks.getUserTeams.mockImplementation(() => new Promise((resolve) => { resolveTeams = resolve; }));
+      const parentOf = [{ teamId: 'team-2', playerId: 'player-1' }];
+      if (outcome === 'approved') {
+        parentMembershipMocks.mergeApprovedParentMembershipRequests.mockReturnValue({
+          changed: true, userUpdate: { parentOf }
+        });
+      } else if (outcome === 'merge failed') {
+        parentMembershipMocks.mergeApprovedParentMembershipRequests.mockImplementation(() => {
+          throw new Error('merge unavailable');
+        });
+      }
+      const { result } = renderHook(() => useAuth());
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+      expect(result.current).toMatchObject({ loading: false, parentLinkStatus: 'pending' });
+
+      await act(async () => { resolveTeams([{ id: 'team-owned' }]); });
+      expect(result.current.user?.coachOf).toEqual(['team-1', 'team-owned']);
+      expect(result.current.parentLinkStatus).toBe('pending');
+
+      await act(async () => {
+        if (outcome === 'rejected') rejectMembership(new Error('offline'));
+        else resolveMembership(outcome === 'empty' || outcome === 'merge failed' ? [] : [
+          { status: outcome === 'approved' ? 'approved' : 'pending', ...parentOf[0] }
+        ]);
+      });
+      expect(result.current).toMatchObject({
+        parentLinkStatus: outcome === 'rejected' || outcome === 'merge failed' ? 'failed' : 'ready',
+        user: { parentOf: outcome === 'approved' ? parentOf : [], coachOf: ['team-1', 'team-owned'] }
+      });
+      expect(result.current.profile).not.toHaveProperty('parentLinkStatus');
+      if (outcome === 'approved') {
+        expect(legacyAuthMocks.updateUserProfile).toHaveBeenCalledExactlyOnceWith('user-1', { parentOf });
+      } else {
+        expect(legacyAuthMocks.updateUserProfile).not.toHaveBeenCalled();
+      }
+    }
+  );
+
+  it.each([true, false])('only a successful profile fallback confirms empty (REST success: %s)', async (restSuccess) => {
+    legacyAuthMocks.getUserProfile.mockRejectedValue(new Error('SDK unavailable'));
+    if (restSuccess) profileRestMocks.loadAuthProfileViaRest.mockResolvedValue(null);
+    else profileRestMocks.loadAuthProfileViaRest.mockRejectedValue(new Error('REST unavailable'));
+    const hydrated = await hydrateFirebaseUser({ uid: 'user-1' });
+    expect(hydrated.parentLinkStatus).toBe(restSuccess ? 'ready' : 'failed');
+    expect(hydrated.user.parentOf).toEqual([]);
+  });
+
+  it.each(['membership', 'profile'] as const)(
+    'offers recovery on an online cache-only %s read and publishes links on retry',
+    async (cachedRead) => {
+      vi.mocked(Capacitor.isNativePlatform).mockReturnValueOnce(false).mockReturnValueOnce(false);
+      const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(true);
+      try {
+        const currentUser = { uid: 'user-1' };
+        const observeCurrentUser = (_auth: unknown, observe: (user: typeof currentUser) => void) => {
+          observe(currentUser);
+          return vi.fn();
+        };
+        authObserverMocks.onAuthStateChanged
+          .mockImplementationOnce(observeCurrentUser)
+          .mockImplementationOnce(observeCurrentUser);
+        if (cachedRead === 'membership') {
+          legacyAuthMocks.readMyParentMembershipRequests.mockResolvedValueOnce({ value: [], serverConfirmed: false });
+        } else {
+          legacyAuthMocks.readUserProfile.mockResolvedValueOnce({ value: null, serverConfirmed: false });
+        }
+        const { result } = renderHook(() => useAuth());
+        await act(async () => {});
+        expect(result.current.loading).toBe(false);
+        expect(result.current).toMatchObject({ parentLinkStatus: 'failed', user: { parentOf: [] } });
+
+        const parentOf = [{ teamId: 'team-2', playerId: 'player-1' }];
+        const requests = [{ status: 'approved', ...parentOf[0] }];
+        legacyAuthMocks.listMyParentMembershipRequests.mockResolvedValueOnce(requests);
+        parentMembershipMocks.mergeApprovedParentMembershipRequests.mockReturnValueOnce({
+          changed: true, userUpdate: { parentOf }
+        });
+        await act(async () => { await result.current.refresh(); });
+
+        expect(parentMembershipMocks.mergeApprovedParentMembershipRequests).toHaveBeenLastCalledWith(
+          expect.any(Object), requests
+        );
+        expect(result.current).toMatchObject({ parentLinkStatus: 'ready', user: { parentOf } });
+      } finally {
+        online.mockRestore();
+      }
+    }
+  );
+
+  it('keeps approved links from a cached membership result', async () => {
+    const parentOf = [{ teamId: 'team-2', playerId: 'player-1' }];
+    legacyAuthMocks.readMyParentMembershipRequests.mockResolvedValueOnce({
+      value: [{ status: 'approved', ...parentOf[0] }],
+      serverConfirmed: false
+    });
+    parentMembershipMocks.mergeApprovedParentMembershipRequests.mockReturnValueOnce({
+      changed: true, userUpdate: { parentOf }
+    });
+    await expect(hydrateFirebaseUser({ uid: 'user-1' })).resolves.toMatchObject({
+      parentLinkStatus: 'ready', user: { parentOf }
+    });
   });
 
   it('publishes an approved membership that succeeds after the access deadline', async () => {

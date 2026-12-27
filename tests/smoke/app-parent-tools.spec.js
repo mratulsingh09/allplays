@@ -43,8 +43,11 @@ function appUrl(baseURL, hashPath) {
 }
 
 const parentHouseholdServiceMock = `
-    export async function loadParentHouseholdInviteModel() {
+    export async function loadParentHouseholdInviteModel(user) {
         window.__parentToolLoadCounts.household += 1;
+        if (window.__requireColdHouseholdLink && !user.parentOf?.some(
+            (link) => link.teamId === 'team-1' && link.playerId === 'player-1'
+        )) throw new Error('Household loaded without the linked player.');
         return {
             linkedPlayers: [{ teamId: 'team-1', teamName: 'Bears', playerId: 'player-1', playerName: 'Pat Star', playerNumber: '9' }],
             members: [...(window.__householdPending || []), ...(window.__householdRevoked ? [] : [{
@@ -292,7 +295,7 @@ const parentCertificatesServiceMock = `
     }
 `;
 
-async function mockParentToolsModules(page, { paymentsEnabled = false, staff = false } = {}) {
+async function mockParentToolsModules(page, { paymentsEnabled = false, staff = false, coldHousehold = false } = {}) {
     await page.addInitScript(({ paymentsEnabled }) => {
         if (paymentsEnabled) {
             window.__ALLPLAYS_CONFIG__ = {
@@ -337,11 +340,25 @@ async function mockParentToolsModules(page, { paymentsEnabled = false, staff = f
     }, { paymentsEnabled });
 
     await page.route(/\/src\/lib\/useAuth\.ts(\?.*)?$/, async (route) => {
+        const reactUrl = coldHousehold
+            ? (await (await route.fetch()).text()).match(/"(\/[^"]*\/deps\/react\.js\?[^"]+)"/)?.[1]
+            : null;
+        if (coldHousehold && !reactUrl) throw new Error('Cannot resolve Vite React dependency for the auth fixture');
         await route.fulfill({
             status: 200,
             contentType: 'application/javascript',
             body: `
+                ${coldHousehold ? `import React from '${reactUrl}';` : ''}
                 export function useAuth() {
+                    let linkResult = 'linked';
+                    ${coldHousehold ? `
+                    const [result, setResult] = React.useState('pending');
+                    linkResult = result;
+                    React.useEffect(() => {
+                        window.__resolveHouseholdLink = (result = 'linked') => setResult(result);
+                        return () => { delete window.__resolveHouseholdLink; };
+                    }, []);
+                    ` : ''}
                     window.__triggerSameUserRehydrate = () => {
                         window.location.hash = '/parent-tools/calendar?rehydrate=' + Date.now();
                     };
@@ -351,11 +368,12 @@ async function mockParentToolsModules(page, { paymentsEnabled = false, staff = f
                         displayName: 'Pat Parent',
                         roles: ${staff ? "['coach']" : "['parent']"},
                         coachOf: ${staff ? "['team-1']" : '[]'},
-                        parentOf: [{ teamId: 'team-1', playerId: 'player-1', playerName: 'Pat Star', teamName: 'Bears' }]
+                        parentOf: linkResult === 'linked' ? [{ teamId: 'team-1', playerId: 'player-1', playerName: 'Pat Star', teamName: 'Bears' }] : []
                     };
                     return {
                         user,
                         profile: { parentOf: user.parentOf },
+                        parentLinkStatus: ['linked', 'empty'].includes(linkResult) ? 'ready' : linkResult,
                         loading: false,
                         error: null,
                         roles: user.roles,
@@ -363,7 +381,10 @@ async function mockParentToolsModules(page, { paymentsEnabled = false, staff = f
                         isCoach: ${staff},
                         isAdmin: false,
                         isPlatformAdmin: false,
-                        refresh: async () => {},
+                        refresh: async () => {
+                            window.__resolveHouseholdLink?.('pending');
+                            return user;
+                        },
                         signOut: async () => {}
                     };
                 }
@@ -413,6 +434,7 @@ async function mockParentToolsModules(page, { paymentsEnabled = false, staff = f
                 };
                 let requests = [{ id: 'user-1__player-1', teamId: 'team-1', teamName: 'Bears', playerId: 'player-1', playerName: 'Pat Star', relation: 'Parent', status: 'pending' }];
                 export async function loadParentAccessModel() {
+                    window.__accessLoads = (window.__accessLoads || 0) + 1;
                     return { requests };
                 }
                 export async function discoverParentAccessTeams(options = {}) {
@@ -1324,6 +1346,67 @@ test('registration history belongs to the current parent across account changes'
     await expect(page.getByText('Previous late page', { exact: true })).toHaveCount(0);
     await expect(page.getByText('Current family', { exact: true })).toBeVisible();
     expect(pageErrors).toEqual([]);
+});
+
+for (const width of [390, 1280]) {
+    test(`cold Household deep link waits in place at ${width}px`, async ({ page, baseURL }) => {
+        await page.setViewportSize({ width, height: 844 });
+        await mockParentToolsModules(page, { coldHousehold: true });
+        await page.route(/\/src\/lib\/usePremiumFeatureAccess\.ts(\?.*)?$/, (route) => route.fulfill({
+            contentType: 'application/javascript',
+            body: "export function usePremiumFeatureAccess() { return { state: 'unlocked' }; }"
+        }));
+        await page.addInitScript(() => {
+            window.__requireColdHouseholdLink = true;
+            window.__householdRouteHistory = [location.hash];
+            for (const method of ['pushState', 'replaceState']) {
+                const original = history[method];
+                history[method] = function (...args) {
+                    const before = location.hash;
+                    const result = original.apply(this, args);
+                    if (location.hash !== before || method === 'pushState') {
+                        window.__householdRouteHistory.push(location.hash);
+                    }
+                    return result;
+                };
+            }
+        });
+        const url = appUrl(baseURL, '/parent-tools/household');
+        await page.goto(url, { waitUntil: 'domcontentloaded' });
+
+        await expect(page.getByText('Checking player links…')).toBeVisible();
+        await expect(page.getByRole('link', { name: 'Back to Home' })).toBeVisible();
+        await expect(page).toHaveURL(url);
+        expect(await page.evaluate(() => window.__parentToolLoadCounts.household)).toBe(0);
+
+        await page.evaluate(() => window.__resolveHouseholdLink());
+        await expect(page.getByRole('button', { name: 'Create invite', exact: true })).toBeEnabled();
+        await expect(page.getByRole('combobox').first().locator('option:checked')).toContainText('Pat Star');
+        await expect(page.getByText('Link a player in Access to unlock the rest of Parent Tools.')).toHaveCount(0);
+        expect(await page.evaluate(() => [window.__householdRouteHistory, window.__accessLoads || 0]))
+            .toEqual([['#/parent-tools/household'], 0]);
+    });
+}
+
+test('failed Household lookup supports keyboard retry and does not reopen a route the parent left', async ({ page, baseURL }) => {
+    await mockParentToolsModules(page, { coldHousehold: true });
+    await page.goto(appUrl(baseURL, '/parent-tools/household'), { waitUntil: 'domcontentloaded' });
+    await expect(page.getByText('Checking player links…')).toBeVisible();
+    await page.evaluate(() => window.__resolveHouseholdLink('failed'));
+    await expect(page.getByText('Could not confirm player links.')).toBeVisible();
+    const retry = page.getByRole('button', { name: 'Retry' });
+    await retry.focus();
+    await page.keyboard.press('Enter');
+    await expect(retry).toBeDisabled();
+    await expect(page.getByText('Checking player links…')).toBeVisible();
+    await page.getByRole('link', { name: 'Go to Access' }).click();
+    await expect(page).toHaveURL(appUrl(baseURL, '/parent-tools/access'));
+    await expect(page.getByRole('heading', { name: 'Access requests' })).toBeVisible();
+    await page.evaluate(() => window.__resolveHouseholdLink());
+    await expect(page.getByRole('link', { name: 'Household' })).toBeVisible();
+    await expect(page).toHaveURL(appUrl(baseURL, '/parent-tools/access'));
+    await expect(page.getByText('Link a player in Access to unlock the rest of Parent Tools.')).toHaveCount(0);
+    expect(await page.evaluate(() => window.__parentToolLoadCounts.household)).toBe(0);
 });
 
 for (const state of ['locked', 'allowed', 'server denied']) {
