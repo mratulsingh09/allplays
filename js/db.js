@@ -3900,7 +3900,8 @@ function getCurrentUserIdentity() {
     };
 }
 
-export async function createParentMembershipRequest(teamId, playerId, relation = 'Parent') {
+export async function createParentMembershipRequest(teamId, playerId, relation = 'Parent', { active = () => true } = {}) {
+    const requester = auth.currentUser;
     const identity = getCurrentUserIdentity();
     if (!identity.userId) {
         throw new Error('You must be signed in to request parent access');
@@ -3909,11 +3910,18 @@ export async function createParentMembershipRequest(teamId, playerId, relation =
         throw new Error('Team and player are required');
     }
 
+    const assertActive = () => {
+        if (!active() || auth.currentUser !== requester || requester.uid !== identity.userId) {
+            throw new Error('The signed-in account changed before the request was submitted');
+        }
+    };
+    assertActive();
     const [team, players, profile] = await Promise.all([
         getTeam(teamId),
         getPlayers(teamId),
         getUserProfile(identity.userId)
     ]);
+    assertActive();
     const player = (players || []).find((entry) => entry.id === playerId);
 
     if (!team || !player) {
@@ -3930,6 +3938,7 @@ export async function createParentMembershipRequest(teamId, playerId, relation =
     const requestId = buildParentMembershipRequestId(identity.userId, playerId);
     const requestRef = doc(db, `teams/${teamId}/membershipRequests`, requestId);
     const existingSnap = await getDoc(requestRef);
+    assertActive();
     if (existingSnap.exists()) {
         const existingData = existingSnap.data() || {};
         if (existingData.status === 'pending') {

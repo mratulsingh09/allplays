@@ -10,17 +10,17 @@ describe('RSVP precedence cache delivery', () => {
         const dbSource = readRepoFile('js/db.js');
         const breakdownSource = readRepoFile('js/game-day-rsvp-breakdown.js');
         const runtimeSources = {
-            'accept-invite.html': 'db.js?v=4433223',
-            'calendar.html': 'db.js?v=4433223',
-            'edit-schedule.html': 'db.js?v=4433223',
-            'game-day.html': 'db.js?v=4433223',
-            'login.html': 'db.js?v=4433223',
-            'parent-dashboard.html': 'db.js?v=4433223',
-            'team.html': 'db.js?v=4433223',
-            'team-chat.html': 'db.js?v=4433223',
-            'js/auth.js': 'db.js?v=4433223',
-            'profile.html': 'db.js?v=4433223',
-            'js/team-media.js': 'db.js?v=4433223'
+            'accept-invite.html': 'db.js?v=4433224',
+            'calendar.html': 'db.js?v=4433224',
+            'edit-schedule.html': 'db.js?v=4433224',
+            'game-day.html': 'db.js?v=4433224',
+            'login.html': 'db.js?v=4433224',
+            'parent-dashboard.html': 'db.js?v=4433224',
+            'team.html': 'db.js?v=4433224',
+            'team-chat.html': 'db.js?v=4433224',
+            'js/auth.js': 'db.js?v=4433224',
+            'profile.html': 'db.js?v=4433224',
+            'js/team-media.js': 'db.js?v=4433224'
         };
 
         for (const [path, expectedVersion] of Object.entries(runtimeSources)) {

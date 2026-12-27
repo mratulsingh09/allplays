@@ -290,7 +290,7 @@ describe('live game overlay page', () => {
         expect(source).toContain("params.demo === '1'");
         expect(source).toContain("params.replay === 'true'");
         expect(source).toContain('startDemoReplayMode');
-        expect(source).toContain("return import('./db.js?v=4433223')");
+        expect(source).toContain("return import('./db.js?v=4433224')");
         expect(source).toContain("import('./live-game-state.js?v=71')");
         expect(source).toContain('stateTools.applyResetEventState');
         expect(source).toContain('reconcileOverlayLiveEvents');

@@ -18,7 +18,7 @@ const firebaseMocks = vi.hoisted(() => ({
     limit: vi.fn((count) => ({ type: 'limit', count }))
 }));
 
-vi.mock('../../js/db.js?v=4433223', () => dbMocks);
+vi.mock('../../js/db.js?v=4433224', () => dbMocks);
 vi.mock('../../js/firebase.js?v=4433197', () => firebaseMocks);
 vi.mock('../../js/utils.js?v=443399', () => ({
     escapeHtml: (value) => String(value || '')

@@ -179,7 +179,7 @@
   <div id="footer-container"></div>
 
   <script type="module">
-    import { getGameDayTeamContext, getGame, getPlayers, getConfigs, collection, getDocs, uploadStatSheetPhoto, deleteUploadedMediaObjects } from './js/db.js?v=4433223';
+    import { getGameDayTeamContext, getGame, getPlayers, getConfigs, collection, getDocs, uploadStatSheetPhoto, deleteUploadedMediaObjects } from './js/db.js?v=4433224';
     import { getLiveStatsEpoch } from './js/live-aggregate-stats.js?v=2';
     import { createLiveStatsReplacementBatch } from './js/live-aggregate-persistence.js?v=4';
     import { db } from './js/firebase.js?v=4433197';
@@ -989,7 +989,7 @@ Write the match report now:`;
       try {
         if (summaryText) {
           status.textContent = 'Saving summary…';
-          const { updateGame } = await import('./js/db.js?v=4433223');
+          const { updateGame } = await import('./js/db.js?v=4433224');
           await updateGame(currentTeamId, currentGameId, { summary: summaryText });
           status.textContent = 'Summary saved!';
         }

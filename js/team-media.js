@@ -17,7 +17,7 @@ import {
     bulkDeleteTeamMediaItems,
     setTeamMediaAlbumCover,
     updateTeamMediaItem
-} from './db.js?v=4433223';
+} from './db.js?v=4433224';
 import {
     canContributeTeamMedia,
     canDeleteTeamMediaItem,

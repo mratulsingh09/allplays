@@ -26,8 +26,8 @@ export async function listParentRegistrationApplicationsPage(user, options = {})
 }
 export async function redeemParentInvite() {}
 export async function getTeam(teamId) { return { id: teamId, name: teamId }; }
-export async function getTeams() { return []; }
-export async function getPlayers() { return []; }
+export async function getTeams() { return window.requestTeams?.() || []; }
+export async function getPlayers(teamId) { return window.requestRoster?.(teamId) || []; }
 export async function getGames(teamId) {
     return clone((window.__PARENT_GAMES__ || []).filter((game) => !game.teamId || game.teamId === teamId));
 }
@@ -49,8 +49,8 @@ export async function updateRideRequestStatus() {}
 export async function closeRideOffer() {}
 export async function cancelRideRequest() {}
 export async function getAggregatedStatsForPlayer() { return {}; }
-export async function createParentMembershipRequest() {}
-export async function listMyParentMembershipRequests() { return []; }
+export async function createParentMembershipRequest(...args) { return window.submitAccess?.(...args); }
+export async function listMyParentMembershipRequests(uid) { return window.listAccess?.(uid) || []; }
 export async function listParentTeamFeeRecipients() { return []; }
 export async function listCertificatesForPlayer() { return []; }
 export async function claimAssignmentSlot() {}
@@ -727,4 +727,121 @@ test('Dashboard keeps current rideshare offers when an earlier refresh settles',
     await page.evaluate(async () => { finishRide(); await pendingRide; });
     await expect(schedule).toContainText('Current driver');
     await expect(schedule).not.toContainText('Previous refresh');
+});
+
+for (const reenter of [false, true]) {
+    test(`Dashboard resets access controls on ${reenter ? 'same-account re-entry' : 'account switch'}`, async ({ page }) => {
+        await mockParentDashboardModules(page);
+        await page.addInitScript(() => {
+            window.requestTeams = () => [{ id: 'shared', name: 'Shared Team', isPublic: true }, { id: 'other', name: 'Other Team', isPublic: true }];
+            window.requestRoster = teamId => teamId === 'other'
+                ? new Promise(resolve => { window.finishOldRoster = resolve; })
+                : [{ id: 'player', name: window.rosterName || 'First Player' }];
+            window.requestWrites = [];
+            window.submitAccess = (team, player, relation) => {
+                window.requestWrites.push([team, player, relation, viewer.currentUser.uid]);
+                return new Promise((resolve, reject) => { window.settleRequest = { resolve, reject }; });
+            };
+            window.requestReads = [];
+            window.listAccess = uid => {
+                window.requestReads.push(uid);
+                return [{ teamName: window.rosterName || 'First Player' }];
+            };
+        });
+        await page.goto('/parent-dashboard.html');
+        const code = page.locator('#redeem-code-input');
+        const team = page.locator('#request-team-select');
+        const player = page.locator('#request-player-select');
+        const relation = page.locator('#request-relation-select');
+        const submit = page.locator('#submit-parent-access-request-btn');
+        const status = page.locator('#parent-membership-request-status');
+        const requests = page.locator('#parent-membership-request-list');
+
+        await team.selectOption('other');
+        await page.waitForFunction(() => typeof window.finishOldRoster === 'function');
+        await team.selectOption('shared');
+        await player.selectOption('player');
+        await relation.selectOption('Guardian');
+        await code.fill('FIXTURE1');
+        await submit.click();
+        await expect(submit).toHaveText('Submitting...');
+        await page.evaluate(reenter => {
+            window.oldRequest = window.settleRequest;
+            window.rosterName = 'Current Player';
+            if (reenter) switchViewer(null);
+            switchViewer(reenter ? 'parent-1' : 'parent-2');
+            window.resetValues = ['redeem-code-input', 'request-team-select', 'request-player-select', 'request-relation-select']
+                .map(id => document.getElementById(id).value);
+        }, reenter);
+        expect(await page.evaluate(() => window.resetValues)).toEqual(['', '', '', 'Parent']);
+        await expect(player).toBeDisabled();
+        await expect(status).toBeEmpty();
+        await expect(requests).toContainText('Current Player');
+        await team.selectOption('shared');
+        await expect(player).toContainText('Current Player');
+        await player.selectOption('player');
+        await submit.click();
+        await expect(submit).toHaveText('Submitting...');
+        await page.evaluate(reenter => {
+            finishOldRoster([{ id: 'stale', name: 'Previous Roster' }]);
+            if (reenter) oldRequest.reject(new Error('Previous request failed'));
+            else oldRequest.resolve();
+        }, reenter);
+        await expect(submit).toBeDisabled();
+        await expect(submit).toHaveText('Submitting...');
+        await expect(status).toBeEmpty();
+        await expect(player).toHaveValue('player');
+        await expect(player).not.toContainText('Previous Roster');
+        expect(await page.evaluate(() => window.requestReads)).toEqual(['parent-1', reenter ? 'parent-1' : 'parent-2']);
+
+        await page.evaluate(() => settleRequest.resolve());
+        await expect(status).toContainText('Access request submitted');
+        await expect(submit).toBeEnabled();
+        expect(await page.evaluate(() => window.requestWrites)).toEqual([
+            ['shared', 'player', 'Guardian', 'parent-1'],
+            ['shared', 'player', 'Parent', reenter ? 'parent-1' : 'parent-2']
+        ]);
+    });
+}
+
+test('Dashboard keeps current team options and request history when earlier loads settle', async ({ page }) => {
+    await mockParentDashboardModules(page);
+    await page.addInitScript(() => {
+        window.requestTeams = () => {
+            const uid = viewer.currentUser.uid;
+            if (uid === 'parent-2') return new Promise(resolve => { window.finishTeams = resolve; });
+            return [{ id: uid, name: uid, isPublic: true }];
+        };
+        window.requestRoster = () => [{ id: 'player', name: 'Fixture Player' }];
+        let firstAccountReads = 0;
+        window.listAccess = uid => {
+            if (uid === 'parent-1' && ++firstAccountReads === 2) {
+                return new Promise((resolve, reject) => { window.rejectRefresh = reject; });
+            }
+            return [{ teamName: uid }];
+        };
+    });
+    await page.goto('/parent-dashboard.html');
+    const team = page.locator('#request-team-select');
+    const player = page.locator('#request-player-select');
+    const submit = page.locator('#submit-parent-access-request-btn');
+    const history = page.locator('#parent-membership-request-list');
+    await team.selectOption('parent-1');
+    await player.selectOption('player');
+    await submit.click();
+    await page.waitForFunction(() => typeof window.rejectRefresh === 'function');
+    await page.evaluate(() => switchViewer('parent-2'));
+    await page.waitForFunction(() => typeof window.finishTeams === 'function');
+    await expect(team).toBeDisabled();
+    await page.evaluate(() => switchViewer('parent-3'));
+    await expect(team.locator('option[value=parent-3]')).toHaveCount(1);
+    await expect(history).toContainText('parent-3');
+    await page.evaluate(async () => {
+        finishTeams([{ id: 'previous', isPublic: true }]);
+        rejectRefresh(new Error('Earlier refresh failed'));
+        await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    await expect(history).toContainText('parent-3');
+    await expect(team.locator('option[value=parent-3]')).toHaveCount(1);
+    await expect(team.locator('option[value=previous]')).toHaveCount(0);
 });
