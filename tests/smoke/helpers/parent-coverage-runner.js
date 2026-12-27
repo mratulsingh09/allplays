@@ -157,12 +157,15 @@ async function assertClickNavigationAllowed(target, page, appBaseUrl, workflowId
     }
 }
 
-async function makeSyntheticImage(runMarker) {
+function makeSyntheticImage(runMarker, workflowId) {
     return {
         name: `${runMarker}.png`,
         mimeType: 'image/png',
         buffer: Buffer.from(
-            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nMcAAAAASUVORK5CYII=',
+            // The P13 preview and upload need a decodable PNG, as in the profile emulator smoke.
+            workflowId === 'P13'
+                ? 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOQrJgGAAHVASijfq9bAAAAAElFTkSuQmCC'
+                : 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nMcAAAAASUVORK5CYII=',
             'base64'
         )
     };
@@ -542,7 +545,7 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         return contract.cleanupSteps.some((candidate) =>
             candidate.mutationId === step.mutationId &&
             candidate.action === 'click' &&
-            /^(?:save|save changes|update profile|update rsvp|submit)$/i.test(String(candidate.target?.name || ''))
+            /^(?:save|save changes|save profile|update profile|update rsvp|submit)$/i.test(String(candidate.target?.name || ''))
         );
     }
 
@@ -567,6 +570,53 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         pendingControlRestorations.delete(key);
         pendingCleanupTargets.delete(key);
         return true;
+    }
+
+    async function hydratedProfilePhoto(page) {
+        const current = new URL(page.url());
+        assertProtectedApp(current, new URL(buildAppSmokeUrl(appBaseUrl)), true);
+        if (current.hash !== '#/profile/settings') {
+            throw new Error('P13 photo controls require the Profile settings route');
+        }
+        const input = page.getByLabel('Choose photo', { exact: true });
+        await expect(input).toBeEnabled({ timeout: 20_000 });
+        if (page.url() !== current.href) throw new Error('P13 left Profile settings during hydration');
+        return page.getByRole('button', { name: 'Remove', exact: true });
+    }
+
+    async function saveAndVerifyProfilePhoto(page, target, removing) {
+        const saved = page.getByText('Profile saved.', { exact: true });
+        // Changing the photo clears the previous save status. Do not reuse it.
+        await expect(saved).toBeHidden({ timeout: 20_000 });
+        // Auth refresh can clear the confirmation before Playwright's next poll.
+        // Latch it in the form before clicking; reload still proves persistence.
+        const confirmation = await target.evaluateHandle((button) => {
+            const form = button.closest('form');
+            if (!form) throw new Error('P13 Save profile must belong to a form');
+            const state = { seen: false, stop: () => observer.disconnect() };
+            const isConfirmation = (node) => node.nodeName === 'SPAN' && node.textContent === 'Profile saved.';
+            const observer = new MutationObserver((records) => {
+                if ([...form.querySelectorAll('span')].some(isConfirmation) ||
+                    records.some(record => [...record.addedNodes].some(isConfirmation))) {
+                    state.seen = true;
+                    observer.disconnect();
+                }
+            });
+            observer.observe(form, { childList: true, subtree: true, characterData: true });
+            return state;
+        });
+        try {
+            await target.click();
+            const seen = await page.waitForFunction(state => state.seen, confirmation, { timeout: 20_000 });
+            await seen.dispose();
+        } finally {
+            await confirmation.evaluate(state => state.stop()).catch(() => {});
+            await confirmation.dispose();
+        }
+        await withControlledNavigation(page, () => page.reload({ waitUntil: 'domcontentloaded' }));
+        const remove = await hydratedProfilePhoto(page);
+        if (removing) await expect(remove).toBeHidden({ timeout: 20_000 });
+        else await expect(remove).toBeVisible({ timeout: 20_000 });
     }
 
     async function executeStep(step, phase = 'execution') {
@@ -774,6 +824,25 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         switch (step.action) {
         case 'click':
             await assertClickNavigationAllowed(target, page, appBaseUrl, contract.workflowId);
+            if (contract.workflowId === 'P13') {
+                const remove = await hydratedProfilePhoto(page);
+                if (phase === 'cleanup' && step.target.name === 'Remove') {
+                    if (runtime.p13Upload !== step.mutationId) {
+                        throw new Error('P13 cannot remove a photo without its own upload');
+                    }
+                    await target.click();
+                    await expect(remove).toBeHidden({ timeout: 20_000 });
+                    runtime.p13Removal = step.mutationId;
+                } else {
+                    const removing = phase === 'cleanup';
+                    if ((removing ? runtime.p13Removal : runtime.p13Upload) !== step.mutationId) {
+                        throw new Error('P13 cannot save without a staged photo change');
+                    }
+                    if (!removing) await expect(remove).toBeVisible({ timeout: 20_000 });
+                    await saveAndVerifyProfilePhoto(page, target, removing);
+                }
+                return;
+            }
             if (p37Submit) {
                 const { path, params } = p37Route(new URL(page.url()), appBaseUrl);
                 const sections = params.getAll('section');
@@ -808,7 +877,7 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
             markMutationCompleted();
             await assertAllowedPage(page, appBaseUrl, contract.workflowId);
             if (phase === 'cleanup') {
-                const isStateCommit = /^(?:save|save changes|update profile|update rsvp|submit)$/i
+                const isStateCommit = /^(?:save|save changes|save profile|update profile|update rsvp|submit)$/i
                     .test(String(step.target?.name || ''));
                 if (!isStateCommit && cleanupGroupHasStateCommit(step)) {
                     const pendingKey = `${actor}:${step.mutationId}`;
@@ -932,10 +1001,18 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
             markMutationCompleted();
             break;
         }
-        case 'uploadSyntheticImage':
-            await target.setInputFiles(await makeSyntheticImage(variables.RUN_MARKER));
+        case 'uploadSyntheticImage': {
+            const image = makeSyntheticImage(variables.RUN_MARKER, contract.workflowId);
+            if (contract.workflowId === 'P13') {
+                const remove = await hydratedProfilePhoto(page);
+                // Check again after the ownership read, just before mutating the input.
+                if (await remove.count() !== 0) throw new Error('P13 requires an initially empty profile photo slot');
+            }
+            await target.setInputFiles(image);
             markMutationCompleted();
+            if (contract.workflowId === 'P13') runtime.p13Upload = step.mutationId;
             break;
+        }
         case 'uploadSyntheticDocument':
             await target.setInputFiles(await makeSyntheticDocument(variables.RUN_MARKER));
             markMutationCompleted();
