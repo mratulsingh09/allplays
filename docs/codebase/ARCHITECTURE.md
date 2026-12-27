@@ -51,7 +51,9 @@ unavailable without changing clock anchors or shared clock calculations.
 The ceiling only affects the live scoreboard, not completed games, demo, or replay.
 The live overlay reconciles complete game-document clock snapshots against the
 event clock by timestamp within the current reset, preferring events on ties.
-Replay uses the recorded timeline instead.
+Replay uses the recorded timeline instead. For manual score updates, the overlay
+derives the display side from the raw before/after scores before orienting the
+scoreboard totals; the side is not persisted or used for player attribution.
 
 Firebase Auth, Firestore, and scheduled Functions provide event-driven
 background work for notifications, email, cleanup, and synchronization. No

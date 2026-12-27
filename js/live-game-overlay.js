@@ -1,4 +1,4 @@
-import { loadReplayActionSource } from './replay-action-source.js?v=2';
+import { loadReplayActionSource } from './replay-action-source.js?v=3';
 import {
     buildReplayActionUrl, createOverlayReplayActions,
     readReplayActionRequest, resolveReplayActionRequest
@@ -28,7 +28,7 @@ import {
     reconcileOverlayLiveEvents,
     resolvePublicProjectionVideoOptions,
     replaceOverlayChat
-} from './live-game-overlay-model.js?v=35';
+} from './live-game-overlay-model.js?v=36';
 import {
     buildReplaySessionState,
     collectReplayEventWindow,
@@ -687,8 +687,11 @@ function renderEventCard(event, isNew = false) {
     const context = document.createElement('div');
     context.className = 'event-context';
     context.appendChild(createTextElement('span', '', `${displayPeriod} · ${formatOverlayClock(displayClockMs)}`));
-    if (event.tone !== 'system') {
-        context.appendChild(createTextElement('span', 'event-side-tag', event.isOpponent ? 'Away' : 'Home'));
+    const side = event.manualScoreSide === undefined
+        ? (event.isOpponent ? 'away' : 'home')
+        : event.manualScoreSide;
+    if (side && event.tone !== 'system') {
+        context.appendChild(createTextElement('span', 'event-side-tag', side === 'away' ? 'Away' : 'Home'));
     }
     meta.appendChild(context);
     if (event.label) meta.appendChild(createTextElement('span', 'event-label', event.label));
