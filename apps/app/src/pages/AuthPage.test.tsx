@@ -261,6 +261,26 @@ describe('AuthPage native post-login routing', () => {
     expect(window.location.reload).toHaveBeenCalledTimes(1);
   });
 
+  it('stays on auth and allows another attempt after a Google popup is cancelled', async () => {
+    const popupError = Object.assign(new Error('Popup closed'), { code: 'auth/popup-closed-by-user' });
+    authServiceMocks.signInWithGoogleAccount.mockRejectedValueOnce(popupError).mockResolvedValueOnce(null);
+    authServiceMocks.describeAuthError.mockReturnValueOnce('Google sign-in was cancelled.');
+    const router = renderNavigableAuthPage();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Continue with Google' }));
+
+    expect(await screen.findByText('Google sign-in was cancelled.')).toBeTruthy();
+    expect(authServiceMocks.describeAuthError).toHaveBeenCalledWith(popupError);
+    expect(router.state.location.pathname).toBe('/auth');
+    expect(window.location.reload).not.toHaveBeenCalled();
+
+    const button = screen.getByRole('button', { name: 'Continue with Google' });
+    expect((button as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(button);
+    await waitFor(() => expect(authServiceMocks.signInWithGoogleAccount).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByText('Google sign-in was cancelled.')).toBeNull());
+  });
+
   it('reloads native Google sign-in to the home page', async () => {
     authServiceMocks.signInWithGoogleAccount.mockResolvedValue({
       user: { uid: 'admin-1', email: 'admin@example.com' },

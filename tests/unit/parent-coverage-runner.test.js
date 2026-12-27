@@ -151,13 +151,19 @@ describe('parent coverage cleanup execution', () => {
     it('waits through Firebase auth-handler navigation for popup and same-tab Google handoffs', async () => {
         const page = new EventEmitter();
         page.mainFrame = () => ({ url: () => 'https://accounts.google.com/o/oauth2/auth' });
-        let popupUrl = 'https://game-flow-c6311.firebaseapp.com/__/auth/handler';
+        const nonDestinations = [
+            '',
+            'https://[invalid',
+            'https://game-flow-c6311.firebaseapp.com/__/auth/handler',
+            'https://accounts.google.com.example.test/',
+            'http://accounts.google.com/',
+            'https://accounts.google.com:8443/'
+        ];
+        const destination = 'https://accounts.google.com/o/oauth2/auth';
         const popup = {
-            id: 'popup',
             waitForURL: vi.fn(async (predicate) => {
-                expect(predicate(new URL(popupUrl))).toBe(false);
-                popupUrl = 'https://accounts.google.com/o/oauth2/auth';
-                expect(predicate(new URL(popupUrl))).toBe(true);
+                for (const url of nonDestinations) expect(predicate(url)).toBe(false);
+                expect(predicate(new URL(destination))).toBe(true);
             })
         };
         await expect(clickAndExpectGoogleAuth(page, {
@@ -167,18 +173,65 @@ describe('parent coverage cleanup execution', () => {
         expect(page.listenerCount('popup')).toBe(0);
         expect(page.listenerCount('framenavigated')).toBe(0);
 
-        let mainFrameUrl = 'https://game-flow-c6311.firebaseapp.com/__/auth/handler';
+        let mainFrameUrl = '';
         const mainFrame = { url: () => mainFrameUrl };
         page.mainFrame = () => mainFrame;
         await expect(clickAndExpectGoogleAuth(page, {
             click: () => {
-                page.emit('framenavigated', mainFrame);
-                mainFrameUrl = 'https://accounts.google.com/o/oauth2/auth';
+                for (const url of nonDestinations) {
+                    mainFrameUrl = url;
+                    page.emit('framenavigated', mainFrame);
+                    expect(page.listenerCount('framenavigated')).toBe(1);
+                }
+                mainFrameUrl = destination;
                 page.emit('framenavigated', mainFrame);
             }
         }, 50)).resolves.toBeNull();
         expect(page.listenerCount('popup')).toBe(0);
         expect(page.listenerCount('framenavigated')).toBe(0);
+    });
+
+    it.each(['popup', 'same-tab'])('returns P07 to auth after a %s handoff', async (handoff) => {
+        const base = 'http://localhost:4173/app/';
+        const auth = `${base}#/auth`;
+        const google = 'https://accounts.google.com/o/oauth2/auth';
+        let url = auth;
+        const page = new EventEmitter();
+        const frame = { url: () => url };
+        page.url = frame.url;
+        page.mainFrame = () => frame;
+        page.waitForLoadState = vi.fn(async () => {});
+        page.goBack = vi.fn(async () => { url = auth; });
+        page.goto = vi.fn(async (next) => { url = next; });
+        const popup = {
+            url: () => google,
+            waitForURL: vi.fn(async (predicate) => { expect(predicate(new URL(google))).toBe(true); }),
+            waitForLoadState: vi.fn(async () => {}),
+            close: vi.fn(async () => {})
+        };
+        page.getByRole = () => ({
+            click: () => {
+                if (handoff === 'popup') page.emit('popup', popup);
+                else {
+                    url = google;
+                    page.emit('framenavigated', frame);
+                }
+            }
+        });
+        const browser = { newContext: async () => ({ newPage: async () => page }) };
+        const runtime = await createParentCoverageRuntime(browser, { workflowId: 'P07', actors: ['anonymous'] }, base);
+        await runtime.executeStep({ action: 'goto', route: '/auth' });
+        const initialFrameListeners = page.listenerCount('framenavigated');
+        await runtime.executeStep({
+            action: 'clickAndExpectGoogleAuth',
+            target: { kind: 'role', role: 'button', name: 'Continue with Google', exact: true }
+        });
+        await runtime.executeStep({ action: 'expectRoute', route: '/auth' });
+        expect(page.url()).toBe(auth);
+        expect(popup.close).toHaveBeenCalledTimes(handoff === 'popup' ? 1 : 0);
+        expect(page.goBack).toHaveBeenCalledTimes(handoff === 'same-tab' ? 1 : 0);
+        expect(page.listenerCount('popup')).toBe(0);
+        expect(page.listenerCount('framenavigated')).toBe(initialFrameListeners);
     });
 
     it('uses a bounded P27 inverse for either pending or accepted household access', () => {

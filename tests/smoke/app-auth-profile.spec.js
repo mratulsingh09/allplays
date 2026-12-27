@@ -27,7 +27,7 @@ async function waitForAuthRoute(page, readyLocator) {
     }).toPass({ timeout: 30000 });
 }
 
-async function mockAppModules(page, { user = null, signInUser = null, emailLink = false, friendInviteReplay = false, friendInviteVerification = false, realPublicActions = false } = {}) {
+async function mockAppModules(page, { user = null, signInUser = null, emailLink = false, friendInviteReplay = false, friendInviteVerification = false, realPublicActions = false, cancelGooglePopup = false } = {}) {
     await page.route(mockAvatarUrl, (route) => route.fulfill({
         contentType: 'image/png',
         body: mockAvatarBytes
@@ -245,6 +245,18 @@ async function mockAppModules(page, { user = null, signInUser = null, emailLink 
 
                 export async function signInWithGoogleAccount(activationCode) {
                     window.__appAuthCalls.signInWithGoogleAccount.push({ activationCode });
+                    if (${JSON.stringify(cancelGooglePopup)}) {
+                        const popup = window.open('/mock-google-popup', '_blank', 'popup');
+                        if (!popup) throw new Error('Mock sign-in popup did not open.');
+                        await new Promise((resolve) => {
+                            const timer = setInterval(() => {
+                                if (!popup.closed) return;
+                                clearInterval(timer);
+                                resolve();
+                            }, 25);
+                        });
+                        throw new Error('Google sign-in was cancelled.');
+                    }
                     return { user: mockUser() };
                 }
 
@@ -726,6 +738,29 @@ test('@visual app auth screen exposes sign in, sign up, Google, activation code,
     await page.getByRole('checkbox', { name: /I agree/ }).check();
     await page.getByRole('button', { name: 'Continue with Google' }).click();
     expect(await page.evaluate(() => window.__appAuthCalls.signInWithGoogleAccount)).toEqual([{ activationCode: 'AB12CD34' }]);
+});
+
+test('closing the Google sign-in popup leaves auth open and retryable', async ({ page, baseURL }) => {
+    const url = appUrl(baseURL, '/auth?mode=login');
+    await installVisualNetworkGuard(page, url);
+    await mockAppModules(page, { cancelGooglePopup: true });
+    await page.context().route('**/mock-google-popup', (route) => route.fulfill({
+        contentType: 'text/html',
+        body: '<title>Mock Google sign-in</title>'
+    }));
+    await page.goto(url, { waitUntil: 'domcontentloaded' });
+
+    const button = page.getByRole('button', { name: 'Continue with Google' });
+    for (const attempt of [1, 2]) {
+        const popupPromise = page.waitForEvent('popup');
+        await button.click();
+        const popup = await popupPromise;
+        await popup.close();
+        await expect(page.getByText('Google sign-in was cancelled.')).toBeVisible();
+        await expect(page).toHaveURL(url);
+        await expect(button).toBeEnabled();
+        expect(await page.evaluate(() => window.__appAuthCalls.signInWithGoogleAccount.length)).toBe(attempt);
+    }
 });
 
 test('signed-out manual invite code redirects through auth with the code preserved', async ({ page, baseURL }) => {
