@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { FormEvent, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Bot, Loader2, Mail, Mic, MoreHorizontal, Paperclip, Send, Users, X } from 'lucide-react';
 import { getChatMentionInsertion, hasAllPlaysMention, type ChatMentionSuggestion } from '../../../lib/chatLogic';
 import { getPastedImageFiles } from '../../../lib/clipboardFiles';
@@ -63,6 +63,7 @@ export function Composer({
     onMention: () => void;
     onRecipientMention: (mentionLabel: string, cursorPosition?: number) => void;
 }) {
+    const announcementDescriptionId = useId();
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
     const pendingCursorPositionRef = useRef<number | null>(null);
     const [activeSuggestionIndex, setActiveSuggestionIndex] = useState(0);
@@ -261,7 +262,7 @@ export function Composer({
                 </div>
             ) : null}
 
-            <div className="chat-composer-toolbar">
+            <div className="chat-composer-toolbar flex-wrap">
                 <button type="button" className="chat-tool-button" onClick={onAttach} aria-label="Add attachment" disabled={disabled}>
                     <Paperclip className="h-4 w-4" aria-hidden="true" />
                 </button>
@@ -288,6 +289,20 @@ export function Composer({
                     >
                         <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
                     </button>
+                ) : null}
+                {canModerate && canSendTeamEmail ? (
+                    <>
+                        <button
+                            type="button"
+                            className="min-h-9 rounded-xl border border-primary-200 bg-primary-50 px-3 py-1.5 text-sm font-bold text-primary-700 enabled:hover:bg-primary-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary-700 disabled:opacity-50"
+                            onClick={() => runStaffAction(onTeamEmail)}
+                            aria-describedby={announcementDescriptionId}
+                            disabled={disabled}
+                        >
+                            New announcement
+                        </button>
+                        <span id={announcementDescriptionId} className="sr-only">Opens Team Email</span>
+                    </>
                 ) : null}
             </div>
 

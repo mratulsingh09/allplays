@@ -2297,6 +2297,39 @@ describe('DiamondScorebook', () => {
     expect(fixture.client.enqueue).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])('confirms a routine third-out strikeout (destination edited: %s)', async (editDestination) => {
+    const snapshot = buildSnapshot({
+      inning: { ...buildSnapshot().inning, outs: 2 },
+      bases: { first: null, second: null, third: null }
+    });
+    const fixture = createClient(snapshot);
+    renderScorebook(snapshot, fixture);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Strikeout' }));
+    const dialog = screen.getByRole('dialog', { name: 'Review Strikeout' });
+    if (editDestination) {
+      const destination = within(dialog).getByLabelText(/Batter .* destination/);
+      fireEvent.change(destination, { target: { value: 'first' } });
+      fireEvent.change(within(dialog).getByLabelText(/Batter .* cause/), { target: { value: 'wild_pitch' } });
+      fireEvent.change(destination, { target: { value: 'out' } });
+    }
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm play' }));
+    await waitFor(() => expect(fixture.submitCommand).toHaveBeenCalledTimes(1));
+    expect(fixture.createCommand).toHaveBeenCalledTimes(1);
+    expect(fixture.createCommand).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'record_plate_appearance',
+        payload: expect.objectContaining({
+          result: 'strikeout',
+          batterAdvance: expect.objectContaining({ to: 'out', cause: 'other', outKind: 'strikeout' }),
+          runnerAdvances: [],
+          outsOnPlay: 1
+        })
+      })
+    );
+  });
+
   it.each(['Strikeout', 'Dropped third strike'])('blocks a live %s reach with first occupied and fewer than two outs', (outcome) => {
     const snapshot = buildSnapshot({ inning: { ...buildSnapshot().inning, outs: 1 } });
     const fixture = createClient(snapshot);

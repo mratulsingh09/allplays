@@ -1,12 +1,39 @@
 import { readFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
     createParentCoverageMutationTracker,
+    createParentCoverageRuntime,
     clickAndExpectGoogleAuth,
     executeParentCoverageCleanup,
     resolveParentCoverageInvite
 } from '../smoke/helpers/parent-coverage-runner.js';
+
+import { signInToApp } from '../smoke/helpers/app-auth.js';
+import {
+    buildParentCoverageOutcome,
+    buildSanitizedParentCoverageFailureError,
+    classifyParentCoverageError,
+    validateContract
+} from '../../scripts/parent-coverage-contract.mjs';
+
+vi.mock('@playwright/test', () => {
+    const expect = (locator) => ({
+        toHaveCount: async (count) => { if (count !== 1) throw new Error('unexpected target count'); },
+        toBeVisible: (options) => locator.assertVisible(options)
+    });
+    expect.poll = (read) => ({
+        toContain: async (expected) => {
+            if (!read().includes(expected)) throw new Error('expected route not found');
+        }
+    });
+    return { expect };
+});
+
+vi.mock('../smoke/helpers/app-auth.js', async (importOriginal) => ({
+    ...await importOriginal(),
+    signInToApp: vi.fn(async (page) => page.signIn())
+}));
 
 const runnerSource = readFileSync('tests/smoke/helpers/parent-coverage-runner.js', 'utf8');
 const censusSource = readFileSync('tests/smoke/app-parent-coverage-census.spec.js', 'utf8');
@@ -200,5 +227,263 @@ describe('parent coverage cleanup execution', () => {
         expect(runnerSource).toContain('PARENT_CENSUS_REDEMPTION_TEAM_ID');
         expect(runnerSource).toContain('PARENT_CENSUS_REDEMPTION_PLAYER_ID');
         expect(runnerSource).toContain('redemptionTeamId === variables.TEAM_ID');
+    });
+});
+
+describe('P37 deletion transition', () => {
+    const base = 'http://localhost:4173/app';
+    const settings = `${base}/#/profile/settings?section=security`;
+    const auth = `${base}/#/auth`;
+    const marked = `${auth}?deleted=requested&days=30`;
+    const button = (name) => ({ kind: 'role', role: 'button', name, exact: true });
+    const label = (name) => ({ kind: 'label', name, exact: true });
+    const catalog = JSON.parse(readFileSync('tests/parent-census/workflows.json', 'utf8'));
+    const contract = validateContract({
+        schemaVersion: 'parent-coverage-contract-v1',
+        workflowId: 'P37', title: catalog.workflows[36].title, actors: ['lifecycle'],
+        viewport: 'mobile', mutatesProduction: true, cleanupRequired: false, lifecycleTransition: true,
+        steps: [
+            { action: 'login' },
+            { action: 'goto', route: '/profile/settings?section=security' },
+            { action: 'click', target: button('Delete my account') },
+            { action: 'fillActorPassword', target: label('Account password (email sign-in only)') },
+            { action: 'fill', target: label('Type DELETE to confirm'), value: 'DELETE' },
+            { action: 'click', target: button('Delete account') },
+            { action: 'expectVisible', target: { kind: 'role', role: 'heading', name: 'Sign in', exact: true } },
+            { action: 'expectRoute', route: '/auth' }
+        ],
+        cleanupSteps: []
+    }, catalog, 'P37');
+    const [login, , , , , submit, visible, route] = contract.steps;
+
+    afterEach(() => {
+        vi.unstubAllEnvs();
+        vi.useRealTimers();
+        vi.clearAllMocks();
+    });
+
+    async function fixture(options = {}) {
+        vi.useFakeTimers();
+        vi.stubEnv('PARENT_CENSUS_LIFECYCLE_EMAIL', 'synthetic-login');
+        vi.stubEnv('PARENT_CENSUS_LIFECYCLE_PASSWORD', 'synthetic-secret');
+        const page = new EventEmitter();
+        let url = settings;
+        const frame = { url: () => url, parentFrame: () => null };
+        page.url = frame.url;
+        page.mainFrame = () => frame;
+        page.signIn = async () => {
+            if (options.loginError) throw options.loginError;
+        };
+        const navigate = (next) => {
+            url = next;
+            page.emit('framenavigated', frame);
+        };
+        page.goto = vi.fn(async (next) => navigate(next));
+        page.waitForTimeout = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        page.waitForURL = async (predicate, { timeout }) => {
+            if (predicate(new URL(url))) return;
+            await new Promise((resolve, reject) => {
+                const finish = (error) => {
+                    clearTimeout(timer);
+                    page.off('framenavigated', check);
+                    if (error) reject(error);
+                    else resolve();
+                };
+                const check = () => {
+                    try {
+                        if (predicate(new URL(url))) finish();
+                    } catch (error) {
+                        finish(error);
+                    }
+                };
+                const timer = setTimeout(() => finish(new Error('navigation timed out')), timeout);
+                page.on('framenavigated', check);
+            });
+        };
+        const abort = (errorText = 'net::ERR_ABORTED') => page.emit('requestfailed', {
+            resourceType: () => 'fetch', failure: () => ({ errorText }), url: () => `${base}/request`
+        });
+        const responseError = () => page.emit('response', {
+            request: () => ({ resourceType: () => 'fetch' }), status: () => 503, url: () => `${base}/request`
+        });
+        const click = vi.fn(async (name) => {
+            if (name === 'Delete my account' && options.openerRedirect) navigate(marked);
+            if (name !== 'Delete account') return;
+            const land = () => {
+                if (options.abort) abort(options.abort);
+                if (options.httpError) responseError();
+                if (options.destination) navigate(options.destination);
+            };
+            if (options.delay) {
+                navigate(auth);
+                setTimeout(land, options.delay);
+            } else land();
+            if (options.clickError) throw new Error('submit rejected');
+        });
+        const assertVisible = vi.fn(async (name, { timeout }) => {
+            expect(name).toBe('Sign in');
+            if (options.renderAbort) abort();
+            if (options.noHeading) {
+                await page.waitForTimeout(timeout);
+                throw new Error('heading assertion timed out');
+            }
+            if (options.duringVisible) navigate(options.duringVisible);
+        });
+        page.getByRole = (_role, { name }) => ({
+            click: () => click(name),
+            getAttribute: async () => (name === 'Delete account' ? options.href : null),
+            assertVisible: (options) => assertVisible(name, options)
+        });
+        page.getByLabel = () => ({ fill: async () => {} });
+        const browser = { newContext: async () => ({ newPage: async () => page, close: async () => {} }) };
+        const runtime = await createParentCoverageRuntime(browser, contract, base);
+        const run = (...steps) => {
+            const outcome = (async () => {
+                for (const step of steps) await runtime.executeStep(step);
+            })();
+            // Let bounded waits elapse, without unhandled rejections in negative cases.
+            outcome.catch(() => {});
+            return vi.runAllTimersAsync().then(() => outcome);
+        };
+        return {
+            runtime, run, click, navigate, abort, responseError, assertVisible, page,
+            prepare: () => run(...contract.steps.slice(0, 5))
+        };
+    }
+
+    it.each([[0, 30], [1_200, 45]])('accepts a marked redirect after %i ms', async (delay, days) => {
+        const f = await fixture({ delay, destination: `${auth}?deleted=requested&days=${days}`, abort: 'net::ERR_ABORTED', renderAbort: true });
+        await f.run(...contract.steps);
+        expect(f.click.mock.calls.filter(([name]) => name === 'Delete account')).toHaveLength(1);
+        expect(f.assertVisible).toHaveBeenCalledExactlyOnceWith('Sign in', { timeout: 20_000 });
+        expect(f.runtime.actors.get('lifecycle').signedIn).toBe(false);
+        expect(f.runtime.runtimeIssues()).toEqual([]);
+        await expect(f.run(route)).rejects.toThrow();
+        f.abort();
+        f.responseError();
+        f.page.emit('pageerror', new Error('synthetic-secret'));
+        expect(f.runtime.runtimeIssues()).toEqual([
+            expect.stringMatching(/^network:net::ERR_ABORTED:/),
+            expect.stringMatching(/^response:503:/),
+            'pageerror:[REDACTED]'
+        ]);
+    });
+
+    it.each([
+        ['different origin', 'http://elsewhere.invalid/app/#/auth?deleted=requested'],
+        ['wrong app path', 'http://localhost:4173/other/#/auth?deleted=requested'],
+        ['app prefix lookalike', 'http://localhost:4173/app-extra/#/auth?deleted=requested'],
+        ['auth path lookalike', `${auth}-extra?deleted=requested`],
+        ['document query only', `${base}/?deleted=requested#/auth`],
+        ['wrong marker', `${auth}?deleted=completed`],
+        ['duplicate marker', `${auth}?deleted=requested&deleted=requested`],
+        ['conflicting marker', `${auth}?deleted=requested&deleted=no`],
+        ['ordinary auth', auth],
+        ['no redirect', settings]
+    ])('fails closed on %s', async (_case, destination) => {
+        const f = await fixture({ destination });
+        await f.prepare();
+        await expect(f.run(submit, visible, route)).rejects.toThrow();
+        expect(f.assertVisible).not.toHaveBeenCalled();
+        await expect(f.run(submit)).rejects.toThrow();
+        expect(f.click.mock.calls.filter(([name]) => name === 'Delete account')).toHaveLength(1);
+        f.abort();
+        expect(f.runtime.runtimeIssues()).toHaveLength(1);
+    });
+
+    it.each(['early', 'opener', 'href', 'goto'])('rejects auth before a resolved submit: %s', async (scenario) => {
+        const f = await fixture({ openerRedirect: scenario === 'opener', href: scenario === 'href' ? marked : null });
+        if (scenario === 'opener') {
+            await expect(f.prepare()).rejects.toThrow(/route capability/);
+        } else {
+            await f.prepare();
+            if (scenario === 'early') f.navigate(marked);
+            const step = scenario === 'goto' ? { action: 'goto', route: '/auth' } : submit;
+            await expect(f.run(step)).rejects.toThrow(/capability/);
+        }
+        await expect(f.run(route)).rejects.toThrow();
+        expect(f.click.mock.calls).not.toContainEqual(['Delete account']);
+    });
+
+    it.each(['before heading', 'during heading', 'before final route', 'missing heading'])(
+        'requires both visible and route assertions: %s', async (scenario) => {
+            const f = await fixture({
+                destination: marked,
+                duringVisible: scenario === 'during heading' ? auth : '',
+                noHeading: scenario === 'missing heading'
+            });
+            await f.prepare();
+            await f.run(submit);
+            if (scenario === 'before heading') f.navigate(auth);
+            if (scenario === 'before final route') {
+                await f.run(visible);
+                f.navigate(auth);
+                await expect(f.run(route)).rejects.toThrow();
+            } else {
+                await expect(f.run(visible)).rejects.toThrow();
+                await expect(f.run(route)).rejects.toThrow();
+            }
+            f.abort();
+            expect(f.runtime.runtimeIssues()).toHaveLength(1);
+        }
+    );
+
+    it('only submits once from Security and never arms another actor', async () => {
+        const f = await fixture({ destination: marked });
+        await expect(f.run(submit)).rejects.toThrow(/signed-in lifecycle actor/);
+        await f.prepare();
+        f.navigate(`${base}/#/profile/settings?section=general`);
+        await expect(f.run(submit)).rejects.toThrow(/on Security/);
+        f.navigate(settings);
+        await expect(f.run({ ...submit })).rejects.toThrow();
+        expect(f.click.mock.calls).not.toContainEqual(['Delete account']);
+        await f.run(submit);
+        await expect(f.run({ ...route, actor: 'primary' })).rejects.toThrow();
+        await f.run(visible, route);
+        f.navigate(settings);
+        await expect(f.run(submit)).rejects.toThrow(/only once/);
+        expect(f.click.mock.calls.filter(([name]) => name === 'Delete account')).toHaveLength(1);
+    });
+
+    it('does not grant a terminal exception to cleanup or interaction', async () => {
+        const f = await fixture({ destination: marked });
+        await f.prepare();
+        await f.run(submit);
+        await expect(f.runtime.executeStep(visible, 'cleanup')).rejects.toThrow();
+        await expect(f.run(contract.steps[4])).rejects.toThrow();
+        await f.run(visible, route);
+    });
+
+    it.each(['rejected click', 'offline', 'HTTP error'])('preserves failure and diagnostics on %s', async (scenario) => {
+        const f = await fixture({
+            clickError: scenario === 'rejected click',
+            destination: scenario === 'rejected click' ? marked : '',
+            abort: scenario === 'offline' ? 'net::ERR_INTERNET_DISCONNECTED' : '',
+            httpError: scenario === 'HTTP error'
+        });
+        await f.prepare();
+        await expect(f.run(submit, visible, route)).rejects.toThrow();
+        await expect(f.run(route)).rejects.toThrow();
+        expect(f.assertVisible).not.toHaveBeenCalled();
+        f.abort();
+        expect(f.runtime.runtimeIssues()).toHaveLength(scenario === 'rejected click' ? 1 : 2);
+    });
+
+    it('keeps login timeouts attributed and sanitized', async () => {
+        const f = await fixture({ loginError: new Error('login timed out: synthetic-secret') });
+        const error = await f.run(login).catch((failure) => failure);
+        expect(signInToApp).toHaveBeenCalledOnce();
+        const report = buildParentCoverageOutcome({
+            workflowId: 'P37', productAction: login.action,
+            productSummary: classifyParentCoverageError(error)
+        });
+        expect(report).toMatchObject({
+            status: 'failed', sourceArea: 'contract/P37/login', summary: 'Product: playwright-timeout'
+        });
+        expect(buildSanitizedParentCoverageFailureError(report).message).not.toContain('synthetic-secret');
+        expect(f.runtime.actors.get('lifecycle').signedIn).toBe(false);
+        expect(f.click).not.toHaveBeenCalled();
+        f.abort();
+        expect(f.runtime.runtimeIssues()).toHaveLength(1);
     });
 });

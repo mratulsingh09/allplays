@@ -22,15 +22,23 @@ describe('legacy image upload rollback contracts', () => {
         const newTeamUploadIndex = source.indexOf('teamId: newTeamId', createIndex);
 
         expect(source).toContain('const uploadedPhoto = await uploadTeamPhoto(pendingTeamPhotoFile, {');
+        expect(source).toContain('const uploadedBanner = await uploadTeamPhoto(pendingTeamBannerFile, {');
+        const bannerValidationIndex = source.indexOf('validateProfilePhotoFile(pendingTeamBannerFile, { maxBytes: 5 * 1024 * 1024 })', submitIndex);
         expect(validationIndex).toBeGreaterThan(submitIndex);
+        expect(bannerValidationIndex).toBeGreaterThan(submitIndex);
         expect(createIndex).toBeGreaterThan(0);
         expect(createIndex).toBeGreaterThan(validationIndex);
+        expect(createIndex).toBeGreaterThan(bannerValidationIndex);
         expect(newTeamUploadIndex).toBeGreaterThan(createIndex);
         expect(source).not.toContain("teamId: currentTeamId || ''");
         expect(source).toContain('photoPath: uploadedPhoto.path');
+        expect(source).toContain('bannerPath: uploadedBanner.path');
         expect(source).toContain('teamPhotoPersisted = true;');
+        expect(source).toContain('teamBannerPersisted = true;');
         expect(source).toContain('if (newlyUploadedTeamPhotoPath && !teamPhotoPersisted && definitiveNonCommit)');
         expect(source).toContain('await deleteLegacyImageUpload(newlyUploadedTeamPhotoPath).catch(() => undefined);');
+        expect(source).toContain('if (newlyUploadedTeamBannerPath && !teamBannerPersisted && definitiveBannerNonCommit)');
+        expect(source).toContain('await deleteLegacyImageUpload(newlyUploadedTeamBannerPath).catch(() => undefined);');
         expect(source).toContain('The team save may have completed, so the uploaded photo was preserved.');
     });
 
@@ -65,6 +73,24 @@ describe('legacy image upload rollback contracts', () => {
         expect(source).not.toContain('const savedPlayerId = await addPlayer(currentTeamId, playerData);');
         expect(source).toContain('if (newlyUploadedPlayerPhotoPath && !playerPhotoPersisted)');
         expect(source).toContain('Player was added, but the photo could not be saved. Edit the player to try the photo again.');
+    });
+
+    it('distinguishes legacy roster photo upload failures from rejected writes after reconciliation', () => {
+        const source = read('edit-roster.html');
+        const submitStart = source.indexOf("document.getElementById('add-player-form').addEventListener('submit'");
+        const submitEnd = source.indexOf('// ===== BULK AI UPDATE FUNCTIONALITY =====', submitStart);
+        const submit = source.slice(submitStart, submitEnd);
+
+        expect(submit).toContain('const editingPlayerPhoto = Boolean(editingPlayerId && (selectedPhotoFile || removePhoto));');
+        expect(submit).toMatch(/let playerPhotoUploadInProgress = false;/);
+        expect(submit).toMatch(/playerPhotoUploadInProgress = true;\s+const uploadedPhoto = await uploadPlayerPhoto\(selectedPhotoFile, \{[^}]+\}\);\s+playerPhotoUploadInProgress = false;/);
+        expect(submit).toMatch(/if \(editingPlayerPhoto && playerPhotoUploadInProgress\) \{\s+alert\('Photo upload failed\. The player was not saved\.'\);\s+\} else if \(editingPlayerPhoto && playerPhotoWriteAttempted && !playerPhotoPersisted\) \{\s+alert\('Roster save failed\. The photo was not changed\.'\);\s+\} else \{\s+alert\('Error saving player\.'\);/);
+
+        const unknown = submit.indexOf("if (persistenceState === 'unknown')");
+        const fallback = submit.indexOf('if (editingPlayerPhoto && playerPhotoUploadInProgress)');
+        expect(unknown).toBeGreaterThan(-1);
+        expect(fallback).toBeGreaterThan(unknown);
+        expect(submit.slice(unknown, fallback)).toMatch(/The player may have saved\.[^']*refresh the roster before retrying\.'\);\s+\}\s+return;/);
     });
 
     it('validates player edits before uploading and keeps an already referenced photo on private-save failure', () => {

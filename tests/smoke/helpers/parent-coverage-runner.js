@@ -108,18 +108,37 @@ async function locatorFor(page, descriptor, variables, scope = '') {
     return baseLocator(container, descriptor, variables);
 }
 
-async function assertAllowedPage(page, appBaseUrl, workflowId = '') {
-    const current = new URL(page.url());
-    const allowed = new URL(appBaseUrl);
-    if (current.origin !== allowed.origin || !current.pathname.startsWith(allowed.pathname)) {
+function assertProtectedApp(current, allowed, exactPath = false) {
+    if (current.origin !== allowed.origin || (exactPath
+        ? current.pathname !== allowed.pathname
+        : !current.pathname.startsWith(allowed.pathname))) {
         throw new Error('contract attempted to leave the protected AllPlays app origin');
     }
+}
+
+async function assertAllowedPage(page, appBaseUrl, workflowId = '') {
+    const current = new URL(page.url());
+    assertProtectedApp(current, new URL(appBaseUrl));
     if (workflowId) {
         const route = current.hash.startsWith('#') ? current.hash.slice(1) : '/';
         if (!workflowRouteAllowed(workflowId, route || '/', true)) {
             throw new Error(`contract navigation left the trusted ${workflowId} route capability`);
         }
     }
+}
+
+function p37Route(current, appBaseUrl) {
+    assertProtectedApp(current, new URL(buildAppSmokeUrl(appBaseUrl)), true);
+    const [path, ...query] = current.hash.slice(1).split('?');
+    return { path, params: new URLSearchParams(query.join('?')) };
+}
+
+function p37DeletionRedirect(current, appBaseUrl, pending = false) {
+    const { path, params } = p37Route(current, appBaseUrl);
+    const markers = params.getAll('deleted');
+    if (path === '/auth' && markers.length === 1 && markers[0] === 'requested') return true;
+    if (pending && (path === '/profile/settings' || (path === '/auth' && !markers.length))) return false;
+    throw new Error('P37 navigation did not reach the marked deletion sign-in route');
 }
 
 async function assertClickNavigationAllowed(target, page, appBaseUrl, workflowId) {
@@ -299,12 +318,22 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         const runtime = {
             context,
             page,
-            issues: collectAppRuntimeIssues(page, secrets, {
-                includeApiFailures: true,
-                isControlledNavigation: () => (controlledNavigationDepth.get(page) || 0) > 0
-            }),
             signedIn: false
         };
+        runtime.issues = collectAppRuntimeIssues(page, secrets, {
+            includeApiFailures: true,
+            isControlledNavigation: () => {
+                if ((controlledNavigationDepth.get(page) || 0) > 0) return true;
+                // Signing out can abort in-flight requests after the hash changes,
+                // while the destination is still rendering.
+                if (!runtime.p37RenderDeadline || Date.now() >= runtime.p37RenderDeadline) return false;
+                try {
+                    return p37DeletionRedirect(new URL(page.url()), appBaseUrl);
+                } catch {
+                    return false;
+                }
+            }
+        });
         actors.set(actor, runtime);
         return runtime;
     }
@@ -405,6 +434,38 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         const markMutationCompleted = () => {
             mutationTracker.record(step, phase);
         };
+        const p37StepIndex = contract.workflowId === 'P37' && phase === 'execution' && actor === 'lifecycle'
+            ? contract.steps.indexOf(step)
+            : -1;
+        const p37Submit = contract.workflowId === 'P37' && step.action === 'click' && /^delete account$/i.test(step.target?.name);
+        const p37AuthAssertion = contract.workflowId === 'P37' && step.action === 'expectRoute' &&
+            /^\/auth(?:\?|$)/.test(step.route);
+        const p37NextAssertion = p37StepIndex >= 0 && p37StepIndex === runtime.p37NextStepIndex;
+        const p37VisibleAssertion = p37NextAssertion && runtime.p37Deletion === 'visible' &&
+            ['expectVisible', 'expectText'].includes(step.action);
+        if (p37AuthAssertion || p37VisibleAssertion) {
+            const expected = p37AuthAssertion ? 'route' : 'visible';
+            if (!p37NextAssertion || runtime.p37Deletion !== expected) {
+                throw new Error('P37 deletion assertions require a completed submit and must run in order');
+            }
+            // Consume this assertion even if the route or locator check fails.
+            runtime.p37Deletion = 'attempted';
+            try {
+                p37DeletionRedirect(new URL(page.url()), appBaseUrl);
+                if (p37VisibleAssertion) {
+                    const target = await locatorFor(page, step.target, variables, step.scope);
+                    if (step.action === 'expectText') {
+                        await expect(target).toContainText(interpolateTextTemplate(step.value, variables), { timeout: 20_000 });
+                    } else await expect(target).toBeVisible({ timeout: 20_000 });
+                    p37DeletionRedirect(new URL(page.url()), appBaseUrl);
+                    runtime.p37Deletion = 'route';
+                    runtime.p37NextStepIndex = p37StepIndex + 1;
+                }
+            } finally {
+                runtime.p37RenderDeadline = 0;
+            }
+            return;
+        }
         if (step.action === 'login') {
             const credentials = actorCredentials(actor);
             await withControlledNavigation(page, () => signInToApp(
@@ -565,6 +626,28 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         switch (step.action) {
         case 'click':
             await assertClickNavigationAllowed(target, page, appBaseUrl, contract.workflowId);
+            if (p37Submit) {
+                const { path, params } = p37Route(new URL(page.url()), appBaseUrl);
+                const sections = params.getAll('section');
+                if (p37StepIndex < 0 || !runtime.signedIn || runtime.p37Deletion || path !== '/profile/settings' ||
+                    sections.length !== 1 || sections[0] !== 'security') {
+                    throw new Error('P37 submit requires the signed-in lifecycle actor on Security and runs only once');
+                }
+                runtime.p37Deletion = 'attempted';
+                await withControlledNavigation(page, async () => {
+                    await target.click({ timeout: 20_000 });
+                    await page.waitForURL(
+                        (url) => p37DeletionRedirect(url, appBaseUrl, true),
+                        { timeout: 20_000, waitUntil: 'domcontentloaded' }
+                    );
+                    p37DeletionRedirect(new URL(page.url()), appBaseUrl);
+                    runtime.signedIn = false;
+                    runtime.p37Deletion = 'visible';
+                    runtime.p37NextStepIndex = p37StepIndex + 1;
+                    runtime.p37RenderDeadline = Date.now() + 20_000;
+                });
+                return;
+            }
             if (phase === 'cleanup') await clickCleanupTarget(page, target);
             else if (controlledLifecycleClickWorkflows.has(contract.workflowId)) {
                 await withControlledNavigation(page, async () => {

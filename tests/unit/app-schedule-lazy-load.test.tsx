@@ -36,7 +36,7 @@ describe('Schedule lazy-load guards', () => {
         expect(refreshSource).toContain('() => loadCachedAppData(');
         expect(refreshSource).toContain('const parentScope = await parentScopePromise;');
         expect(refreshSource).toContain('return loadParentSchedule(auth.user, {');
-        expect(refreshSource).toContain('...(parentScope && parentScope.isPartial !== true ? { parentScope } : {})');
+        expect(refreshSource).toContain('...(parentScope && parentScope.isPartial !== true && parentScope.staffTeamsPartial !== true ? { parentScope } : {})');
         expect(refreshSource).toContain("getScheduleLoadErrorMessage(toAppServiceError(loadError, 'Unable to load schedule.'), hasExistingSchedule)");
         expect(refreshSource).toContain('onSuccess: (result) => {');
         expect(refreshSource).toContain('children: refreshedChildren!');
@@ -45,7 +45,8 @@ describe('Schedule lazy-load guards', () => {
         expect(refreshSource).toContain('cacheHit: Boolean(cached) && !force');
         expect(refreshSource).toContain('onError: (loadError) => {');
         expect(refreshSource).toContain("const mappedError = toAppServiceError(loadError, 'Unable to load schedule.');");
-        expect(refreshSource).toContain('if (!hasExistingSchedule) {\n            applyScheduleResult({ children: [], events: [] });\n          }');
+        expect(refreshSource).toContain('if (!hasExistingSchedule) {');
+        expect(refreshSource).toContain('applyScheduleResult(fallback ? reconcileScope(fallback) : { children: [], events: [] });');
         expect(refreshSource).not.toContain('setLoading(');
         expect(refreshSource).not.toContain('finally {');
     });
