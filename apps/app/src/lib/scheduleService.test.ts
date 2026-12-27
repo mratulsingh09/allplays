@@ -248,7 +248,7 @@ import { getCachedAppData, invalidateCachedAppData, loadCachedAppData } from './
 import { mapScheduleEventDocument, mapScheduleEventRecord } from './firestore/mappers';
 import { loadManagedTeamsFromNativeCallable, loadProfileDocument } from './profileService';
 import { getScheduleTournamentInfo } from './scheduleLogic';
-import { adjustGameScore, buildPlayerScoringLiveEvent, buildSingleGameTournamentLegacySchedulePayload, cancelScheduledGameForApp, claimOfficialAssignmentItem, createScheduledGameForApp, createScheduledPracticeForApp, createScheduledTournamentBlockForApp, createStaffRsvpAvailabilityLoader, deleteScheduledGameForApp, deleteScheduledPracticeForApp, deleteScheduledPracticeSeriesForApp, removeScheduledPracticeDateForApp, enableRsvpForImportedCalendarEvent, flushPendingLivePublishOperations, hydrateParentScheduleDetails, hydrateParentScheduleEventOptionalDetails, hydrateParentScheduleRsvps, linkGameYouTubeReplayForApp, loadAutoFilledLineupDraftPreviewForApp, loadGameDayLiveEventsForApp, loadHomeScoringPlayers, loadOfficialAssignments, loadOfficialAssignmentsAccess, loadParentPlayerSchedule, loadParentSchedule, loadTeamUpcomingCount, loadParentScheduleAssignments, loadParentScheduleChildren, loadParentScheduleEventDetail, loadParentScheduleRideOffers, loadParentScheduleScope, loadScheduledPracticeSeriesForEdit, loadStaffPracticeAttendance, loadStaffScheduleRsvpBreakdown, publishLiveScoreUpdateEvent, recordPlayerGameStat, recordPlayerScoringStat, releaseParentScheduleAssignmentClaim, removeGameReplayForApp, resolveCachedParentScheduleEvents, resolveLiveGameClockSnapshot, resolveParentGameRoute, respondToOfficialAssignmentItem, revertScheduledPracticeOccurrenceForApp, saveScheduledGameLineupDraftForApp, saveStaffPracticeAttendance, submitParentScheduleRsvp, submitParentScheduleRsvpForChildren, submitStaffScheduleRsvpOverride, TournamentBlockPartialSaveError, undoRecordedPlayerGameStat, updateGameScore, updateLiveGameClockState, updateScheduledGameForApp, updateScheduledPracticeForApp } from './scheduleService';
+import { adjustGameScore, buildPlayerScoringLiveEvent, buildSingleGameTournamentLegacySchedulePayload, cancelScheduledGameForApp, claimOfficialAssignmentItem, completeGameWrapupForApp, createScheduledGameForApp, createScheduledPracticeForApp, createScheduledTournamentBlockForApp, createStaffRsvpAvailabilityLoader, deleteScheduledGameForApp, deleteScheduledPracticeForApp, deleteScheduledPracticeSeriesForApp, removeScheduledPracticeDateForApp, enableRsvpForImportedCalendarEvent, flushPendingLivePublishOperations, hydrateParentScheduleDetails, hydrateParentScheduleEventOptionalDetails, hydrateParentScheduleRsvps, linkGameYouTubeReplayForApp, loadAutoFilledLineupDraftPreviewForApp, loadGameDayLiveEventsForApp, loadHomeScoringPlayers, loadOfficialAssignments, loadOfficialAssignmentsAccess, loadParentPlayerSchedule, loadParentSchedule, loadTeamUpcomingCount, loadParentScheduleAssignments, loadParentScheduleChildren, loadParentScheduleEventDetail, loadParentScheduleRideOffers, loadParentScheduleScope, loadScheduledPracticeSeriesForEdit, loadStaffPracticeAttendance, loadStaffScheduleRsvpBreakdown, publishLiveScoreUpdateEvent, recordPlayerGameStat, recordPlayerScoringStat, releaseParentScheduleAssignmentClaim, removeGameReplayForApp, resolveCachedParentScheduleEvents, resolveLiveGameClockSnapshot, resolveParentGameRoute, respondToOfficialAssignmentItem, revertScheduledPracticeOccurrenceForApp, saveScheduledGameLineupDraftForApp, saveStaffPracticeAttendance, submitParentScheduleRsvp, submitParentScheduleRsvpForChildren, submitStaffScheduleRsvpOverride, TournamentBlockPartialSaveError, undoRecordedPlayerGameStat, updateGameScore, updateLiveGameClockState, updateScheduledGameForApp, updateScheduledPracticeForApp } from './scheduleService';
 
 function playerSnapshot(id: string, data: Record<string, unknown> | null) {
   return {
@@ -7901,6 +7901,24 @@ describe('team schedule game windowing (#2034)', () => {
   });
 
   it.each([
+    ['First half.\nSecond half.', 'First half.\nSecond half.'],
+    ['', null],
+    [undefined, null]
+  ])('hydrates the targeted game summary (%j)', async (summary, expected) => {
+    vi.mocked(getGame).mockResolvedValue({
+      id: 'summary-game',
+      type: 'game',
+      date: new Date('2026-08-15T18:00:00.000Z'),
+      ...(summary === undefined ? {} : { summary })
+    } as any);
+
+    const detail = await loadParentScheduleEventDetail(parentUser, {
+      teamId: 'team-1', eventId: 'summary-game', hydrateDetails: false, expandStaffPlayers: false
+    });
+    expect(detail.events[0]?.summary).toBe(expected);
+  });
+
+  it.each([
     [undefined, 'QA Opponent', 'QA Opponent'],
     [null, 'QA Opponent', 'QA Opponent'],
     ['', 'QA Opponent', 'QA Opponent'],
@@ -9376,6 +9394,48 @@ describe('deleteScheduledGameForApp / deleteScheduledPracticeForApp / deleteSche
     } finally {
       vi.unstubAllGlobals();
       capacitorCoreMock.isNativePlatform.mockReturnValue(false);
+    }
+  });
+});
+
+describe('completeGameWrapupForApp', () => {
+  it.each([false, true])('patches only the supplied fields and wrap-up attribution (native fallback: %s)', async (nativeFallback) => {
+    const user = { uid: 'staff-1' } as any;
+    const payload = {
+      homeScore: 51,
+      awayScore: 47,
+      postGameNotes: 'Synthetic wrap-up notes.',
+      status: 'completed',
+      liveStatus: 'completed',
+      practiceFeedItems: []
+    };
+    vi.mocked(updateGame).mockClear();
+    vi.mocked(updateGame).mockResolvedValue(undefined);
+    capacitorCoreMock.isNativePlatform.mockReturnValue(nativeFallback);
+    const fetchMock = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      if (nativeFallback) {
+        vi.mocked(getNativeAuthIdToken).mockResolvedValueOnce('native-token');
+        vi.mocked(updateGame).mockRejectedValueOnce(new Error('SDK unavailable'));
+      }
+      const result = await completeGameWrapupForApp('team-1', 'game-1', payload, user);
+      expect(result).toEqual({ ...payload, wrapupUpdatedBy: user.uid, wrapupUpdatedAt: expect.any(Date) });
+      expect(updateGame).toHaveBeenCalledExactlyOnceWith('team-1', 'game-1', result);
+
+      if (!nativeFallback) {
+        expect(fetchMock).not.toHaveBeenCalled();
+        return;
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(new URL(url).searchParams.getAll('updateMask.fieldPaths').sort()).toEqual(Object.keys(result).sort());
+      expect(init.method).toBe('PATCH');
+      const { fields } = JSON.parse(String(init.body));
+      expect(Object.keys(fields).sort()).toEqual(Object.keys(result).sort());
+    } finally {
+      capacitorCoreMock.isNativePlatform.mockReturnValue(false);
+      vi.unstubAllGlobals();
     }
   });
 });

@@ -1317,7 +1317,7 @@ export function ScheduleGameHubSection({ auth, event, childEvents, requestedPane
   onPanelChange: (panel: GameHubPanelId | null) => void;
   onScoreUpdated: (homeScore: number, awayScore: number) => void;
   onLiveClockUpdated: (payload: Partial<ParentScheduleEvent> & { period?: string | null }) => void;
-  onWrapupCompleted: (payload: { homeScore: number; awayScore: number; postGameNotes: string; summary: string; practiceFeedItems: PracticeFeedItem[] }) => void;
+  onWrapupCompleted: (payload: { homeScore: number; awayScore: number; postGameNotes: string; summary?: string; practiceFeedItems: PracticeFeedItem[] }) => void;
   onStatsheetImported: (payload: { homeScore: number; awayScore: number; statSheetPhotoUrl?: string | null }) => void;
   onGameCancelled: () => void;
   onPracticeOccurrenceCancelled: () => void;
@@ -2238,7 +2238,7 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
   auth: AuthState;
   event: ParentScheduleEvent;
   onScoreUpdated: (homeScore: number, awayScore: number) => void;
-  onWrapupCompleted: (payload: { homeScore: number; awayScore: number; postGameNotes: string; summary: string; practiceFeedItems: PracticeFeedItem[] }) => void;
+  onWrapupCompleted: (payload: { homeScore: number; awayScore: number; postGameNotes: string; summary?: string; practiceFeedItems: PracticeFeedItem[] }) => void;
 }) {
   const savedHomeScore = Math.max(0, Number(event.homeScore ?? 0));
   const savedAwayScore = Math.max(0, Number(event.awayScore ?? 0));
@@ -2263,9 +2263,12 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
     setPostGameNotes(String(event.postGameNotes || ''));
     setPracticeFeedItems(Array.isArray(event.practiceFeedItems) ? event.practiceFeedItems : []);
     setSummary(String(event.summary || ''));
+  }, [event.eventKey, event.homeScore, event.awayScore, event.postGameNotes, event.summary, event.practiceFeedItems, savedHomeScore, savedAwayScore]);
+
+  useEffect(() => {
     setShouldGenerateSummary(true);
     setShouldSendEmail(false);
-  }, [event.eventKey, event.homeScore, event.awayScore, event.postGameNotes, event.summary, event.practiceFeedItems, savedHomeScore, savedAwayScore]);
+  }, [event.teamId, event.id]);
 
   const busy = saving || sharingFinalScore;
 
@@ -2378,16 +2381,18 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
         postGameNotes: trimmedNotes
       });
       const { completeGameWrapupForApp } = await loadScheduleGameDayService();
+      // A stale screen must not overwrite a summary saved elsewhere.
+      const summaryPatch = shouldGenerateSummary ? { summary: finalSummary } : {};
       await completeGameWrapupForApp(event.teamId, event.id, {
         ...completionPayload,
-        summary: finalSummary,
+        ...summaryPatch,
         practiceFeedItems: finalPracticeFeedItems
       }, auth.user);
       onWrapupCompleted({
         homeScore: nextHomeScore,
         awayScore: nextAwayScore,
         postGameNotes: trimmedNotes,
-        summary: finalSummary,
+        ...summaryPatch,
         practiceFeedItems: finalPracticeFeedItems
       });
 

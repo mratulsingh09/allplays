@@ -602,7 +602,7 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
     )));
   }, [decodedEventId, decodedTeamId]);
 
-  const handleWrapupCompleted = useCallback((payload: { homeScore: number; awayScore: number; postGameNotes: string; summary: string; practiceFeedItems: PracticeFeedItem[] }) => {
+  const handleWrapupCompleted = useCallback((payload: { homeScore: number; awayScore: number; postGameNotes: string; summary?: string; practiceFeedItems: PracticeFeedItem[] }) => {
     setEvents((current) => current.map((event) => (
       event.teamId === decodedTeamId && event.id === decodedEventId
         ? {
@@ -610,7 +610,7 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
           homeScore: payload.homeScore,
           awayScore: payload.awayScore,
           postGameNotes: payload.postGameNotes,
-          summary: payload.summary,
+          ...(payload.summary !== undefined ? { summary: payload.summary } : {}),
           practiceFeedItems: payload.practiceFeedItems,
           status: 'completed',
           liveStatus: 'completed',

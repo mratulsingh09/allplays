@@ -5214,6 +5214,11 @@ async function buildTargetedTeamScheduleEvent(
     liveClockUpdatedAt: game.liveClockUpdatedAt || null,
     homeScore: game.homeScore ?? null,
     awayScore: game.awayScore ?? null,
+    ...(isPractice ? {} : {
+      postGameNotes: game.postGameNotes || null,
+      summary: game.summary || null,
+      practiceFeedItems: Array.isArray(game.practiceFeedItems) ? game.practiceFeedItems : []
+    }),
     videoUrl: game.videoUrl || null,
     replayVideo: game.replayVideo || null,
     rawReplayState: game.rawReplayState,
