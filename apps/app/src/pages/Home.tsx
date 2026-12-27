@@ -2044,7 +2044,7 @@ function FriendsSection({
 
 function FriendPanel({ title, count, urgent = false, children }: { title: string; count: number; urgent?: boolean; children: ReactNode }) {
   return (
-    <section className={`rounded-xl border p-3 ${urgent ? 'border-amber-200 bg-amber-50' : 'border-gray-200 bg-gray-50'}`}>
+    <section aria-label={title} className={`rounded-xl border p-3 ${urgent ? 'border-amber-200 bg-amber-50' : 'border-gray-200 bg-gray-50'}`}>
       <div className="flex items-center justify-between gap-3">
         <h3 className={`text-sm font-black ${urgent ? 'text-amber-950' : 'text-gray-950'}`}>{title}</h3>
         <span className={`rounded-full px-2 py-0.5 text-[10px] font-black ${urgent ? 'bg-amber-200 text-amber-950' : 'bg-white text-gray-700'}`}>{count}</span>

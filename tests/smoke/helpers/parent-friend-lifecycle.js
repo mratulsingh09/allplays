@@ -21,6 +21,8 @@ export function createFriendLifecycle({
 }) {
     const { TEAM_ID: team, RUN_MARKER: marker } = variables;
     const ids = {};
+    let sentConversationId;
+    const messageActions = (root) => root.getByRole('button', { name: /^Open message actions for / });
     const progress = { relationship: 'unchecked', send: 'none', receipt: 'none' };
     const pageFor = (actor) => actors.get(actor).page;
 
@@ -45,11 +47,15 @@ export function createFriendLifecycle({
 
     async function cardFor(actor, section) {
         const other = opposite(actor);
-        const card = section.locator('[data-friend-user="' + ids[other] + '"]');
+        const selector = '[data-friend-user="' + ids[other] + '"]';
+        let scope = section;
+        let card = scope.locator(selector);
         if (await card.count() === 0) {
             await guard(pageFor(actor));
             await section.getByLabel('Search friends by name, email, or team', { exact: true }).fill(credentials(other).email);
             await button(section, 'Search').click();
+            scope = section.getByRole('region', { name: 'Search results', exact: true });
+            card = scope.locator(selector);
         }
         if (await card.count() > 1) throw new Error('ambiguous P26 card');
         await expect(card).toHaveCount(1, timeout);
@@ -57,7 +63,7 @@ export function createFriendLifecycle({
         const key = [ids.primary, ids.peer].sort().join('__');
         if (await card.getAttribute('data-friend-key') !== key) throw new Error('P26 unexpected friendship');
         await guard(pageFor(actor));
-        return section.locator('[data-friend-user="' + ids[other] + '"][data-friend-key="' + key + '"]');
+        return scope.locator(selector + '[data-friend-key="' + key + '"]');
     }
 
     async function pair() {
@@ -120,13 +126,30 @@ export function createFriendLifecycle({
         return chat;
     }
 
-    async function message(actor) {
+    async function sentThread(actor) {
         const chat = thread(actor, true);
+        if (sentConversationId) {
+            await expect(chat).toHaveAttribute('data-chat-conversation', sentConversationId, timeout);
+            return chat.and(pageFor(actor).locator('[data-chat-conversation="' + sentConversationId + '"]'));
+        }
+        if (actor !== 'primary') throw new Error('P26 sender thread was not verified');
+        await expect(chat).toHaveAttribute('data-chat-conversation', /^[A-Za-z0-9_%.-]{1,512}$/, timeout);
+        sentConversationId = await chat.getAttribute('data-chat-conversation');
+        if (!/^[A-Za-z0-9_%.-]{1,512}$/.test(sentConversationId || '')) {
+            throw new Error('P26 sender thread identity unavailable');
+        }
+        return sentThread(actor);
+    }
+
+    async function message(actor) {
+        const chat = await sentThread(actor);
         const text = pageFor(actor).locator('.chat-message-html').and(pageFor(actor).getByText(marker, { exact: true }));
         const bubble = chat.locator('[data-message-owner]').filter({ has: text });
         await expect(bubble).toHaveCount(1, timeout);
         const owner = actor === 'primary' ? 'self' : 'other';
         await expect(bubble).toHaveAttribute('data-message-owner', owner, timeout);
+        // Optimistic bubbles have no message actions; they do not prove persistence.
+        await expect(messageActions(bubble)).toHaveCount(1, timeout);
         await guard(pageFor(actor));
         return chat.locator('[data-message-owner="' + owner + '"]').filter({ has: text });
     }
@@ -134,7 +157,7 @@ export function createFriendLifecycle({
     async function deleteMessage() {
         const page = pageFor('primary');
         const bubble = await message('primary');
-        await bubble.getByRole('button', { name: /^Open message actions for / }).click();
+        await messageActions(bubble).click();
         const confirm = (dialog) => dialog.type() === 'confirm' && dialog.message() === 'Delete this message?'
             ? dialog.accept() : dialog.dismiss();
         page.once('dialog', confirm);
@@ -143,11 +166,15 @@ export function createFriendLifecycle({
         } finally {
             page.off('dialog', confirm);
         }
+        // Local snapshots can hide a bubble before the write is acknowledged.
+        const chatBeforeReload = await sentThread('primary');
+        await expect(chatBeforeReload.getByRole('status').filter({ hasText: /^Message deleted\.$/ })).toBeVisible(timeout);
         await expect(bubble).toHaveCount(0, timeout);
         await navigate(page, () => page.reload({ waitUntil: 'domcontentloaded' }));
         await guard(page);
-        await expect(thread('primary', true)).toBeVisible(timeout);
-        await expect(thread('primary', true).getByText(marker, { exact: true })).toHaveCount(0, timeout);
+        const chat = await sentThread('primary');
+        await expect(chat).toBeVisible(timeout);
+        await expect(chat.getByText(marker, { exact: true })).toHaveCount(0, timeout);
         progress.send = 'deleted';
     }
 

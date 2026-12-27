@@ -960,6 +960,36 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST || !process.env.FIREBASE_ST
             );
         });
 
+        it('allows only a verified sender to soft-delete their private direct message', async () => {
+            const path = 'teams/team-a/chatConversations/accepted-friend-a/chatMessages/run-marker';
+            await testEnv.withSecurityRulesDisabled(async (context) => {
+                const firestore = context.firestore();
+                await firestore.doc('securityPolicies/verifiedEmail').set({ mode: 'enforce' });
+                await firestore.doc(path).set({
+                    senderId: 'member-a',
+                    text: 'synthetic run marker',
+                    deleted: false
+                });
+            });
+            const messageFor = (uid, verified = true) => testEnv.authenticatedContext(uid, {
+                email: `${uid}@example.com`,
+                email_verified: verified
+            }).firestore().doc(path);
+
+            for (const uid of ['member-b', 'member-a-nonparticipant', 'owner-a', 'platform-admin']) {
+                await assertFails(messageFor(uid).update({ deleted: true }));
+            }
+            await assertFails(messageFor('member-a', false).update({ deleted: true }));
+            const senderMessage = messageFor('member-a');
+            await assertFails(senderMessage.update({ text: 'replacement', deleted: true }));
+            await assertSucceeds(senderMessage.update({ deleted: true }));
+            expect((await messageFor('member-b').get({ source: 'server' })).data()).toEqual({
+                senderId: 'member-a',
+                text: 'synthetic run marker',
+                deleted: true
+            });
+        });
+
         it('keeps accepted-friend attachments private from nonparticipant team and platform managers', async () => {
             const memberAStorage = testEnv.authenticatedContext('member-a', {
                 email: 'member-a@example.com',

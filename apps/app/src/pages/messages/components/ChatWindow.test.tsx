@@ -200,9 +200,12 @@ describe('Chat composer audience lifecycle', () => {
     expect(getReverseDirectConversationId('current-1', 'user:friend-2'))
       .toBe('direct_friend-2__user%3Acurrent-1');
     expect(getDirectConversationLookupIds('current-1', 'user:friend-2')).toEqual([
+      'direct_current-1__friend-2',
       'direct_current-1__user%3Afriend-2',
       'direct_friend-2__user%3Acurrent-1'
     ]);
+    expect(getDirectConversationLookupIds('friend-2', 'user:current-1')[0])
+      .toBe('direct_current-1__friend-2');
     expect(findExistingDirectConversationId(conversations, 'current-1', 'user:missing-4')).toBe('');
   });
 

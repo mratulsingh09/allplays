@@ -369,6 +369,7 @@ export function getDirectConversationLookupIds(currentUserId: string, recipientI
   const recipientParticipantId = getUserParticipantId(recipientId);
   if (!currentParticipantId || !recipientParticipantId || currentParticipantId === recipientParticipantId) return [];
   return [
+    [currentParticipantId, recipientParticipantId],
     [currentParticipantId, `user:${recipientParticipantId}`],
     [recipientParticipantId, `user:${currentParticipantId}`]
   ].map((participantIds) => {
@@ -377,7 +378,7 @@ export function getDirectConversationLookupIds(currentUserId: string, recipientI
 }
 
 export function getReverseDirectConversationId(currentUserId: string, recipientId: string) {
-  return getDirectConversationLookupIds(currentUserId, recipientId)[1] || '';
+  return getDirectConversationLookupIds(currentUserId, recipientId)[2] || '';
 }
 
 export function ChatWindow({
@@ -481,6 +482,11 @@ export function ChatWindow({
   const recipientOptionsPromiseRef = useRef<Promise<ChatRecipientOption[]> | null>(null);
   const recipientOptionsRequestIdRef = useRef(0);
   const currentTeamIdRef = useRef(teamId);
+  const sendPrincipal = JSON.stringify([teamId, auth.user?.uid]);
+  const currentSendPrincipalRef = useRef(sendPrincipal);
+  useLayoutEffect(() => {
+    currentSendPrincipalRef.current = sendPrincipal;
+  }, [sendPrincipal]);
   const programmaticScrollRef = useRef(false);
   const mountedRef = useRef(true);
   const scheduledViewportFrameRef = useRef<number | null>(null);
@@ -1585,7 +1591,16 @@ export function ChatWindow({
         },
         skipInteractionTiming: true
       });
-      if (result.createdConversation) {
+      if (result.createdConversation?.type === 'direct') {
+        if (!mountedRef.current || currentSendPrincipalRef.current !== sendPrincipal) return;
+        // The authorized send already returned the exact record. A recent-page
+        // refresh can omit it, leaving the selected thread without its audience.
+        const conversation = result.createdConversation;
+        setConversations((current) => [
+          ...current.filter((candidate) => candidate.id !== conversation.id),
+          conversation
+        ]);
+      } else if (result.createdConversation) {
         await reloadConversations();
       }
       const resultConversationId = normalizeConversationId(result.conversationId);
@@ -1595,7 +1610,12 @@ export function ChatWindow({
           : candidate
       )));
       if (resultConversationId !== effectiveConversationId) {
-        setSelectedConversationId(resultConversationId);
+        if (result.createdConversation?.type === 'direct') {
+          setSelectedConversationId((current) => normalizeConversationId(current) === request.selectedConversationId
+            ? resultConversationId : current);
+        } else {
+          setSelectedConversationId(resultConversationId);
+        }
       }
 
       if (result.wantsAi) {
@@ -1636,7 +1656,7 @@ export function ChatWindow({
       setPendingSendCount((current) => Math.max(0, current - 1));
       setComposerNotice('');
     }
-  }, [effectiveConversationId, reloadConversations, setSelectedConversationId, teamId]);
+  }, [effectiveConversationId, reloadConversations, sendPrincipal, setConversations, setSelectedConversationId, teamId]);
 
   const enqueueChatSend = useCallback((request: PendingChatSendRequest) => {
     setPendingSendCount((current) => current + 1);
@@ -1935,8 +1955,10 @@ export function ChatWindow({
   const handleDelete = useCallback(async (message: ChatMessage) => {
     setActionMessageId('');
     if (!window.confirm('Delete this message?')) return;
+    setStatus(null);
     try {
       await deleteTeamChatMessage(teamId, message.id, effectiveConversationId);
+      setStatus({ tone: 'success', message: 'Message deleted.' });
     } catch (deleteError: any) {
       setStatus({ tone: 'error', message: deleteError?.message || 'Failed to delete message.' });
     }
@@ -1995,6 +2017,7 @@ export function ChatWindow({
       data-chat-team={teamId}
       data-chat-viewer={auth.user?.uid}
       data-chat-thread={isDefaultTeamConversation(effectiveConversationId) ? 'draft' : 'existing'}
+      data-chat-conversation={isDefaultTeamConversation(effectiveConversationId) ? undefined : effectiveConversationId}
     >
       <section className={`chat-topbar ${embedded ? 'rounded-xl' : 'safe-top sticky top-0'} ${!embedded && !isDesktopWeb ? 'pr-28' : ''} z-20 border border-gray-200 bg-white/95 px-3 py-3 shadow-app backdrop-blur`}>
         <div className="flex items-center gap-2">
