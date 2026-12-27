@@ -107,9 +107,12 @@ const Blob = deps.Blob;
 ` + match[1]
         .replace(/import\s*\{[\s\S]*?\}\s*from '\.\/js\/db\.js\?v=\d+';/, 'const { getParentDashboardData, redeemParentInvite, getTeam, getTeams, getPlayers, getGames, getTrackedCalendarEventUids, getUnreadChatCounts, getPracticeSessions, upsertPracticePacketCompletion, updateUserProfile, getUserProfile, submitRsvp, submitRsvpForPlayer, getMyRsvps, getRsvpSummaries, createRideOffer, listRideOffersForEvent, requestRideSpot, updateRideRequestStatus, closeRideOffer, cancelRideRequest, getAggregatedStatsForPlayer, createParentMembershipRequest, listMyParentMembershipRequests, listParentTeamFeeRecipients, claimAssignmentSlot, releaseAssignmentClaim, getAssignmentClaims } = deps.db;')
         .replace(/import\s*\{[\s\S]*?\}\s*from '\.\/js\/utils\.js\?v=\d+';/, 'const { renderHeader, renderFooter, escapeHtml, fetchAndParseCalendar, extractOpponent, isPracticeEvent, expandRecurrence, getCalendarEventTrackingId, isTrackedCalendarEvent } = deps.utils;')
-        .replace(/import\s*\{[\s\S]*?\}\s*from '\.\/js\/parent-incentives\.js\?v=3';/, 'const { getIncentiveRules, saveIncentiveRule: saveIncentiveRuleFn, toggleIncentiveRule: toggleIncentiveRuleFn, retireIncentiveRule: retireIncentiveRuleFn, markGamePaid: markGamePaidFn, unmarkGamePaid: unmarkGamePaidFn, getPaidGames, calculateEarnings, formatCents, getApplicableRulesForGame, getStatOptionsForTeam, renderIncentivesPanel, renderRuleBuilder, getCapSetting, saveCapSetting: saveCapSettingFn } = deps.parentIncentives;')
+        .replace(/import\s*\{[\s\S]*?\}\s*from '\.\/js\/parent-incentives\.js\?v=\d+';/, 'const { getIncentiveRules, saveIncentiveRule: saveIncentiveRuleFn, toggleIncentiveRule: toggleIncentiveRuleFn, retireIncentiveRule: retireIncentiveRuleFn, markGamePaid: markGamePaidFn, unmarkGamePaid: unmarkGamePaidFn, getPaidGames, calculateEarnings, formatCents, getApplicableRulesForGame, getStatOptionsForTeam, renderIncentivesPanel, renderRuleBuilder, getCapSetting, saveCapSetting: saveCapSettingFn } = deps.parentIncentives;')
+        .replace("import { functions, httpsCallable } from './js/firebase.js?v=4433197';", '')
         .replace("import { auth, onAuthStateChanged } from './js/firebase.js?v=4433197';", 'const { auth, onAuthStateChanged } = deps.firebase;')
         .replace("import { getParentPracticePacketCompletion, validPacketId } from './js/parent-packet-completion.js?v=1';", 'const { getParentPracticePacketCompletion, validPacketId } = deps.db;')
+        .replace(/import \{ assertCompletePlayerStatEvidence[^}]+\} from [^;]+;/, '')
+        .replace(/import \{ hasReplayVideoEvidence[^}]+\} from [^;]+;/, '')
         .replace(/import \{ requireAuth, checkAuth \} from '\.\/js\/auth\.js\?v=\d+';/, 'const { requireAuth, checkAuth } = deps.auth;')
         .replace(
             /import\s*\{[\s\S]*?\}\s*from '\.\/js\/parent-dashboard-packets\.js\?v=3';/,
@@ -117,7 +120,7 @@ const Blob = deps.Blob;
         )
         .replace("import { filterVisiblePracticeSessions } from './js/parent-dashboard-practice-sessions.js?v=1';", 'const { filterVisiblePracticeSessions } = deps.parentDashboardPracticeSessions;')
         .replace("import { resolveRsvpPlayerIdsForSubmission, resolveMyRsvpByChildForGame } from './js/parent-dashboard-rsvp.js?v=6';", 'const { resolveRsvpPlayerIdsForSubmission, resolveMyRsvpByChildForGame } = deps.parentDashboardRsvp;')
-        .replace("import { createParentDashboardRsvpController } from './js/parent-dashboard-rsvp-controls.js?v=2';", 'const { createParentDashboardRsvpController } = deps.parentDashboardRsvpControls;')
+        .replace("import { createParentDashboardRsvpController } from './js/parent-dashboard-rsvp-controls.js?v=3';", 'const { createParentDashboardRsvpController } = deps.parentDashboardRsvpControls;')
         .replace("import { getEventRideshareSummary, getOfferSeatInfo } from './js/rideshare-helpers.js?v=2';", 'const { getEventRideshareSummary, getOfferSeatInfo } = deps.rideshareHelpers;')
         .replace("import { mergeAssignmentsWithClaims } from './js/snack-helpers.js?v=1';", 'const { mergeAssignmentsWithClaims } = deps.snackHelpers;')
         .replace("import { resolveSelectedRideChildId, getRideOfferUiState, createRideRequestHandlers } from './js/parent-dashboard-rideshare-controls.js?v=3';", 'const { resolveSelectedRideChildId, getRideOfferUiState, createRideRequestHandlers } = deps.parentDashboardRideshareControls;')
@@ -136,6 +139,7 @@ window.__parentDashboardTestHooks = {
         return allScheduleEvents;
     },
     setCurrentUser(user) {
+        auth.currentUser = user;
         currentUser = user;
         currentUserId = user?.uid || null;
     },

@@ -400,14 +400,14 @@
         } from './js/parent-dashboard-packets.js?v=3';
         import { filterVisiblePracticeSessions } from './js/parent-dashboard-practice-sessions.js?v=1';
         import { resolveRsvpPlayerIdsForSubmission, resolveMyRsvpByChildForGame } from './js/parent-dashboard-rsvp.js?v=6';
-        import { createParentDashboardRsvpController } from './js/parent-dashboard-rsvp-controls.js?v=2';
+        import { createParentDashboardRsvpController } from './js/parent-dashboard-rsvp-controls.js?v=3';
         import { getEventRideshareSummary, getOfferSeatInfo } from './js/rideshare-helpers.js?v=2';
         import { mergeAssignmentsWithClaims } from './js/snack-helpers.js?v=1';
         import { resolveSelectedRideChildId, getRideOfferUiState, createRideRequestHandlers } from './js/parent-dashboard-rideshare-controls.js?v=3';
         import { applyRsvpHydration } from './js/rsvp-hydration.js?v=1';
-        import { handleParentTeamFeeCheckoutClick, renderParentTeamFees } from './js/parent-dashboard-fees.js?v=7';
+        import { handleParentTeamFeeCheckoutClick, renderParentTeamFees } from './js/parent-dashboard-fees.js?v=8';
         import { initiateTeamFeeCheckout } from './js/stripe-service.js?v=10';
-        import { renderFamilyPlanSection } from './js/family-plan.js?v=17';
+        import { renderFamilyPlanSection } from './js/family-plan.js?v=18';
         import { buildAppJoinUrl } from './js/join-code.js?v=3';
         import { buildAvailabilityNoteRows, formatAvailabilityCutoff, isAvailabilityLocked, normalizeAvailabilityPreferences } from './js/availability-preferences.js?v=1';
 
@@ -1182,6 +1182,7 @@
         }
 
         const { submitGameRsvp, submitGameRsvpFromButton } = createParentDashboardRsvpController({
+            captureAccount: captureDashboardAccount,
             getAllScheduleEvents: () => allScheduleEvents,
             getCurrentUserId: () => currentUserId,
             getCurrentUser: () => currentUser,
@@ -1687,6 +1688,7 @@
                 if (paymentsEnabled) {
                     document.getElementById('team-fees-list')?.addEventListener('click', (event) => {
                         handleParentTeamFeeCheckoutClick(event, {
+                            active: captureDashboardAccount(),
                             initiateCheckout: initiateTeamFeeCheckout,
                             locationTarget: window.location
                         });

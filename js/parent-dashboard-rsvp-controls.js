@@ -1,4 +1,5 @@
 export function createParentDashboardRsvpController({
+    captureAccount = () => () => true,
     getAllScheduleEvents,
     getCurrentUserId,
     getCurrentUser,
@@ -12,6 +13,8 @@ export function createParentDashboardRsvpController({
     consoleRef = console
 }) {
     async function submitGameRsvp(teamId, gameId, response, childContext = {}) {
+        const active = captureAccount();
+        if (!active()) return null;
         try {
             const allScheduleEvents = typeof getAllScheduleEvents === 'function' ? getAllScheduleEvents() : [];
             const playerIds = resolveRsvpPlayerIdsForSubmission(allScheduleEvents, teamId, gameId, childContext);
@@ -31,6 +34,7 @@ export function createParentDashboardRsvpController({
                     response
                 });
 
+            if (!active()) return null;
             const submittedPlayerIds = new Set(playerIds);
             allScheduleEvents.forEach((event) => {
                 if (event?.teamId !== teamId || event?.id !== gameId) return;
@@ -48,6 +52,7 @@ export function createParentDashboardRsvpController({
             afterRender();
             return summary;
         } catch (err) {
+            if (!active()) return null;
             consoleRef.error('RSVP error:', err);
             alertFn('Failed to submit RSVP: ' + err.message);
             return null;
@@ -55,7 +60,7 @@ export function createParentDashboardRsvpController({
     }
 
     function submitGameRsvpFromButton(button, response) {
-        if (button?.disabled) return Promise.resolve(null);
+        if (button?.disabled || button?.isConnected === false) return Promise.resolve(null);
         const teamId = button?.dataset?.teamId || '';
         const gameId = button?.dataset?.gameId || '';
         if (!teamId || !gameId) return Promise.resolve(null);

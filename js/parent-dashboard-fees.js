@@ -509,7 +509,8 @@ export function renderParentTeamFees(fees, options = {}) {
 
 export async function handleParentTeamFeeCheckoutClick(event, options = {}) {
     const button = event?.target?.closest?.('[data-team-fee-checkout="true"]');
-    if (!button) return false;
+    const { active = () => true } = options;
+    if (!button || !active()) return false;
 
     const { teamId, batchId, recipientId } = button.dataset || {};
     const card = button.closest?.('.team-fee-card');
@@ -534,6 +535,7 @@ export async function handleParentTeamFeeCheckoutClick(event, options = {}) {
         const checkoutUrl = getCanonicalStripeCheckoutUrl(
             await initiateCheckout({ teamId, batchId, recipientId })
         );
+        if (!active()) return true;
         if (!checkoutUrl) throw new Error('Stripe returned an invalid checkout destination.');
         if (typeof locationTarget.assign === 'function') {
             locationTarget.assign(checkoutUrl);
@@ -541,6 +543,7 @@ export async function handleParentTeamFeeCheckoutClick(event, options = {}) {
             locationTarget.href = checkoutUrl;
         }
     } catch (error) {
+        if (!active()) return true;
         if (errorEl) {
             errorEl.textContent = error?.message || 'Unable to start checkout. Please try again.';
             errorEl.classList.remove('hidden');

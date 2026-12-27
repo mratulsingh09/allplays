@@ -471,13 +471,16 @@ test('parent dashboard preserves linked replay evidence while mapping a statshee
     await expect(page.locator('#schedule-list').getByRole('link', { name: 'Watch Replay' })).toHaveCount(2);
 });
 
-for (const state of ['locked', 'allowed', 'server denied']) {
+for (const state of ['locked', 'allowed', 'server denied', 'account switch']) {
     test(`legacy dashboard household issuance: ${state}`, async ({ page, baseURL }) => {
         await mockParentDashboardModules(page, { useFamilyPlan: true });
         await page.addInitScript(() => { window.__issuedInvites = []; });
         await page.route(/\/js\/premium-entitlements\.js(\?.*)?$/, (route) => route.fulfill({
             contentType: 'application/javascript',
-            body: `export async function readAccountPremiumEntitlement() {
+            body: `export async function readAccountPremiumEntitlement({ feature } = {}) {
+                if (${state === 'account switch'} && feature && window.viewer.currentUser.uid === 'parent-1') {
+                    await new Promise(resolve => { window.releaseInviteEntitlement = resolve; });
+                }
                 return { state: '${state === 'locked' ? 'locked' : 'unlocked'}' };
             }`
         }));
@@ -515,6 +518,22 @@ for (const state of ['locked', 'allowed', 'server denied']) {
         await card.locator('#family-plan-player-link').selectOption('team-1::player-1');
         await email.fill('invitee@example.test');
         await card.locator('#family-plan-add-member-btn').click();
+        if (state === 'account switch') {
+            await expect.poll(() => page.evaluate(() => typeof window.releaseInviteEntitlement)).toBe('function');
+            await page.evaluate(() => switchViewer('parent-2'));
+            await expect(email).toHaveValue('');
+            await card.locator('#family-plan-player-link').selectOption('team-1::player-1');
+            await email.fill('current@example.test');
+            await card.locator('#family-plan-add-member-btn').click();
+            await expect(card).toContainText('SAFE2345');
+            const dispatched = await page.evaluate(async () => {
+                window.releaseInviteEntitlement();
+                await new Promise(resolve => setTimeout(resolve, 0));
+                return window.__issuedInvites.map(member => member.email);
+            });
+            expect(dispatched).toEqual(['current@example.test']);
+            return;
+        }
         if (state === 'server denied') {
             await expect(card.locator('#family-plan-validation')).toHaveText('Premium access is required to issue this invite.');
             await expect(card.getByText('SAFE2345', { exact: true })).toHaveCount(0);
