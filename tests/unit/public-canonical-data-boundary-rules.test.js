@@ -543,10 +543,14 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('public canonical Firestor
         const stat = includeTimeMs ? 'pts' : 'goals';
         const finalHome = includeTimeMs ? 2 : 1;
         const opponentStats = { opponent: { [stat]: 0 } };
+        const savedSummary = 'Earlier report\nSecond line';
+        await testEnv.withSecurityRulesDisabled(async context => {
+            await updateDoc(doc(context.firestore(), path), { summary: savedSummary });
+        });
         const finish = {
             db, doc, collection, runTransaction, serverTimestamp,
             teamId, gameId, currentUserUid: uid, expectedEpoch: '', includeTimeMs,
-            finalHome, finalAway: 0, summary: 'Synthetic finish', opponentStats,
+            finalHome, finalAway: 0, summary: includeTimeMs ? '' : undefined, opponentStats,
             gameLog: [{ text: 'Recorded score', time: '00:05', period: '1',
                 undoData: { type: 'stat', playerId: 'player-1', statKey: stat, value: finalHome } }],
             players: [{ id: 'player-1', name: 'Fixture player' }],
@@ -562,7 +566,9 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('public canonical Firestor
         const events = collection(reportDb, `${path}/events`);
         const publicRef = doc(reportDb, `${path}/aggregatedStats/player-1`);
         const privateRef = doc(db, `${path}/privatePlayerStats/player-1`);
-        expect((await getDoc(gameRef)).data().status).toBe(includeTimeMs ? 'live' : 'scheduled');
+        expect((await getDoc(gameRef)).data()).toMatchObject({
+            status: includeTimeMs ? 'live' : 'scheduled', summary: savedSummary
+        });
         expect((await getDocs(events)).empty).toBe(true);
         expect((await getDoc(publicRef)).exists()).toBe(false);
         expect((await getDoc(privateRef)).exists()).toBe(false);
@@ -572,7 +578,7 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('public canonical Firestor
         expect(saved).toMatchObject({
             status: 'completed', liveStatus: includeTimeMs ? 'live' : 'scheduled',
             completedBy: uid, homeScore: finalHome, awayScore: 0,
-            scoreOrientation: 'team-opponent', summary: finish.summary, opponentStats
+            scoreOrientation: 'team-opponent', summary: includeTimeMs ? '' : savedSummary, opponentStats
         });
         expect(saved.completedAt).toBeInstanceOf(Timestamp);
         expect(saved).not.toHaveProperty('completedByName');
