@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
+import { createOverlayState, getOverlayLineup } from '../../js/live-game-overlay-model.js';
 import { completeAuthNavigation } from '../../apps/app/src/lib/authNextRoute.ts';
 
 const html = readFileSync(new URL('../../live-game-overlay.html', import.meta.url), 'utf8');
@@ -33,6 +34,51 @@ function extractFunction(sourceText, name) {
 
     throw new Error(`Unable to extract ${name}`);
 }
+
+describe('live overlay lineup empty states', () => {
+    const unavailable = 'Lineup information is unavailable.';
+    const noOnField = 'No on-field lineup has been posted yet.';
+    const noBench = 'No bench lineup has been posted yet.';
+    const emptyLineup = { onCourt: [], bench: [] };
+
+    function render(game, optionalPlayersStatus, mode = {}) {
+        const uiState = { game: createOverlayState({ game }), optionalPlayersStatus, ...mode };
+        const lists = {};
+        new Function('uiState', 'elements', 'getOverlayLineup', 'renderLineupList', 'shouldExcludePlayingTime', `
+            ${extractFunction(source, 'renderLineup')}
+            renderLineup();
+        `)(uiState, { onFieldList: 'onCourt', benchList: 'bench' }, getOverlayLineup,
+            (group, rows, emptyText) => { lists[group] = rows.length ? rows.map(row => row.name) : emptyText; },
+            () => false);
+        return lists;
+    }
+
+    it.each(['pending', 'failed'])('does not confirm absence when roster status is %s', status => {
+        expect(render({ liveLineup: emptyLineup }, status)).toEqual({ onCourt: unavailable, bench: unavailable });
+    });
+
+    it('does not confirm absence from a public projection even if both arrays are present', () => {
+        expect(render({ isPublicProjection: true, liveLineup: emptyLineup }, 'ready'))
+            .toEqual({ onCourt: unavailable, bench: unavailable });
+    });
+
+    it('does not treat missing data or a non-array value as empty', () => {
+        expect(render({}, 'ready')).toEqual({ onCourt: unavailable, bench: unavailable });
+        expect(render({ liveLineup: { onCourt: [], bench: null } }, 'ready'))
+            .toEqual({ onCourt: noOnField, bench: unavailable });
+        expect(render({ liveLineup: { bench: [] } }, 'ready')).toEqual({ onCourt: unavailable, bench: noBench });
+    });
+
+    it('confirms explicit emptiness independently and leaves lineup rows in place', () => {
+        expect(render({ liveLineup: emptyLineup }, 'ready')).toEqual({ onCourt: noOnField, bench: noBench });
+        expect(render({ liveLineup: { onCourt: ['fixture-1'], bench: [] } }, 'ready'))
+            .toEqual({ onCourt: ['Player 1'], bench: noBench });
+    });
+
+    it.each(['isDemo', 'isReplay'])('keeps existing empty text in %s mode', mode => {
+        expect(render({}, 'pending', { [mode]: true })).toEqual({ onCourt: noOnField, bench: noBench });
+    });
+});
 
 function processLiveEventSnapshots(snapshots) {
     const processNewEventsSource = extractFunction(currentLiveGameSource, 'processNewEvents');
@@ -212,7 +258,7 @@ describe('live game overlay page', () => {
         expect(html).toContain('id="away-team-photo"');
         expect(html).toContain('data-score-hidden="false"');
         expect(html).toMatch(/\.panel-tab\s*\{[^}]*min-width:\s*44px;/);
-        expect(html).toContain('js/live-game-overlay.js?v=100');
+        expect(html).toContain('js/live-game-overlay.js?v=101');
     });
 
     it('does not present placeholder score or waiting copy as the loaded game state', () => {
