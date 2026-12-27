@@ -2187,7 +2187,7 @@ function GameSummaryReviewPanel({ auth, event, onEventRefresh }: {
   return (
     <div className="mt-3 rounded-2xl border border-sky-200 bg-sky-50/70 p-3" data-testid="game-summary-review">
       <div className="text-xs font-black uppercase tracking-[0.04em] text-sky-700">Game summary review</div>
-      <div className="mt-1 text-sm font-semibold text-gray-950">Generate an editable draft, review it, and save it when it is ready. Saving does not complete the game.</div>
+      <div className="mt-1 text-sm font-semibold text-gray-950">Saving this summary keeps the current game status. Use Post-game wrap-up to mark the game completed.</div>
       <label className="mt-3 block text-xs font-black uppercase tracking-[0.04em] text-gray-500" htmlFor="game-summary-draft">Summary draft</label>
       <textarea
         id="game-summary-draft"
@@ -2408,18 +2408,16 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
       }
 
       setStatus({
-        tone: aiFailure || liveBroadcastFailure ? 'warning' : 'success',
-        message: aiFailure && liveBroadcastFailure
-          ? 'Wrap-up saved, but the live score post and AI analysis failed. You can retry by running wrap-up again.'
-          : liveBroadcastFailure
-            ? 'Wrap-up saved, but the live score post failed. You can retry by running wrap-up again.'
-            : aiFailure
-              ? 'Wrap-up saved. AI analysis failed, so you can retry by running wrap-up again.'
-          : shouldGenerateSummary
-            ? `Wrap-up saved with ${finalPracticeFeedItems.length} practice focus ${finalPracticeFeedItems.length === 1 ? 'item' : 'items'}.`
-            : shouldSendEmail
-              ? 'Wrap-up saved and email recap opened.'
-              : 'Wrap-up saved without AI summary.'
+        tone: liveBroadcastFailure ? 'warning' : 'success',
+        message: liveBroadcastFailure
+          ? 'Game completed. Wrap-up saved, but the live score post failed.'
+          : aiFailure
+            ? 'Game completed. Wrap-up saved.'
+            : shouldGenerateSummary
+              ? `Wrap-up saved with ${finalPracticeFeedItems.length} practice focus ${finalPracticeFeedItems.length === 1 ? 'item' : 'items'}.`
+              : shouldSendEmail
+                ? 'Wrap-up saved and email recap opened.'
+                : 'Wrap-up saved without AI summary.'
       });
     } catch (error: any) {
       setStatus({ tone: 'error', message: error?.message || 'Unable to complete wrap-up.' });
@@ -2483,7 +2481,7 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
         >
           {sharingFinalScore ? 'Posting to team chat' : 'Share final score to team chat'}
         </button>
-        <span className="text-xs font-semibold text-gray-500">AI failures do not block completion. Uncheck AI summary to skip it, or run wrap-up again to regenerate.</span>
+        <span className="text-xs font-semibold text-gray-500">AI summaries are optional.</span>
       </div>
 
       {status ? <div className="mt-3"><Status tone={status.tone} message={status.message} /></div> : null}
