@@ -76,6 +76,7 @@ export function createRideRequestHandlers({
     selectedRideChildByOffer,
     requestRideSpot,
     cancelRideRequest,
+    captureAccount,
     refreshRideshareForEvent,
     renderScheduleFromControls,
     rerenderActiveDayModal,
@@ -84,6 +85,8 @@ export function createRideRequestHandlers({
 } = {}) {
     return {
         async requestRideSpotForChild(teamId, gameId, legacyGameId, offerGameId, offerId, defaultChildId, defaultChildName, selectorId = '') {
+            const active = captureAccount();
+            if (!active()) return;
             try {
                 const selector = selectorId ? documentRef?.getElementById(selectorId) : null;
                 const { childId, childName } = resolveRideRequestSelection({
@@ -100,22 +103,28 @@ export function createRideRequestHandlers({
                 }
 
                 await requestRideSpot(teamId, offerGameId, offerId, { childId, childName });
-                await refreshRideshareForEvent(teamId, gameId, legacyGameId);
+                await refreshRideshareForEvent(teamId, gameId, legacyGameId, active);
+                if (!active()) return;
                 renderScheduleFromControls();
                 rerenderActiveDayModal();
             } catch (err) {
+                if (!active()) return;
                 consoleRef?.error?.('Failed to request spot:', err);
                 alertFn?.(`Could not request spot: ${err?.message || err}`);
             }
         },
 
         async cancelMyRideRequest(teamId, gameId, legacyGameId, offerGameId, offerId, requestId) {
+            const active = captureAccount();
+            if (!active()) return;
             try {
                 await cancelRideRequest(teamId, offerGameId, offerId, requestId);
-                await refreshRideshareForEvent(teamId, gameId, legacyGameId);
+                await refreshRideshareForEvent(teamId, gameId, legacyGameId, active);
+                if (!active()) return;
                 renderScheduleFromControls();
                 rerenderActiveDayModal();
             } catch (err) {
+                if (!active()) return;
                 consoleRef?.error?.('Failed to cancel request:', err);
                 alertFn?.(`Could not cancel request: ${err?.message || err}`);
             }

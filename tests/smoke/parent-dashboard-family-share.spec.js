@@ -43,7 +43,7 @@ export async function submitRsvpForPlayer() {}
 export async function getMyRsvps() { return []; }
 export async function getRsvpSummaries() { return new Map(); }
 export async function createRideOffer() {}
-export async function listRideOffersForEvent() { return []; }
+export async function listRideOffersForEvent(team, game, opts) { return window.readRides?.(opts.requesterUserId) || []; }
 export async function requestRideSpot() {}
 export async function updateRideRequestStatus() {}
 export async function closeRideOffer() {}
@@ -121,19 +121,19 @@ export const doc = (_, ...parts) => parts.join('/');
 `;
 
 const parentIncentivesStub = `
-export async function getIncentiveRules() { return []; }
+export async function getIncentiveRules(userId) { return window.readIncentives?.(userId) || []; }
 export async function saveIncentiveRule() {}
 export async function toggleIncentiveRule() {}
 export async function retireIncentiveRule() {}
 export async function markGamePaid() {}
 export async function unmarkGamePaid() {}
 export async function getPaidGames() { return []; }
-export function calculateEarnings() { return { totalCents: 0, rows: [] }; }
+export function calculateEarnings(rules) { return { totalCents: rules[0]?.amountCents || 0, rows: [] }; }
 export function formatCents(cents = 0) { return '$' + (cents / 100).toFixed(2); }
-export function getApplicableRulesForGame() { return []; }
-export function getStatOptionsForTeam() { return []; }
-export function renderIncentivesPanel() { return ''; }
-export function renderRuleBuilder() { return ''; }
+export function getApplicableRulesForGame(rules) { return rules; }
+export async function getStatOptionsForTeam() { return []; }
+export function renderIncentivesPanel() { return '<div id="incentive-rule-builder" class="hidden"></div>'; }
+export function renderRuleBuilder() { return '<input id="incentive-stat-key" value="hits">'; }
 export function getCapSetting() { return null; }
 export async function saveCapSetting() {}
 `;
@@ -164,7 +164,7 @@ async function mockParentDashboardModules(page, { useFamilyPlan = false } = {}) 
     await page.route(/\/js\/firebase\.js(\?.*)?$/, (route) => route.fulfill({
         status: 200,
         contentType: 'application/javascript',
-        body: viewerStub + 'export const db = {}; export const functions = {}; export function httpsCallable() { return async () => ({ data: {} }); }'
+        body: viewerStub + 'export const db = {}; export const functions = {}; export function httpsCallable() { return async (args) => window.sendInvite?.(args) || ({ data: {} }); }'
     }));
     await page.route(/\/js\/parent-incentives\.js(\?.*)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: parentIncentivesStub }));
     await page.route(/\/js\/schedule-watch-cta\.js(\?.*)?$/, (route) => route.fulfill({
@@ -609,4 +609,122 @@ test('pending packet access cannot carry over to a fresh login', async ({ page }
     await expect(cards).toContainText('Drill b');
     expect(await page.evaluate(() => writes)).toEqual([]);
     expect(await page.evaluate(() => reads.slice(3))).toEqual(['teams/b/practiceSessions/shared/packetCompletions/parent-1__three']);
+});
+
+test('Dashboard resets co-parent invitation controls and ignores a settled previous send', async ({ page }) => {
+    await mockParentDashboardModules(page);
+    await page.goto('/parent-dashboard.html');
+    const invite = page.locator('#my-players-list').getByRole('button', { name: /invite co-parent/i }).first();
+    const modal = page.locator('#invite-co-parent-modal');
+    const email = modal.locator('#co-parent-email-input');
+    const send = modal.locator('#send-co-parent-invite-btn');
+
+    await invite.click();
+    await email.fill('first@example.test');
+    await page.evaluate(() => switchViewer('parent-2'));
+    await expect(modal).toHaveClass(/\bhidden\b/);
+    await expect(email).toHaveValue('');
+    await expect(modal.locator('#invite-co-parent-modal-player-info')).toBeEmpty();
+
+    await invite.click();
+    await page.evaluate(() => {
+        window.sendInvite = () => new Promise(resolve => { window.finishInvite = resolve; });
+    });
+    await email.fill('second@example.test');
+    await send.click();
+    await expect(send).toBeDisabled();
+    await page.evaluate(() => switchViewer('parent-3'));
+    await invite.click();
+    await email.fill('third@example.test');
+    await page.evaluate(() => finishInvite({ data: { code: 'TESTCODE' } }));
+    await expect(email).toHaveValue('third@example.test');
+    await expect(modal.locator('#co-parent-invite-status')).toBeEmpty();
+    await expect(send).toBeEnabled();
+});
+
+test('Dashboard scopes incentive controls and earnings to the active sign-in', async ({ page }) => {
+    await mockParentDashboardModules(page);
+    await page.route(/\/js\/diamond-legacy-game-context\.js(\?.*)?$/, route => route.fulfill({
+        contentType: 'application/javascript',
+        body: `
+            export function assertCompletePlayerStatEvidence() {}
+            export async function loadCompletePlayerStatsForGames({ games }) {
+                return games.map(game => ({ game, stats: {} }));
+            }
+        `
+    }));
+    await page.addInitScript(() => {
+        window.__PARENT_GAMES__ = [{
+            id: 'shared-game', teamId: 'team-1', opponent: 'Shared Opponent',
+            date: new Date(Date.now() - 86400000).toISOString()
+        }, {
+            id: 'upcoming-practice', teamId: 'team-1', type: 'practice', title: 'Upcoming Practice',
+            date: new Date(Date.now() + 86400000).toISOString()
+        }];
+        window.readIncentives = uid => uid === 'parent-1' ? [{ amountCents: 500 }] : [];
+    });
+    await page.goto('/parent-dashboard.html');
+    const panel = page.locator('#incentives-panel');
+    const builder = panel.locator('#incentive-rule-builder');
+    const schedule = page.locator('#schedule-list');
+    await expect(schedule).toContainText('Upcoming Practice');
+    await page.evaluate(() => openIncentivesPanel('player-1', 'Pat Star', 'team-1'));
+    await page.evaluate(() => openIncentiveRuleBuilder('team-1', 'player-1'));
+    await expect(builder.locator('#incentive-stat-key')).toHaveValue('hits');
+    await page.evaluate(() => setScheduleFilter('past-all'));
+    await expect(schedule).toContainText('$5.00 earned');
+
+    await page.evaluate(() => switchViewer('parent-2'));
+    await expect(panel).toHaveClass(/\bhidden\b/);
+    await expect(builder).toHaveCount(0);
+    await expect(schedule).toContainText('Upcoming Practice');
+    await page.evaluate(() => setScheduleFilter('past-all'));
+    await expect(schedule).toContainText('Shared Opponent');
+    await expect(schedule).not.toContainText('$5.00 earned');
+
+    await page.evaluate(() => {
+        window.readIncentives = () => new Promise(resolve => { window.finishIncentiveRead = resolve; });
+        window.pendingIncentives = openIncentivesPanel('player-1', 'Pat Star', 'team-1');
+        switchViewer('parent-3');
+    });
+    await expect(schedule).toContainText('Upcoming Practice');
+    await page.evaluate(() => setScheduleFilter('past-all'));
+    await expect(schedule).toContainText('Shared Opponent');
+    await page.evaluate(async () => {
+        finishIncentiveRead([{ amountCents: 900 }]);
+        await pendingIncentives;
+        setScheduleFilter('past-all');
+    });
+    await expect(panel.locator('#incentives-panel-content')).toBeEmpty();
+    await expect(schedule).not.toContainText('$9.00 earned');
+});
+
+test('Dashboard keeps current rideshare offers when an earlier refresh settles', async ({ page }) => {
+    await mockParentDashboardModules(page);
+    await page.addInitScript(() => {
+        window.__PARENT_GAMES__ = [{
+            id: 'shared-ride', teamId: 'team-1', opponent: 'Shared Opponent',
+            date: new Date(Date.now() + 86400000).toISOString()
+        }];
+        const offer = driverName => [{ id: 'offer', direction: 'to', driverName }];
+        window.readRides = uid => {
+            if (uid === 'parent-1' && window.deferRide) {
+                return new Promise(resolve => { window.finishRide = () => resolve(offer('Previous refresh')); });
+            }
+            return offer(uid === 'parent-1' ? 'Initial driver' : 'Current driver');
+        };
+    });
+    await page.goto('/parent-dashboard.html');
+    const schedule = page.locator('#schedule-list');
+    await expect(schedule).toContainText('Initial driver');
+    await page.evaluate(() => {
+        window.deferRide = true;
+        window.pendingRide = toggleRideOfferClosed('team-1', 'shared-ride', '', 'shared-ride', 'offer', 'open');
+    });
+    await page.waitForFunction(() => typeof window.finishRide === 'function');
+    await page.evaluate(() => switchViewer('parent-2'));
+    await expect(schedule).toContainText('Current driver');
+    await page.evaluate(async () => { finishRide(); await pendingRide; });
+    await expect(schedule).toContainText('Current driver');
+    await expect(schedule).not.toContainText('Previous refresh');
 });

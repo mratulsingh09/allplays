@@ -403,7 +403,7 @@
         import { createParentDashboardRsvpController } from './js/parent-dashboard-rsvp-controls.js?v=2';
         import { getEventRideshareSummary, getOfferSeatInfo } from './js/rideshare-helpers.js?v=2';
         import { mergeAssignmentsWithClaims } from './js/snack-helpers.js?v=1';
-        import { resolveSelectedRideChildId, getRideOfferUiState, createRideRequestHandlers } from './js/parent-dashboard-rideshare-controls.js?v=2';
+        import { resolveSelectedRideChildId, getRideOfferUiState, createRideRequestHandlers } from './js/parent-dashboard-rideshare-controls.js?v=3';
         import { applyRsvpHydration } from './js/rsvp-hydration.js?v=1';
         import { handleParentTeamFeeCheckoutClick, renderParentTeamFees } from './js/parent-dashboard-fees.js?v=7';
         import { initiateTeamFeeCheckout } from './js/stripe-service.js?v=10';
@@ -435,11 +435,11 @@
         const requestablePlayersByTeam = new Map();
         let publicRequestTeams = [];
         let parentMembershipRequests = [];
-        let incentivesPanelPlayer = null;  // { id, name, teamId }
+        let incentivesPanelPlayer = null;
         let incentivesPanelRules = [];
         let parentDashboardHydrationRun = 0;
         const certificatesByPlayerKey = new Map();
-        const incentivesEarningsCache = new Map(); // gameId__playerId → { totalCents, breakdown }
+        const incentivesEarningsCache = new Map(); // gameId__playerId → total cents
         window.setPracticePacketFilter = setPracticePacketFilter;
         window.setScheduleFilter = setScheduleFilter;
         window.setScheduleView = setScheduleView;
@@ -468,23 +468,19 @@
         window.openInviteCoParentModal = openInviteCoParentModal;
         window.closeInviteCoParentModal = closeInviteCoParentModal;
 
-        let currentAthleteForInvite = null; // Stores { teamId, playerId, playerName }
+        let currentAthleteForInvite = null;
 
         function openInviteCoParentModal(teamId, playerId, playerName) {
-            currentAthleteForInvite = { teamId, playerId, playerName };
+            const active = captureDashboardAccount();
+            if (!active()) return;
+            closeInviteCoParentModal();
+            currentAthleteForInvite = { teamId, playerId, active };
             const titleEl = document.getElementById('invite-co-parent-modal-title');
             const playerInfoEl = document.getElementById('invite-co-parent-modal-player-info');
             const modalEl = document.getElementById('invite-co-parent-modal');
-            const statusEl = document.getElementById('co-parent-invite-status');
-            const emailInput = document.getElementById('co-parent-email-input');
 
             if (titleEl) titleEl.textContent = `Invite Co-Parent for ${playerName}`;
             if (playerInfoEl) playerInfoEl.textContent = `Athlete: ${playerName}`;
-            if (emailInput) emailInput.value = '';
-            if (statusEl) {
-                statusEl.classList.add('hidden');
-                statusEl.textContent = '';
-            }
             modalEl.classList.remove('hidden');
             document.body.style.overflow = 'hidden';
         }
@@ -493,17 +489,32 @@
             document.getElementById('invite-co-parent-modal')?.classList.add('hidden');
             document.body.style.overflow = '';
             currentAthleteForInvite = null;
+            for (const id of ['invite-co-parent-modal-title', 'invite-co-parent-modal-player-info', 'co-parent-invite-status']) {
+                const element = document.getElementById(id);
+                if (element) element.textContent = '';
+            }
+            document.getElementById('co-parent-invite-status')?.classList.add('hidden');
+            const emailInput = document.getElementById('co-parent-email-input');
+            if (emailInput) emailInput.value = '';
+            const sendBtn = document.getElementById('send-co-parent-invite-btn');
+            if (sendBtn) {
+                sendBtn.disabled = false;
+                sendBtn.textContent = 'Send Invitation';
+            }
         }
 
         async function sendCoParentInvite() {
-            if (!currentAthleteForInvite || !currentUserId) return;
+            const athlete = currentAthleteForInvite;
+            const active = () => athlete === currentAthleteForInvite && athlete?.active();
+            if (!active()) return;
 
-            const { teamId, playerId, playerName } = currentAthleteForInvite;
+            const { teamId, playerId } = athlete;
             const emailInput = document.getElementById('co-parent-email-input');
             const coParentEmail = emailInput?.value.trim();
             const statusEl = document.getElementById('co-parent-invite-status');
             const sendBtn = document.getElementById('send-co-parent-invite-btn');
 
+            if (sendBtn?.disabled) return;
             if (!coParentEmail) {
                 if (statusEl) {
                     statusEl.textContent = 'Please enter an email address.';
@@ -539,6 +550,7 @@
                     playerId,
                     email: coParentEmail
                 });
+                if (!active()) return;
                 const invite = response?.data || {};
                 const inviteCode = String(invite?.code || '').trim().toUpperCase();
                 const inviteUrl = buildAppJoinUrl(inviteCode, 'coparent', window.location.origin);
@@ -553,6 +565,7 @@
                 if (emailInput) emailInput.value = ''; // Clear email input on success
 
             } catch (error) {
+                if (!active()) return;
                 console.error('Error sending co-parent invite:', error);
                 if (statusEl) {
                     statusEl.textContent = error?.message || 'Failed to send invitation.';
@@ -560,7 +573,7 @@
                     statusEl.classList.remove('hidden');
                 }
             } finally {
-                if (sendBtn) {
+                if (active() && sendBtn) {
                     sendBtn.disabled = false;
                     sendBtn.textContent = 'Send Invitation';
                 }
@@ -787,7 +800,8 @@
             return assignmentClaimsByEvent.get(getEventClaimsKey(teamId, eventId)) || {};
         }
 
-        async function refreshAssignmentClaimsForEvent(teamId, gameId, active = () => true) {
+        async function refreshAssignmentClaimsForEvent(teamId, gameId, active = captureDashboardAccount()) {
+            if (!active()) return;
             const key = getEventClaimsKey(teamId, gameId);
             try {
                 const claims = await getAssignmentClaims(teamId, gameId);
@@ -823,25 +837,33 @@
         }
 
         async function handleClaimAssignmentSlot(teamId, gameId, role) {
+            const active = captureDashboardAccount();
+            if (!active()) return;
             try {
                 const name = currentUser?.displayName || currentUser?.email || 'Parent';
                 await claimAssignmentSlot(teamId, gameId, role, { name });
-                await refreshAssignmentClaimsForEvent(teamId, gameId);
+                await refreshAssignmentClaimsForEvent(teamId, gameId, active);
+                if (!active()) return;
                 renderScheduleFromControls();
                 rerenderActiveDayModal();
             } catch (err) {
+                if (!active()) return;
                 console.error('Failed to claim assignment slot:', err);
                 alert(`Could not sign up: ${err?.message || err}`);
             }
         }
 
         async function handleReleaseAssignmentClaim(teamId, gameId, role) {
+            const active = captureDashboardAccount();
+            if (!active()) return;
             try {
                 await releaseAssignmentClaim(teamId, gameId, role);
-                await refreshAssignmentClaimsForEvent(teamId, gameId);
+                await refreshAssignmentClaimsForEvent(teamId, gameId, active);
+                if (!active()) return;
                 renderScheduleFromControls();
                 rerenderActiveDayModal();
             } catch (err) {
+                if (!active()) return;
                 console.error('Failed to release assignment claim:', err);
                 alert(`Could not release: ${err?.message || err}`);
             }
@@ -994,7 +1016,8 @@
             openScheduleDayModal(activeDayModal.year, activeDayModal.month, activeDayModal.day);
         }
 
-        async function refreshRideshareForEvent(teamId, gameId, legacyGameId = '', active = () => true) {
+        async function refreshRideshareForEvent(teamId, gameId, legacyGameId = '', active = captureDashboardAccount()) {
+            if (!active()) return;
             const key = getEventRideKey(teamId, gameId);
             try {
                 const matchingEvents = allScheduleEvents.filter((event) => event.teamId === teamId && event.id === gameId);
@@ -1047,12 +1070,15 @@
         }
 
         async function submitRideOfferFromForm(teamId, gameId, legacyGameId, eventKey) {
+            const active = captureDashboardAccount();
+            if (!active()) return;
             try {
                 const seatsEl = document.getElementById(`ride-seats-${eventKey}`);
                 const directionEl = document.getElementById(`ride-direction-${eventKey}`);
                 const noteEl = document.getElementById(`ride-note-${eventKey}`);
                 const seatCapacity = Number.parseInt(seatsEl?.value || '0', 10);
                 await ensureParentTeamAccess(currentUserId, [teamId], { strict: true });
+                if (!active()) return;
                 await createRideOffer(teamId, gameId, {
                     seatCapacity,
                     direction: directionEl?.value || 'to',
@@ -1061,11 +1087,13 @@
                 }, {
                     fallbackGameIds: legacyGameId ? [legacyGameId] : []
                 });
-                await refreshRideshareForEvent(teamId, gameId, legacyGameId);
+                await refreshRideshareForEvent(teamId, gameId, legacyGameId, active);
+                if (!active()) return;
                 renderScheduleFromControls();
                 rerenderActiveDayModal();
                 toggleRideOfferForm(eventKey);
             } catch (err) {
+                if (!active()) return;
                 console.error('Failed to create ride offer:', err);
                 alert(`Could not create ride offer: ${err?.message || err}`);
             }
@@ -1078,6 +1106,7 @@
             selectedRideChildByOffer,
             requestRideSpot,
             cancelRideRequest,
+            captureAccount: captureDashboardAccount,
             refreshRideshareForEvent,
             renderScheduleFromControls,
             rerenderActiveDayModal,
@@ -1090,25 +1119,33 @@
         window.cancelMyRideRequest = cancelMyRideRequest;
 
         async function updateRideRequestDecision(teamId, gameId, legacyGameId, offerGameId, offerId, requestId, status) {
+            const active = captureDashboardAccount();
+            if (!active()) return;
             try {
                 await updateRideRequestStatus(teamId, offerGameId, offerId, requestId, status);
-                await refreshRideshareForEvent(teamId, gameId, legacyGameId);
+                await refreshRideshareForEvent(teamId, gameId, legacyGameId, active);
+                if (!active()) return;
                 renderScheduleFromControls();
                 rerenderActiveDayModal();
             } catch (err) {
+                if (!active()) return;
                 console.error('Failed to update request decision:', err);
                 alert(`Could not update request: ${err?.message || err}`);
             }
         }
 
         async function toggleRideOfferClosed(teamId, gameId, legacyGameId, offerGameId, offerId, currentStatus) {
+            const active = captureDashboardAccount();
+            if (!active()) return;
             try {
                 const nextStatus = currentStatus === 'open' ? 'closed' : 'open';
                 await closeRideOffer(teamId, offerGameId, offerId, nextStatus);
-                await refreshRideshareForEvent(teamId, gameId, legacyGameId);
+                await refreshRideshareForEvent(teamId, gameId, legacyGameId, active);
+                if (!active()) return;
                 renderScheduleFromControls();
                 rerenderActiveDayModal();
             } catch (err) {
+                if (!active()) return;
                 console.error('Failed to update offer status:', err);
                 alert(`Could not update offer: ${err?.message || err}`);
             }
@@ -1164,7 +1201,7 @@
         let familyShareChildren = [];
         let shareLinkCreatePending = false;
 
-        function captureShareLinkAccount() {
+        function captureDashboardAccount() {
             const generation = authGeneration;
             const user = currentUser;
             return () => !!user && generation === authGeneration && auth.currentUser === user && currentUserId === user.uid;
@@ -1316,7 +1353,7 @@
         }
 
         async function saveTokenCalendarUrls(tokenId, urls) {
-            const active = captureShareLinkAccount();
+            const active = captureDashboardAccount();
             if (!active()) return;
             const saveBtn = document.getElementById(`token-cal-save-${tokenId}`);
             if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Saving…'; }
@@ -1332,7 +1369,7 @@
         }
 
         async function loadShareLinks() {
-            const active = captureShareLinkAccount();
+            const active = captureDashboardAccount();
             if (!active()) return;
             const listEl = document.getElementById('share-links-list');
             if (!listEl) return;
@@ -1437,7 +1474,7 @@
         };
 
         window.copyShareLink = function(url, btn) {
-            const active = captureShareLinkAccount();
+            const active = captureDashboardAccount();
             if (!active()) return;
             navigator.clipboard.writeText(url).then(() => {
                 if (!active()) return;
@@ -1456,7 +1493,7 @@
         };
 
         window.revokeShareLink = async function(tokenId) {
-            const active = captureShareLinkAccount();
+            const active = captureDashboardAccount();
             if (!active() || !confirm('Revoke this share link? Anyone using it will lose access.') || !active()) return;
             try {
                 await revokeFamilyShareToken(tokenId);
@@ -1511,7 +1548,7 @@
             });
 
             createBtn?.addEventListener('click', async () => {
-                const active = captureShareLinkAccount();
+                const active = captureDashboardAccount();
                 if (!active() || shareLinkCreatePending) return;
                 if (!familyShareChildren.length) {
                     showShareLinkWorkflowStatus('No linked players are available to share yet.', 'error');
@@ -1567,6 +1604,8 @@
                     allScheduleEvents = [];
                     teamChildrenByTeamId.clear();
                     rideshareOffersByEvent.clear();
+                    selectedRideChildByOffer.clear();
+                    incentivesEarningsCache.clear();
                     assignmentClaimsByEvent.clear();
                     certificatesByPlayerKey.clear();
                     parentMembershipRequests = [];
@@ -1576,6 +1615,8 @@
                     }
                     closePracticePacketPreview();
                     closeScheduleDayModal();
+                    closeInviteCoParentModal();
+                    closeIncentivesPanel();
                     document.getElementById('schedule-list').innerHTML = loadingSchedule;
                     for (const id of ['practice-packets-list', 'schedule-calendar-grid', 'schedule-day-modal-content', 'player-filter']) {
                         document.getElementById(id)?.replaceChildren();
@@ -3237,7 +3278,10 @@
         // ── Incentives Panel ──────────────────────────────────────────────
 
         async function openIncentivesPanel(playerId, playerName, teamId) {
-            incentivesPanelPlayer = { id: playerId, name: playerName, teamId };
+            const active = captureDashboardAccount();
+            if (!active()) return;
+            incentivesPanelRules = [];
+            incentivesPanelPlayer = { id: playerId, name: playerName, teamId, active };
             const panel = document.getElementById('incentives-panel');
             const title = document.getElementById('incentives-panel-title');
             const content = document.getElementById('incentives-panel-content');
@@ -3249,9 +3293,19 @@
         }
 
         function closeIncentivesPanel() {
-            document.getElementById('incentives-panel').classList.add('hidden');
+            closeIncentiveRuleBuilder();
+            document.getElementById('incentives-panel')?.classList.add('hidden');
+            for (const id of ['incentives-panel-title', 'incentives-panel-content']) {
+                document.getElementById(id)?.replaceChildren();
+            }
             document.body.style.overflow = '';
             incentivesPanelPlayer = null;
+            incentivesPanelRules = [];
+        }
+
+        function captureIncentivesPanel() {
+            const player = incentivesPanelPlayer;
+            return () => player === incentivesPanelPlayer && player?.active();
         }
 
         function assertCompleteIncentiveStatEvidence(activeRules, gameStats) {
@@ -3262,7 +3316,8 @@
         }
 
         async function refreshIncentivesPanel() {
-            if (!incentivesPanelPlayer || !currentUserId) return;
+            const active = captureIncentivesPanel();
+            if (!active()) return;
             const { id: playerId, name: playerName, teamId } = incentivesPanelPlayer;
             const content = document.getElementById('incentives-panel-content');
             try {
@@ -3273,10 +3328,13 @@
                     getCapSetting(currentUserId, playerId),
                 ]);
 
+                if (!active()) return;
+
                 // Reload the authoritative inventory before computing season
                 // absence/totals. The general schedule may be a cache-only or
                 // partial shared-game view and is not completeness evidence.
                 const completeTeamGames = await getGames(teamId, { requireCompleteSharedGames: true });
+                if (!active()) return;
                 const pastGames = completeTeamGames
                     .filter((game) => {
                         const type = String(game?.type || 'game').trim().toLowerCase();
@@ -3305,6 +3363,7 @@
                     playerId,
                     loadClassicPlayerStats: getAggregatedStatsForPlayer
                 });
+                if (!active()) return;
                 incentivesPanelRules = rules;
 
                 // Validate every game before mutating the last-complete earnings cache.
@@ -3334,6 +3393,7 @@
                 // Attach rule builder interactivity
                 attachRuleBuilderListeners();
             } catch (error) {
+                if (!active()) return;
                 console.error('Failed to load incentives panel:', error);
                 content.innerHTML = `
                     <div class="rounded-xl border border-red-200 bg-red-50 px-4 py-5">
@@ -3345,8 +3405,10 @@
         }
 
         function openIncentiveRuleBuilder(teamId, playerId) {
-            if (!incentivesPanelPlayer) return;
+            const active = captureIncentivesPanel();
+            if (!active() || teamId !== incentivesPanelPlayer.teamId || playerId !== incentivesPanelPlayer.id) return;
             getStatOptionsForTeam(teamId).then(statOptions => {
+                if (!active()) return;
                 const builderEl = document.getElementById('incentive-rule-builder');
                 if (!builderEl) return;
                 builderEl.innerHTML = renderRuleBuilder(statOptions, teamId, playerId);
@@ -3357,10 +3419,12 @@
         }
 
         function editIncentiveRule(userId, ruleId) {
-            if (!incentivesPanelPlayer || userId !== currentUserId) return;
+            const active = captureIncentivesPanel();
+            if (!active() || userId !== currentUserId) return;
             const rule = incentivesPanelRules.find(candidate => candidate.id === ruleId);
             if (!rule) return;
             getStatOptionsForTeam(incentivesPanelPlayer.teamId).then(statOptions => {
+                if (!active()) return;
                 const builderEl = document.getElementById('incentive-rule-builder');
                 if (!builderEl) return;
                 builderEl.innerHTML = renderRuleBuilder(statOptions, incentivesPanelPlayer.teamId, incentivesPanelPlayer.id, rule);
@@ -3461,6 +3525,8 @@
         }
 
         async function saveIncentiveRuleFromBuilder(teamId, playerId) {
+            const active = captureIncentivesPanel();
+            if (!active() || teamId !== incentivesPanelPlayer.teamId || playerId !== incentivesPanelPlayer.id) return;
             const editRuleId = document.getElementById('incentive-edit-rule-id')?.value || null;
             const existingRule = editRuleId ? incentivesPanelRules.find(candidate => candidate.id === editRuleId) : null;
             const statKey = document.getElementById('incentive-stat-key')?.value;
@@ -3494,29 +3560,38 @@
                 thresholdOp,
                 active: existingRule ? existingRule.active !== false : true,
             });
+            if (!active()) return;
             closeIncentiveRuleBuilder();
             await refreshIncentivesPanel();
         }
 
         async function handleToggleIncentiveRule(userId, ruleId) {
+            const active = captureIncentivesPanel();
+            if (!active() || userId !== currentUserId) return;
             const rule = incentivesPanelRules.find(candidate => candidate.id === ruleId);
             if (!rule) return;
             await toggleIncentiveRuleFn(userId, rule);
-            await refreshIncentivesPanel();
+            if (active()) await refreshIncentivesPanel();
         }
 
         async function handleDeleteIncentiveRule(userId, ruleId) {
+            const active = captureIncentivesPanel();
+            if (!active() || userId !== currentUserId) return;
             if (!confirm('Stop using this rule for future games? Past earnings will stay unchanged.')) return;
             await retireIncentiveRuleFn(userId, ruleId);
-            await refreshIncentivesPanel();
+            if (active()) await refreshIncentivesPanel();
         }
 
         async function handleMarkGamePaid(userId, gameId, playerId, teamId, amountCents) {
+            const active = captureIncentivesPanel();
+            if (!active() || userId !== currentUserId) return;
             await markGamePaidFn(userId, gameId, playerId, teamId, amountCents);
-            await refreshIncentivesPanel();
+            if (active()) await refreshIncentivesPanel();
         }
 
         async function handleSaveIncentiveCap(userId, playerId) {
+            const active = captureIncentivesPanel();
+            if (!active() || userId !== currentUserId) return;
             const teamId = incentivesPanelPlayer?.teamId;
             if (!teamId) return;
             const input = document.getElementById('incentive-cap-input');
@@ -3528,14 +3603,16 @@
                 if (isNaN(dollars) || dollars < 0) { alert('Enter a valid dollar amount (or leave blank for no cap).'); return; }
                 await saveCapSettingFn(userId, teamId, playerId, Math.round(dollars * 100));
             }
-            await refreshIncentivesPanel();
+            if (active()) await refreshIncentivesPanel();
         }
 
         async function handleRemoveIncentiveCap(userId, playerId) {
+            const active = captureIncentivesPanel();
+            if (!active() || userId !== currentUserId) return;
             const teamId = incentivesPanelPlayer?.teamId;
             if (!teamId) return;
             await saveCapSettingFn(userId, teamId, playerId, null);
-            await refreshIncentivesPanel();
+            if (active()) await refreshIncentivesPanel();
         }
 
         init();

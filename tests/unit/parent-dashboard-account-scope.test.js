@@ -78,3 +78,34 @@ describe('Dashboard account-scoped hydration', () => {
         expect(hydrate.schedule()).toEqual([expected]);
     });
 });
+
+it.each([
+    ['refreshRideshareForEvent', 'async function hydrateRideshareOffersForSchedule', 'rideshareOffersByEvent', 'getEventRideKey', 'listRideOffersForEvent'],
+    ['refreshAssignmentClaimsForEvent', 'function renderAssignments', 'assignmentClaimsByEvent', 'getEventClaimsKey', 'getAssignmentClaims']
+])('%s does not replace current data after an account change', async (first, next, cacheName, keyName, readName) => {
+    const old = Promise.withResolvers();
+    const cache = new Map();
+    let generation = 0;
+    const read = vi.fn().mockReturnValueOnce(old.promise).mockResolvedValueOnce('current');
+    const refresh = loadDashboardFunctions(first, next, first, {
+        [cacheName]: cache,
+        [keyName]: () => 'shared',
+        [readName]: read,
+        captureDashboardAccount: () => {
+            const captured = generation;
+            return () => captured === generation;
+        },
+        allScheduleEvents: [],
+        currentUserId: 'parent',
+        currentUser: {},
+        resolveChildChoices: () => []
+    });
+
+    const pending = refresh('team', 'shared');
+    generation++;
+    await refresh('team', 'shared');
+    expect(cache.get('shared')).toBe('current');
+    old.resolve('previous');
+    await pending;
+    expect(cache.get('shared')).toBe('current');
+});
