@@ -4,12 +4,12 @@ import { getGameDayTeamContext, getGame, getPlayers, getConfigs, updateGame, get
 import { db } from './firebase.js?v=4433197';
 import { getUrlParams, escapeHtml } from './utils.js?v=443399';
 import { checkAuth } from './auth.js?v=4433228';
-import { writeBatch, runTransaction, doc, setDoc, addDoc } from './firebase.js?v=4433197';
+import { writeBatch, runTransaction, serverTimestamp, doc, setDoc, addDoc } from './firebase.js?v=4433197';
 import { getAI, getGenerativeModel, GoogleAIBackend } from './firebase-ai.js?v=1';
 import { getApp } from './vendor/firebase-app.js';
 import { canApplySubstitution, applySubstitution, canApplySubstitutionQueue, canApplyQueuedSubstitution, resolveFinalScoreForCompletion } from './live-tracker-integrity.js?v=5';
 import { resolveFinalScore, resolveSummaryRecipient } from './live-tracker-email.js?v=2';
-import { commitStandardTrackerFinishData, resetStandardTrackerData } from './track-finish.js?v=7';
+import { commitStandardTrackerFinishData, resetStandardTrackerData } from './track-finish.js?v=8';
 import { getLiveStatsEpoch, readLiveStatsForWrite, liveStatsMatchEpoch } from './live-aggregate-stats.js?v=2';
 import { getPrivatePlayerStatIds } from './stat-leaderboards.js?v=4';
 import { hasScorekeepingTeamAccess } from './team-access.js?v=44339';
@@ -699,28 +699,31 @@ function generateEmailRecap() {
 }
 
 async function saveAndComplete() {
-  const rawFinalHome = parseInt(els.homeFinal.value, 10);
-  const rawFinalAway = parseInt(els.awayFinal.value, 10);
-  const requestedHome = Number.isNaN(rawFinalHome) ? state.home : rawFinalHome;
-  const requestedAway = Number.isNaN(rawFinalAway) ? state.away : rawFinalAway;
-  const resolvedFinalScore = resolveFinalScoreForCompletion({
-    requestedHome,
-    requestedAway,
-    liveHome: state.home,
-    liveAway: state.away,
-    log: state.log,
-    scoreLogIsComplete: state.scoreLogIsComplete
-  });
-  let finalHome = resolvedFinalScore.home;
-  let finalAway = resolvedFinalScore.away;
-
-  if (resolvedFinalScore.reconciled && resolvedFinalScore.mismatch) {
-    addLog(`Score reconciled from ${requestedHome}-${requestedAway} to ${resolvedFinalScore.home}-${resolvedFinalScore.away} based on scoring events`);
-  }
-  const summary = els.notesFinal.value.trim();
-  const sendEmail = els.finishSendEmail?.checked;
+  if (isFinishing || els.finishSave.disabled) return;
+  els.finishSave.disabled = true;
 
   try {
+    const rawFinalHome = parseInt(els.homeFinal.value, 10);
+    const rawFinalAway = parseInt(els.awayFinal.value, 10);
+    const requestedHome = Number.isNaN(rawFinalHome) ? state.home : rawFinalHome;
+    const requestedAway = Number.isNaN(rawFinalAway) ? state.away : rawFinalAway;
+    const resolvedFinalScore = resolveFinalScoreForCompletion({
+      requestedHome,
+      requestedAway,
+      liveHome: state.home,
+      liveAway: state.away,
+      log: state.log,
+      scoreLogIsComplete: state.scoreLogIsComplete
+    });
+    let finalHome = resolvedFinalScore.home;
+    let finalAway = resolvedFinalScore.away;
+
+    if (resolvedFinalScore.reconciled && resolvedFinalScore.mismatch) {
+      addLog(`Score reconciled from ${requestedHome}-${requestedAway} to ${resolvedFinalScore.home}-${resolvedFinalScore.away} based on scoring events`);
+    }
+    const summary = els.notesFinal.value.trim();
+    const sendEmail = els.finishSendEmail?.checked;
+
     const latestGame = await getGame(currentTeamId, currentGameId);
     if (isCancelledGame(latestGame || currentGame)) {
       alert('Cancelled games cannot be completed. Restore or reschedule the game before saving stats.');
@@ -753,6 +756,7 @@ async function saveAndComplete() {
       teamId: currentTeamId,
       gameId: currentGameId,
       currentUserUid: currentUser.uid,
+      serverTimestamp,
       gameLog: state.log,
       players: roster,
       playerStatsByPlayerId: state.stats,
@@ -784,6 +788,8 @@ async function saveAndComplete() {
   } catch (error) {
     console.error('Error finishing game:', error);
     alert('Error finishing game: ' + error.message);
+  } finally {
+    if (!isFinishing) els.finishSave.disabled = false;
   }
 }
 

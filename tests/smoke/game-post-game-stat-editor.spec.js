@@ -3239,7 +3239,7 @@ test("configured basketball period scores use tracker Finish events and reject a
   scenario.periodEvents = [];
   await commitStandardTrackerFinishData({
     teamId: scenario.team.id, gameId: scenario.game.id, currentUserUid: "coach-1",
-    expectedEpoch: getLiveStatsEpoch(scenario.game), gameLog,
+    expectedEpoch: getLiveStatsEpoch(scenario.game), gameLog, serverTimestamp: () => 2000,
     finalHome: 8, finalAway: 5, statTrackerConfig: scenario.config,
     doc: (_db, ...segments) => ({ path: segments.join("/") }),
     runTransaction: (_db, run) => run({

@@ -96,6 +96,7 @@ async function runFinishSave({ eventCount, rosterCount }) {
         teamId: 'team-1',
         gameId: 'game-1',
         currentUserUid: 'coach-1',
+        serverTimestamp: () => 'server timestamp',
         gameLog: buildGameLog(eventCount),
         players: buildRoster(rosterCount),
         playerStatsByPlayerId: {},
@@ -253,6 +254,7 @@ describe('standard tracker finish batch limits', () => {
             teamId: 'team-1',
             gameId: 'game-1',
             currentUserUid: 'coach-1',
+            serverTimestamp: () => 'server timestamp',
             gameLog: [],
             players: [
                 { id: 'p1', name: 'Ava', number: '3' },
@@ -313,6 +315,7 @@ describe('standard tracker finish batch limits', () => {
             teamId: 'team-1',
             gameId: 'game-1',
             currentUserUid: 'coach-1',
+            serverTimestamp: () => 'server timestamp',
             gameLog: [],
             players: [{ id: 'p1', name: 'Ava', number: '3' }],
             playerStatsByPlayerId: { p1: { pts: 8, effort: 4 } },
@@ -355,6 +358,7 @@ describe('standard tracker finish batch limits', () => {
             teamId: 'team-1',
             gameId: 'game-1',
             currentUserUid: 'coach-1',
+            serverTimestamp: () => 'server timestamp',
             gameLog: [],
             players: [{ id: 'p1', name: 'Ava', number: '3' }],
             playerStatsByPlayerId: { p1: { pts: 8 } },
@@ -415,6 +419,7 @@ describe('standard tracker finish batch limits', () => {
             teamId: 'team-1',
             gameId: 'game-1',
             currentUserUid: 'coach-1',
+            serverTimestamp: () => 'server timestamp',
             gameLog: [{ text: 'Ava made a basket', clock: '03:21', period: 'Q4', ts: 99 }],
             players: [
                 { id: 'p1', name: 'Ava', num: '23' },
@@ -482,6 +487,7 @@ describe('standard tracker finish batch limits', () => {
             teamId: 'team-1',
             gameId: 'game-1',
             currentUserUid: 'coach-1',
+            serverTimestamp: () => 'server timestamp',
             gameLog: buildGameLog(499),
             players: buildRoster(905),
             playerStatsByPlayerId: {},
@@ -518,6 +524,7 @@ describe('standard tracker finish batch limits', () => {
             teamId: 'team-1',
             gameId: 'game-1',
             currentUserUid: 'coach-1',
+            serverTimestamp: () => 'server timestamp',
             gameLog: [
                 { text: 'Ava made a basket', clock: '05:11', period: 'Q2', ts: 123 },
                 { text: 'Ava drew a foul', clock: '04:58', period: 'Q2', ts: 124 }
@@ -606,7 +613,7 @@ describe('standard tracker finish batch limits', () => {
         const helperAwaitIndex = source.indexOf('await commitStandardTrackerFinishData({', saveAndCompleteIndex);
         const catchIndex = source.indexOf('} catch (error) {', helperAwaitIndex);
 
-        expect(source).toContain("import { commitStandardTrackerFinishData, resetStandardTrackerData } from './track-finish.js?v=7';");
+        expect(source).toContain("import { commitStandardTrackerFinishData, resetStandardTrackerData } from './track-finish.js?v=8';");
         expect(helperAwaitIndex).toBeGreaterThan(saveAndCompleteIndex);
         expect(source.indexOf('includeTimeMs: true', helperAwaitIndex)).toBeGreaterThan(helperAwaitIndex);
         expect(source.indexOf('const batch = writeBatch(db);', saveAndCompleteIndex)).toBe(-1);
@@ -616,7 +623,7 @@ describe('standard tracker finish batch limits', () => {
     it('wires the production track.html submit path through the tested finish helper before success-only side effects', () => {
         const source = readFileSync(new URL('../../track.html', import.meta.url), 'utf8');
 
-        expect(source).toContain("import { commitStandardTrackerFinishData, resetStandardTrackerData } from './js/track-finish.js?v=7';");
+        expect(source).toContain("import { commitStandardTrackerFinishData, resetStandardTrackerData } from './js/track-finish.js?v=8';");
         expect(source).toContain('await commitStandardTrackerFinishData({');
         expect(source).toContain('gameState.playerParticipationByPlayerId[doc.id]');
 
@@ -643,13 +650,14 @@ describe('standard tracker finish batch limits', () => {
         expect(gameRedirectIndex).toBeLessThan(catchIndex);
     });
 
-    it('keeps the beta basketball tracker on-page when the finish commit rejects', async () => {
+    it.each([false, true])('guards a pending Beta finish and retries after failure (email=%s)', async sendEmail => {
         const source = readFileSync(new URL('../../js/track-basketball.js', import.meta.url), 'utf8');
         const body = extractBlockBody(source, 'async function saveAndComplete()');
         const finishError = new Error('Firestore rejected finalization');
         const commitStandardTrackerFinishDataMock = vi.fn().mockRejectedValue(finishError);
         const alertMock = vi.fn();
         const setTimeoutMock = vi.fn();
+        const navigate = vi.fn();
         const context = {
             addLog: vi.fn(),
             alert: alertMock,
@@ -668,7 +676,8 @@ describe('standard tracker finish batch limits', () => {
                 homeFinal: { value: '42' },
                 awayFinal: { value: '39' },
                 notesFinal: { value: 'Closed strong.' },
-                finishSendEmail: { checked: true }
+                finishSendEmail: { checked: sendEmail },
+                finishSave: { disabled: false }
             },
             generateEmailBody: vi.fn(() => 'Email body'),
             getGame: vi.fn().mockResolvedValue({ status: 'scheduled' }),
@@ -692,8 +701,9 @@ describe('standard tracker finish batch limits', () => {
                 scoreLogIsComplete: true,
                 stats: { p1: { pts: 12, ast: 3, time: 90000 } }
             },
-            window: { location: { href: 'track-basketball.html#teamId=team-1&gameId=game-1' } },
+            window: { location: { set href(destination) { navigate(destination); } } },
             runTransaction: vi.fn(),
+            serverTimestamp: vi.fn(),
             getLiveStatsEpoch: () => '',
             writeBatch: vi.fn()
         };
@@ -707,10 +717,34 @@ describe('standard tracker finish batch limits', () => {
         }));
         expect(alertMock).toHaveBeenCalledWith('Error finishing game: Firestore rejected finalization');
         expect(context.isFinishing).toBe(false);
-        expect(context.window.location.href).toBe('track-basketball.html#teamId=team-1&gameId=game-1');
+        expect(navigate).not.toHaveBeenCalled();
+        expect(context.els.finishSave.disabled).toBe(false);
+        expect(context.els.notesFinal.value).toBe('Closed strong.');
         expect(setTimeoutMock).not.toHaveBeenCalled();
         expect(context.generateEmailBody).not.toHaveBeenCalled();
         expect(context.resolveSummaryRecipient).not.toHaveBeenCalled();
+
+        let resolveSave;
+        commitStandardTrackerFinishDataMock.mockReturnValue(new Promise(resolve => { resolveSave = resolve; }));
+        const pending = runBodyWithContext(body, context);
+        const duplicate = runBodyWithContext(body, context);
+        expect(context.els.finishSave.disabled).toBe(true);
+        await duplicate;
+        expect(commitStandardTrackerFinishDataMock).toHaveBeenCalledTimes(2);
+        expect(navigate).not.toHaveBeenCalled();
+        resolveSave();
+        await pending;
+        expect(context.els.finishSave.disabled).toBe(true);
+        if (sendEmail) {
+            expect(navigate).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^mailto:/));
+            expect(setTimeoutMock).toHaveBeenCalledTimes(1);
+            setTimeoutMock.mock.calls[0][0]();
+            expect(navigate).toHaveBeenCalledTimes(2);
+        } else {
+            expect(setTimeoutMock).not.toHaveBeenCalled();
+            expect(navigate).toHaveBeenCalledTimes(1);
+        }
+        expect(navigate).toHaveBeenLastCalledWith(gameDestination);
     });
 });
 
@@ -800,6 +834,7 @@ async function setupFinishDialog({ notificationEmail = 'team@example.test', summ
         players: [],
         resolveSummaryRecipient,
         runTransaction: vi.fn(),
+        serverTimestamp: vi.fn(),
         setTimeout,
         window: {
             addEventListener: (event, listener) => {
