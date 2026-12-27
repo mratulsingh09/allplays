@@ -1339,15 +1339,13 @@ function getDefaultDestination(
   return 'stay';
 }
 
-function defaultRunnerCause(result: string, from: RunnerMoveDraft['from'], to: RunnerDestination): DiamondRunnerAdvanceCause {
-  if (result === 'strikeout' && from === 'batter' && to === 'out') return 'other';
-  if (isDiamondDroppedThirdStrikeAdvance(result, to)) return 'other';
+function defaultRunnerCause(result: string, _from: RunnerMoveDraft['from'], to: RunnerDestination): DiamondRunnerAdvanceCause {
+  if (result === 'strikeout' || result === 'dropped_third_strike') return 'other';
   if (result === 'walk' || result === 'intentional_walk') return 'walk';
   if (result === 'hit_by_pitch') return 'hit_by_pitch';
   if (result === 'reached_on_error') return 'error';
   if (result === 'interference') return 'obstruction';
   if (to === 'out' && ['fielders_choice', 'double_play', 'triple_play'].includes(result)) return 'force_out';
-  if (result === 'dropped_third_strike') return 'other';
   return 'batted_ball';
 }
 

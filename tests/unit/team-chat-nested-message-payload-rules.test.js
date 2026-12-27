@@ -5,7 +5,7 @@ import {
     assertSucceeds,
     initializeTestEnvironment
 } from '@firebase/rules-unit-testing';
-import { collection, deleteDoc, doc, getDoc, getDocs, query, serverTimestamp, setDoc, Timestamp, updateDoc, where } from 'firebase/firestore';
+import { collection, deleteDoc, doc, getDoc, getDocFromServer, getDocs, getDocsFromServer, query, runTransaction, serverTimestamp, setDoc, Timestamp, updateDoc, where } from 'firebase/firestore';
 
 const rules = readFileSync(new URL('../../firestore.rules', import.meta.url), 'utf8');
 const dbSource = readFileSync(new URL('../../js/db.js', import.meta.url), 'utf8');
@@ -423,6 +423,171 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('nested team chat message 
         };
     }
 
+    function staffRef(firestore, teamId = 'team-1', conversationId = staffConversationId) {
+        return doc(firestore, 'teams', teamId, 'chatConversations', conversationId);
+    }
+
+    describe('missing canonical Staff only conversation', () => {
+        function signedIn(uid, email, email_verified = true) {
+            return testEnv.authenticatedContext(uid, { email, email_verified }).firestore();
+        }
+
+        function staffConversationPayload(milliseconds = 1700000000000) {
+            const now = Timestamp.fromMillis(milliseconds);
+            return {
+                type: 'group',
+                name: 'Staff only',
+                participantIds: [],
+                participantRoles: ['staff'],
+                mutedBy: [],
+                createdAt: now,
+                updatedAt: now
+            };
+        }
+
+        async function expectDenied(request) {
+            await expect(request).rejects.toMatchObject({ code: 'permission-denied' });
+        }
+
+        beforeEach(async () => {
+            await testEnv.withSecurityRulesDisabled(async (context) => {
+                const firestore = context.firestore();
+                await deleteDoc(staffRef(firestore));
+                await setDoc(doc(firestore, 'teams/team-1'), {
+                    adminEmails: ['coach@example.com', ' padded@example.com '],
+                    teamPermissions: { scorekeeping: { mode: 'selected', memberIds: ['scorekeeper-1'] } }
+                }, { merge: true });
+                await setDoc(doc(firestore, 'teams/team-2'), { ownerId: 'owner-2' });
+                await setDoc(doc(firestore, 'teams/fallback-team'), {
+                    ownerId: '',
+                    ownerEmail: 'fallback@example.com'
+                });
+                await setDoc(doc(firestore, 'users/user-2'), {
+                    parentTeamIds: ['team-1', 'team-2']
+                }, { merge: true });
+                await setDoc(doc(firestore, 'users/coach-only'), {
+                    coachOf: ['team-1'],
+                    roles: ['coach'],
+                    isAdmin: false
+                });
+                await setDoc(doc(firestore, 'teams/team-1/players/player-1'), { userId: 'player-1' });
+            });
+        });
+
+        it.each([
+            ['verified UID owner', 'owner-1', 'owner@example.com', true, 'team-1'],
+            ['unverified UID owner', 'owner-1', 'owner@example.com', false, 'team-1'],
+            ['verified fallback owner', 'fallback-owner', 'fallback@example.com', true, 'fallback-team'],
+            ['verified team assistant', 'coach-1', 'coach@example.com', true, 'team-1'],
+            ['verified padded-list assistant', 'padded-1', 'padded@example.com', true, 'team-1'],
+            ['platform admin', 'global-1', 'global@example.com', true, 'team-1']
+        ])('lets the %s confirm absence without writing', async (_role, uid, email, verified, teamId) => {
+            const firestore = signedIn(uid, email, verified);
+            const ref = staffRef(firestore, teamId);
+            expect((await getDocFromServer(ref)).exists()).toBe(false);
+            expect(await runTransaction(firestore, async (transaction) => {
+                return (await transaction.get(ref)).exists();
+            })).toBe(false);
+            expect((await getDocFromServer(ref)).exists()).toBe(false);
+            await testEnv.withSecurityRulesDisabled(async (context) => {
+                expect((await getDocFromServer(staffRef(context.firestore(), teamId))).exists()).toBe(false);
+            });
+        });
+
+        it.each([
+            ['parent', 'parent-1', 'parent@example.com'],
+            ['second parent linked to both teams', 'user-2', 'user2@example.com'],
+            ['player', 'player-1', 'player@example.com'],
+            ['scorekeeper', 'scorekeeper-1', 'scorekeeper@example.com'],
+            ['coach designation only', 'coach-only', 'coach-only@example.com'],
+            ['unverified listed assistant', 'coach-1', 'coach@example.com', false],
+            ['newcomer', 'newcomer-1', 'newcomer@example.com'],
+            ['anonymous visitor', null, null]
+        ])('denies the missing get: %s', async (_role, uid, email, verified) => {
+            const firestore = uid
+                ? signedIn(uid, email, verified)
+                : testEnv.unauthenticatedContext().firestore();
+            await expectDenied(getDocFromServer(staffRef(firestore)));
+        });
+
+        it('denies unverified email-only ownership and confines a second UID owner to their own team', async () => {
+            const fallback = signedIn('fallback-owner', 'fallback@example.com', false);
+            await expectDenied(getDocFromServer(staffRef(fallback, 'fallback-team')));
+
+            const owner = signedIn('owner-2', 'owner2@example.com');
+            await expectDenied(getDocFromServer(staffRef(owner)));
+            expect((await getDocFromServer(staffRef(owner, 'team-2'))).exists()).toBe(false);
+        });
+
+        it('denies missing noncanonical IDs and a missing team', async () => {
+            const coach = signedIn('coach-1', 'coach@example.com');
+            for (const id of ['direct_coach-1__owner-1', 'legacy_staff', 'group_role%3astaff', 'group_role:staff']) {
+                await expectDenied(getDocFromServer(staffRef(coach, 'team-1', id)));
+            }
+            const globalAdmin = signedIn('global-1', 'global@example.com');
+            await expectDenied(getDocFromServer(staffRef(globalAdmin, 'missing-team')));
+        });
+
+        it('applies existing document checks on subsequent reads from the same client', async () => {
+            const coachRef = staffRef(signedIn('coach-1', 'coach@example.com'));
+            const parentRef = staffRef(signedIn('parent-1', 'parent@example.com'));
+            const seed = (payload) => testEnv.withSecurityRulesDisabled((context) =>
+                setDoc(staffRef(context.firestore()), payload)
+            );
+            expect((await getDocFromServer(coachRef)).exists()).toBe(false);
+            await expectDenied(getDocFromServer(parentRef));
+
+            await seed({ type: 'group', name: 'Unrelated group', participantIds: ['parent-1'] });
+            await expectDenied(getDocFromServer(coachRef));
+            await expectDenied(getDocFromServer(parentRef));
+
+            const payload = staffConversationPayload();
+            await seed(payload);
+            expect((await getDocFromServer(coachRef)).data()).toEqual(payload);
+            await expectDenied(getDocFromServer(parentRef));
+        });
+
+        it('does not authorize nested message operations or broaden conversation queries', async () => {
+            await testEnv.withSecurityRulesDisabled((context) =>
+                setDoc(messageRef(context.firestore(), staffConversationId, 'orphan'), { text: 'Staff update' })
+            );
+            const coach = signedIn('coach-1', 'coach@example.com');
+            const parent = signedIn('parent-1', 'parent@example.com');
+            const anonymous = testEnv.unauthenticatedContext().firestore();
+            const conversations = (firestore) => collection(firestore, 'teams/team-1/chatConversations');
+            const groupQuery = (firestore) => query(conversations(firestore), where('type', '==', 'group'));
+
+            await expectDenied(getDocFromServer(messageRef(coach, staffConversationId, 'orphan')));
+            await expectDenied(getDocsFromServer(collection(staffRef(coach), 'chatMessages')));
+            await assertFails(setDoc(messageRef(coach, staffConversationId, 'new-staff-message'), staffPayload()));
+            await expectDenied(getDocsFromServer(groupQuery(anonymous)));
+            await expectDenied(getDocsFromServer(query(
+                conversations(parent), where('participantRoles', 'array-contains', 'staff')
+            )));
+            const allowed = await getDocsFromServer(groupQuery(coach));
+            expect(allowed.docs.map((snapshot) => snapshot.id)).toEqual([directConversationId, legacyTwoPersonGroupId]);
+        });
+
+        it('keeps current merge-create authorization and preserves the winner of a stale create', async () => {
+            const first = staffRef(signedIn('coach-1', 'coach@example.com'));
+            const second = staffRef(signedIn('owner-1', 'owner@example.com'));
+            const parent = staffRef(signedIn('parent-1', 'parent@example.com'));
+            const winner = staffConversationPayload();
+            const staleCreate = staffConversationPayload(1700000001000);
+
+            expect((await getDocFromServer(first)).exists()).toBe(false);
+            expect((await getDocFromServer(second)).exists()).toBe(false);
+            await assertFails(setDoc(parent, winner, { merge: true }));
+            await assertSucceeds(setDoc(first, winner, { merge: true }));
+            expect((await getDocFromServer(second)).data()).toEqual(winner);
+
+            await assertFails(setDoc(second, staleCreate, { merge: true }));
+            await assertFails(updateDoc(parent, { mutedBy: ['parent-1'] }));
+            await assertFails(deleteDoc(parent));
+            expect((await getDocFromServer(first)).data()).toEqual(winner);
+        });
+    });
+
     it('allows canonical targeted-group and staff payloads', async () => {
         const parentDb = authedFirestore('parent-1', 'parent@example.com');
         const coachDb = authedFirestore('coach-1', 'coach@example.com');
@@ -802,7 +967,10 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('nested team chat message 
             });
         });
 
-        const adminDb = authedFirestore('coach-1', 'coach@example.com');
+        const adminDb = testEnv.authenticatedContext('coach-1', {
+            email: 'coach@example.com',
+            email_verified: true
+        }).firestore();
         const ownerDb = authedFirestore('owner-1', 'owner@example.com');
         const globalAdminDb = authedFirestore('global-1', 'global@example.com');
         const parentDb = authedFirestore('parent-1', 'parent@example.com');
@@ -822,7 +990,8 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('nested team chat message 
         await assertFails(setDoc(adminConversationRef, canonicalPayload({ unexpected: true })));
 
         await assertSucceeds(setDoc(adminConversationRef, canonicalPayload()));
-        await assertSucceeds(getDoc(messageRef(adminDb, staffConversationId, 'legacy-staff-message')));
+        const history = await getDocFromServer(messageRef(adminDb, staffConversationId, 'legacy-staff-message'));
+        expect(history.data()).toEqual({ text: 'Staff update' });
         await assertSucceeds(getDocs(collection(adminDb, `teams/team-1/chatConversations/${staffConversationId}/chatMessages`)));
         await assertFails(getDoc(messageRef(parentDb, staffConversationId, 'legacy-staff-message')));
 

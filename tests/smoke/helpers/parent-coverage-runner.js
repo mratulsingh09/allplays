@@ -17,6 +17,8 @@ import {
 import {
     createFirebaseRestSession,
     findFirestoreDocumentsByStringField,
+    findFirestoreDocumentsByStringFields,
+    getFirestoreDocumentPath,
     getFirestoreStringField
 } from './firebase-rest.js';
 
@@ -257,6 +259,178 @@ export async function clickAndExpectGoogleAuth(page, target, timeout = 20_000) {
     });
 }
 
+export const P32_AWARD_TITLE = 'AllPlays QA Parent Census Award';
+
+export function resolveP32Award(documents, teamId, playerId) {
+    const awards = documents.filter((doc) => getFirestoreStringField(doc, 'title') === P32_AWARD_TITLE);
+    if (awards.length !== 1 || getFirestoreStringField(awards[0], 'status') !== 'published' ||
+        getFirestoreStringField(awards[0], 'playerId') !== playerId) {
+        throw new Error('P32 requires one published synthetic award for the linked fixture player');
+    }
+    const [collection, ownerTeam, subcollection, certificateId, ...rest] = getFirestoreDocumentPath(awards[0]).split('/');
+    if (collection !== 'teams' || ownerTeam !== teamId || subcollection !== 'certificates' ||
+        !certificateId || rest.length) {
+        throw new Error('P32 award is outside the protected fixture team');
+    }
+    return { teamId, certificateId };
+}
+
+export async function queryP32Award(session, teamId, playerId, fetchImpl) {
+    if (!teamId || !playerId || teamId.includes('/') || playerId.includes('/')) throw new Error('P32 fixture identity is incomplete');
+    // Include both constraints on the server: Firestore rules authorize this query
+    // only for published awards of a player linked to the signed-in parent.
+    const documents = await findFirestoreDocumentsByStringFields(session, 'teams/' + teamId + '/certificates', {
+        playerId,
+        status: 'published'
+    }, { matchAllOnServer: true, fetchImpl });
+    return resolveP32Award(documents, teamId, playerId);
+}
+
+async function auditP32Award(appBaseUrl, teamId, playerId) {
+    try {
+        const session = await createFirebaseRestSession({ appBaseUrl, ...actorCredentials('primary') });
+        return await queryP32Award(session, teamId, playerId);
+    } catch {
+        throw new Error('P32 synthetic award fixture is missing, ambiguous or not readable by the linked parent');
+    }
+}
+
+export async function clickAndExpectDownload(page, target) {
+    const downloadPromise = page.waitForEvent('download', { timeout: 20_000 });
+    await target.click();
+    const download = await downloadPromise;
+    try {
+        expect(download.suggestedFilename()).toMatch(/\.(?:ics|pdf)$/i);
+    } finally {
+        await download.cancel().catch(() => {});
+    }
+}
+
+function p32ViewerMatches(rawUrl, origin, { teamId, certificateId }) {
+    const url = new URL(rawUrl);
+    const params = new URLSearchParams(url.hash.slice(1));
+    return url.origin === origin && !url.username && !url.password &&
+        url.pathname === '/certificates.html' && !url.search &&
+        [...params].length === 2 &&
+        params.get('teamId') === teamId && params.get('certificateId') === certificateId;
+}
+
+async function withP32Timeout(operation, timeout) {
+    let timer;
+    try {
+        return await Promise.race([
+            operation,
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error('P32 browser event timed out')), timeout);
+            })
+        ]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+export async function openP32AwardAndDownload(page, appBaseUrl, award, timeout = 20_000) {
+    const origin = new URL(appBaseUrl).origin;
+    const popups = [];
+    const openerDownloads = [];
+    const viewerDownloads = [];
+    let signalHandoff, signalExport;
+    const handoff = new Promise((resolve) => { signalHandoff = resolve; });
+    const exported = new Promise((resolve) => { signalExport = resolve; });
+    const onPopup = (popup) => { popups.push(popup); signalHandoff(); };
+    const onOpenerDownload = (download) => { openerDownloads.push(download); signalHandoff(); };
+    const onViewerDownload = (download) => { viewerDownloads.push(download); signalExport(download); };
+    let viewer;
+    try {
+        if (!award?.teamId || !award?.certificateId) throw new Error('P32 fixture was not audited');
+        await assertAllowedPage(page, appBaseUrl, 'P32');
+        if (new URL(page.url()).hash !== '#/parent-tools/certificates') {
+            throw new Error('P32 must begin export on the bare parent awards route');
+        }
+        const title = page.getByText(P32_AWARD_TITLE, { exact: true });
+        const card = page.locator('section').filter({ has: title });
+        const open = card.getByRole('button', { name: 'Open', exact: true });
+        await expect(title).toHaveCount(1, { timeout });
+        await expect(card).toHaveCount(1, { timeout });
+        await expect(title).toBeVisible({ timeout });
+
+        page.on('popup', onPopup);
+        page.on('download', onOpenerDownload);
+        // Await the click itself too, so we do not detach handlers while a click
+        // that can still produce a popup or download is in flight.
+        await open.click({ timeout });
+        await withP32Timeout(handoff, timeout);
+        if (popups.length !== 1 || openerDownloads.length) throw new Error('P32 requires one viewer popup');
+        [viewer] = popups;
+        if (viewer.url() === 'about:blank') {
+            await viewer.waitForURL((url) => url.href !== 'about:blank', { waitUntil: 'domcontentloaded', timeout });
+        } else {
+            await viewer.waitForLoadState('domcontentloaded', { timeout });
+        }
+        if (!p32ViewerMatches(viewer.url(), origin, award)) throw new Error('P32 viewer did not match the audited award');
+
+        viewer.on('download', onViewerDownload);
+        const png = viewer.getByRole('button', { name: 'PNG', exact: true }).and(viewer.locator('#cert-parent-png-btn'));
+        await expect(png).toBeVisible({ timeout });
+        if (!p32ViewerMatches(viewer.url(), origin, award)) throw new Error('P32 viewer changed before export');
+        await png.click({ timeout });
+        const download = await withP32Timeout(exported, timeout);
+        if (!/\.png$/i.test(download.suggestedFilename()) ||
+            await withP32Timeout(download.failure(), timeout) !== null ||
+            viewerDownloads.length !== 1 || popups.length !== 1 || openerDownloads.length ||
+            !p32ViewerMatches(viewer.url(), origin, award)) {
+            throw new Error('P32 did not complete one PNG download from the audited viewer');
+        }
+        await assertAllowedPage(page, appBaseUrl, 'P32');
+    } catch {
+        // Never include Playwright messages with DOM, URL, fixture IDs or filenames.
+        throw new Error('P32 clickAndExpectDownload failed on /parent-tools/certificates');
+    } finally {
+        page.off('popup', onPopup);
+        page.off('download', onOpenerDownload);
+        viewer?.off('download', onViewerDownload);
+        await Promise.all([...openerDownloads, ...viewerDownloads].map(async (download) => {
+            await download.cancel().catch(() => {});
+            await download.delete().catch(() => {});
+        }));
+        await Promise.all(popups.map((popup) => popup.close().catch(() => {})));
+    }
+}
+
+export async function restoreHouseholdAccess(page, email, appBaseUrl, reload, runMarker) {
+    const marker = runMarker?.trim();
+    if (!marker) throw new Error('run-scoped household restoration marker is unavailable');
+    const escapedMarker = marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const relation = page.getByText(new RegExp(`^${escapedMarker}\\s+for\\s+`, 'i'));
+    await assertAllowedPage(page, appBaseUrl, 'P27');
+    const household = page.locator('section').filter({
+        has: page.getByRole('heading', {
+            name: /^(Active household access|Pending parent & caregiver invites)$/
+        })
+    });
+    const revoke = household.locator('.rounded-xl').filter({
+        has: page.getByText(email, { exact: true })
+    }).filter({ has: relation }).getByRole('button', { name: /^Revoke .+ access to .+$/ }).filter({ visible: true });
+    // Count actual controls, not email occurrences: a linked contact may have
+    // the same email, and two matching revoke controls must remain ambiguous.
+    await expect(revoke, 'bounded household restoration target is unavailable or ambiguous')
+        .toHaveCount(1, { timeout: 20_000 });
+    await revoke.click();
+    const dialog = page.getByRole('dialog', { name: 'Revoke household access?', exact: true });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('button', { name: 'Revoke access', exact: true }).click();
+    await expect(page.getByText('Household access revoked.', { exact: true })).toBeVisible({ timeout: 20_000 });
+    await expect(revoke).toHaveCount(0);
+
+    await reload();
+    await assertAllowedPage(page, appBaseUrl, 'P27');
+    // A real linked-player option proves the household model loaded; the UI
+    // also renders empty membership lists before loading or on load failure.
+    const linkedPlayer = page.getByRole('combobox', { name: 'Linked player', exact: true });
+    await expect(linkedPlayer.locator('option[value*="::"]').first()).toBeAttached({ timeout: 20_000 });
+    await expect(revoke).toHaveCount(0);
+}
+
 export async function createParentCoverageRuntime(browser, contract, appBaseUrl) {
     const actors = new Map();
     const rememberedControls = new Map();
@@ -270,6 +444,9 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         variables.RUN_MARKER += `-${randomUUID()}`;
     }
     const secrets = getParentCoverageSecrets();
+    const p32Award = contract.workflowId === 'P32'
+        ? await auditP32Award(appBaseUrl, variables.TEAM_ID, variables.PLAYER_ID)
+        : null;
     const controlledNavigationDepth = new WeakMap();
     const controlledLifecycleClickWorkflows = new Set(['P02', 'P08', 'P37']);
 
@@ -715,26 +892,13 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
             return;
         }
         if (step.action === 'restoreHouseholdAccess') {
-            const lifecycleEmail = actorCredentials('lifecycle').email;
-            const restorationNames = ['Cancel invite', 'Revoke access'];
-            const anchors = page.getByText(lifecycleEmail, { exact: true });
-            await expect(anchors).toHaveCount(1, { timeout: 20_000 });
-            const container = anchors.locator(
-                'xpath=ancestor-or-self::*[self::article or self::li or self::tr or @role="row" or @role="listitem" or @data-testid][1]'
-            );
-            await expect(container).toHaveCount(1, { timeout: 20_000 });
-            const candidates = [
-                container.getByRole('button', { name: 'Cancel invite', exact: true }),
-                container.getByRole('button', { name: 'Revoke access', exact: true })
-            ];
-            const visible = [];
-            for (const candidate of candidates) {
-                if (await candidate.count() === 1 && await candidate.isVisible()) visible.push(candidate);
-            }
-            if (visible.length !== 1) throw new Error('bounded household restoration target is unavailable or ambiguous');
-            await clickCleanupTarget(page, visible[0]);
-            await assertAllowedPage(page, appBaseUrl, contract.workflowId);
-            await assertRelationshipRestored(page, lifecycleEmail, restorationNames, contract.workflowId);
+            await restoreHouseholdAccess(page, actorCredentials('lifecycle').email, appBaseUrl, () =>
+                withControlledNavigation(page, () => page.reload({ waitUntil: 'domcontentloaded' })), variables.RUN_MARKER);
+            return;
+        }
+        if (contract.workflowId === 'P32' && step.action === 'clickAndExpectDownload') {
+            if (!runtime.signedIn) throw new Error('P32 requires primary parent sign-in before exporting');
+            await openP32AwardAndDownload(page, appBaseUrl, p32Award);
             return;
         }
         if (contract.workflowId === 'P33') {
@@ -873,11 +1037,7 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
             break;
         }
         case 'clickAndExpectDownload': {
-            const downloadPromise = page.waitForEvent('download', { timeout: 20_000 });
-            await target.click();
-            const download = await downloadPromise;
-            expect(download.suggestedFilename()).toMatch(/\.(?:ics|pdf)$/i);
-            await download.cancel().catch(() => {});
+            await clickAndExpectDownload(page, target);
             await assertAllowedPage(page, appBaseUrl, contract.workflowId);
             break;
         }

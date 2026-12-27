@@ -9,6 +9,8 @@ import {
   createDiamondLedger,
   executeDiamondCommand,
   reduceDiamondEvent,
+  replayDiamondLedger,
+  projectDiamondStats,
   type DiamondCommand as DomainDiamondCommand,
   type DiamondCommandPayloadMap,
   type DiamondCommandType as DomainDiamondCommandType,
@@ -27,6 +29,9 @@ import type {
 const dictationMocks = vi.hoisted(() => ({
   startNativeSpeechDictation: vi.fn()
 }));
+
+// Do not start the legacy image module's anonymous Firebase sign-in in this scorer fixture.
+vi.mock('../../../../js/firebase-images.js?v=18', () => ({ imageStorage: {}, ensureImageAuth: vi.fn(), requireImageAuth: vi.fn() }));
 
 vi.mock('../lib/dictation', () => ({
   appendDictationTranscript: (current: string, transcript: string) => `${current.trim()} ${transcript.trim()}`.trim(),
@@ -1190,6 +1195,9 @@ describe('DiamondScorebook', () => {
     const scoringRunner = destination.closest('fieldset')!;
     const cause = within(scoringRunner).getByLabelText(/Third .* cause/);
     const rbi = within(scoringRunner).getByRole('checkbox', { name: 'Credit RBI' });
+    expect(cause).toHaveValue('other');
+    expect(rbi).not.toBeChecked();
+    fireEvent.click(rbi);
     expect(rbi).toBeChecked();
 
     fireEvent.change(cause, { target: { value: 'wild_pitch' } });
@@ -2329,6 +2337,305 @@ describe('DiamondScorebook', () => {
       })
     );
   });
+
+  it.each(
+    (['full', 'quick'] as const).flatMap((mode) =>
+      (['single', 'double', 'triple', 'loaded', 'third-out', 'passed-ball'] as const).map((scenario) => ({ mode, scenario }))
+    )
+  )('scores a $mode strikeout with $scenario from review through ledger replay', async ({ mode, scenario }) => {
+    let ledger = createDiamondLedger({
+      teamId: 'team-1',
+      gameId: 'game-1',
+      rulesProfileId: 'baseball-youth',
+      rulesProfileVersion: 1,
+      captureMode: mode
+    });
+    let sequence = 0;
+    const execute = (command: DomainDiamondCommand) => {
+      sequence += 1;
+      const execution = executeDiamondCommand(ledger, command, {
+        actorUid: 'coach-1',
+        eventId: `strikeout-test-${sequence}`,
+        serverTimestampMs: 1_788_000_000_000 + sequence
+      });
+      ledger = execution.ledger;
+      return execution.result;
+    };
+    const setup = <K extends DomainDiamondCommandType>(type: K, payload: DiamondCommandPayloadMap[K]) => {
+      const result = execute({
+        schemaVersion: DIAMOND_SCHEMA_VERSION,
+        commandId: `10000000-0000-4000-8000-${String(sequence + 1).padStart(12, '0')}`,
+        teamId: 'team-1',
+        gameId: 'game-1',
+        expectedRevision: ledger.state.revision,
+        rulesProfileId: 'baseball-youth',
+        rulesProfileVersion: 1,
+        type,
+        payload
+      } as DomainDiamondCommand);
+      expect(result, result.rejection?.message).toMatchObject({ outcome: 'accepted' });
+    };
+    const away = Array.from({ length: 6 }, (_, index) => ({ playerId: `away-${index + 1}`, slot: index + 1 }));
+    const home = [
+      { playerId: 'starter', slot: 1 },
+      { playerId: 'reliever', slot: 2 }
+    ];
+    setup('activate', { initialScorerUid: 'coach-1', captureMode: mode });
+    setup('set_lineup', { side: 'away', entries: away });
+    setup('set_lineup', { side: 'home', entries: home });
+    setup('set_defensive_alignment', {
+      side: 'home',
+      assignments: [
+        { position: 'P', playerId: 'starter' },
+        { position: 'C', playerId: 'reliever' }
+      ]
+    });
+    setup('set_defensive_alignment', { side: 'away', assignments: [{ position: 'P', playerId: 'away-1' }] });
+    setup('start', {});
+    const reach = scenario === 'third-out' ? 'walk' : scenario === 'double' || scenario === 'triple' ? scenario : 'single';
+    const base = reach === 'double' ? 'second' : reach === 'triple' ? 'third' : 'first';
+    for (let index = 0; index < (scenario === 'loaded' ? 3 : 1); index += 1) {
+      setup('record_plate_appearance', {
+        batterId: away[index]!.playerId,
+        pitcherId: 'starter',
+        result: reach,
+        batterAdvance: { to: base, cause: reach === 'walk' ? 'walk' : 'batted_ball' },
+        runnerAdvances: [
+          ...(index >= 1 ? [{ runnerId: away[index - 1]!.playerId, from: 'first', to: 'second', cause: 'batted_ball' } as const] : []),
+          ...(index === 2 ? [{ runnerId: 'away-1', from: 'second', to: 'third', cause: 'batted_ball' } as const] : [])
+        ],
+        outsOnPlay: 0
+      });
+    }
+    const heldMoves = (state: DiamondGameState): DiamondCommandPayloadMap['record_plate_appearance']['runnerAdvances'][number][] =>
+      (['third', 'second', 'first'] as const).flatMap((from) =>
+        state.bases[from] ? [{ runnerId: state.bases[from].runnerId, from, to: 'stay', cause: 'other' } as const] : []
+      );
+    if (scenario === 'third-out') {
+      for (const batterId of ['away-2', 'away-3']) {
+        setup('record_plate_appearance', {
+          batterId,
+          pitcherId: 'starter',
+          result: 'fly_out',
+          batterAdvance: { to: 'out', outKind: 'catch', cause: 'batted_ball' },
+          runnerAdvances: heldMoves(ledger.state),
+          outsOnPlay: 1
+        });
+      }
+    }
+    setup('set_defensive_alignment', {
+      side: 'home',
+      assignments: [
+        { position: 'P', playerId: 'reliever' },
+        { position: 'C', playerId: 'starter' }
+      ]
+    });
+    const snapshotFromState = (state: DiamondGameState) => {
+      const side = state.inning.half === 'top' ? 'away' : 'home';
+      const lineup = side === 'away' ? away : home;
+      const runner = (from: 'first' | 'second' | 'third') => {
+        const item = state.bases[from];
+        return (
+          item && {
+            playerId: item.runnerId,
+            name: item.runnerId,
+            number: null,
+            responsiblePitcherId: item.chargedToPitcherId,
+            reachedOnEventId: item.reachedOnEventId,
+            courtesyForPlayerId: item.courtesyForPlayerId
+          }
+        );
+      };
+      const player = (playerId: string) => ({ playerId, name: playerId, number: null });
+      return buildSnapshot({
+        revision: state.revision,
+        checkpointHash: checkpointForRevision(state.revision),
+        captureMode: mode,
+        inning: state.inning,
+        score: state.score,
+        nextBatterSlot: state.nextBatterSlot,
+        bases: { first: runner('first'), second: runner('second'), third: runner('third') },
+        currentBatter: player(lineup[state.nextBatterSlot[side]]!.playerId),
+        currentPitcher: player(side === 'away' ? 'reliever' : 'away-1'),
+        lineups: {
+          away: away.map((entry) => ({ ...player(entry.playerId), ...entry })),
+          home: home.map((entry) => ({ ...player(entry.playerId), ...entry }))
+        },
+        battingLineup: lineup.map((entry) => ({ ...player(entry.playerId), ...entry })),
+        completeness: { ...buildSnapshot().completeness, authoritativeRevision: state.revision }
+      });
+    };
+    const before = ledger.state;
+    const snapshot = snapshotFromState(before);
+    const fixture = createClient(snapshot);
+    vi.mocked(fixture.client.load).mockImplementation(async () => snapshotFromState(ledger.state));
+    fixture.submitCommand.mockImplementation(async (command) => {
+      const domain = { ...command, rulesProfileId: 'baseball-youth' } as unknown as DomainDiamondCommand;
+      if (domain.type === 'record_plate_appearance' && domain.payload.runnerAdvances.length > 0) {
+        const unchanged = ledger;
+        const rejected = execute({
+          ...domain,
+          payload: {
+            ...domain.payload,
+            runnerAdvances: domain.payload.runnerAdvances.map((advance) => ({ ...advance, cause: 'batted_ball' }))
+          }
+        });
+        expect(rejected.rejection?.code).toBe('runner-cause-result-mismatch');
+        expect(ledger).toBe(unchanged);
+      }
+      const result = execute(domain);
+      if (result.outcome === 'rejected') throw new Error(result.rejection?.message || 'Strikeout fixture command rejected.');
+      const next = snapshotFromState(ledger.state);
+      return { outcome: result.outcome, revision: next.revision, eventId: result.eventId ?? null, snapshot: next, completeness: next.completeness };
+    });
+    const rendered = renderScorebook(snapshot, fixture);
+    const openStrikeout = () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Strikeout' }));
+      return within(screen.getByRole('dialog', { name: 'Review Strikeout' }));
+    };
+    const review = openStrikeout();
+    const expectedMoves = heldMoves(before);
+    expect(review.getAllByLabelText(/ destination$/)).toHaveLength(expectedMoves.length + 1);
+    expect(review.getByLabelText(/Batter .* destination/)).toHaveValue('out');
+    expect(review.getByLabelText(/Batter .* cause/)).toHaveValue('other');
+    for (const { from } of expectedMoves) {
+      expect(review.getByLabelText(new RegExp(`^${from} .* destination$`, 'i'))).toHaveValue('stay');
+      expect(review.getByLabelText(new RegExp(`^${from} .* cause$`, 'i'))).toHaveValue('other');
+    }
+    if (scenario === 'passed-ball') {
+      const destination = review.getByLabelText(/First .* destination/);
+      fireEvent.change(destination, { target: { value: 'second' } });
+      fireEvent.change(destination, { target: { value: 'stay' } });
+      expect(review.getByLabelText(/First .* cause/)).toHaveValue('other');
+      fireEvent.change(destination, { target: { value: 'second' } });
+      fireEvent.change(review.getByLabelText(/First .* cause/), { target: { value: 'passed_ball' } });
+      expectedMoves.splice(0, 1, { ...expectedMoves[0]!, to: 'second', cause: 'passed_ball' });
+    }
+    const confirm = review.getByRole('button', { name: 'Confirm play' });
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    await waitFor(() => expect(fixture.submitCommand).toHaveBeenCalledTimes(1));
+    const [submitted] = fixture.submitCommand.mock.calls[0]!;
+    const batterId = snapshot.currentBatter!.playerId;
+    expect(submitted).toMatchObject({
+      type: 'record_plate_appearance',
+      payload: {
+        batterId,
+        pitcherId: 'reliever',
+        result: 'strikeout',
+        batterAdvance: { to: 'out', cause: 'other', outKind: 'strikeout' },
+        runnerAdvances: expectedMoves,
+        outsOnPlay: 1,
+        runsBattedIn: 0
+      }
+    });
+    expect(ledger.state.revision).toBe(before.revision + 1);
+    expect(ledger.state.inning.outs).toBe(before.inning.outs + 1);
+    expect(ledger.state.score).toEqual(before.score);
+    expect(ledger.state.nextBatterSlot.away).toBe(before.nextBatterSlot.away + 1);
+    expect(ledger.state.bases).toEqual(
+      scenario === 'passed-ball'
+        ? { first: null, second: { ...before.bases.first, reachedOnEventId: ledger.events[ledger.events.length - 1]!.eventId }, third: null }
+        : before.bases
+    );
+    const command = { ...submitted, rulesProfileId: 'baseball-youth' } as unknown as DomainDiamondCommand;
+    const recorded = ledger;
+    expect(execute(command).outcome).toBe('duplicate');
+    expect(execute({ ...command, commandId: '20000000-0000-4000-8000-000000000001' }).rejection?.code).toBe('stale-revision');
+    expect(ledger).toBe(recorded);
+
+    if (scenario === 'third-out') {
+      fireEvent.click(await screen.findByRole('button', { name: 'Advance to bottom 1' }));
+      await screen.findByText(/Half inning advanced\. Authoritative revision/);
+      expect(ledger.state.inning).toMatchObject({ half: 'bottom', outs: 0 });
+      expect(ledger.state.bases).toEqual({ first: null, second: null, third: null });
+    } else {
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Strikeout' })).toBeEnabled());
+    }
+    const reloaded = replayDiamondLedger(ledger).state;
+    expect(reloaded).toEqual(ledger.state);
+    expect(reloaded.score).toEqual(before.score);
+    const stats = projectDiamondStats(ledger);
+    expect(stats.players[batterId]!.raw.batting).toMatchObject({ SO: 1, RBI: 0 });
+    expect(stats.players.reliever!.raw.pitching.SO).toBe(1);
+
+    const next = snapshotFromState(ledger.state);
+    if (scenario === 'third-out') {
+      const nextReview = openStrikeout();
+      expect(nextReview.getByLabelText(/Batter .* starter destination/)).toHaveValue('out');
+      expect(nextReview.getAllByLabelText(/ destination$/)).toHaveLength(1);
+      fireEvent.click(nextReview.getByRole('button', { name: 'Confirm play' }));
+      await waitFor(() => expect(fixture.submitCommand).toHaveBeenCalledTimes(3));
+      expect(fixture.submitCommand.mock.calls[2]![0].payload).toMatchObject({ batterId: 'starter', runnerAdvances: [] });
+      rendered.unmount();
+      renderScorebook(snapshotFromState(reloaded));
+      expect(openStrikeout().getAllByLabelText(/ destination$/)).toHaveLength(1);
+    } else {
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Review Strikeout' })).not.toBeInTheDocument());
+      const nextReview = openStrikeout();
+      expect(nextReview.getByLabelText(`Batter · ${next.currentBatter!.playerId} destination`)).toHaveValue('out');
+      expect(nextReview.getAllByLabelText(/ destination$/)).toHaveLength(expectedMoves.length + 1);
+    }
+  });
+
+  it.each([true, false])(
+    'preserves explicit causes and defaults only missing causes in strikeout corrections (retarget: %s)',
+    async (retarget) => {
+      const snapshot = buildSnapshot();
+      const history = buildPrivateHistoryItems();
+      history[6] = buildPrivateEvent('event-7', 7, {
+        payload: {
+          batterId: 'batter-1',
+          pitcherId: 'pitcher-1',
+          result: 'strikeout',
+          batterAdvance: { to: 'out', cause: 'other', outKind: 'strikeout' },
+          runnerAdvances: [
+            { runnerId: 'runner-3', from: 'third', to: 'stay' },
+            { runnerId: 'runner-1', from: 'first', to: 'second', cause: 'passed_ball' }
+          ],
+          outsOnPlay: 1,
+          runsBattedIn: 0
+        }
+      });
+      const fixture = createClient(snapshot);
+      fixture.loadPrivateHistory.mockResolvedValue(buildPrivateHistoryWindow(history, 7));
+      renderScorebook(snapshot, fixture);
+      fireEvent.click(screen.getByRole('button', { name: 'Load recent private history' }));
+      await screen.findByText(/Complete private history: 7 canonical events/);
+      fireEvent.change(screen.getByLabelText('Correction reason'), { target: { value: 'Verify runner advances.' } });
+      fireEvent.click(screen.getAllByRole('button', { name: 'Replace PA' })[0]!);
+      const review = within(screen.getByRole('dialog', { name: 'Review Strikeout replacement' }));
+      expect(review.getByLabelText(/Third .* cause/)).toHaveValue('other');
+      expect(review.getByLabelText(/First .* cause/)).toHaveValue('passed_ball');
+
+      if (retarget) {
+        const result = review.getByLabelText('Play result');
+        const firstDestination = review.getByLabelText(/First .* destination/);
+        const firstCause = review.getByLabelText(/First .* cause/);
+        for (const next of ['single', 'strikeout', 'single']) {
+          fireEvent.change(result, { target: { value: next } });
+          expect(firstDestination).toHaveValue(next === 'single' ? 'second' : 'stay');
+          expect(firstCause).toHaveValue(next === 'single' ? 'batted_ball' : 'other');
+        }
+      } else {
+        fireEvent.click(review.getByRole('button', { name: 'Confirm correction' }));
+        await waitFor(() => expect(fixture.submitCommand).toHaveBeenCalledTimes(1));
+        expect(fixture.submitCommand.mock.calls[0]![0]).toMatchObject({
+          type: 'supersede_event',
+          payload: {
+            replacement: {
+              payload: {
+                runnerAdvances: [
+                  { runnerId: 'runner-3', from: 'third', to: 'stay', cause: 'other' },
+                  { runnerId: 'runner-1', from: 'first', to: 'second', cause: 'passed_ball' }
+                ]
+              }
+            }
+          }
+        });
+      }
+    }
+  );
 
   it.each(['Strikeout', 'Dropped third strike'])('blocks a live %s reach with first occupied and fewer than two outs', (outcome) => {
     const snapshot = buildSnapshot({ inning: { ...buildSnapshot().inning, outs: 1 } });

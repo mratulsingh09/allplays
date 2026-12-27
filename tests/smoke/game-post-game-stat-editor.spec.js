@@ -4,6 +4,9 @@ import { commitStandardTrackerFinishData } from "../../js/track-finish.js";
 import { getLiveStatsEpoch } from "../../js/live-aggregate-stats.js";
 import { buildDiamondStatConfigSnapshotHash } from "../../js/diamond-stat-presentation.js";
 
+import { splitPlayerStatsByVisibility } from "../../js/stat-leaderboards.js";
+import { catalogEntries, reportCatalogCases } from "../fixtures/report-stat-catalog.js";
+
 const STORE_KEY = "__gamePostGameStatEditorStore";
 
 function createScenario() {
@@ -33,6 +36,7 @@ function createScenario() {
     ],
     config: {
       id: "cfg-1",
+      name: "Basketball",
       columns: ["PTS", "REB", "AST"],
       statDefinitions: [
         {
@@ -313,6 +317,7 @@ async function installMocks(
     anonymousAuth = false,
     accessLevel = "full",
     directAccess = true,
+    realAccess = false,
   } = {},
 ) {
   await page.addInitScript(
@@ -536,7 +541,7 @@ async function installMocks(
             return 'teams/' + teamId + '/games/' + gameId + '/' + name + (docId ? '/' + docId : '');
         }
 
-        function buildSnapshot(path) {
+        function buildSnapshot(path, constraints = []) {
             const store = loadStore();
 
             if (path.endsWith('/aggregatedStats') || path.endsWith('/publicPlayerStats')) {
@@ -568,12 +573,14 @@ async function installMocks(
             if (path.endsWith('/statTrackerConfigs')) {
                 store.configReadCount = (store.configReadCount || 0) + 1;
                 store.configReadPaths = [...(store.configReadPaths || []), path];
+                store.configConstraints = [...(store.configConstraints || []), constraints];
                 saveStore(store);
-                return createSnapshot(store.config ? [[
-                    store.config.id,
-                    store.config,
-                    'teams/' + store.team.id + '/statTrackerConfigs/' + store.config.id
-                ]] : [], store.configMetadata);
+                if (store.rejectCatalog) throw new Error('catalog unavailable');
+                const rows = (store.emptyFirstCatalogRead && store.configReadCount === 1)
+                    ? [] : store.configRows ?? (store.config ? [[store.config.id, store.config]] : []);
+                return createSnapshot((${catalogEntries.toString()})(rows, constraints).map(([id, data]) => [
+                    id, data, path + '/' + id
+                ]), store.configMetadata);
             }
 
             if (path.endsWith('/events')) {
@@ -617,12 +624,12 @@ async function installMocks(
             return { path };
         }
 
-        export function query(ref) {
-            return ref;
+        export function query(ref, ...constraints) {
+            return { ...ref, constraints };
         }
 
-        export function orderBy() {
-            return null;
+        export function orderBy(field, direction = 'asc') {
+            return { field, direction };
         }
 
         export function deleteField() {
@@ -631,6 +638,14 @@ async function installMocks(
 
         export async function getDocs(ref) {
             const store = loadStore();
+            if (ref.path.endsWith('/statTrackerConfigs') && store.holdNextCatalogRead) {
+                store.holdNextCatalogRead = false;
+                saveStore(store);
+                const snapshot = buildSnapshot(ref.path, ref.constraints);
+                return new Promise(resolve => {
+                    window.__RELEASE_STAT_CATALOG__ = () => resolve(snapshot);
+                });
+            }
             if (ref.path.endsWith('/events') && store.holdNextPeriodEvents) {
                 store.holdNextPeriodEvents = false;
                 saveStore(store);
@@ -655,7 +670,7 @@ async function installMocks(
                 }
                 return snapshot;
             }
-            return buildSnapshot(ref.path);
+            return buildSnapshot(ref.path, ref.constraints);
         }
 
         export async function runTransaction(_db, callback) {
@@ -810,12 +825,6 @@ async function installMocks(
         }
     `;
 
-  const liveGameStateModule = `
-        export function resolveLiveStatConfig({ configs = [], game = {} } = {}) {
-            return configs.find((config) => config.id === game.statTrackerConfigId) || configs[0] || null;
-        }
-    `;
-
   const liveGameVideoModule = `
         export function buildHighlightReelPlaylist(clips = []) {
             return clips.filter((clip) => Number.isFinite(clip?.startMs) && Number.isFinite(clip?.endMs) && clip.endMs > clip.startMs && !clip.mediaUrl);
@@ -942,7 +951,7 @@ async function installMocks(
       body: authModule,
     }),
   );
-  await page.route(/\/js\/team-admin-banner\.js(?:\?v=\d+)?$/, (route) =>
+  if (!realAccess) await page.route(/\/js\/team-admin-banner\.js(?:\?v=\d+)?$/, (route) =>
     route.fulfill({
       status: 200,
       contentType: "application/javascript",
@@ -954,13 +963,6 @@ async function installMocks(
       status: 200,
       contentType: "application/javascript",
       body: insightsModule,
-    }),
-  );
-  await page.route(/\/js\/live-game-state\.js\?v=\d+$/, (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: "application/javascript",
-      body: liveGameStateModule,
     }),
   );
   await page.route(/\/js\/live-game-video\.js\?v=\d+$/, (route) =>
@@ -1792,6 +1794,8 @@ test("Diamond report retries an unresolved config and offers a working accessibl
   await expect(retry).toBeVisible();
   await expect(page.getByText("Diamond statistic definitions could not be verified.")).toBeVisible();
   await expect.poll(async () => (await readStore(page)).configReadCount).toBe(2);
+  expect((await readStore(page)).configConstraints).toEqual([[], []]);
+  await expect(page.getByRole("button", { name: /^Edit (Team )?Stats$/i })).toHaveCount(0);
   const box = await retry.boundingBox();
   expect(box?.height).toBeGreaterThanOrEqual(44);
 
@@ -1799,6 +1803,19 @@ test("Diamond report retries an unresolved config and offers a working accessibl
   await expect.poll(() => pageLoads).toBeGreaterThanOrEqual(2);
   await expect(retry).toBeVisible();
   expect(pageErrors).toEqual([]);
+});
+
+test("Diamond retries once on a missing match and renders only activation-pinned public fields", async ({ page }) => {
+  const scenario = createManagerDiamondScenario();
+  scenario.emptyFirstCatalogRead = true;
+  await installMocks(page, scenario, { anonymousAuth: true, accessLevel: "member" });
+  await page.goto("/game.html#teamId=team-1&gameId=game-1");
+  await expect(page.getByText("Diamond scorebook · Public stats · Read only")).toBeVisible();
+  await expect(page.locator("#stats-header-row")).toContainText("Hits");
+  await expect(page.locator("#stats-header-row")).not.toContainText("Pitch count");
+  await expect(page.locator("#team-stats-body")).toContainText("Runs");
+  await expect(page.locator("#team-stats-body")).not.toContainText("Left on base");
+  expect((await readStore(page)).configConstraints).toEqual([[], []]);
 });
 
 test("public match report keeps the team banner separate from both score logos", async ({ page, baseURL }) => {
@@ -3227,7 +3244,10 @@ test("basketball period scores require current, complete and authorized evidence
 
 test("configured basketball period scores use tracker Finish events and reject a later same-ID edit", async ({ page }) => {
   const scenario = createScenario();
-  scenario.config = { id: "cfg-1", columns: ["PTS", "Baskets"], scoringColumn: "Baskets", updatedAt: { seconds: 1 } };
+  scenario.config = { id: "cfg-1", name: "Period config", columns: ["PTS", "Baskets"], scoringColumn: "Baskets", updatedAt: { seconds: 1 } };
+  const earlierConfig = { name: "Earlier config", baseType: "Hockey", columns: ["Goals"] };
+  const periodRows = [["cfg-1", scenario.config], ["earlier", earlierConfig]];
+  scenario.configRows = periodRows;
   const recorded = { Baskets: [[2, 1], [1, 2], [3, 1], [2, 1]], PTS: [[1, 2], [3, 1], [2, 1], [2, 1]] };
   const gameLog = Object.entries(recorded).flatMap(([statKey, quarters]) => quarters.flatMap((sides, period) =>
     sides.map((value, side) => ({
@@ -3261,13 +3281,179 @@ test("configured basketball period scores use tracker Finish events and reject a
     window.__GAME_AUTH_CALLBACK__({ uid: "coach-1" });
   }, { key: STORE_KEY, changes });
   await expect(table.getByRole("cell")).toHaveText(scores);
-  await apply({ configMetadata: { fromCache: true, hasPendingWrites: false } });
-  await expect(page.locator("#game-log > div > div")).toHaveCount(16);
-  await expect(table).toHaveCount(0);
-  await apply({ configMetadata: { fromCache: false, hasPendingWrites: false } });
+  expect((await readStore(page)).configReadCount).toBe(1);
+  for (const changes of [
+    { configMetadata: { fromCache: true, hasPendingWrites: false } },
+    { configMetadata: { fromCache: false, hasPendingWrites: true } },
+    { configMetadata: {} },
+    { configRows: [["different", scenario.config], ["earlier", earlierConfig]] },
+    { configRows: [["cfg-1", { ...scenario.config, id: "different", baseType: "Basketball" }], ["earlier", earlierConfig]] },
+    { configRows: [["different", { ...scenario.config, id: "different", baseType: "Basketball" }], ["earlier", earlierConfig]] },
+    { configRows: [["cfg-1", { ...scenario.config, scoringColumn: "PTS", updatedAt: { seconds: 3 } }], ["earlier", earlierConfig]] },
+  ]) {
+    await apply({ configMetadata: { fromCache: false, hasPendingWrites: false }, configRows: periodRows, ...changes });
+    await expect(page.locator("#game-log > div > div")).toHaveCount(16);
+    await expect(table).toHaveCount(0);
+  }
+  await apply({ configRows: periodRows, configMetadata: { fromCache: false, hasPendingWrites: false } });
   await expect(table.getByRole("cell")).toHaveText(scores);
-  await apply({ config: { ...scenario.config, scoringColumn: "PTS", updatedAt: { seconds: 3 } } });
-  await expect(page.locator("#game-log > div > div")).toHaveCount(16);
-  await expect(table).toHaveCount(0);
   await expect(page.locator("#game-header .font-mono")).toHaveText(["8", "5"]);
+});
+
+for (const fixture of reportCatalogCases) {
+  test("legacy report catalog: " + fixture.name, async ({ page }) => {
+    const scenario = createScenario();
+    scenario.configRows = fixture.rows;
+    Object.assign(scenario.game, fixture.game, { opponentStats: { o1: { name: "Opponent #1", points: 17, reb: 6 } } });
+    scenario.aggregatedStats = { p1: { stats: { points: 23, reb: 4 } } };
+    await installMocks(page, scenario);
+    await page.goto("/game.html#teamId=team-1&gameId=game-1");
+    const expectedLabels = fixture.fields.map(([, label]) => label);
+    for (const prefix of ["stats", "opponent-stats"]) {
+      const headers = page.locator("#" + prefix + "-header-row th");
+      await expect(headers).toHaveCount(2 + expectedLabels.length);
+      expect(await headers.evaluateAll((cells) => cells.slice(2).map((cell) => cell.title || cell.textContent.trim())))
+        .toEqual(expectedLabels);
+      const recorded = prefix === "stats" ? { points: "23", reb: "4" } : { points: "17", reb: "6" };
+      await expect(page.locator("#" + prefix + "-body tr").first().locator("td").nth(2)).toHaveText(recorded[fixture.fields[0][0]]);
+    }
+    await expect(page.locator("#team-stats-body")).toContainText(fixture.teamLabel);
+    expect((await readStore(page)).configConstraints).toEqual([[{ field: "name", direction: "asc" }]]);
+  });
+}
+
+for (const width of [390, 1280]) {
+  test("catalog failure leaves the Final read-only without hiding results (" + width + "px)", async ({ page }) => {
+    await page.setViewportSize({ width, height: 850 });
+    const scenario = createScenario();
+    scenario.configRows = [];
+    scenario.rejectCatalog = true;
+    await installMocks(page, scenario, { controllableAuth: true });
+    await page.goto("/game.html#teamId=team-1&gameId=game-1");
+    await expect(page.locator("#stats-body tr").first()).toContainText("10");
+    await expect(page.locator("#team-stats-body")).toContainText("8");
+    await expect(page.locator("#summary-edit-btn")).toBeVisible();
+    for (const type of ["stats", "team-stats"]) {
+      await expect(page.locator("#edit-" + type + "-btn")).toBeHidden();
+      await expect(page.locator("#" + type + "-editor-panel")).toBeHidden();
+    }
+    await expect(page.getByRole("button", { name: /^Edit (Team )?Stats$/i })).toHaveCount(0);
+    const before = await readStore(page);
+    expect(before.setCompletedGamePlayerStatsCalls).toEqual([]);
+    expect(before.setCompletedGameTeamStatsCalls).toBeUndefined();
+
+    await page.evaluate((key) => {
+      const store = JSON.parse(localStorage.getItem(key));
+      store.rejectCatalog = false;
+      localStorage.setItem(key, JSON.stringify(store));
+      window.__GAME_AUTH_CALLBACK__(null);
+      window.__GAME_AUTH_CALLBACK__({ uid: "coach-1" });
+    }, STORE_KEY);
+    await expect(page.getByRole("button", { name: "Edit Stats", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Edit Team Stats", exact: true })).toBeVisible();
+
+    await page.evaluate((key) => {
+      const store = JSON.parse(localStorage.getItem(key));
+      store.configRows = [["cfg-1", {
+        name: "Current catalog",
+        columns: [" PTS ", "Recoveries"],
+        statDefinitions: [
+          { id: "effort", label: " Internal effort ", visibility: " PRIVATE " },
+          { id: "turnovers", label: " Team losses ", scope: " TEAM " },
+        ],
+      }]];
+      localStorage.setItem(key, JSON.stringify(store));
+      window.__GAME_AUTH_CALLBACK__({ uid: "coach-2" });
+    }, STORE_KEY);
+    await expect(page.locator("#stats-header-row")).toContainText("Recoveries");
+    await expect(page.locator("#team-stats-body")).toContainText("Team losses");
+    await page.locator("#edit-stats-btn").click();
+    const recovery = page.locator('[data-stat-field="recoveries"]');
+    await expect(page.locator('[data-stat-field="reb"]')).toHaveCount(0);
+    await recovery.fill("4");
+    await page.locator("#stats-cancel-btn").click();
+    await page.locator("#edit-stats-btn").click();
+    await expect(recovery).toHaveValue("0");
+    await recovery.fill("3");
+    await page.locator('[data-stat-field="effort"]').fill("11");
+    await page.locator("#stats-save-btn").click();
+    await expect(page.locator("#stats-body tr").first().locator("td").nth(3)).toHaveText("3");
+    await expect(page.locator("#stats-header-row")).not.toContainText("Internal effort");
+    await expect(page.locator("#diamond-stats-export-btn")).toBeHidden();
+
+    await page.locator("#edit-team-stats-btn").click();
+    await page.locator('[data-team-stat-field="turnovers"]').fill("9");
+    await page.locator("#team-stats-save-btn").click();
+    await expect(page.locator("#team-stats-body")).toContainText("9");
+    const after = await readStore(page);
+    expect(after.setCompletedGamePlayerStatsCalls).toHaveLength(1);
+    const [{ actorUid, payload }] = after.setCompletedGamePlayerStatsCalls;
+    expect(actorUid).toBe("coach-2");
+    expect(splitPlayerStatsByVisibility(payload.statTrackerConfig, payload.stats)).toEqual({
+      publicStats: { pts: 10, recoveries: 3, fouls: 0 }, privateStats: { effort: 11 },
+    });
+    expect(after.setCompletedGameTeamStatsCalls).toMatchObject([
+      { actorUid: "coach-2", payload: { stats: { turnovers: 9 } } },
+    ]);
+  });
+}
+
+test("a held legacy catalog cannot restore editor fields or handlers after an auth replacement", async ({ page }) => {
+  const scenario = createScenario();
+  scenario.holdNextCatalogRead = true;
+  await installMocks(page, scenario, { controllableAuth: true });
+  await page.goto("/game.html#teamId=team-1&gameId=game-1");
+  await expect.poll(() => page.evaluate(() => typeof window.__RELEASE_STAT_CATALOG__)).toBe("function");
+  await page.evaluate((key) => {
+    const store = JSON.parse(localStorage.getItem(key));
+    store.rejectCatalog = true;
+    store.aggregatedStats = { p1: { stats: { recoveries: 31 } } };
+    localStorage.setItem(key, JSON.stringify(store));
+    window.__GAME_AUTH_CALLBACK__({ uid: "coach-2" });
+  }, STORE_KEY);
+  await expect(page.locator("#stats-body")).toContainText("31");
+  await page.evaluate(async () => {
+    window.__RELEASE_STAT_CATALOG__();
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+  });
+  await expect(page.locator("#stats-header-row")).toContainText("RECOVERIES");
+  await expect(page.locator("#stats-header-row")).not.toContainText("PTS");
+  await expect(page.getByRole("button", { name: /^Edit (Team )?Stats$/i })).toHaveCount(0);
+  expect((await readStore(page)).setCompletedGamePlayerStatsCalls).toEqual([]);
+});
+
+test("a successful classic catalog keeps stats editors behind full report access", async ({ page }) => {
+  const scenario = createScenario();
+  scenario.team.teamPermissions = {
+    scorekeeping: { mode: "selected", memberIds: ["scorekeeper"] },
+    videography: { memberIds: ["volunteer"] },
+  };
+  scenario.privatePlayerStats.p1.stats.effort = 97;
+  await installMocks(page, scenario, { controllableAuth: true, realAccess: true });
+  await page.goto("/game.html#teamId=team-1&gameId=game-1");
+  await expect(page.locator("#edit-stats-btn")).toBeVisible();
+  for (const [user, allowed] of [
+    [{ uid: scenario.team.ownerId }, true],
+    [{ uid: "verified-assistant", email: scenario.team.adminEmails[0], emailVerified: true }, true],
+    [{ uid: "global-admin", isAdmin: true }, true],
+    [{ uid: "parent-one", parentOf: [{ teamId: scenario.team.id }] }, false],
+    [{ uid: "parent-two", parentPlayerKeys: [scenario.team.id + "::p2"] }, false],
+    [{ uid: "player" }, false],
+    [{ uid: "scorekeeper" }, false],
+    [{ uid: "volunteer" }, false],
+    [{ uid: "other-team-coach", coachOf: ["team-2"] }, false],
+    [{ uid: "newcomer" }, false],
+    [null, false],
+  ]) {
+    await page.evaluate((nextUser) => window.__GAME_AUTH_CALLBACK__(nextUser), user);
+    await expect(page.locator("#stats-body tr").first()).toContainText("10");
+    const editors = page.getByRole("button", { name: /^Edit (Team )?Stats$/i });
+    await expect(editors).toHaveCount(allowed ? 2 : 0);
+    await expect(page.locator("#stats-body")).not.toContainText("97");
+    await expect(page.locator("#stats-header-row")).not.toContainText("EFFORT");
+  }
+  const store = await readStore(page);
+  expect(store.privatePlayerStatsReadCalls.map(({ actorUid }) => actorUid))
+    .toEqual(["coach-1", scenario.team.ownerId, "verified-assistant", "global-admin"]);
 });

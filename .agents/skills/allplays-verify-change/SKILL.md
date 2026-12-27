@@ -31,13 +31,13 @@ ALL PLAYS has no repository-wide numeric coverage threshold; green runs do not p
 | Positive read fixtures | For current data, trace the real writer and seed required related records. Keep the assertions and test missing records separately; check supported legacy formats before treating an omission as invalid. |
 | Reads of editable published data | Publish to A, save a draft for B without publishing, then republish. Before and after republishing, check draft, live and historical results separately with and without recipient filters. |
 | Bounded lists | Verify a fully populated valid list saves at the limit and fails with one extra item. Use the emulator when rules enforce the limit. |
-| Navigation tests | Wait for the exact destination route or a destination-only marker before checking text shared with the outgoing page. Keep both denial and destination assertions. |
+| Navigation tests | A pathname change does not prove React rendered the destination. Await a destination-only DOM marker with findBy or waitFor before checking shared text, making synchronous presence or absence assertions, or settling a mocked observer. Keep exact route, loading, denial and destination assertions. |
 | Any bug fix | A regression test that **fails before the fix** and **passes after** |
 
 ## Step-by-Step Verification Workflow
 
 1. **Confirm clean install parity:** Use `npm ci` (root), `npm ci --prefix apps/app`, and `npm ci --prefix functions` when dependencies are missing or lockfiles changed.
-2. **Run focused tests first** during iteration, then run the full applicable suite(s) before final commit. Confirm each new regression's name in the normal suite output (use verbose reporting if needed).
+2. **Run focused tests first** during iteration, then run the full applicable suite(s) before final commit. Confirm each new regression's name in the normal suite output (use verbose reporting if needed). For changed legacy JS or inline HTML functions, search tests/unit contents for the old function name and source filename. Include matching source-extraction tests in the focused run and check helper dependencies and return shapes without weakening assertions.
 3. **Prefer fast `readFileSync` contract tests** for static HTML structure checks when a browser is unnecessary; use `assertPageBootsWithoutFatalErrors` and `tests/smoke/page-registry.js` for public legacy pages.
 4. **Check curated coverage map** when adding or moving shipped HTML pages, React routes, or exported Functions (`npm run test:coverage-map`).
 5. **Report exact commands and results** in the PR body and distinguish local producer validation from PaulBot landing completion.

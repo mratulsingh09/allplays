@@ -47,6 +47,10 @@ const publicActionsMocks = vi.hoisted(() => ({
 vi.mock('../lib/homeService', () => ({
   loadParentHomeSummaryBootstrap: vi.fn(() => new Promise(() => {}))
 }));
+vi.mock('../lib/socialService', () => ({ loadSocialHome: vi.fn() }));
+vi.mock('../lib/opportunityService', () => ({
+  listPublicOpportunities: vi.fn().mockResolvedValue({ items: [], nextCursor: null })
+}));
 vi.mock('../lib/resourcePacketsService', () => ({ resourcePacketsAvailable: () => false }));
 vi.mock('../lib/scheduleService', () => ({
   loadOfficialAssignmentsAccess: vi.fn().mockResolvedValue({ hasAccess: false, teamCount: 0, isPartial: false })
@@ -1350,8 +1354,8 @@ describe('AuthPage password reset', () => {
 describe('AuthPage first-login hydration fallback (#4424)', () => {
   const user: AuthUser = { uid: 'first-login-parent', email: 'parent@example.invalid', displayName: 'Parent', roles: ['parent'] };
 
-  function submitEmail() {
-    fireEvent.change(screen.getByLabelText('Email'), { target: { value: user.email } });
+  async function submitEmail() {
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: user.email } });
     fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'local-test-password' } });
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
   }
@@ -1387,7 +1391,7 @@ describe('AuthPage first-login hydration fallback (#4424)', () => {
     if (provider === 'Google') authServiceMocks.hydrateFirebaseUser.mockResolvedValue(null);
     const router = renderNavigableAuthPage();
 
-    if (provider === 'email') submitEmail();
+    if (provider === 'email') await submitEmail();
     else fireEvent.click(screen.getByRole('button', { name: `Continue with ${provider}` }));
 
     await waitFor(() => expect(auth.refresh).toHaveBeenCalledTimes(1));
@@ -1410,9 +1414,9 @@ describe('AuthPage first-login hydration fallback (#4424)', () => {
     auth.loading = true;
     const { router, rerenderApp } = renderApp();
 
-    submitEmail();
+    await submitEmail();
     await waitFor(() => expect(router.state.location.pathname).toBe('/home'));
-    expect(screen.getByText('Checking your account...')).toBeTruthy();
+    expect(await screen.findByText('Checking your account...')).toBeVisible();
     expect(screen.queryByRole('button', { name: 'Refresh Home' })).toBeNull();
     expect(authServiceMocks.getRouteForUser).not.toHaveBeenCalledWith({ uid: user.uid });
 
@@ -1427,29 +1431,35 @@ describe('AuthPage first-login hydration fallback (#4424)', () => {
     auth.loading = true;
     const { router, rerenderApp } = renderApp();
 
-    submitEmail();
+    await submitEmail();
     await waitFor(() => expect(router.state.location.pathname).toBe('/home'));
+    expect(await screen.findByText('Checking your account...')).toBeVisible();
     expect(screen.queryByRole('button', { name: 'Refresh Home' })).toBeNull();
     auth.loading = false;
     rerenderApp();
-    fireEvent.click(await screen.findByRole('link', { name: 'Sign in' }));
+    const signIn = await screen.findByRole('link', { name: 'Sign in' });
+    expect(screen.queryByRole('button', { name: 'Refresh Home' })).toBeNull();
+    fireEvent.click(signIn);
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeVisible();
     expect(router.state.location.pathname).toBe('/auth');
     expect(screen.queryByRole('button', { name: 'Refresh Home' })).toBeNull();
   });
 
   it('returns to auth without rendering a protected next route if no session arrives', async () => {
     const { router } = renderApp('/auth?next=%2Fplayers%2Fteam-1%2Fchild-1%2Fresources');
-    submitEmail();
+    await submitEmail();
     await waitFor(() => expect(router.state.location.pathname).toBe('/players/team-1/child-1/resources'));
-    expect(screen.getByText('Checking your account...')).toBeTruthy();
+    expect(await screen.findByText('Checking your account...')).toBeVisible();
+    expect(screen.queryByText(/Assignment destination/)).toBeNull();
     await waitFor(() => expect(router.state.location.pathname).toBe('/auth'), { timeout: 2000 });
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeVisible();
     expect(screen.queryByText(/Assignment destination/)).toBeNull();
   });
 
   it('stays on auth when sign-in fails', async () => {
     authServiceMocks.signInWithEmail.mockRejectedValue(new Error('Sign-in failed'));
     const router = renderNavigableAuthPage();
-    submitEmail();
+    await submitEmail();
     expect(await screen.findByText('Sign-in failed')).toBeTruthy();
     expect(auth.refresh).not.toHaveBeenCalled();
     expect(router.state.location.pathname).toBe('/auth');
