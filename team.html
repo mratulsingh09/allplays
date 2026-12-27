@@ -2929,6 +2929,15 @@
                         return 'T';
                     });
 
+                    // Match the scoring units used by app Insights.
+                    const scoringSport = String(team.sport || '').trim().toLowerCase();
+                    let scoringUnit = 'Point';
+                    if (['soccer', 'hockey', 'lacrosse', 'field hockey', 'water polo'].includes(scoringSport)) {
+                        scoringUnit = 'Goal';
+                    } else if (['baseball', 'softball', 'cricket'].includes(scoringSport)) {
+                        scoringUnit = 'Run';
+                    }
+
                     // Calculate scoring stats
                     let totalGoalsFor = 0;
                     let totalGoalsAgainst = 0;
@@ -2992,7 +3001,7 @@
                                 <div class="space-y-4">
                                     <div>
                                         <div class="flex justify-between items-center mb-2">
-                                            <span class="text-sm font-semibold text-gray-700">Goals Per Game</span>
+                                            <span class="text-sm font-semibold text-gray-700">${scoringUnit}s Per Game</span>
                                             <span class="text-lg font-bold text-green-600">${avgGoalsFor}</span>
                                         </div>
                                         <div class="w-full bg-gray-200 rounded-full h-3">
@@ -3002,7 +3011,7 @@
                                     </div>
                                     <div>
                                         <div class="flex justify-between items-center mb-2">
-                                            <span class="text-sm font-semibold text-gray-700">Goals Conceded</span>
+                                            <span class="text-sm font-semibold text-gray-700">${scoringUnit}s Conceded</span>
                                             <span class="text-lg font-bold text-red-600">${avgGoalsAgainst}</span>
                                         </div>
                                         <div class="w-full bg-gray-200 rounded-full h-3">
@@ -3012,7 +3021,7 @@
                                     </div>
                                     <div class="pt-4 border-t border-gray-200">
                                         <div class="flex justify-between items-center">
-                                            <span class="text-sm font-semibold text-gray-700">Goal Differential</span>
+                                            <span class="text-sm font-semibold text-gray-700">${scoringUnit} Differential</span>
                                             <span class="text-xl font-bold ${goalDifferential >= 0 ? 'text-green-600' : 'text-red-600'}">
                                                 ${goalDifferential >= 0 ? '+' : ''}${goalDifferential}
                                             </span>
