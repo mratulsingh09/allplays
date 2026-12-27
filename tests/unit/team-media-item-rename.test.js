@@ -37,7 +37,7 @@ vi.mock('../../js/db.js?v=4433224', () => {
     };
 });
 
-vi.mock('../../js/auth.js?v=4433228', () => {
+vi.mock('../../js/auth.js?v=4433229', () => {
     return {
         checkAuth: mocks.checkAuth
     };

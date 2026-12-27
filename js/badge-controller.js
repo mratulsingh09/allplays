@@ -1,4 +1,4 @@
-import { checkAuth } from './auth.js?v=4433228';
+import { checkAuth } from './auth.js?v=4433229';
 import { getUserTeamsWithAccess, getGames } from './db.js?v=4433224';
 import { functions, httpsCallable } from './firebase.js?v=4433197';
 const $ = id => document.getElementById(id);
