@@ -20,10 +20,12 @@ const location = deps.location;
 const URL = deps.URL;
 const Blob = deps.Blob;
 ` + match[1]
-        .replace(/import\s*\{[\s\S]*?\}\s*from '\.\/js\/db\.js\?v=\d+';/, 'const { getParentDashboardData, redeemParentInvite, getTeam, getTeams, getPlayers, getGames, getTrackedCalendarEventUids, getUnreadChatCounts, getPracticeSessions, getPracticePacketCompletions, upsertPracticePacketCompletion, updateUserProfile, getUserProfile, submitRsvp, submitRsvpForPlayer, getMyRsvps, getRsvpSummaries, createRideOffer, listRideOffersForEvent, requestRideSpot, updateRideRequestStatus, closeRideOffer, cancelRideRequest, getAggregatedStatsForPlayer, createParentMembershipRequest, listMyParentMembershipRequests, listParentTeamFeeRecipients, listCertificatesForPlayer, claimAssignmentSlot, releaseAssignmentClaim, getAssignmentClaims, createFamilyShareToken, listFamilyShareTokens, revokeFamilyShareToken, updateFamilyShareTokenCalendars } = deps.db;')
+        .replace(/import\s*\{[\s\S]*?\}\s*from '\.\/js\/db\.js\?v=\d+';/, 'const { getParentDashboardData, redeemParentInvite, getTeam, getTeams, getPlayers, getGames, getTrackedCalendarEventUids, getUnreadChatCounts, getPracticeSessions, upsertPracticePacketCompletion, updateUserProfile, getUserProfile, submitRsvp, submitRsvpForPlayer, getMyRsvps, getRsvpSummaries, createRideOffer, listRideOffersForEvent, requestRideSpot, updateRideRequestStatus, closeRideOffer, cancelRideRequest, getAggregatedStatsForPlayer, createParentMembershipRequest, listMyParentMembershipRequests, listParentTeamFeeRecipients, listCertificatesForPlayer, claimAssignmentSlot, releaseAssignmentClaim, getAssignmentClaims, createFamilyShareToken, listFamilyShareTokens, revokeFamilyShareToken, updateFamilyShareTokenCalendars } = deps.db;')
         .replace(/import\s*\{[\s\S]*?\}\s*from '\.\/js\/utils\.js\?v=\d+';/, 'const { renderHeader, renderFooter, escapeHtml, fetchAndParseCalendar, extractOpponent, isPracticeEvent, expandRecurrence, getCalendarEventTrackingId, isTrackedCalendarEvent } = deps.utils;')
         .replace(/import\s*\{[\s\S]*?\}\s*from '\.\/js\/parent-incentives\.js\?v=9';/, 'const { getIncentiveRules, saveIncentiveRule: saveIncentiveRuleFn, toggleIncentiveRule: toggleIncentiveRuleFn, retireIncentiveRule: retireIncentiveRuleFn, markGamePaid: markGamePaidFn, unmarkGamePaid: unmarkGamePaidFn, getPaidGames, calculateEarnings, formatCents, getApplicableRulesForGame, getStatOptionsForTeam, renderIncentivesPanel, renderRuleBuilder, getCapSetting, saveCapSetting: saveCapSettingFn } = deps.parentIncentives;')
         .replace("import { functions, httpsCallable } from './js/firebase.js?v=4433197';", 'const { functions, httpsCallable } = deps.firebase;')
+        .replace("import { auth, onAuthStateChanged } from './js/firebase.js?v=4433197';", 'const { auth, onAuthStateChanged } = deps.firebase;')
+        .replace("import { getParentPracticePacketCompletion, validPacketId } from './js/parent-packet-completion.js?v=1';", 'const { getParentPracticePacketCompletion, validPacketId } = deps.db;')
         .replace(/import \{ requireAuth, checkAuth \} from '\.\/js\/auth\.js\?v=\d+';/, 'const { requireAuth, checkAuth } = deps.auth;')
         .replace(/import\s*\{[\s\S]*?\}\s*from '\.\/js\/parent-dashboard-packets\.js\?v=3';/, 'const { resolvePracticePacketSessionIdForEvent: resolvePracticePacketSessionIdForEventBase, resolvePracticePacketContextForEvent: resolvePracticePacketContextForEventBase, getScopedPracticePacketRow: getScopedPracticePacketRowBase, buildPracticePacketCompletionPayload: buildPracticePacketCompletionPayloadBase } = deps.parentDashboardPackets;')
         .replace("import { filterVisiblePracticeSessions } from './js/parent-dashboard-practice-sessions.js?v=1';", 'const { filterVisiblePracticeSessions } = deps.parentDashboardPracticeSessions;')
@@ -157,7 +159,7 @@ function createDeps() {
             async getTrackedCalendarEventUids() { return []; },
             async getUnreadChatCounts() { return new Map(); },
             async getPracticeSessions() { return []; },
-            async getPracticePacketCompletions() { return []; },
+            async getParentPracticePacketCompletion() { return null; },
             async upsertPracticePacketCompletion() {},
             async updateUserProfile() {},
             async getUserProfile() { return {}; },
@@ -184,7 +186,7 @@ function createDeps() {
             async revokeFamilyShareToken() {},
             async updateFamilyShareTokenCalendars() {}
         },
-        firebase: {
+        firebase: { auth: {}, onAuthStateChanged(auth, callback) { auth.observer = callback; },
             functions: {},
             httpsCallable() { return async () => ({ data: {} }); }
         },

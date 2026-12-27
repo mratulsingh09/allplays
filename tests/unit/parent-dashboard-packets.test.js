@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+import { getParentPracticePacketCompletion as get } from '../../js/parent-packet-completion.js';
+import { describe, it, expect, vi } from 'vitest';
 import {
   resolvePracticePacketSessionIdForEvent,
   resolvePracticePacketContextForEvent,
@@ -158,5 +159,43 @@ describe('parent dashboard packet completion payloads', () => {
       childId: 'p1',
       childName: 'Ava'
     });
+  });
+});
+
+const sdk = vi.hoisted(() => ({ auth: { currentUser: { uid: 'p' } }, read: vi.fn() }));
+vi.mock('../../js/firebase.js?v=4433197', () => ({ auth: sdk.auth, db: {}, doc: (_, ...parts) => parts.join('/') }));
+vi.mock('../../js/vendor/firebase-firestore.js', () => ({ getDocFromServer: sdk.read }));
+
+describe('parent packet server confirmation', () => {
+  const read = () => get('t', 's', 'p', 'c');
+  const data = { parentUserId: 'p', childId: 'c', status: 'completed' };
+  const snapshot = { id: 'p__c', metadata: { fromCache: false, hasPendingWrites: false },
+    exists: () => true, data: () => ({ ...data, id: 'ignored' }) };
+
+  it('returns only exact server data or explicit absence', async () => {
+    sdk.read.mockResolvedValueOnce(snapshot).mockResolvedValueOnce({ ...snapshot, exists: () => false });
+    await expect(read()).resolves.toEqual({ ...data, id: 'p__c' });
+    expect(sdk.read).toHaveBeenCalledWith('teams/t/practiceSessions/s/packetCompletions/p__c');
+    await expect(read()).resolves.toBeNull();
+  });
+
+  it('refuses invalid scopes before dispatch', async () => {
+    sdk.read.mockClear();
+    for (const bad of [null, 7, '', ' c', ' ', '.', '..', 'a/b']) {
+      await expect(get('t', 's', 'p', bad)).rejects.toThrow();
+    }
+    await expect(get('t', 's', 'other', 'c')).rejects.toThrow();
+    expect(sdk.read).not.toHaveBeenCalled();
+  });
+
+  it('rejects unconfirmed, mismatched and stale responses', async () => {
+    for (const patch of [{ id: 'wrong' }, { exists: () => undefined }, { metadata: { fromCache: true } },
+      { metadata: { hasPendingWrites: true } }, ...[{ status: 'pending' }, { childId: 'x' }, { parentUserId: 'q' }]
+        .map(override => ({ data: () => ({ ...data, ...override }) }))]) {
+      sdk.read.mockResolvedValueOnce({ ...snapshot, ...patch });
+      await expect(read()).rejects.toThrow();
+    }
+    sdk.read.mockImplementationOnce(() => { sdk.auth.currentUser = { uid: 'p' }; return snapshot; });
+    await expect(read()).rejects.toThrow();
   });
 });

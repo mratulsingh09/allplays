@@ -245,7 +245,7 @@
     </main>
 
     <div id="footer-container"></div>
-    <div id="packet-preview-modal" class="hidden fixed inset-0 z-50">
+    <div id="packet-preview-modal" class="hidden fixed inset-0 z-[60]">
         <div class="absolute inset-0 bg-black/50" onclick="closePracticePacketPreview()"></div>
         <div class="absolute inset-y-0 right-0 w-full max-w-lg bg-white shadow-2xl overflow-y-auto">
             <div class="sticky top-0 bg-white border-b border-gray-200 px-6 py-4 flex items-center justify-between z-10">
@@ -342,7 +342,6 @@
             getTrackedCalendarEventUids,
             getUnreadChatCounts,
             getPracticeSessions,
-            getPracticePacketCompletions,
             upsertPracticePacketCompletion,
             updateUserProfile,
             getUserProfile,
@@ -388,6 +387,8 @@
             saveCapSetting as saveCapSettingFn,
         } from './js/parent-incentives.js?v=11';
         import { functions, httpsCallable } from './js/firebase.js?v=4433197';
+        import { auth, onAuthStateChanged } from './js/firebase.js?v=4433197';
+        import { getParentPracticePacketCompletion, validPacketId } from './js/parent-packet-completion.js?v=1';
         import { requireAuth, checkAuth } from './js/auth.js?v=4433228';
         import { assertCompletePlayerStatEvidence, loadCompletePlayerStatsForGames } from './js/diamond-legacy-game-context.js?v=3';
         import { hasReplayVideoEvidence, resolveScheduleWatchCta } from './js/schedule-watch-cta.js?v=4';
@@ -430,7 +431,10 @@
         let scheduleCalendarMonth = new Date().getMonth();
         let scheduleCalendarYear = new Date().getFullYear();
         let activeDayModal = null;
-        const practicePacketSessionMap = new Map();
+        let previewRow = null;
+        let authGeneration = 0;
+        let accessControlsReady = false;
+        const packetKey = (team, session) => JSON.stringify([authGeneration, currentUserId, team, session]);
         const rideshareOffersByEvent = new Map();
         const assignmentClaimsByEvent = new Map();
         const teamChildrenByTeamId = new Map();
@@ -449,9 +453,7 @@
         window.navScheduleMonth = navScheduleMonth;
         window.openScheduleDayModal = openScheduleDayModal;
         window.closeScheduleDayModal = closeScheduleDayModal;
-        window.openPracticePacketPreview = openPracticePacketPreview;
         window.closePracticePacketPreview = closePracticePacketPreview;
-        window.markPracticePacketComplete = markPracticePacketComplete;
         window.handleClaimAssignmentSlot = handleClaimAssignmentSlot;
         window.handleReleaseAssignmentClaim = handleReleaseAssignmentClaim;
         window.toggleRideOfferForm = toggleRideOfferForm;
@@ -1140,17 +1142,17 @@
         }
 
         function toDateSafe(value) {
-            if (!value) return null;
-            const d = value?.toDate ? value.toDate() : new Date(value);
-            return Number.isNaN(d?.getTime?.()) ? null : d;
+            if (!value || typeof value === 'boolean' || Array.isArray(value)) return null;
+            const d = typeof value.toDate === 'function' ? value.toDate() : new Date(value);
+            return Number.isFinite(d?.getTime?.()) ? d : null;
         }
 
         function resolvePracticePacketSessionIdForEvent(event) {
-            return resolvePracticePacketSessionIdForEventBase(event, allPracticePacketSessions);
+            return resolvePracticePacketSessionIdForEventBase(event, allPracticePacketSessions.filter(row => row.teamId === event?.teamId && row.active()));
         }
 
         function resolvePracticePacketContextForEvent(event) {
-            return resolvePracticePacketContextForEventBase(event, allPracticePacketSessions);
+            return resolvePracticePacketContextForEventBase(event, allPracticePacketSessions.filter(row => row.teamId === event?.teamId && row.active()));
         }
 
         function getScopedPracticePacketRow(row, selectedPlayerId = '') {
@@ -1523,15 +1525,31 @@
 
         async function init() {
             try {
-                const user = await requireAuth();
-                currentUserId = user.uid;
-                currentUser = user;
-
+                document.addEventListener('click', handlePacketClick);
+                const loadingSchedule = document.getElementById('schedule-list').innerHTML;
+                onAuthStateChanged(auth, user => {
+                    const generation = ++authGeneration;
+                    parentDashboardHydrationRun++;
+                    allPracticePacketSessions = [];
+                    allScheduleEvents = [];
+                    teamChildrenByTeamId.clear();
+                    closePracticePacketPreview();
+                    closeScheduleDayModal();
+                    document.getElementById('schedule-list').innerHTML = loadingSchedule;
+                    for (const id of ['practice-packets-list', 'schedule-calendar-grid', 'schedule-day-modal-content', 'player-filter']) {
+                        document.getElementById(id)?.replaceChildren();
+                    }
+                    currentUser = user;
+                    currentUserId = user?.uid || null;
+                    familyShareChildren = [];
+                    updateShareLinkControlsReady();
+                    const active = () => generation === authGeneration && auth.currentUser === user && currentUserId === user?.uid;
+                    void loadDashboard(active);
+                });
                 // Allow checkAuth to populate user object fully
                 checkAuth((updatedUser) => {
                      renderHeader(document.getElementById('header-container'), updatedUser);
                 });
-
                 initShareLinkControls();
                 if (paymentsEnabled) {
                     document.getElementById('team-fees-list')?.addEventListener('click', (event) => {
@@ -1541,16 +1559,27 @@
                         });
                     });
                 }
+            } catch (error) {
+                renderDashboardLoadFailure(error);
+            }
+        }
 
+        async function loadDashboard(active) {
+            try {
+                const user = await requireAuth();
+                if (!user || !active() || user !== currentUser) return;
                 const [data] = await Promise.all([
                     getParentDashboardData(user.uid),
                     loadRequestAccessOptions(),
                     refreshParentMembershipRequestList(user.uid)
                 ]);
+                if (!active()) return;
                 familyShareChildren = data.children || [];
                 updateShareLinkControlsReady();
                 await loadShareLinks();
+                if (!active()) return;
                 await loadParentCertificateLinks(data.children);
+                if (!active()) return;
                 renderPlayers(data.children, data.dashboardState || null);
                 void loadInitialRegistrationApplications(user);
                 teamChildrenByTeamId.clear();
@@ -1562,7 +1591,8 @@
 
                 // Get unique team IDs and fetch unread counts
                 const teamIds = [...new Set(data.children.map(c => c.teamId).filter(Boolean))];
-                await ensureParentTeamAccess(user.uid, teamIds);
+                await ensureParentTeamAccess(user.uid, teamIds, { active });
+                if (!active()) return;
                 const unreadLookupUser = {
                     ...user,
                     uid: user.uid,
@@ -1581,16 +1611,20 @@
                     return acc;
                 }, {});
                 const unreadCounts = await getUnreadChatCounts(user.uid, teamIds, { conversationLookupByTeam });
+                if (!active()) return;
                 renderTeamChats(data.children, unreadCounts);
                 await renderFamilyPlanSection(document.getElementById('family-plan-card'), user, { playerLinks: data.children || [] });
+                if (!active()) return;
                 await loadParentTeamFees(user.uid, data.children);
-                queueParentDashboardHydration(data.children, user.uid);
+                if (!active()) return;
+                queueParentDashboardHydration(data.children, user.uid, active);
+                if (accessControlsReady) return;
+                accessControlsReady = true;
 
                 // Redeem Code Logic
                 document.getElementById('redeem-code-btn').addEventListener('click', () => {
                     const code = document.getElementById('redeem-code-input').value.trim();
                     if(!code) return alert('Please enter a code');
-
                     location.assign(`/app/#/accept-invite?code=${encodeURIComponent(code)}`);
                 });
                 document.getElementById('request-team-select')?.addEventListener('change', async () => {
@@ -1603,6 +1637,7 @@
                 document.getElementById('submit-parent-access-request-btn')?.addEventListener('click', submitParentAccessRequest);
 
             } catch (error) {
+                if (!active()) return;
                 console.error(error);
                 renderDashboardLoadFailure(error);
             }
@@ -1669,11 +1704,12 @@
             }
         }
 
-        function queueParentDashboardHydration(children, userId) {
+        function queueParentDashboardHydration(children, userId, active) {
             const runId = ++parentDashboardHydrationRun;
             window.setTimeout(() => {
-                hydrateParentDashboardData(children, userId, runId).catch((error) => {
-                    if (runId !== parentDashboardHydrationRun) return;
+                if (!active() || runId !== parentDashboardHydrationRun) return;
+                hydrateParentDashboardData(children, userId, runId, active).catch((error) => {
+                    if (!active() || runId !== parentDashboardHydrationRun) return;
                     console.error('[parent-dashboard] Failed to hydrate schedule data:', error);
                     allScheduleEvents = [];
                     allPracticePacketSessions = [];
@@ -1685,7 +1721,7 @@
             }, 150);
         }
 
-        async function hydrateParentDashboardData(children, userId, runId) {
+        async function hydrateParentDashboardData(children, userId, runId, active) {
             const combinedSchedule = await buildCombinedSchedule(children);
             if (runId !== parentDashboardHydrationRun) return;
 
@@ -1749,10 +1785,11 @@
                     // Ignore per-game RSVP read failures.
                 }
             }));
-            if (runId !== parentDashboardHydrationRun) return;
-
-            allPracticePacketSessions = await buildPracticePacketSessions(children);
-            if (runId !== parentDashboardHydrationRun) return;
+            const current = () => active() && runId === parentDashboardHydrationRun;
+            if (!current()) return;
+            const packets = await buildPracticePacketSessions(children, current);
+            if (!current()) return;
+            allPracticePacketSessions = packets;
 
             initPlayerFilter(children);
             setScheduleFilter('upcoming-all');
@@ -1775,6 +1812,7 @@
                 const currentParentPlayerKeys = Array.isArray(profile?.parentPlayerKeys) ? profile.parentPlayerKeys : [];
                 const needsUpdate = merged.length !== existing.length ||
                     JSON.stringify(expectedParentPlayerKeys.slice().sort()) !== JSON.stringify(currentParentPlayerKeys.slice().sort());
+                if (options.active && !options.active()) return;
                 if (needsUpdate) {
                     await updateUserProfile(userId, {
                         parentTeamIds: merged,
@@ -2075,15 +2113,17 @@
             select.innerHTML = `
                 <option value="">All Players</option>
                 ${children.map(child => `
-                    <option value="${child.playerId}">${escapeHtml(child.playerName)}</option>
+                    <option value="${escapeAttr(child.playerId)}">${escapeHtml(child.playerName)}</option>
                 `).join('')}
             `;
 
-            select.addEventListener('change', (e) => {
+            select.onchange = (e) => {
+                closePracticePacketPreview();
+                closeScheduleDayModal();
                 const playerId = e.target.value || '';
                 renderScheduleFromControls(playerId);
                 renderPracticePackets(playerId);
-            });
+            };
         }
 
         function getFilteredScheduleEvents(selectedPlayerId = '') {
@@ -2292,7 +2332,7 @@
                     const homePacketBlocks = Array.isArray(homePacket?.blocks) ? homePacket.blocks : [];
                     const homePacketReady = ev.type === 'practice' && homePacketBlocks.length > 0;
                     const homePacketMinutes = homePacket?.totalMinutes || homePacketBlocks.reduce((sum, b) => sum + (parseInt(b?.duration, 10) || 0), 0);
-                    const packetSessionId = homePacketReady ? (packetContext.sessionId || resolvePracticePacketSessionIdForEvent(ev)) : null;
+                    const packetSessionId = homePacketReady && packetContext.homePacket ? (packetContext.sessionId || resolvePracticePacketSessionIdForEvent(ev)) : null;
                     return `
                         <div class="mb-4 p-4 rounded-lg border border-gray-200 ${ev.isCancelled ? 'opacity-60' : ''}">
                             <div class="text-xs font-semibold uppercase ${ev.type === 'practice' ? 'text-amber-700' : 'text-primary-700'}">${ev.type}</div>
@@ -2311,7 +2351,7 @@
                                     <div class="text-[11px] font-bold uppercase tracking-wide text-blue-800">Home Packet</div>
                                     <div class="text-sm text-blue-900">${homePacketBlocks.length} drill${homePacketBlocks.length === 1 ? '' : 's'} · ${homePacketMinutes} min</div>
                                     ${packetSessionId
-                                        ? `<button onclick="openPracticePacketPreview('${escapeAttr(packetSessionId)}')" class="mt-2 text-xs font-semibold text-primary-700 bg-white border border-primary-200 px-2 py-1 rounded hover:bg-primary-50">Open Packet</button>`
+                                        ? `<button data-packet="${escapeAttr(packetKey(ev.teamId, packetSessionId))}" class="mt-2 text-xs font-semibold text-primary-700 bg-white border border-primary-200 px-2 py-1 rounded hover:bg-primary-50">Open Packet</button>`
                                         : `<div class="text-xs text-gray-600 mt-1">Packet is ready, but this event is not linked to a session yet.</div>`
                                     }
                                 </div>
@@ -2388,35 +2428,31 @@
             renderScheduleFromControls();
         }
 
-        async function buildPracticePacketSessions(children) {
+        async function buildPracticePacketSessions(children, active) {
             const rows = [];
             const byTeam = new Map();
-            (children || []).forEach((child) => {
-                if (!child?.teamId) return;
-                if (!byTeam.has(child.teamId)) byTeam.set(child.teamId, []);
-                byTeam.get(child.teamId).push(child);
-            });
-            const teamRows = await Promise.all(Array.from(byTeam.entries()).map(async ([teamId, teamChildren]) => {
+            for (const child of children || []) {
+                if (![currentUserId, child?.teamId, child?.playerId].every(validPacketId)) continue;
+                if (!byTeam.has(child.teamId)) byTeam.set(child.teamId, new Map());
+                byTeam.get(child.teamId).set(child.playerId, child);
+            }
+            const teamRows = await Promise.all(Array.from(byTeam.entries()).map(async ([teamId, links]) => {
+                const teamChildren = [...links.values()];
                 const [sessions, dbGames] = await Promise.all([
                     getPracticeSessions(teamId),
                     getGames(teamId)
                 ]);
+                if (!active()) return [];
                 const visibleSessions = filterVisiblePracticeSessions(sessions || [], dbGames);
-                const completionsBySessionId = new Map();
-                await Promise.all(visibleSessions.map(async (session) => {
-                    try {
-                        const completions = await getPracticePacketCompletions(teamId, session.id);
-                        completionsBySessionId.set(session.id, completions || []);
-                    } catch (err) {
-                        completionsBySessionId.set(session.id, []);
-                    }
-                }));
+                const seen = new Set();
                 return visibleSessions.map((session) => {
-                    const d = session?.date?.toDate ? session.date.toDate() : new Date(session?.date);
-                    if (!d || Number.isNaN(d.getTime())) return null;
+                    if (!validPacketId(session?.id) || seen.has(session.id) || session.status === 'cancelled') return null;
+                    const d = toDateSafe(session.date);
+                    if (!d) return null;
                     const hasAttendance = hasRecordedAttendance(session?.attendance);
                     const hasPacket = hasHomePacket(session);
                     if (!hasAttendance && !hasPacket) return null;
+                    seen.add(session.id);
                     return {
                         sessionId: session.id,
                         teamId,
@@ -2426,14 +2462,16 @@
                         location: session.location || 'TBD',
                         attendance: hasAttendance ? session.attendance : null,
                         homePacket: hasPacket ? session.homePacketContent : null,
-                        completions: completionsBySessionId.get(session.id) || [],
+                        active, key: packetKey(teamId, session.id), completions: [],
                         childNames: teamChildren.map(c => c.playerName).filter(Boolean),
                         childIds: teamChildren.map(c => c.playerId).filter(Boolean),
-                        children: teamChildren.map(c => ({ id: c.playerId, name: c.playerName }))
+                        children: teamChildren.map(c => ({ id: c.playerId, name: c.playerName, revision: 0 }))
                     };
                 }).filter(Boolean);
             }));
             teamRows.forEach((batch) => rows.push(...batch));
+            await Promise.all(rows.filter(row => row.homePacket).flatMap(row =>
+                row.children.map(child => readPacketStatus(row, child))));
             rows.sort((a, b) => a.date - b.date);
             return rows;
         }
@@ -2458,7 +2496,6 @@
                 return;
             }
             card.classList.remove('hidden');
-            practicePacketSessionMap.clear();
             list.innerHTML = rows.map((row) => {
                 const scopedRow = getScopedPracticePacketRow(row, selectedPlayerId);
                 const dateStr = row.date.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
@@ -2473,10 +2510,8 @@
                 const attSummary = attendanceReady
                     ? `${att.players.filter(p => p.status === 'present' || p.status === 'late').length}/${att.players.length} present`
                     : null;
-                const completionChildIds = scopedRow.completionChildIds;
                 const completedCount = scopedRow.completedCount;
                 const visibleChildren = scopedRow.visibleChildren;
-                practicePacketSessionMap.set(row.sessionId, row);
                 return `
                     <div class="p-5">
                         <div class="flex items-start justify-between gap-3">
@@ -2486,7 +2521,7 @@
                                 <p class="text-xs text-gray-500 mt-0.5">${escapeHtml(row.location)}</p>
                             </div>
                             ${homePacketReady
-                                ? `<button onclick="openPracticePacketPreview('${row.sessionId}')" class="text-xs font-semibold text-primary-700 bg-primary-50 border border-primary-200 px-2 py-1 rounded hover:bg-primary-100">Open Packet</button>`
+                                ? `<button data-packet="${escapeAttr(row.key)}" class="text-xs font-semibold text-primary-700 bg-primary-50 border border-primary-200 px-2 py-1 rounded hover:bg-primary-100">Open Packet</button>`
                                 : ''
                             }
                         </div>
@@ -2501,10 +2536,7 @@
                         ${names.length ? `<p class="mt-2 text-[11px] text-gray-500">Applies to: ${escapeHtml(names.join(', '))}</p>` : ''}
                         ${homePacketReady && visibleChildren.length ? `
                             <div class="mt-2 flex flex-wrap gap-2">
-                                ${visibleChildren.map(child => {
-                                    const done = completionChildIds.has(child.id);
-                                    return `<button onclick="markPracticePacketComplete('${row.sessionId}', '${child.id}')" class="text-[11px] px-2 py-1 rounded border ${done ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'}">${done ? 'Completed' : 'Mark Complete'}: ${escapeHtml(child.name || 'Child')}</button>`;
-                                }).join('')}
+                                ${packetActions(scopedRow)}
                             </div>
                         ` : ''}
                     </div>
@@ -2512,37 +2544,118 @@
             }).join('');
         }
 
-        async function markPracticePacketComplete(sessionId, childId) {
-            const row = practicePacketSessionMap.get(sessionId);
-            if (!row || !childId) return;
-            const child = (row.children || []).find(c => c.id === childId) || null;
+        function confirmPacket(row, child, completion) {
+            child.revision++;
+            child.unavailable = false;
+            child.done = true;
+            row.completions = [...row.completions.filter(c => c.childId !== child.id), completion];
+        }
+
+        async function readPacketStatus(row, child) {
+            if (!row.active() || child.done) return;
+            const revision = ++child.revision;
+            let timer;
             try {
-                await ensureParentTeamAccess(currentUserId, [row.teamId]);
-                const completionPayload = buildPracticePacketCompletionPayloadBase({
-                    currentUserId,
-                    currentUser,
-                    childId,
-                    childName: child?.name || null
-                });
-                await upsertPracticePacketCompletion(row.teamId, sessionId, completionPayload);
-                const existing = Array.isArray(row.completions) ? row.completions : [];
-                const next = existing.filter(c => !(c.childId === childId && c.parentUserId === currentUserId));
-                next.push({
-                    ...completionPayload,
-                    status: 'completed'
-                });
-                row.completions = next;
-                const idx = allPracticePacketSessions.findIndex(s => s.sessionId === sessionId);
-                if (idx >= 0) allPracticePacketSessions[idx].completions = next;
-                const selectedPlayerId = document.getElementById('player-filter')?.value || '';
-                renderPracticePackets(selectedPlayerId);
+                const completion = await Promise.race([
+                    getParentPracticePacketCompletion(row.teamId, row.sessionId, currentUserId, child.id),
+                    new Promise((_, reject) => { timer = setTimeout(reject, 10000); })
+                ]);
+                if (!row.active() || revision !== child.revision) return;
+                if (completion) confirmPacket(row, child, completion);
+                else child.unavailable = !!child.pending;
+            } catch {
+                if (row.active() && revision === child.revision) child.unavailable = true;
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+
+        function packetActions(row) {
+            return row.visibleChildren.map(child => {
+                const done = row.completionChildIds.has(child.id);
+                const busy = !done && !!child.pending;
+                return `<span class="max-w-full">
+                    <button data-packet="${escapeAttr(row.key)}" data-child="${escapeAttr(child.id)}"
+                        aria-busy="${busy}" aria-disabled="${done || (busy && !child.recheck)}"
+                        class="max-w-full break-words text-[11px] px-2 py-1 rounded border ${done ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'}">${done ? 'Completed' : 'Mark Complete'}: ${escapeHtml(child.name || 'Child')}</button>
+                    ${child.unavailable ? '<span role="status" class="block text-xs text-amber-800">Completion status unavailable</span>' : ''}
+                </span>`;
+            }).join('');
+        }
+
+        function refreshPacket(row) {
+            if (!row.active()) return;
+            const focus = document.activeElement;
+            const surface = focus?.closest('#practice-packets-list, #packet-preview-content');
+            renderPracticePackets(document.getElementById('player-filter').value);
+            if (previewRow === row) openPracticePacketPreview(row);
+            if (surface && !focus.isConnected) {
+                Array.from(surface.querySelectorAll('[data-packet]')).find(button =>
+                    button.dataset.packet === focus.dataset.packet && button.dataset.child === focus.dataset.child)?.focus();
+            }
+        }
+
+        function handlePacketClick(event) {
+            const button = event.target.closest('button[data-packet]');
+            if (!button?.isConnected || button.closest('.hidden') || !button.closest('#practice-packets-list, #packet-preview-content, #schedule-list, #schedule-day-modal-content')) return;
+            const row = allPracticePacketSessions.find(r => r.key === button.dataset.packet);
+            if (!row?.active() || !row.homePacket) return;
+            const children = getScopedPracticePacketRow(row, document.getElementById('player-filter').value).visibleChildren;
+            if (!children.length) return;
+            if (!button.dataset.child) {
+                openPracticePacketPreview(row);
+                for (const child of children.filter(c => c.unavailable)) {
+                    void readPacketStatus(row, child).then(() => refreshPacket(row));
+                }
+                return;
+            }
+            const child = children.find(c => c.id === button.dataset.child);
+            if (!child || child.done) return;
+            if (!child.pending) void markPracticePacketComplete(row, child, !!button.closest('#packet-preview-content'));
+            else if (child.recheck) void readPacketStatus(row, child).then(() => refreshPacket(row));
+        }
+
+        async function markPracticePacketComplete(row, child, preview) {
+            const active = () => row.active() && teamChildrenByTeamId.get(row.teamId)?.some(c => c.playerId === child.id);
+            if (!active()) return;
+            const payload = buildPracticePacketCompletionPayloadBase({ currentUserId, currentUser, childId: child.id, childName: child.name });
+            child.pending = true;
+            child.recheck = false;
+            refreshPacket(row);
+            let timer;
+            try {
+                await ensureParentTeamAccess(currentUserId, [row.teamId], { active });
+                const selected = document.getElementById('player-filter').value;
+                if (!active() || child.done || (selected && selected !== child.id)) return;
+                const surface = document.getElementById(preview ? 'packet-preview-content' : 'practice-packets-list');
+                if (!Array.from(surface.querySelectorAll('[data-child]')).some(button =>
+                    button.dataset.packet === row.key && button.dataset.child === child.id)) return;
+
+                // The deadline only starts reconciliation; the SDK may still commit.
+                timer = setTimeout(() => {
+                    if (!active() || child.done) return;
+                    child.recheck = true;
+                    refreshPacket(row);
+                    void readPacketStatus(row, child).then(() => refreshPacket(row));
+                }, 10000);
+                await upsertPracticePacketCompletion(row.teamId, row.sessionId, payload);
+                if (active()) confirmPacket(row, child, { ...payload, status: 'completed' });
             } catch (err) {
-                console.error('Failed to mark packet complete:', err);
-                alert(`Could not mark packet complete: ${err?.message || err?.code || 'permission or network issue'}`);
+                clearTimeout(timer);
+                if (!active() || child.done) return;
+                if (!['permission-denied', 'unauthenticated', 'invalid-argument'].includes(err?.code)) {
+                    await readPacketStatus(row, child);
+                }
+                if (active() && !child.done) alert(`Could not mark packet complete: ${err?.message || err?.code || 'permission or network issue'}`);
+            } finally {
+                clearTimeout(timer);
+                child.pending = false;
+                refreshPacket(row);
             }
         }
 
         function setPracticePacketFilter(next) {
+            closePracticePacketPreview();
             practicePacketFilter = next === 'past' ? 'past' : 'recent_upcoming';
             const recentBtn = document.getElementById('packet-filter-recent');
             const pastBtn = document.getElementById('packet-filter-past');
@@ -2555,26 +2668,15 @@
             renderPracticePackets(selectedPlayerId);
         }
 
-        function openPracticePacketPreview(sessionId) {
-            let row = practicePacketSessionMap.get(sessionId);
-            if (!row) {
-                row = (allPracticePacketSessions || []).find((candidate) =>
-                    candidate?.sessionId === sessionId || candidate?.eventId === sessionId
-                ) || null;
-                if (row?.sessionId) practicePacketSessionMap.set(row.sessionId, row);
-            }
-            if (!row || !row.homePacket || !Array.isArray(row.homePacket.blocks)) return;
+        function openPracticePacketPreview(row) {
+            previewRow = row;
             const content = document.getElementById('packet-preview-content');
             if (!content) return;
             const blocks = row.homePacket.blocks;
             const total = row.homePacket.totalMinutes || blocks.reduce((sum, b) => sum + (parseInt(b?.duration, 10) || 0), 0);
             const selectedPlayerId = document.getElementById('player-filter')?.value || '';
             const scopedRow = getScopedPracticePacketRow(row, selectedPlayerId);
-            const completionChildIds = scopedRow.completionChildIds;
-            const completionControls = scopedRow.visibleChildren.map(child => {
-                const done = completionChildIds.has(child.id);
-                return `<button onclick="markPracticePacketComplete('${row.sessionId}', '${child.id}')" class="text-[11px] px-2 py-1 rounded border ${done ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'}">${done ? 'Completed' : 'Mark Complete'}: ${escapeHtml(child.name || 'Child')}</button>`;
-            }).join('');
+            const completionControls = packetActions(scopedRow);
             content.innerHTML = `
                 <p class="text-sm text-gray-700 mb-3">${escapeHtml(row.title || 'Practice')} · ${escapeHtml(row.date.toLocaleDateString('en-US'))}</p>
                 <div class="text-xs text-blue-800 bg-blue-50 border border-blue-100 rounded px-2 py-1 inline-block mb-4">Total: ${total} min</div>
@@ -2593,6 +2695,8 @@
         }
 
         function closePracticePacketPreview() {
+            previewRow = null;
+            document.getElementById('packet-preview-content')?.replaceChildren();
             document.getElementById('packet-preview-modal')?.classList.add('hidden');
         }
 
@@ -2885,7 +2989,7 @@
                 const homePacketReady = game.type === 'practice' && homePacketBlocks.length > 0;
                 const homePacketMinutes = homePacket?.totalMinutes || homePacketBlocks.reduce((sum, b) => sum + (parseInt(b?.duration, 10) || 0), 0);
                 const homePacketPreview = homePacketBlocks.slice(0, 2).map(b => b?.drillTitle || b?.title).filter(Boolean);
-                const packetSessionId = homePacketReady ? (packetContext.sessionId || resolvePracticePacketSessionIdForEvent(game)) : null;
+                const packetSessionId = homePacketReady && packetContext.homePacket ? (packetContext.sessionId || resolvePracticePacketSessionIdForEvent(game)) : null;
                 const presentCount = attendanceRecorded
                     ? attendance.players.filter(p => p.status === 'present' || p.status === 'late').length
                     : 0;
@@ -2959,7 +3063,7 @@
                                 <div class="text-sm text-blue-900">${homePacketBlocks.length} drill${homePacketBlocks.length === 1 ? '' : 's'} · ${homePacketMinutes} min</div>
                                 ${homePacketPreview.length ? `<div class="text-xs text-blue-700 mt-1">${escapeHtml(homePacketPreview.join(' • '))}</div>` : ''}
                                 ${packetSessionId
-                                    ? `<button onclick="openPracticePacketPreview('${escapeAttr(packetSessionId)}')" class="mt-2 text-xs font-semibold text-primary-700 bg-white border border-primary-200 px-2 py-1 rounded hover:bg-primary-50">Open Packet</button>`
+                                    ? `<button data-packet="${escapeAttr(packetKey(game.teamId, packetSessionId))}" class="mt-2 text-xs font-semibold text-primary-700 bg-white border border-primary-200 px-2 py-1 rounded hover:bg-primary-50">Open Packet</button>`
                                     : `<div class="text-xs text-gray-600 mt-1">Packet is ready, but this event is not linked to a session yet.</div>`
                                 }
                             </div>

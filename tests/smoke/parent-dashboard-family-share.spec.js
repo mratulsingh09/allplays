@@ -14,7 +14,7 @@ function clone(value) {
 
 export async function getParentDashboardData() {
     window.__registrationWorkflow.bootstrapCalls += 1;
-    return { children: clone(children), dashboardState: null, registrationApplications: [] };
+    return { children: clone(window.roster || children), dashboardState: null, registrationApplications: [] };
 }
 export async function listParentRegistrationApplicationsPage(_user, options = {}) {
     const cursor = options.cursor || null;
@@ -32,11 +32,11 @@ export async function getGames(teamId) {
 }
 export async function getTrackedCalendarEventUids() { return []; }
 export async function getUnreadChatCounts() { return {}; }
-export async function getPracticeSessions() { return []; }
-export async function getPracticePacketCompletions() { return {}; }
-export async function upsertPracticePacketCompletion() {}
+export async function getPracticeSessions(team) { return window.sessions?.(team) || []; }
+export async function getPracticePacketCompletions() { window.reads.push("list"); }
+export async function upsertPracticePacketCompletion(...args) { return window.save(...args); }
 export async function updateUserProfile() {}
-export async function getUserProfile() { return { parentOf: clone(children) }; }
+export async function getUserProfile() { await window.repair?.(); return { parentOf: clone(window.roster || children) }; }
 export async function submitRsvp() {}
 export async function submitRsvpForPlayer() {}
 export async function getMyRsvps() { return []; }
@@ -101,11 +101,20 @@ export function isTrackedCalendarEvent() { return false; }
 
 const authStub = `
 export async function requireAuth() {
-    return { uid: 'parent-1', email: 'parent@example.test', displayName: 'Parent Test' };
+    return window.viewer.currentUser;
 }
 export function checkAuth(callback) {
     callback({ uid: 'parent-1', email: 'parent@example.test', displayName: 'Parent Test' });
 }
+`;
+
+const viewerStub = `
+export const auth = window.viewer = { currentUser: { uid: 'parent-1' } };
+export function onAuthStateChanged(_, callback) {
+    window.switchViewer = uid => callback(auth.currentUser = uid ? { uid } : null);
+    callback(auth.currentUser);
+}
+export const doc = (_, ...parts) => parts.join('/');
 `;
 
 const parentIncentivesStub = `
@@ -152,7 +161,7 @@ async function mockParentDashboardModules(page, { useFamilyPlan = false } = {}) 
     await page.route(/\/js\/firebase\.js(\?.*)?$/, (route) => route.fulfill({
         status: 200,
         contentType: 'application/javascript',
-        body: 'export const functions = {}; export function httpsCallable() { return async () => ({ data: {} }); }'
+        body: viewerStub + 'export const db = {}; export const functions = {}; export function httpsCallable() { return async () => ({ data: {} }); }'
     }));
     await page.route(/\/js\/parent-incentives\.js(\?.*)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: parentIncentivesStub }));
     await page.route(/\/js\/schedule-watch-cta\.js(\?.*)?$/, (route) => route.fulfill({
@@ -175,8 +184,6 @@ export function resolveScheduleWatchCta(game = {}) {
     return null;
 }`
     }));
-    await page.route(/\/js\/parent-dashboard-packets\.js(\?.*)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: 'export function resolvePracticePacketSessionIdForEvent() { return ""; } export function resolvePracticePacketContextForEvent() { return null; } export function getScopedPracticePacketRow(row) { return row; } export function buildPracticePacketCompletionPayload() { return {}; }' }));
-    await page.route(/\/js\/parent-dashboard-practice-sessions\.js(\?.*)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: 'export function filterVisiblePracticeSessions(sessions = []) { return sessions; }' }));
     await page.route(/\/js\/parent-dashboard-rsvp\.js(\?.*)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: 'export function resolveRsvpPlayerIdsForSubmission() { return []; } export function resolveMyRsvpByChildForGame() { return {}; }' }));
     await page.route(/\/js\/parent-dashboard-rsvp-controls\.js(\?.*)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: 'export function createParentDashboardRsvpController() { return {}; }' }));
     await page.route(/\/js\/rideshare-helpers\.js(\?.*)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: 'export function getEventRideshareSummary() { return { seatsLeft: 0, requests: 0, isFull: false }; } export function getOfferSeatInfo() { return { seatCountConfirmed: 0, seatCapacity: 0, seatsLeft: 0 }; }' }));
@@ -346,6 +353,7 @@ for (const state of ['locked', 'allowed', 'server denied']) {
         await page.route(/\/js\/firebase\.js(\?.*)?$/, (route) => route.fulfill({
             contentType: 'application/javascript',
             body: `
+                ${viewerStub}
                 export const db = {};
                 export const functions = {};
                 export const collection = (_db, path) => path;
@@ -386,3 +394,88 @@ for (const state of ['locked', 'allowed', 'server denied']) {
         }
     });
 }
+
+async function packetDashboard(page) {
+    await mockParentDashboardModules(page);
+    await page.route('**/vendor/firebase-firestore.js', route => route.fulfill({
+        contentType: 'application/javascript', body: 'export const getDocFromServer = path => window.read(path);'
+    }));
+    await page.addInitScript(() => {
+        const linked = (teamId, playerId) => ({ teamId, teamName: teamId, playerId, playerName: playerId });
+        window.roster = [linked('a','one'), linked('a','two'), linked('a','two'), linked('b','three')];
+        window.sessions = team => {
+            const packet = { id: 'shared', title: team, date: new Date(), homePacketGenerated: true,
+                homePacketContent: { blocks: [{ title: 'Drill ' + team }] } };
+            return [packet, packet, { ...packet, id: 'invalid', date: null },
+                { ...packet, id: 'empty', homePacketContent: { blocks: [] } },
+                { ...packet, id: 'attendance', homePacketGenerated: false, attendance: { players: [{ status: 'late' }] } }];
+        };
+        window.reads = [];
+        window.writes = [];
+        window.read = async path => {
+            window.reads.push(path);
+            const id = path.split('/').pop();
+            const [parentUserId, childId] = id.split('__');
+            if (childId === 'two' && !window.saved) throw new Error('denied');
+            return { id, metadata: { hasPendingWrites: false, fromCache: false },
+                exists: () => childId !== 'three', data: () => ({ parentUserId, childId, status: 'completed' }) };
+        };
+        window.save = (...args) => new Promise(resolve => {
+            window.writes.push(args);
+            window.confirmSave = () => { window.saved = true; resolve(); };
+        });
+    });
+    await page.goto('/parent-dashboard.html');
+    const cards = page.locator('#practice-packets-list');
+    await expect(cards).toContainText('Drill a');
+    return cards;
+}
+
+test('packet status stays scoped across sibling retries, preview, filters and team calendar', async ({ page }) => {
+    const cards = await packetDashboard(page);
+    const preview = page.locator('#packet-preview-content');
+    const path = (team, child) => `teams/${team}/practiceSessions/shared/packetCompletions/parent-1__${child}`;
+    expect(await page.evaluate(() => reads.sort())).toEqual([path('a','one'), path('a','two'), path('b','three')]);
+    await expect(cards).toContainText('Packet Completed: 1/2');
+    await expect(cards.getByRole('status')).toHaveText('Completion status unavailable');
+    await cards.getByText('Open Packet').first().click();
+    await expect(preview.getByRole('status')).toBeVisible();
+    expect(await page.evaluate(() => reads.slice(3))).toEqual([path('a','two')]);
+    const mark = preview.getByText('Mark Complete: two');
+    await mark.press('Enter');
+    await cards.getByText('Mark Complete: two').evaluate(el => el.click());
+    await expect(mark).toHaveAttribute('aria-busy', 'true');
+    expect(await page.evaluate(() => writes)).toEqual([['a','shared', expect.objectContaining({ parentUserId: 'parent-1', childId: 'two' })]]);
+    await page.evaluate(() => confirmSave());
+    await expect(preview.getByText('Completed: two')).toBeFocused();
+    await expect(cards).toContainText('Packet Completed: 2/2');
+    await expect(cards.getByRole('status')).toHaveCount(0);
+    await page.locator("#packet-preview-modal button[onclick]").click();
+    await page.locator('#packet-filter-past').click();
+    await expect(cards.getByRole('button')).toHaveCount(0);
+    await expect(preview.getByRole('button')).toHaveCount(0);
+    await page.selectOption('#player-filter', 'three');
+    await page.click('#schedule-view-calendar');
+    await page.locator('#schedule-calendar-grid [onclick*="openScheduleDayModal"]').first().click();
+    await page.locator('#schedule-day-modal-content').getByText('Open Packet').first().click();
+    await expect(preview).toContainText('Drill b');
+    await preview.getByText('Mark Complete: three').click();
+    await expect.poll(() => page.evaluate(() => writes[1]?.slice(0,2))).toEqual(['b','shared']);
+});
+
+test('pending packet access cannot carry over to a fresh login', async ({ page }) => {
+    const cards = await packetDashboard(page);
+    await page.evaluate(() => { window.repair = () => new Promise(resolve => { window.release = resolve; }); });
+    await cards.getByText('Mark Complete: two').click();
+    await page.evaluate(() => {
+        window.repair = null;
+        switchViewer(null);
+        roster = roster.slice(-1);
+        switchViewer('parent-1');
+        release();
+    });
+    await expect(cards).not.toContainText('Drill a');
+    await expect(cards).toContainText('Drill b');
+    expect(await page.evaluate(() => writes)).toEqual([]);
+    expect(await page.evaluate(() => reads.slice(3))).toEqual(['teams/b/practiceSessions/shared/packetCompletions/parent-1__three']);
+});
