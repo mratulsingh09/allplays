@@ -1,0 +1,22 @@
+{
+    "schemaVersion": "parent-coverage-contract-v1",
+    "workflowId": "P32",
+    "title": "Awards and certificate viewing and download",
+    "actors": ["primary"],
+    "viewport": "mobile",
+    "mutatesProduction": false,
+    "cleanupRequired": false,
+    "lifecycleTransition": false,
+    "steps": [
+        { "action": "login", "actor": "primary" },
+        { "action": "goto", "actor": "primary", "route": "/parent-tools/certificates" },
+        {
+            "action": "expectVisible", "actor": "primary",
+            "target": { "kind": "text", "name": "Published certificates for linked players.", "exact": true }
+        },
+        {
+            "action": "clickAndExpectDownload", "actor": "primary",
+            "target": { "kind": "role", "role": "button", "name": "Open", "exact": true }
+        }
+    ]
+}
