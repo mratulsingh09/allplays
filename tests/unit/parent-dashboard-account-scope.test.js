@@ -109,3 +109,59 @@ it.each([
     await pending;
     expect(cache.get('shared')).toBe('current');
 });
+
+it.each(['resolve', 'reject'])('scopes ride-offer preparation to the current sign-in when a profile read settles (%s)', async (outcome) => {
+    const pendingProfile = Promise.withResolvers();
+    const parent = { uid: 'parent', displayName: 'Parent' };
+    const currentProfile = { parentOf: [{ teamId: 'team', playerId: 'child' }] };
+    const getUserProfile = vi.fn().mockReturnValueOnce(pendingProfile.promise).mockResolvedValue(currentProfile);
+    const updateUserProfile = vi.fn().mockResolvedValue(undefined);
+    const createRideOffer = vi.fn().mockResolvedValue(undefined);
+    const refreshRideshareForEvent = vi.fn().mockResolvedValue(undefined);
+    const renderScheduleFromControls = vi.fn();
+    const alert = vi.fn();
+    let generation = 0;
+    const ensureParentTeamAccess = loadDashboardFunctions(
+        'ensureParentTeamAccess', 'async function buildCombinedSchedule', 'ensureParentTeamAccess',
+        { getUserProfile, updateUserProfile, console: { warn: vi.fn() } }
+    );
+    const submit = loadDashboardFunctions(
+        'submitRideOfferFromForm', 'const rideshareRequestHandlers', 'submitRideOfferFromForm', {
+            captureDashboardAccount: () => {
+                const captured = generation;
+                return () => generation === captured;
+            },
+            document: { getElementById: (id) => ({ value: id.startsWith('ride-seats-') ? '2' : '' }) },
+            currentUserId: parent.uid,
+            currentUser: parent,
+            ensureParentTeamAccess,
+            createRideOffer,
+            refreshRideshareForEvent,
+            renderScheduleFromControls,
+            rerenderActiveDayModal: vi.fn(),
+            toggleRideOfferForm: vi.fn(),
+            console: { error: vi.fn() },
+            alert
+        }
+    );
+
+    const previous = submit('team', 'game', '', 'event');
+    expect(getUserProfile.mock.calls).toEqual([[parent.uid]]);
+    generation++;
+    await submit('team', 'game', '', 'event');
+    if (outcome === 'resolve') pendingProfile.resolve(currentProfile);
+    else pendingProfile.reject(new Error('Profile unavailable'));
+    await previous;
+
+    expect(getUserProfile.mock.calls).toEqual([[parent.uid], [parent.uid]]);
+    expect(updateUserProfile.mock.calls).toEqual([[parent.uid, {
+        parentTeamIds: ['team'],
+        parentPlayerKeys: ['team::child']
+    }]]);
+    expect(createRideOffer.mock.calls).toEqual([['team', 'game', {
+        seatCapacity: 2, direction: 'to', note: '', driverName: 'Parent'
+    }, { fallbackGameIds: [] }]]);
+    expect(refreshRideshareForEvent).toHaveBeenCalledTimes(1);
+    expect(renderScheduleFromControls).toHaveBeenCalledTimes(1);
+    expect(alert).not.toHaveBeenCalled();
+});
