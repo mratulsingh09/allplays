@@ -441,8 +441,31 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         const saved = page.getByText('Profile saved.', { exact: true });
         // Changing the photo clears the previous save status. Do not reuse it.
         await expect(saved).toBeHidden({ timeout: 20_000 });
-        await target.click();
-        await expect(saved).toBeVisible({ timeout: 20_000 });
+        // Auth refresh can clear the confirmation before Playwright's next poll.
+        // Latch it in the form before clicking; reload still proves persistence.
+        const confirmation = await target.evaluateHandle((button) => {
+            const form = button.closest('form');
+            if (!form) throw new Error('P13 Save profile must belong to a form');
+            const state = { seen: false, stop: () => observer.disconnect() };
+            const isConfirmation = (node) => node.nodeName === 'SPAN' && node.textContent === 'Profile saved.';
+            const observer = new MutationObserver((records) => {
+                if ([...form.querySelectorAll('span')].some(isConfirmation) ||
+                    records.some(record => [...record.addedNodes].some(isConfirmation))) {
+                    state.seen = true;
+                    observer.disconnect();
+                }
+            });
+            observer.observe(form, { childList: true, subtree: true, characterData: true });
+            return state;
+        });
+        try {
+            await target.click();
+            const seen = await page.waitForFunction(state => state.seen, confirmation, { timeout: 20_000 });
+            await seen.dispose();
+        } finally {
+            await confirmation.evaluate(state => state.stop()).catch(() => {});
+            await confirmation.dispose();
+        }
         await withControlledNavigation(page, () => page.reload({ waitUntil: 'domcontentloaded' }));
         const remove = await hydratedProfilePhoto(page);
         if (removing) await expect(remove).toBeHidden({ timeout: 20_000 });
