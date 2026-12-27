@@ -14,6 +14,7 @@ function fixture({ before = () => {}, retry = () => false, game = { liveResetAt:
     const payload = {
         db: {}, doc: (_db, path, id) => ({ path: `${path}/${id}` }),
         teamId: 't', gameId: 'g', currentUserUid: 'coach', expectedEpoch: 'time:1000',
+        serverTimestamp: () => 'server timestamp',
         players: [{ id: 'p', name: 'Player' }], columns: ['PTS'],
         playerStatsByPlayerId: { p: { pts: 12 } }, finalHome: 12, finalAway: 3,
         runTransaction: async (_db, callback) => {
@@ -50,6 +51,47 @@ function fixture({ before = () => {}, retry = () => false, game = { liveResetAt:
 const reset = docs => docs.set(gamePath, { liveResetEventId: 'new-reset' });
 
 describe('standard and Basketball Beta epoch-safe finish', () => {
+    it.each([undefined, 'live'])('attributes first completion from %s, even with no plays', async status => {
+        const f = fixture({ game: { liveResetAt: 1000, ...(status ? { status } : {}) } });
+        await commitStandardTrackerFinishData({ ...f.payload, players: [] });
+        expect(f.committed).toEqual([[['update', gamePath, expect.objectContaining({
+            status: 'completed', completedBy: 'coach', completedAt: 'server timestamp'
+        })]]]);
+        expect(f.documents.get(gamePath)).not.toHaveProperty('completedByName');
+    });
+
+    it.each(['status', 'liveStatus'])('uses the latest %s on a transaction retry and preserves first attribution', async key => {
+        const original = { completedBy: 'first-scorer', completedAt: 'first timestamp', completedByName: 'Original scorer' };
+        const f = fixture({ retry: (_call, attempt, docs) => {
+            if (attempt !== 0) return false;
+            docs.set(gamePath, { ...docs.get(gamePath), [key]: 'completed', ...original });
+            return true;
+        } });
+        let timestamps = 0;
+        await commitStandardTrackerFinishData({ ...f.payload, players: [],
+            serverTimestamp: () => { timestamps++; return 'new timestamp'; }
+        });
+        expect(timestamps).toBe(1);
+        expect(f.documents.get(gamePath)).toMatchObject(original);
+        for (const field of Object.keys(original)) expect(f.committed[0][0][2]).not.toHaveProperty(field);
+    });
+
+    it.each(['status', 'liveStatus'])('does not invent historical completion attribution for %s', async key => {
+        const f = fixture({ game: { liveResetAt: 1000, [key]: 'completed' } });
+        await commitStandardTrackerFinishData({ ...f.payload, players: [],
+            serverTimestamp: () => { throw new Error('Unexpected timestamp'); }
+        });
+        expect(f.documents.get(gamePath)).not.toHaveProperty('completedBy');
+        expect(f.documents.get(gamePath)).not.toHaveProperty('completedAt');
+    });
+
+    it.each([{ currentUserUid: undefined }, { currentUserUid: ' ' }, { serverTimestamp: undefined }])(
+        'rejects invalid attribution dependencies before any writes: %j', async overrides => {
+            const f = fixture({ before: () => { throw new Error('Unexpected transaction'); } });
+            await expect(commitStandardTrackerFinishData({ ...f.payload, ...overrides })).rejects.toThrow('completion attribution');
+        }
+    );
+
     it.each([false, true])('saved totals survive live reopen and both viewers (Beta=%s)', async includeTimeMs => {
         const { payload, documents } = fixture();
         if (includeTimeMs) payload.playerStatsByPlayerId.p.time = 9000;
@@ -129,13 +171,18 @@ describe('standard/Beta reset publication', () => {
                 .map(path => ({ ref: { path } })) }) };
     }
     it('advances the epoch after cleanup and refuses a pre-reset finish', async () => {
-        const f = fixture();
+        const f = fixture({ game: { liveResetAt: 1000, status: 'completed', completedBy: 'first', completedAt: 'old timestamp' } });
         f.documents.set(playerPath, { stats: { pts: 12 }, ...liveStatsMetadata({ liveResetAt: 1000 }) });
         const patch = await resetStandardTrackerData(resetPayload(f));
         expect(patch.liveResetEventId).toBe('fresh');
         expect(f.documents.has(playerPath)).toBe(false);
         await expect(commitStandardTrackerFinishData(f.payload)).rejects.toThrow('reset changed');
-        await commitStandardTrackerFinishData({ ...f.payload, expectedEpoch: 'id:fresh' });
+        await commitStandardTrackerFinishData({ ...f.payload, expectedEpoch: 'id:fresh',
+            playerStatsByPlayerId: { p: { pts: 3 } },
+            gameLog: [{ text: 'Fresh play', time: '00:05', period: '1' }] });
+        expect(f.documents.get(gamePath)).toMatchObject({ completedBy: 'coach', completedAt: 'server timestamp' });
+        expect(f.documents.get(playerPath).stats).toEqual({ pts: 3 });
+        expect(f.documents.get(gamePath + '/events/finish-log-000001').text).toBe('Fresh play');
         expect(f.documents.get(playerPath).liveStatsEpoch).toBe('id:fresh');
     });
     it('publishes the reset epoch before cleanup so an old finish cannot recreate deleted rows', async () => {

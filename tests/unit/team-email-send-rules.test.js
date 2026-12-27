@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { assertFails, initializeTestEnvironment } from '@firebase/rules-unit-testing';
-import { doc, setDoc } from 'firebase/firestore';
+import { assertFails, assertSucceeds, initializeTestEnvironment } from '@firebase/rules-unit-testing';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
 
 const rules = readFileSync(new URL('../../firestore.rules', import.meta.url), 'utf8');
 const projectId = process.env.FIRESTORE_EMULATOR_PROJECT_ID || `allplays-team-email-rules-${Date.now()}`;
@@ -33,6 +33,22 @@ describe('team email send Firestore boundary', () => {
     afterAll(async () => {
       await testEnv?.cleanup();
     }, 30000);
+
+    it('limits reading sent history to staff and denies client writes even for the owner', async () => {
+      const historyDoc = (context, id = 'sent-1') => doc(context.firestore(), 'teams', 'team-1', 'teamEmails', id);
+      await testEnv.withSecurityRulesDisabled(async (context) => {
+        await setDoc(historyDoc(context), { subject: 'Synthetic sent update' });
+      });
+      const owner = testEnv.authenticatedContext('owner-1');
+      const assistant = testEnv.authenticatedContext('coach-1', { email: 'coach@example.com', email_verified: true });
+      const parent = testEnv.authenticatedContext('parent-1');
+
+      await assertSucceeds(getDoc(historyDoc(owner)));
+      await assertSucceeds(getDoc(historyDoc(assistant)));
+      await assertFails(getDoc(historyDoc(parent)));
+      await assertFails(getDoc(historyDoc(testEnv.unauthenticatedContext())));
+      await assertFails(setDoc(historyDoc(owner, 'new-email'), { subject: 'Client write' }));
+    });
 
     it('denies owner, team admin, platform admin, and parent creates', async () => {
       const actors = [

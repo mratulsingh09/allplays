@@ -1,4 +1,6 @@
 import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
     assertFails,
@@ -7,6 +9,7 @@ import {
 } from '@firebase/rules-unit-testing';
 import {
     collection,
+    deleteField,
     doc,
     documentId,
     getDoc,
@@ -672,7 +675,8 @@ describe('React app social Firestore rules', () => {
         expect(source).toContain("(isOwner(userId) && isOwnerUserUpdatePayloadValid())");
         expect(source).toContain('function isOwnerUserEmailAuthBound(data)');
         expect(source).toContain("data.email.lower() == request.auth.token.email.lower()");
-        expect(source).toContain("(!request.resource.data.diff(resource.data).affectedKeys().hasAny(['email']) ||");
+        expect(source).toContain('let data = request.resource.data;\n      let keys = data.diff(resource.data).affectedKeys();');
+        expect(source).toContain("(!keys.hasAny(['email']) ||");
         expect(source).toContain('allow get: if isGlobalAdmin() || isOwner(userId);');
         expect(source).toContain('allow list: if isBoundedGlobalAdminListQuery(100) || isOwner(userId);');
         expect(source).not.toContain('allow read: if true;  // Public profiles');
@@ -801,6 +805,79 @@ describe('React app social Firestore rules', () => {
                 displayName: 'Owner Updated',
                 updatedAt: serverTimestamp()
             }, { merge: true }));
+        });
+
+        it('denies arbitrary tracking photoUrl writes on users and publicUserProfiles while allowing null and approved URLs', async () => {
+            const owner = testEnv.authenticatedContext('owner-avatar', { email: 'owner-avatar@example.com', email_verified: true });
+            const ownerDb = owner.firestore();
+            const approvedGoogle = 'https://lh3.googleusercontent.com/a/owner-avatar';
+            const approvedStorage = 'https://firebasestorage.googleapis.com/v0/b/game-flow-c6311.firebasestorage.app/o/user-photos%2Fowner.jpg?alt=media';
+            const trackingUrl = 'https://tracker.evil.example/pixel.png';
+            const attackerBucket = 'https://firebasestorage.googleapis.com/v0/b/attacker.firebasestorage.app/o/pixel.png?alt=media';
+
+            // Reject untrusted photoUrl creates on users/{uid} and publicUserProfiles/{uid}
+            await assertFails(setDoc(doc(ownerDb, 'users', 'owner-avatar'), {
+                email: 'owner-avatar@example.com',
+                displayName: 'Owner',
+                photoUrl: trackingUrl
+            }));
+            await assertFails(setDoc(profileRef('owner-avatar', owner), {
+                displayName: 'Owner',
+                fullName: 'Owner Avatar',
+                photoUrl: trackingUrl,
+                updatedAt: serverTimestamp()
+            }));
+            await assertFails(setDoc(profileRef('owner-avatar', owner), {
+                displayName: 'Owner',
+                fullName: 'Owner Avatar',
+                photoUrl: attackerBucket,
+                updatedAt: serverTimestamp()
+            }));
+
+            // Allow approved canonical URLs and null on both collections
+            await assertSucceeds(setDoc(doc(ownerDb, 'users', 'owner-avatar'), {
+                email: 'owner-avatar@example.com',
+                displayName: 'Owner',
+                photoUrl: approvedGoogle
+            }));
+            await assertSucceeds(setDoc(profileRef('owner-avatar', owner), {
+                displayName: 'Owner',
+                fullName: 'Owner Avatar',
+                photoUrl: approvedStorage,
+                updatedAt: serverTimestamp()
+            }));
+
+            // Reject updates introducing untrusted photoUrl on either document
+            await assertFails(updateDoc(doc(ownerDb, 'users', 'owner-avatar'), {
+                photoUrl: trackingUrl
+            }));
+            await assertFails(updateDoc(profileRef('owner-avatar', owner), {
+                photoUrl: trackingUrl,
+                updatedAt: serverTimestamp()
+            }));
+
+            // Allow clearing photoUrl to null
+            await assertSucceeds(updateDoc(profileRef('owner-avatar', owner), {
+                photoUrl: null,
+                updatedAt: serverTimestamp()
+            }));
+        });
+
+        it('lets profile owners save unrelated fields with a legacy photo and clear it', async () => {
+            const uid = 'owner-old-avatar';
+            const owner = testEnv.authenticatedContext(uid, { email: 'old@example.com', email_verified: true });
+            const privateRef = doc(owner.firestore(), 'users', uid);
+            const publicRef = profileRef(uid, owner);
+            const photoUrl = 'https://unapproved.example/avatar.png';
+            await seedPublicProfile(uid, { photoUrl });
+            await testEnv.withSecurityRulesDisabled(async (context) => {
+                await setDoc(doc(context.firestore(), 'users', uid), { photoUrl });
+            });
+            for (const ref of [publicRef, privateRef]) {
+                await assertSucceeds(updateDoc(ref, { displayName: 'Updated' }));
+                await assertSucceeds(updateDoc(ref, { photoUrl: '' }));
+                await assertSucceeds(updateDoc(ref, { photoUrl: deleteField() }));
+            }
         });
 
         it('denies owner creates and merge updates that write trusted discovery fields', async () => {
@@ -1357,6 +1434,98 @@ describe('React app social Firestore rules', () => {
 
             await assertFails(getDoc(doc(authenticatedDb(attackerId), 'friendships', friendshipId)));
         });
+
+        it('keeps quotas private and preserves installed-client sends and verified decisions', async () => {
+            const requesterId = 'compat-sender';
+            const recipientId = 'compat-recipient';
+            const key = [requesterId, recipientId].sort().join('__');
+            const requester = authenticatedDb(requesterId, { verified: true });
+            const recipient = authenticatedDb(recipientId, { verified: true });
+            const outsider = authenticatedDb('compat-outsider', { verified: true });
+            const friendship = (db) => doc(db, 'friendships', key);
+
+            await testEnv.withSecurityRulesDisabled(async (context) => {
+                await setDoc(doc(context.firestore(), 'friendRequestRateLimits', 'existing'), { count: 1 });
+                await setDoc(doc(context.firestore(), 'securityPolicies/verifiedEmail'), {
+                    mode: 'enforce', exemptUserIds: []
+                });
+            });
+            await assertFails(getDoc(doc(requester, 'friendRequestRateLimits', 'existing')));
+            await assertFails(setDoc(doc(requester, 'friendRequestRateLimits', 'new'), { count: 1 }));
+            await assertFails(updateDoc(doc(requester, 'friendRequestRateLimits', 'existing'), { count: 0 }));
+
+            await assertSucceeds(setDoc(friendship(requester), {
+                requesterId, recipientId, memberIds: [requesterId, recipientId].sort(),
+                status: 'pending', sharedTeamIds: ['legacy-team'], blockedBy: []
+            }));
+            await assertFails(updateDoc(friendship(outsider), { status: 'accepted' }));
+            await assertFails(updateDoc(friendship(authenticatedDb(recipientId, { verified: false })), { status: 'accepted' }));
+            await assertSucceeds(updateDoc(friendship(recipient), { status: 'declined' }));
+            await assertSucceeds(updateDoc(friendship(requester), { status: 'pending' }));
+            await assertSucceeds(updateDoc(friendship(recipient), { status: 'accepted' }));
+            await assertSucceeds(updateDoc(friendship(requester), { status: 'removed' }));
+            await assertSucceeds(updateDoc(friendship(requester), { status: 'pending' }));
+            await assertSucceeds(updateDoc(friendship(recipient), { status: 'blocked', blockedBy: [recipientId] }));
+        });
+
+        it('atomically bounds friend request races and rolls over persistent limits in Firestore', async () => {
+            const require = createRequire(new URL('../../functions/package.json', import.meta.url));
+            const { initializeApp, deleteApp } = require('firebase-admin/app');
+            const { getFirestore, Timestamp: AdminTimestamp } = require('firebase-admin/firestore');
+            const { createSendFriendRequestHandler, GENERIC_FRIEND_REQUEST_ERROR } = require('./friend-request-core.cjs');
+            const app = initializeApp({ projectId: testEnv.projectId }, randomUUID());
+            const firestore = getFirestore(app);
+            let now = 1_700_000_000_000;
+            class HttpsError extends Error {
+                constructor(code, message) {
+                    super(message);
+                    this.code = code;
+                }
+            }
+            const send = (requester, recipient, opts = {}) => createSendFriendRequestHandler({
+                firestore, HttpsError, Timestamp: AdminTimestamp, nowMsFn: () => now,
+                assertEmailVerified: async () => {},
+                loadPublicUserProfileAuthIdentity: async () => ({ emailVerified: true }),
+                requesterMaxRequests: 4, recipientMaxRequests: 1, ...opts
+            })({ recipientId: recipient, sharedTeamIds: ['ignored-team'] }, { auth: { uid: requester } });
+            const rejection = { code: 'failed-precondition', message: GENERIC_FRIEND_REQUEST_ERROR };
+            try {
+                const batch = firestore.batch();
+                for (const id of ['alice', 'bob', 'casey', 'drew', 'elliot', 'fin']) {
+                    batch.set(firestore.doc(`users/${id}`), { parentTeamIds: ['shared'] });
+                }
+                batch.set(firestore.doc('teams/shared'), { name: 'Shared' });
+                await batch.commit();
+
+                const duplicates = await Promise.all([send('alice', 'bob'), send('alice', 'bob')]);
+                expect(duplicates).toEqual(Array(2).fill({ friendshipId: 'alice__bob', status: 'pending' }));
+                const first = (await firestore.doc('friendships/alice__bob').get()).data();
+                expect(first).toMatchObject({ requesterId: 'alice', sharedTeamIds: ['shared'], sharedTeamNames: ['Shared'] });
+
+                const opposite = await Promise.allSettled([send('casey', 'drew'), send('drew', 'casey')]);
+                expect(opposite.filter(({ status }) => status === 'fulfilled')).toHaveLength(1);
+                expect(opposite.find(({ status }) => status === 'rejected').reason).toMatchObject(rejection);
+                const direction = (await firestore.doc('friendships/casey__drew').get()).data().requesterId;
+                expect(direction).toBe(opposite[0].status === 'fulfilled' ? 'casey' : 'drew');
+
+                const contenders = await Promise.allSettled([send('alice', 'elliot'), send('fin', 'elliot')]);
+                expect(contenders.filter(({ status }) => status === 'fulfilled')).toHaveLength(1);
+                expect(contenders.find(({ status }) => status === 'rejected').reason).toMatchObject(rejection);
+                const loser = contenders[0].status === 'rejected' ? 'alice' : 'fin';
+                const loserKey = ['elliot', loser].sort().join('__');
+                expect((await firestore.doc(`friendships/${loserKey}`).get()).exists).toBe(false);
+
+                await expect(send('alice', 'bob')).resolves.toMatchObject({ status: 'pending' });
+                await expect(send('alice', 'bob')).rejects.toMatchObject(rejection);
+                expect((await firestore.doc('friendships/alice__bob').get()).data()).toEqual(first);
+
+                now += 60 * 60 * 1000;
+                await expect(send(loser, 'elliot')).resolves.toEqual({ friendshipId: loserKey, status: 'pending' });
+            } finally {
+                await firestore.terminate();
+                await deleteApp(app);
+            }
+        }, 45_000);
 
         it('denies member updates that rewrite requester or recipient list keys', async () => {
             const requesterId = 'friend-key-requester';

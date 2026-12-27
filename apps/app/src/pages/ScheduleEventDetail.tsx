@@ -1,6 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { CalendarDays, ChevronDown, ChevronLeft, ClipboardCheck, Users } from 'lucide-react';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { CalendarDays, ChevronDown, ChevronLeft, ClipboardCheck, Radio, Users } from 'lucide-react';
 import {
   loadParentScheduleEventDetail,
   hydrateParentScheduleEventOptionalDetails,
@@ -11,6 +11,7 @@ import {
   type ParentScheduleLoadResult,
 } from '../lib/scheduleService';
 import { consumeScheduleEventDetailHandoff, peekScheduleEventDetailHandoff } from '../lib/scheduleEventDetailHandoff';
+import { loadTeamStreamUrl } from '../lib/teamDetailService';
 import { exportCalendarIcsFile } from '../lib/publicActions';
 import { buildParentScheduleEventIcs } from '../lib/parentToolsService';
 import { type AppServiceError, toAppServiceError } from '../lib/appErrors';
@@ -21,6 +22,7 @@ import { EventDetailPageSkeleton } from '../components/PageSkeletons';
 import { AssignmentsSection } from '../components/schedule/AssignmentsSection';
 import { CompactMeta } from '../components/schedule/CompactMeta';
 import { EventDetailsPanel } from '../components/schedule/EventDetailsPanel';
+import { EventDeleteControl } from '../components/schedule/EventDeleteControl';
 import { ScheduleEventHeader } from '../components/schedule/ScheduleEventHeader';
 import { EventSectionNav } from '../components/schedule/EventSectionNav';
 import { PlayerSwitcher } from '../components/schedule/PlayerSwitcher';
@@ -130,7 +132,7 @@ function getEventDetailSections(event?: ParentScheduleEvent | null): Array<{ id:
   }
 
   if (isActiveTrackedScheduleEvent(event) || hasAssignmentsPosted(event) || canManageEventAssignments(event)) {
-    sections.push({ id: 'assignments', label: 'Assignments', shortLabel: 'Tasks' });
+    sections.push({ id: 'assignments', label: 'Assignments' });
   }
 
   sections.push({ id: 'game', label: eventLabel });
@@ -197,10 +199,22 @@ let LazyScheduleGameHubPrivateNotes = createLazyScheduleGameHubPrivateNotes();
 export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
   const { teamId = '', eventId = '' } = useParams();
   const navigate = useNavigate();
+  const { state } = useLocation();
+  const scope = state?.scheduleScope;
+  const schedulePath = scope === 'family' || scope === 'staff' ? `/schedule?scope=${scope}` : '/schedule';
   const [searchParams, setSearchParams] = useSearchParams();
   const decodedTeamId = decodeURIComponent(teamId);
   const decodedEventId = decodeURIComponent(eventId);
   const eventRouteScopeKey = `${decodedTeamId}::${decodedEventId}`;
+  const scoreScope = useMemo(() => ({
+    userId: auth.user?.uid,
+    teamId: decodedTeamId,
+    eventId: decodedEventId
+  }), [auth.user?.uid, decodedTeamId, decodedEventId]);
+  const scoreRevisionRef = useRef({ scope: scoreScope, revision: 0 });
+  useLayoutEffect(() => {
+    scoreRevisionRef.current = { scope: scoreScope, revision: 0 };
+  }, [scoreScope]);
   const sharedGamePath = String(searchParams.get('sharedGamePath') || '').trim();
   const [GameHubSection, setGameHubSection] = useState(() => LazyScheduleGameHubSection);
   const [GameHubPrivateNotes, setGameHubPrivateNotes] = useState(() => LazyScheduleGameHubPrivateNotes);
@@ -230,6 +244,7 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
   ));
   const activeSectionIntentRef = useRef<EventDetailSectionId | null>(activeSection);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [teamStreamUrl, setTeamStreamUrl] = useState<string | null>(null);
   const [availabilityNote, setAvailabilityNote] = useState('');
   // RSVP persistence retains the originating Availability callback, so the
   // continuation must read current navigation and event identity from refs.
@@ -263,7 +278,7 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
         nextParams.delete('panel');
       }
     }
-    setSearchParams(nextParams, { replace: true });
+    setSearchParams(nextParams, { replace: true, state });
   };
 
   const selectSection = (sectionId: EventDetailSectionId) => {
@@ -291,8 +306,26 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
 
   selectSectionRef.current = selectSection;
 
-  const applyLoadedEvent = useCallback((result: ParentScheduleLoadResult, loadGeneration: number) => {
-    setEvents(result.events);
+  const applyLoadedEvent = useCallback((
+    result: ParentScheduleLoadResult,
+    loadGeneration: number,
+    preserveScore = false
+  ) => {
+    if (preserveScore) {
+      // Reconcile the refreshed rows, but keep the score confirmed while this read was in flight.
+      const matchesGame = (event: ParentScheduleEvent) =>
+        event.type === 'game' && event.teamId === scoreScope.teamId && event.id === scoreScope.eventId;
+      setEvents((current) => {
+        const confirmed = current.find(matchesGame);
+        return confirmed
+          ? result.events.map((event) => matchesGame(event)
+            ? { ...event, homeScore: confirmed.homeScore, awayScore: confirmed.awayScore }
+            : event)
+          : result.events;
+      });
+    } else {
+      setEvents(result.events);
+    }
     hasLoadedEventRef.current = result.events.length > 0;
     if (!selectedChildId && result.events[0]?.childId) {
       setSelectedChildId(result.events[0].childId);
@@ -331,9 +364,11 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
         };
       }));
     }).catch(() => undefined);
-  }, [selectedChildId]);
+  }, [scoreScope, selectedChildId]);
 
   const loadEvent = useCallback(async () => {
+    if (scoreRevisionRef.current.scope !== scoreScope) return;
+    const scoreRevisionAtStart = scoreRevisionRef.current.revision;
     const loadGeneration = ++loadGenerationRef.current;
     if (!auth.user) {
       setInitialLoadPending(false);
@@ -355,9 +390,13 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
             hasExistingEvent
           ),
           rethrow: false,
+          ignoreStale: true,
           onSuccess: (result) => {
-            applyLoadedEvent(result, loadGeneration);
+            const currentScoreRevision = scoreRevisionRef.current;
+            if (currentScoreRevision.scope !== scoreScope) return;
+            applyLoadedEvent(result, loadGeneration, currentScoreRevision.revision !== scoreRevisionAtStart);
           },
+          shouldHandleError: () => scoreRevisionRef.current.scope === scoreScope,
           onError: () => {
             if (!hasExistingEvent) {
               setEvents([]);
@@ -367,9 +406,9 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
         }
       );
     } finally {
-      setInitialLoadPending(false);
+      if (loadGenerationRef.current === loadGeneration) setInitialLoadPending(false);
     }
-  }, [applyLoadedEvent, auth.user, clearError, decodedEventId, decodedTeamId, runPrimaryLoad, sharedGamePath]);
+  }, [applyLoadedEvent, auth.user, clearError, decodedEventId, decodedTeamId, runPrimaryLoad, scoreScope, sharedGamePath]);
 
   useEffect(() => {
     hasLoadedEventRef.current = false;
@@ -433,6 +472,21 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
     }
   }, [searchParams]);
 
+  // The configured team stream lives on the team document, not on the event,
+  // so load it separately. It resolves to null (no button) when the team has
+  // no stream configured or the read fails, and never blocks the event (#5248).
+  useEffect(() => {
+    let cancelled = false;
+    setTeamStreamUrl(null);
+    if (!decodedTeamId) return;
+    void loadTeamStreamUrl(decodedTeamId).then((streamUrl) => {
+      if (!cancelled) setTeamStreamUrl(streamUrl);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [decodedTeamId]);
+
   const selectedEvent = useMemo(() => {
     if (!events.length) return null;
     return events.find((event) => event.childId === selectedChildId) || events[0];
@@ -471,12 +525,14 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
   }, []);
 
   const handleScoreUpdated = useCallback((homeScore: number, awayScore: number) => {
+    if (scoreRevisionRef.current.scope !== scoreScope) return;
+    scoreRevisionRef.current.revision += 1;
     setEvents((current) => current.map((event) => (
-      event.teamId === decodedTeamId && event.id === decodedEventId
+      event.type === 'game' && event.teamId === scoreScope.teamId && event.id === scoreScope.eventId
         ? { ...event, homeScore, awayScore }
         : event
     )));
-  }, [decodedEventId, decodedTeamId]);
+  }, [scoreScope]);
 
   const handleLiveClockUpdated = useCallback((payload: Partial<ParentScheduleEvent> & { period?: string | null }) => {
     setEvents((current) => current.map((event) => (
@@ -522,6 +578,10 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
     )));
   }, [decodedEventId, decodedTeamId]);
 
+  const handleEventDeleted = useCallback(() => {
+    navigate(schedulePath, { replace: true });
+  }, [navigate, schedulePath]);
+
   const handleGamePlanPublished = useCallback((gamePlan: Record<string, any>) => {
     setEvents((current) => current.map((event) => (
       event.teamId === decodedTeamId && event.id === decodedEventId
@@ -542,7 +602,7 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
     )));
   }, [decodedEventId, decodedTeamId]);
 
-  const handleWrapupCompleted = useCallback((payload: { homeScore: number; awayScore: number; postGameNotes: string; summary: string; practiceFeedItems: PracticeFeedItem[] }) => {
+  const handleWrapupCompleted = useCallback((payload: { homeScore: number; awayScore: number; postGameNotes: string; summary?: string; practiceFeedItems?: PracticeFeedItem[] }) => {
     setEvents((current) => current.map((event) => (
       event.teamId === decodedTeamId && event.id === decodedEventId
         ? {
@@ -550,8 +610,8 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
           homeScore: payload.homeScore,
           awayScore: payload.awayScore,
           postGameNotes: payload.postGameNotes,
-          summary: payload.summary,
-          practiceFeedItems: payload.practiceFeedItems,
+          ...(payload.summary !== undefined ? { summary: payload.summary } : {}),
+          ...(payload.practiceFeedItems !== undefined ? { practiceFeedItems: payload.practiceFeedItems } : {}),
           status: 'completed',
           liveStatus: 'completed',
           rawReplayLifecycle: {
@@ -593,7 +653,7 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
   if (!selectedEvent) {
     return (
       <div className="space-y-3">
-        <Link to="/schedule" className="ghost-button min-h-9 px-3 text-xs">
+        <Link to={schedulePath} className="ghost-button min-h-9 px-3 text-xs">
           <ChevronLeft className="h-4 w-4" aria-hidden="true" />
           Schedule
         </Link>
@@ -615,8 +675,8 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
   const rsvpCapability = getScheduleEventRsvpCapability(selectedEvent);
   const rsvpPresentation = rsvpCapability === 'calendar_only'
     ? { label: 'Calendar only', className: 'border-gray-200 bg-gray-100 text-gray-700' }
-    : rsvpCapability === 'locked'
-      ? { label: 'Availability closed', className: 'border-gray-200 bg-gray-100 text-gray-700' }
+    : rsvpCapability === 'locked' || rsvpCapability === 'ended'
+      ? { label: rsvpCapability === 'ended' ? 'Event ended' : 'Availability closed', className: 'border-gray-200 bg-gray-100 text-gray-700' }
       : rsvpCapability === 'cancelled'
         ? { label: 'Cancelled', className: 'border-rose-200 bg-rose-50 text-rose-700' }
         : rsvpCapability === 'untracked'
@@ -667,7 +727,7 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
         <section className="event-summary-card app-card overflow-hidden p-0">
           <div className="event-summary-shell px-3 py-1.5 sm:p-4">
             <div className="flex items-center justify-between gap-2">
-              <Link to="/schedule" className="inline-flex min-h-8 w-fit items-center gap-1 rounded-full text-xs font-black text-gray-600 transition hover:text-primary-700">
+              <Link to={schedulePath} className="inline-flex min-h-8 w-fit items-center gap-1 rounded-full text-xs font-black text-gray-600 transition hover:text-primary-700">
                 <ChevronLeft className="h-4 w-4" aria-hidden="true" />
                 Schedule
               </Link>
@@ -680,6 +740,7 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
                 Details
                 <ChevronDown className={`h-3.5 w-3.5 transition ${detailsOpen ? 'rotate-180' : ''}`} aria-hidden="true" />
               </button>
+              <EventDeleteControl event={selectedEvent} auth={auth} onDeleted={handleEventDeleted} buttonClassName="inline-flex min-h-8 flex-none items-center gap-1 rounded-full border border-rose-200 bg-white px-3 text-xs font-black text-rose-700 shadow-sm transition hover:bg-rose-50" />
             </div>
 
             <ScheduleEventHeader
@@ -710,6 +771,17 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
               <CalendarDays className="h-4 w-4" aria-hidden="true" />
               Add to Calendar
             </button>
+            {teamStreamUrl && !selectedEvent.isCancelled ? (
+              <a
+                href={teamStreamUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="secondary-button event-stream-button mt-1.5 w-full justify-center sm:mt-2"
+              >
+                <Radio className="h-4 w-4" aria-hidden="true" />
+                Watch live
+              </a>
+            ) : null}
             {hasPracticePacket ? <PracticePacketPrompt event={selectedEvent} onOpen={() => selectSection('game')} /> : null}
             <EventSectionNav
               className="event-workflow-nav event-nav-desktop mt-3"
@@ -808,6 +880,7 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
                 onStatsheetImported={handleStatsheetImported}
                 onGameCancelled={handleGameCancelled}
                 onPracticeOccurrenceCancelled={handlePracticeOccurrenceCancelled}
+                onEventDeleted={handleEventDeleted}
                 onGamePlanPublished={handleGamePlanPublished}
                 onReplayVideoUpdated={handleReplayVideoUpdated}
                 onEventRefresh={loadEvent}
@@ -870,9 +943,7 @@ function AvailabilitySection({ event, rsvp, availabilityNote, onAvailabilityNote
     setIndividualMode(savedNotesDiffer);
     setSharedNoteExplicitlyChosen(!savedNotesDiffer);
   }, [event.id, event.teamId, savedNotesDiffer]);
-  const familyRsvpAvailable = event.isLinkedParentChild === true && matchingChildEvents.length > 1 && matchingChildEvents.every((childEvent) => (
-    childEvent.isDbGame && !childEvent.isCancelled && !childEvent.availabilityLocked
-  ));
+  const familyRsvpAvailable = event.isLinkedParentChild === true && matchingChildEvents.length > 1 && matchingChildEvents.every((childEvent) => canSubmitScheduleEventRsvp(childEvent));
   const useFamilyRsvp = familyRsvpAvailable && !individualMode;
   const familyResponses = new Set(matchingChildEvents.map((childEvent) => normalizeRsvpResponse(childEvent.myRsvp)));
   const visibleRsvp = useFamilyRsvp && familyResponses.size === 1
@@ -898,8 +969,8 @@ function AvailabilitySection({ event, rsvp, availabilityNote, onAvailabilityNote
   const isCalendarOnly = rsvpCapability === 'calendar_only';
   const availabilityPresentation = rsvpCapability === 'calendar_only'
     ? { label: 'Calendar only', className: 'border-gray-200 bg-gray-100 text-gray-700' }
-    : rsvpCapability === 'locked'
-      ? { label: 'Closed', className: 'border-gray-200 bg-gray-100 text-gray-700' }
+    : rsvpCapability === 'locked' || rsvpCapability === 'ended'
+      ? { label: rsvpCapability === 'ended' ? 'Event ended' : 'Closed', className: 'border-gray-200 bg-gray-100 text-gray-700' }
       : rsvpCapability === 'cancelled'
         ? { label: 'Cancelled', className: 'border-rose-200 bg-rose-50 text-rose-700' }
         : rsvpCapability === 'untracked'

@@ -217,11 +217,12 @@ const workflowCoverageRequirements = new Map(Object.entries({
         { action: 'click', phase: 'cleanup', actor: 'primary', target: /save|update profile/i }
     ],
     P13: [
-        { action: 'expectHidden', actor: 'primary', target: /remove image|remove photo/i },
-        { action: 'uploadSyntheticImage', actor: 'primary', target: /profile image|profile photo|image|photo/i },
-        { action: 'click', actor: 'primary', target: /save|upload/i },
-        { actions: ['expectVisible', 'expectText'], actor: 'primary', target: /remove image|remove photo|uploaded/i },
-        { action: 'click', phase: 'cleanup', actor: 'primary', target: /remove image|remove photo/i }
+        { action: 'expectHidden', actor: 'primary', target: /^remove$/i },
+        { action: 'uploadSyntheticImage', actor: 'primary', target: /^choose photo$/i },
+        { action: 'click', actor: 'primary', target: /^save profile$/i },
+        { action: 'expectVisible', actor: 'primary', target: /^remove$/i },
+        { action: 'click', phase: 'cleanup', actor: 'primary', target: /^remove$/i },
+        { action: 'click', phase: 'cleanup', actor: 'primary', target: /^save profile$/i }
     ],
     P14: [
         { action: 'expectHidden', actor: 'primary', target: /remove image|remove photo/i },
@@ -414,7 +415,7 @@ const workflowCoverageRequirements = new Map(Object.entries({
 }));
 const reversibleClickInversePairs = new Map(Object.entries({
     P09: [['request access', 'cancel request'], ['send request', 'cancel request']],
-    P13: [['upload', 'remove image'], ['upload image', 'remove image'], ['upload photo', 'remove photo']],
+    P13: [['upload', 'remove']],
     P14: [['upload', 'remove image'], ['upload image', 'remove image'], ['upload photo', 'remove photo']],
     P20: [['sign up', 'release']], P21: [
         ['offer ride', 'cancel'], ['create offer', 'cancel'],
@@ -441,7 +442,7 @@ const mutationTargetCapabilities = new Map(Object.entries({
     P08: { lifecycle: /^(?:join code|invite code|access code|redeem|join|apply code|continue with code|sign in to accept|create account with code|accept invite|continue)$/i },
     P09: { primary: /^(?:player search|search|team|player|relationship|request access|send request|cancel request)$/i },
     P12: { primary: /^(?:full name|phone|save|save changes|update profile)$/i },
-    P13: { primary: /^(?:profile image|profile photo|image|photo|upload|upload image|remove image|remove photo|save|cancel)$/i },
+    P13: { primary: /^(?:choose photo|remove|save profile)$/i },
     P14: { primary: /^(?:child|athlete|player|name|details|image|photo|upload|upload image|remove image|remove photo|save|save changes)$/i },
     P16: { primary: /^(?:team|filter|calendar|date|schedule|event|apply|reset filters)$/i },
     P17: { primary: /^(?:rsvp|going|not going|maybe|note|sibling|save|update rsvp)$/i },
@@ -527,6 +528,9 @@ const stepKeysByAction = new Map([
 ]);
 
 const exactWorkflowActionTargets = new Map([
+    ['P13', new Map([
+        ['uploadSyntheticImage', { kind: 'label', name: 'Choose photo' }]
+    ])],
     ['P23', new Map([
         ['fill', { kind: 'placeholder', name: 'Message', exact: false }]
     ])],
@@ -1104,6 +1108,32 @@ function validateStep(step, index, declaredActors, workflowId, phase = 'executio
     assertParentCoverageStepCapability(workflowId, step, phase, declaredActors[0]);
 }
 
+// The profile has one photo slot and never renders the uploaded filename.
+function validateP13PhotoSequence(contract, cleanupSteps) {
+    const steps = contract.steps;
+    const primary = (step) => step && (step.actor || contract.actors[0]) === 'primary';
+    const button = (step, action, name) => primary(step) && step.action === action &&
+        step.target?.kind === 'role' && step.target.role === 'button' &&
+        step.target.name === name && step.target.exact === true;
+    const mutations = steps.filter((step) => reversibleMutationActions.has(step.action));
+    const [upload, save] = mutations;
+    const [remove, cleanupSave] = cleanupSteps;
+    const at = steps.indexOf(upload);
+    if (mutations.length !== 2 || cleanupSteps.length !== 2 || !primary(upload) ||
+        upload.action !== 'uploadSyntheticImage' || !upload.commitMutation || !upload.mutationId ||
+        upload.scope !== undefined ||
+        !button(steps[at - 1], 'expectHidden', 'Remove') || steps[at - 1].scope !== undefined ||
+        steps[at + 1] !== save || !button(save, 'click', 'Save profile') || save.scope !== undefined ||
+        !button(steps[at + 2], 'expectVisible', 'Remove') || steps[at + 2].scope !== undefined ||
+        !button(remove, 'click', 'Remove') || remove.scope !== undefined ||
+        !button(cleanupSave, 'click', 'Save profile') ||
+        cleanupSave.scope !== undefined ||
+        [save, remove, cleanupSave].some((step) => step.mutationId !== upload.mutationId)) {
+        throw new Error('P13 requires one primary photo sequence: unscoped hidden Remove, Choose photo upload, Save profile, and visible Remove, then unscoped cleanup Remove and Save profile');
+    }
+    return remove;
+}
+
 export function validateContract(contract, catalog, expectedWorkflowId = '') {
     validateCatalog(catalog);
     assertPlainObject(contract, 'contract');
@@ -1179,6 +1209,9 @@ export function validateContract(contract, catalog, expectedWorkflowId = '') {
         throw new Error('read-only contracts cannot provide cleanupSteps');
     }
     cleanupSteps.forEach((step, index) => validateStep(step, index, contract.actors, contract.workflowId, 'cleanup'));
+    const singletonPhotoInverse = contract.workflowId === 'P13'
+        ? validateP13PhotoSequence(contract, cleanupSteps)
+        : null;
     const executionMutationIds = contract.steps
         .filter((step) => reversibleMutationActions.has(step.action) &&
             !isNonProductionReversibleInteraction(contract.workflowId, step))
@@ -1249,7 +1282,7 @@ export function validateContract(contract, catalog, expectedWorkflowId = '') {
             const commitStep = commitSteps[0];
             const stateCommitStep = executionGroup.find((step) =>
                 step.action === 'click' &&
-                /^(?:save|save changes|update profile|update rsvp|submit)$/i.test(String(step.target?.name || ''))
+                /^(?:save|save changes|save profile|update profile|update rsvp|submit)$/i.test(String(step.target?.name || ''))
             );
             if (executionGroup.some((step) =>
                 step.action === 'click' &&
@@ -1288,7 +1321,7 @@ export function validateContract(contract, catalog, expectedWorkflowId = '') {
                 const hasDirectInverse = directInverseIndex >= 0;
                 if (hasDirectInverse && !boundedRelationshipLifecycle) reservedInverseIndexes.add(directInverseIndex);
                 const isStateCommit = executionStep.action === 'click' &&
-                    /^(?:save|save changes|update profile|update rsvp|submit)$/i.test(String(executionStep.target?.name || '')) &&
+                    /^(?:save|save changes|save profile|update profile|update rsvp|submit)$/i.test(String(executionStep.target?.name || '')) &&
                     executionGroup.some((step) =>
                         persistedControlSteps.includes(step) ||
                         ['uploadSyntheticImage', 'uploadSyntheticDocument'].includes(step.action)
@@ -1342,6 +1375,7 @@ export function validateContract(contract, catalog, expectedWorkflowId = '') {
             );
             for (const inverseStep of inverseClicks) {
                 if (!inverseStep.scope) {
+                    if (inverseStep === singletonPhotoInverse) continue;
                     throw new Error(`reversible mutation ${mutationId} inverse cleanup must be bound to an exact entity scope`);
                 }
                 const createsRunEntity = executionGroup.some((step) =>
