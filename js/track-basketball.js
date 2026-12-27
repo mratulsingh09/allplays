@@ -1,3 +1,4 @@
+import { createFinishSummaryDraft } from './track-finish-summary.js?v=1';
 import { getTeamScorePair } from './season-record.js';
 // Mobile-first basketball tracker, now backed by Firebase like track.html.
 import { getGameDayTeamContext, getGame, getPlayers, getConfigs, updateGame, getMyRsvp, collection, getDocs, deleteDoc, query } from './db.js?v=4433224';
@@ -9,7 +10,7 @@ import { getAI, getGenerativeModel, GoogleAIBackend } from './firebase-ai.js?v=1
 import { getApp } from './vendor/firebase-app.js';
 import { canApplySubstitution, applySubstitution, canApplySubstitutionQueue, canApplyQueuedSubstitution, resolveFinalScoreForCompletion } from './live-tracker-integrity.js?v=5';
 import { resolveFinalScore, resolveSummaryRecipient } from './live-tracker-email.js?v=2';
-import { commitStandardTrackerFinishData, resetStandardTrackerData } from './track-finish.js?v=8';
+import { commitStandardTrackerFinishData, resetStandardTrackerData } from './track-finish.js?v=9';
 import { getLiveStatsEpoch, readLiveStatsForWrite, liveStatsMatchEpoch } from './live-aggregate-stats.js?v=2';
 import { getPrivatePlayerStatIds } from './stat-leaderboards.js?v=4';
 import { hasScorekeepingTeamAccess } from './team-access.js?v=44339';
@@ -131,6 +132,8 @@ const els = {
   clearLog: q('#clear-log-mobile'),
   clearLineup: q('#clear-lineup-mobile')
 };
+
+const finishSummaryDraft = createFinishSummaryDraft(els.notesFinal, q('#update-report-summary'));
 
 function q(sel) { return document.querySelector(sel); }
 
@@ -544,6 +547,9 @@ function renderFinish() {
 }
 
 async function generateAISummary() {
+  const request = finishSummaryDraft.startAI((cancelled) => {
+    if (cancelled) els.aiSummaryOutput.classList.add('hidden');
+  });
   els.aiSummaryText.textContent = 'Generating AI summary…';
   els.aiSummaryOutput.classList.remove('hidden');
 
@@ -614,12 +620,15 @@ Write the match report now:`, excludePlayingTime);
     const result = await model.generateContent(prompt);
     const text = result.response.text();
 
+    if (!request.accept(text)) return;
     els.aiSummaryText.textContent = text;
-    els.notesFinal.value = text;
     addLog('AI summary generated');
   } catch (error) {
+    if (!request.isCurrent()) return;
     console.error('AI summary error:', error);
     els.aiSummaryText.textContent = `Error generating AI summary: ${error.message}`;
+  } finally {
+    request.finish();
   }
 }
 
@@ -722,6 +731,7 @@ async function saveAndComplete() {
       addLog(`Score reconciled from ${requestedHome}-${requestedAway} to ${resolvedFinalScore.home}-${resolvedFinalScore.away} based on scoring events`);
     }
     const summary = els.notesFinal.value.trim();
+    const submittedSummary = finishSummaryDraft.submit();
     const sendEmail = els.finishSendEmail?.checked;
 
     const latestGame = await getGame(currentTeamId, currentGameId);
@@ -764,10 +774,11 @@ async function saveAndComplete() {
       statTrackerConfig: currentConfig,
       finalHome,
       finalAway,
-      summary,
+      summary: submittedSummary.summary,
       opponentStats,
       includeTimeMs: true
     });
+    finishSummaryDraft.consume(submittedSummary);
     isFinishing = true;
 
     if (sendEmail) {
@@ -855,6 +866,7 @@ async function startStop() {
         const resetPatch = await resetStandardTrackerData({ db, runTransaction, doc, collection, getDocs,
           teamId: currentTeamId, gameId: currentGameId, expectedEpoch: getLiveStatsEpoch(currentGame) });
         Object.assign(currentGame, resetPatch);
+        finishSummaryDraft.reset();
 
       }
     }
@@ -1430,6 +1442,7 @@ async function init() {
     window.location.href = 'dashboard.html';
     return;
   }
+  if (currentTeamId !== teamId || currentGameId !== gameId) finishSummaryDraft.reset();
   currentTeamId = teamId;
   currentGameId = gameId;
 
