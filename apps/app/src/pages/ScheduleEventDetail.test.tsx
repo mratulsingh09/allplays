@@ -6065,7 +6065,7 @@ describe('ScheduleEventDetail wrap-up', () => {
     renderScheduleEventDetail();
     await waitFor(() => expect(screen.getAllByRole('button', { name: 'Game' }).length).toBeGreaterThan(0));
     fireEvent.click(screen.getAllByRole('button', { name: 'Game' })[0]);
-    fireEvent.click(screen.getByRole('button', { name: 'Post-game wrap-up' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Post-game wrap-up' }));
     const summary = await screen.findByLabelText('Summary draft');
     expect(screen.getByText('Saving this summary keeps the current game status. Use Post-game wrap-up to mark the game completed.')).toBeInTheDocument();
     expect(screen.getByText('AI summaries are optional.')).toBeInTheDocument();
@@ -6102,7 +6102,7 @@ describe('ScheduleEventDetail wrap-up', () => {
     renderScheduleEventDetail();
     await waitFor(() => expect(screen.getAllByRole('button', { name: 'Game' }).length).toBeGreaterThan(0));
     fireEvent.click(screen.getAllByRole('button', { name: 'Game' })[0]);
-    fireEvent.click(screen.getByRole('button', { name: 'Post-game wrap-up' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Post-game wrap-up' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Generate summary draft' }));
 
     await waitFor(() => expect(screen.getByLabelText('Summary draft')).toHaveValue('Bears finished strong.'));
@@ -6150,7 +6150,7 @@ describe('ScheduleEventDetail wrap-up', () => {
     renderScheduleEventDetail();
     await waitFor(() => expect(screen.getAllByRole('button', { name: 'Game' }).length).toBeGreaterThan(0));
     fireEvent.click(screen.getAllByRole('button', { name: 'Game' })[0]);
-    fireEvent.click(screen.getByRole('button', { name: 'Post-game wrap-up' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Post-game wrap-up' }));
     fireEvent.click(await screen.findByRole('checkbox', { name: 'Shared · Strong second-half press' }));
     expect(screen.queryByRole('checkbox', { name: 'Private · Private player concern' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Generate summary draft' }));
@@ -6192,7 +6192,7 @@ describe('ScheduleEventDetail wrap-up', () => {
     });
     fireEvent.click(screen.getAllByRole('button', { name: 'Game' })[0]);
     expect(screen.queryByRole('heading', { name: 'YouTube replay' })).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Post-game wrap-up' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Post-game wrap-up' }));
 
     await waitFor(() => {
       expect(screen.getByLabelText('Post-game notes')).toBeTruthy();
@@ -6269,13 +6269,14 @@ describe('ScheduleEventDetail wrap-up', () => {
       expect(screen.getAllByRole('button', { name: 'Game' }).length).toBeGreaterThan(0);
     });
     fireEvent.click(screen.getAllByRole('button', { name: 'Game' })[0]);
-    fireEvent.click(screen.getByRole('button', { name: 'Post-game wrap-up' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Post-game wrap-up' }));
 
     await waitFor(() => {
       expect(screen.getByLabelText('Post-game notes')).toBeTruthy();
     });
 
-    fireEvent.change(screen.getByLabelText('Post-game notes'), { target: { value: 'Finished stronger on the glass.' } });
+    fireEvent.change(screen.getByLabelText('Post-game notes'), { target: { value: '  Finished stronger on the glass.  ' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Email recap after save' }));
     fireEvent.click(screen.getByRole('button', { name: wasCompleted ? 'Run wrap-up again' : 'Complete wrap-up' }));
 
     await waitFor(() => {
@@ -6290,19 +6291,28 @@ describe('ScheduleEventDetail wrap-up', () => {
           awayScore: 47,
           postGameNotes: 'Finished stronger on the glass.',
           status: 'completed',
-          liveStatus: 'completed',
-          summary,
-          practiceFeedItems
+          liveStatus: 'completed'
         }),
         auth.user
       );
     });
+    const payload = scheduleServiceMocks.completeGameWrapupForApp.mock.calls[0]?.[2];
+    for (const key of ['summary', 'summaryUpdatedAt', 'summaryUpdatedBy', 'practiceFeedItems']) {
+      expect(payload).not.toHaveProperty(key);
+    }
     if (scenario === 'failed save') {
       expect(await screen.findByText('Completion write failed.')).toHaveClass('bg-rose-50');
       expect(screen.queryByText(/Wrap-up saved|^Completed$/)).not.toBeInTheDocument();
+      expect(gameWrapupServiceMocks.buildGameWrapupEmailDraft).not.toHaveBeenCalled();
     } else {
       expect(await screen.findByText('Game completed. Wrap-up saved.')).toHaveClass('bg-emerald-50');
       expect(screen.getAllByText('Completed').length).toBeGreaterThan(0);
+      expect(gameWrapupServiceMocks.buildGameWrapupEmailDraft).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        summary: undefined,
+        postGameNotes: 'Finished stronger on the glass.',
+        score: { home: 51, away: 47 }
+      }));
+      if (wasCompleted) expect(screen.getByText('Closeouts', { exact: false })).toBeVisible();
       expect(screen.queryByText(/Wrap-up saved with .*practice focus/)).not.toBeInTheDocument();
     }
     expect(screen.queryByText(/AI analysis failed|you can retry by running wrap-up again/i)).not.toBeInTheDocument();
@@ -6313,7 +6323,7 @@ describe('ScheduleEventDetail wrap-up', () => {
     consoleWarn.mockRestore();
   });
 
-  it.each([false, true])('warns when wrap-up saves but the live score post fails (AI fails: %s)', async (aiFails) => {
+  it.each([[false, false], [true, false], [false, true], [true, true]])('handles a live score post failure (AI fails: %s; completion fails: %s)', async (aiFails, saveFails) => {
     const publishError = new Error('Live feed unavailable');
     const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     scheduleServiceMocks.loadParentScheduleEventDetail.mockResolvedValue({
@@ -6325,8 +6335,11 @@ describe('ScheduleEventDetail wrap-up', () => {
     scheduleServiceMocks.completeGameWrapupForApp.mockResolvedValue({ status: 'completed', liveStatus: 'completed' });
     gameWrapupServiceMocks.generateGameWrapupArtifactsForApp.mockResolvedValue({
       summary: 'Bears finished strong.',
-      practiceFeedItems: []
+      practiceFeedItems: [{ weakness: 'Generated focus' }]
     });
+    if (saveFails) {
+      scheduleServiceMocks.completeGameWrapupForApp.mockRejectedValueOnce(new Error());
+    }
     if (aiFails) {
       gameWrapupServiceMocks.generateGameWrapupArtifactsForApp.mockRejectedValueOnce(new Error('AI unavailable'));
     }
@@ -6337,12 +6350,20 @@ describe('ScheduleEventDetail wrap-up', () => {
       expect(screen.getAllByRole('button', { name: 'Game' }).length).toBeGreaterThan(0);
     });
     fireEvent.click(screen.getAllByRole('button', { name: 'Game' })[0]);
-    fireEvent.click(screen.getByRole('button', { name: 'Post-game wrap-up' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Post-game wrap-up' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Final home score up' }));
+    if (saveFails) fireEvent.click(screen.getByRole('checkbox', { name: 'Email recap after save' }));
     fireEvent.click(screen.getByRole('button', { name: 'Complete wrap-up' }));
 
-    expect(await screen.findByText('Game completed. Wrap-up saved, but the live score post failed.')).toHaveClass('bg-amber-50');
-    expect(screen.getAllByText('Completed').length).toBeGreaterThan(0);
+    if (saveFails) {
+      expect(await screen.findByText('Unable to complete wrap-up.')).toHaveClass('bg-rose-50');
+      expect(screen.queryByText(/Wrap-up saved|^Completed$|^Generated focus$/)).not.toBeInTheDocument();
+      expect(gameWrapupServiceMocks.buildGameWrapupEmailDraft).not.toHaveBeenCalled();
+      expect(screen.getByRole('button', { name: 'Complete wrap-up' })).toBeEnabled();
+    } else {
+      expect(await screen.findByText('Game completed. Wrap-up saved, but the live score post failed.')).toHaveClass('bg-amber-50');
+      expect(screen.getAllByText('Completed').length).toBeGreaterThan(0);
+    }
     expect(screen.queryByText(/AI analysis failed|you can retry by running wrap-up again/i)).not.toBeInTheDocument();
     expect(scheduleServiceMocks.completeGameWrapupForApp).toHaveBeenCalled();
     expect(consoleWarn).toHaveBeenCalledWith(
@@ -6381,7 +6402,7 @@ describe('ScheduleEventDetail wrap-up', () => {
         expect(screen.getAllByRole('button', { name: 'Game' }).length).toBeGreaterThan(0);
       });
       fireEvent.click(screen.getAllByRole('button', { name: 'Game' })[0]);
-      fireEvent.click(screen.getByRole('button', { name: 'Post-game wrap-up' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Post-game wrap-up' }));
 
       await waitFor(() => {
         expect(screen.getByLabelText('Post-game notes')).toBeTruthy();
@@ -6410,13 +6431,14 @@ describe('ScheduleEventDetail wrap-up', () => {
             homeScore: 51,
             awayScore: 47,
             postGameNotes: 'Finished stronger on the glass.',
-            practiceFeedItems: []
+            status: 'completed',
+            liveStatus: 'completed'
           }),
           auth.user
         );
       });
       const payload = scheduleServiceMocks.completeGameWrapupForApp.mock.calls[0]?.[2];
-      for (const key of ['summary', 'summaryUpdatedAt', 'summaryUpdatedBy']) {
+      for (const key of ['summary', 'summaryUpdatedAt', 'summaryUpdatedBy', 'practiceFeedItems']) {
         expect(payload).not.toHaveProperty(key);
       }
       const recordedSummary = Object.fromEntries(
@@ -6448,7 +6470,7 @@ describe('ScheduleEventDetail wrap-up', () => {
 
     renderScheduleEventDetail();
     fireEvent.click((await screen.findAllByRole('button', { name: 'Game' }))[0]);
-    fireEvent.click(screen.getByRole('button', { name: 'Post-game wrap-up' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Post-game wrap-up' }));
     const ai = screen.getByRole('checkbox', { name: 'Generate AI summary' });
     const email = screen.getByRole('checkbox', { name: 'Email recap after save' });
     fireEvent.click(ai);
@@ -6474,9 +6496,12 @@ describe('ScheduleEventDetail wrap-up', () => {
     expect(ai).not.toBeChecked();
     expect(email).toBeChecked();
 
-    fireEvent.click(email);
+    expect(gameWrapupServiceMocks.buildGameWrapupEmailDraft).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Complete wrap-up' }));
-    expect(await screen.findByText('Wrap-up saved without AI summary.')).toBeVisible();
+    expect(await screen.findByText('Wrap-up saved and email recap opened.')).toBeVisible();
+    expect(gameWrapupServiceMocks.buildGameWrapupEmailDraft).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      summary: undefined
+    }));
     expect(draft).toHaveValue(summary);
     expect(gameWrapupServiceMocks.generateGameWrapupArtifactsForApp).not.toHaveBeenCalled();
     expect(scheduleServiceMocks.completeGameWrapupForApp).toHaveBeenCalledTimes(2);
@@ -6499,7 +6524,7 @@ describe('ScheduleEventDetail wrap-up', () => {
       expect(screen.getAllByRole('button', { name: 'Game' }).length).toBeGreaterThan(0);
     });
     fireEvent.click(screen.getAllByRole('button', { name: 'Game' })[0]);
-    fireEvent.click(screen.getByRole('button', { name: 'Post-game wrap-up' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Post-game wrap-up' }));
 
     await waitFor(() => {
       expect(screen.getByRole('button', { name: 'Share final score to team chat' })).toBeTruthy();
@@ -6529,9 +6554,9 @@ describe('ScheduleEventDetail wrap-up', () => {
     });
   });
 
-  it('offers an email recap using the saved final score and summary', async () => {
+  it('uses only this run’s generated summary in the recap and saves explicit empty focus', async () => {
     scheduleServiceMocks.loadParentScheduleEventDetail.mockResolvedValue({
-      events: [buildEvent({ isTeamStaff: true, canUpdateScore: true, homeScore: 51, awayScore: 47, teamNotificationEmail: 'staff@example.com' })],
+      events: [buildEvent({ isTeamStaff: true, canUpdateScore: true, homeScore: 51, awayScore: 47, practiceFeedItems: [{ weakness: 'Old focus' }], teamNotificationEmail: 'staff@example.com' })],
       children: []
     });
     scheduleServiceMocks.updateGameScore.mockResolvedValue({ homeScore: 51, awayScore: 47 });
@@ -6547,7 +6572,7 @@ describe('ScheduleEventDetail wrap-up', () => {
       expect(screen.getAllByRole('button', { name: 'Game' }).length).toBeGreaterThan(0);
     });
     fireEvent.click(screen.getAllByRole('button', { name: 'Game' })[0]);
-    fireEvent.click(screen.getByRole('button', { name: 'Post-game wrap-up' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Post-game wrap-up' }));
 
     await waitFor(() => {
       expect(screen.getByLabelText('Post-game notes')).toBeTruthy();
@@ -6556,6 +6581,12 @@ describe('ScheduleEventDetail wrap-up', () => {
     fireEvent.change(screen.getByLabelText('Post-game notes'), { target: { value: 'Finished stronger on the glass.' } });
     fireEvent.click(screen.getByRole('checkbox', { name: 'Email recap after save' }));
     fireEvent.click(screen.getByRole('button', { name: 'Complete wrap-up' }));
+    expect(await screen.findByText('Wrap-up saved with 0 practice focus items.')).toBeVisible();
+    expect(screen.queryByText('Old focus')).not.toBeInTheDocument();
+    expect(scheduleServiceMocks.completeGameWrapupForApp.mock.calls[0]?.[2]).toMatchObject({
+      summary: 'Bears finished strong and controlled the glass.',
+      practiceFeedItems: []
+    });
 
     await waitFor(() => {
       expect(gameWrapupServiceMocks.buildGameWrapupEmailDraft).toHaveBeenCalledWith(expect.objectContaining({
@@ -6568,6 +6599,16 @@ describe('ScheduleEventDetail wrap-up', () => {
         userEmail: auth.user?.email
       }));
     });
+
+    gameWrapupServiceMocks.generateGameWrapupArtifactsForApp.mockRejectedValueOnce(new Error('AI unavailable'));
+    fireEvent.click(screen.getByRole('button', { name: 'Run wrap-up again' }));
+    await screen.findByText('Game completed. Wrap-up saved.');
+    const retryPayload = scheduleServiceMocks.completeGameWrapupForApp.mock.calls[1]?.[2];
+    expect(retryPayload).not.toHaveProperty('summary');
+    expect(retryPayload).not.toHaveProperty('practiceFeedItems');
+    expect(gameWrapupServiceMocks.buildGameWrapupEmailDraft).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      summary: undefined
+    }));
   });
 
   it('hides wrap-up for coach-only staff without game update access', async () => {
