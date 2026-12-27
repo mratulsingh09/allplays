@@ -1,16 +1,11 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
+import { Capacitor } from '@capacitor/core';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import type { ChatConversation, ChatMessage } from '../../../lib/chatService';
 import type { AuthState } from '../../../lib/types';
-import type { AppForegroundStateDeps } from '../../../lib/useAppForegroundState';
-
-const foregroundMock = vi.hoisted(() => ({
-  isForeground: true,
-  useAppForegroundState: vi.fn()
-}));
 
 const chatServiceMocks = vi.hoisted(() => ({
   subscribeToTeamChatMessages: vi.fn(),
@@ -34,7 +29,10 @@ const mockChatTeamState = vi.hoisted(() => ({
   team: { id: 'team-1', name: 'Bears' },
   profile: { fullName: 'Pat Parent' },
   canModerate: true,
-  conversations: [{ id: 'team', type: 'team', name: 'Team chat', participantIds: [], participantRoles: ['team'] }] as ChatConversation[],
+  conversations: [
+    { id: 'team', type: 'team', name: 'Team chat', participantIds: [], participantRoles: ['team'] },
+    { id: 'group-1', type: 'group', name: 'Practice group', participantIds: ['user-1', 'sender-1'], participantRoles: [] }
+  ] as ChatConversation[],
   setConversations: vi.fn(),
   selectedConversationId: 'team',
   setSelectedConversationId: vi.fn(),
@@ -74,9 +72,11 @@ vi.mock('react-router-dom', async () => {
   };
 });
 
-vi.mock('../../../lib/useAppForegroundState', () => ({
-  useAppForegroundState: () => foregroundMock.useAppForegroundState()
+const nativeAppMock = vi.hoisted(() => ({
+  addListener: vi.fn<(_event: 'appStateChange', callback: (state: { isActive: boolean }) => void) => Promise<{ remove: () => Promise<void> }>>()
 }));
+
+vi.mock('@capacitor/app', () => ({ App: nativeAppMock }));
 
 vi.mock('../../../lib/useShellLayout', () => ({
   useShellLayout: () => ({ isDesktopWeb: false })
@@ -154,14 +154,16 @@ describe('ChatWindow foreground subscription lifecycle', () => {
     unsubscribe: ReturnType<typeof vi.fn>;
   }>;
 
+  let visibilityState: MockInstance<() => DocumentVisibilityState>;
+
   beforeEach(() => {
     vi.clearAllMocks();
     Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
       configurable: true,
       value: vi.fn()
     });
-    foregroundMock.isForeground = true;
-    foregroundMock.useAppForegroundState.mockImplementation(() => foregroundMock.isForeground);
+    visibilityState = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    mockChatTeamState.selectedConversationId = 'team';
     activeSubscriptions = [];
     chatServiceMocks.subscribeToTeamChatMessages.mockImplementation((teamId, conversationId, onMessages) => {
       const unsubscribe = vi.fn();
@@ -174,97 +176,65 @@ describe('ChatWindow foreground subscription lifecycle', () => {
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
   });
 
-  it('tears down chat subscription on backgrounding, keeps cached messages visible, and creates one subscription on foreground resume', async () => {
-    const view = render(
+  it.each(['team', 'group-1'])('pauses and resumes %s across browser visibility events', async (conversationId) => {
+    mockChatTeamState.selectedConversationId = conversationId;
+    const selectedChat = { teamId: 'team-1', conversationId };
+    render(
       <MemoryRouter>
         <ChatWindow auth={authState} teamId="team-1" />
       </MemoryRouter>
     );
 
     await waitFor(() => expect(chatServiceMocks.subscribeToTeamChatMessages).toHaveBeenCalledTimes(1));
-    expect(activeSubscriptions[0]).toMatchObject({ teamId: 'team-1', conversationId: 'team' });
+    const [initial] = activeSubscriptions;
+    expect(initial).toMatchObject(selectedChat);
+    expect(initial.unsubscribe).not.toHaveBeenCalled();
 
-    act(() => {
-      activeSubscriptions[0].onMessages([makeMessage('msg-1', 'Practice starts at 6 PM', 100)], null);
-    });
+    const cachedText = 'Practice starts at 6 PM';
+    const cachedMessage = makeMessage('msg-1', cachedText, 100);
+    act(() => initial.onMessages([cachedMessage], null));
+    expect(await screen.findByText(cachedText)).toBeVisible();
 
-    expect(await screen.findByText('Practice starts at 6 PM')).toBeVisible();
+    const emitVisibility = (state: DocumentVisibilityState) => {
+      act(() => {
+        visibilityState.mockReturnValue(state);
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+    };
 
-    // Background transition tears down the active subscription once while preserving cached messages.
-    foregroundMock.isForeground = false;
-    view.rerender(
-      <MemoryRouter>
-        <ChatWindow auth={authState} teamId="team-1" />
-      </MemoryRouter>
-    );
+    // Flush each event separately, including duplicates, before asserting the listener counts.
+    for (const state of ['hidden', 'hidden', 'visible', 'visible'] as const) {
+      emitVisibility(state);
 
-    expect(activeSubscriptions[0].unsubscribe).toHaveBeenCalledTimes(1);
-    expect(chatServiceMocks.subscribeToTeamChatMessages).toHaveBeenCalledTimes(1);
-    expect(screen.getByText('Practice starts at 6 PM')).toBeVisible();
-    expect(screen.queryByText('Loading messages...')).not.toBeInTheDocument();
-    expect(screen.queryByText('No messages yet')).not.toBeInTheDocument();
+      expect(initial.unsubscribe).toHaveBeenCalledTimes(1);
+      expect(chatServiceMocks.subscribeToTeamChatMessages).toHaveBeenCalledTimes(state === 'hidden' ? 1 : 2);
+      if (state === 'visible') {
+        expect(activeSubscriptions[1]).toMatchObject(selectedChat);
+        expect(activeSubscriptions[1].unsubscribe).not.toHaveBeenCalled();
+      }
+      expect(screen.getByText(cachedText)).toBeVisible();
+      expect(screen.queryByText('Loading messages...')).not.toBeInTheDocument();
+      expect(screen.queryByText('No messages yet')).not.toBeInTheDocument();
+    }
 
-    // Duplicate inactive render does not create duplicate teardowns or subscriptions.
-    view.rerender(
-      <MemoryRouter>
-        <ChatWindow auth={authState} teamId="team-1" />
-      </MemoryRouter>
-    );
-    expect(activeSubscriptions[0].unsubscribe).toHaveBeenCalledTimes(1);
-    expect(chatServiceMocks.subscribeToTeamChatMessages).toHaveBeenCalledTimes(1);
-
-    // Foreground resume creates exactly one fresh subscription and keeps cached thread rendered until next snapshot.
-    foregroundMock.isForeground = true;
-    view.rerender(
-      <MemoryRouter>
-        <ChatWindow auth={authState} teamId="team-1" />
-      </MemoryRouter>
-    );
-
-    await waitFor(() => expect(chatServiceMocks.subscribeToTeamChatMessages).toHaveBeenCalledTimes(2));
-    expect(activeSubscriptions[1]).toMatchObject({ teamId: 'team-1', conversationId: 'team' });
-    expect(screen.getByText('Practice starts at 6 PM')).toBeVisible();
-    expect(screen.queryByText('Loading messages...')).not.toBeInTheDocument();
-
-    // Duplicate foreground render does not create a second concurrent subscription.
-    view.rerender(
-      <MemoryRouter>
-        <ChatWindow auth={authState} teamId="team-1" />
-      </MemoryRouter>
-    );
-    expect(chatServiceMocks.subscribeToTeamChatMessages).toHaveBeenCalledTimes(2);
-    expect(activeSubscriptions[1].unsubscribe).not.toHaveBeenCalled();
-
-    // Next snapshot from the resumed subscription updates the rendered thread.
-    act(() => {
-      activeSubscriptions[1].onMessages([
-        makeMessage('msg-1', 'Practice starts at 6 PM', 100),
-        makeMessage('msg-2', 'Bring water bottles', 200)
-      ], null);
-    });
-
+    const resumed = activeSubscriptions[1];
+    act(() => resumed.onMessages([cachedMessage, makeMessage('msg-2', 'Bring water bottles', 200)], null));
     expect(await screen.findByText('Bring water bottles')).toBeVisible();
+    expect(screen.getAllByText(cachedText)).toHaveLength(1);
+    expect(initial.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(resumed.unsubscribe).not.toHaveBeenCalled();
+    expect(chatServiceMocks.subscribeToTeamChatMessages).toHaveBeenCalledTimes(2);
   });
 
   it('pauses and resumes the selected chat once across repeated Capacitor lifecycle events', async () => {
-    const { useAppForegroundState } = await vi.importActual<
-      typeof import('../../../lib/useAppForegroundState')
-    >('../../../lib/useAppForegroundState');
     const remove = vi.fn().mockResolvedValue(undefined);
-    const addListener = vi.fn(
-      async (_event: 'appStateChange', _callback: (state: { isActive: boolean }) => void) => ({ remove })
-    );
-    const appPlugin = { addListener } as unknown as NonNullable<AppForegroundStateDeps['appPlugin']>;
-
-    foregroundMock.useAppForegroundState.mockImplementation(() =>
-      useAppForegroundState({
-        appPlugin,
-        isNativePlatform: () => true,
-        isPluginAvailable: (name) => name === 'App'
-      })
-    );
+    const { addListener } = nativeAppMock;
+    addListener.mockResolvedValue({ remove });
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.spyOn(Capacitor, 'isPluginAvailable').mockImplementation((name) => name === 'App');
     expect(document.visibilityState).toBe('visible');
 
     const view = render(

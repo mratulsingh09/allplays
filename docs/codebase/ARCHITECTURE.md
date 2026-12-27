@@ -122,6 +122,8 @@ Private web team-detail recovery verifies the current Firebase session and exact
 
 The React Standard tracker shows a server aggregate of the game’s typed `stat` event documents. The score-matched local session still owns undo history; the aggregate never restores undo or reconstructs events from score or tally totals.
 
+App Edit team loads the full description from the managed team document, not a capped public projection. The editor omits unchanged description and visibility fields from web and native updates so concurrent edits survive.
+
 In the React/Capacitor chat, Team Email uses the current chat audience only as
 a contextual default. The first email audience edit or draft restore creates a
 team-scoped override shared by the email picker, preview, draft save and send;

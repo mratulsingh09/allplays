@@ -460,6 +460,7 @@ export type TeamScheduleNotificationSettings = {
 
 export type UpdateTeamSettingsForAppInput = {
   name: string;
+  description?: string;
   sport?: string;
   zip?: string;
   isPublic?: boolean;
@@ -2144,7 +2145,9 @@ export async function updateTeamSettingsForApp(teamId: string, user: AuthUser | 
     name,
     sport: requestedSport,
     zip: normalizeTeamZip(input?.zip),
-    isPublic: input?.isPublic === true,
+    // Omission preserves concurrent edits; empty text and false are explicit updates.
+    ...(typeof input?.description === 'string' ? { description: cleanString(input.description) } : {}),
+    ...(typeof input?.isPublic === 'boolean' ? { isPublic: input.isPublic } : {}),
     photoUrl,
     photoPath,
     leagueUrl,
