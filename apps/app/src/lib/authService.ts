@@ -1728,7 +1728,10 @@ async function processGoogleResult(
   return result;
 }
 
+let latestGoogleSignInAttempt = 0;
+
 export async function signInWithGoogleAccount(activationCode?: string | null) {
+  const attempt = ++latestGoogleSignInAttempt;
   const code = normalizeCode(activationCode);
   if (code) {
     window.sessionStorage.setItem(pendingActivationCodeKey, code);
@@ -1736,18 +1739,17 @@ export async function signInWithGoogleAccount(activationCode?: string | null) {
     window.sessionStorage.removeItem(pendingActivationCodeKey);
   }
 
-  try {
-    if (Capacitor.isNativePlatform()) {
-      return await processGoogleResult(await signInWithNativeGoogleCredential(), code);
-    }
+  if (Capacitor.isNativePlatform()) {
+    return processGoogleResult(await signInWithNativeGoogleCredential(), code);
+  }
 
-    return await processGoogleResult(
-      await withTimeout(signInWithPopup(auth, new GoogleAuthProvider()) as Promise<UserCredential>, 'Google sign-in timed out.'),
-      code
+  let credential: UserCredential;
+  try {
+    credential = await withTimeout(
+      signInWithPopup(auth, new GoogleAuthProvider()) as Promise<UserCredential>,
+      'Google sign-in timed out.'
     );
   } catch (error: any) {
-    // Fall back to redirect only when the popup cannot be used at all.
-    // User-cancelled or duplicate popup requests should stay on /auth.
     if (
       error?.code === 'auth/popup-blocked' ||
       error?.code === 'auth/operation-not-supported-in-this-environment'
@@ -1756,9 +1758,19 @@ export async function signInWithGoogleAccount(activationCode?: string | null) {
       return null;
     }
 
-    window.sessionStorage.removeItem(pendingActivationCodeKey);
+    // Cancellation is not a signal to redirect, and must not clear a newer attempt's code.
+    if (
+      (error?.code === 'auth/popup-closed-by-user' || error?.code === 'auth/cancelled-popup-request') &&
+      attempt === latestGoogleSignInAttempt &&
+      code &&
+      window.sessionStorage.getItem(pendingActivationCodeKey) === code
+    ) {
+      window.sessionStorage.removeItem(pendingActivationCodeKey);
+    }
     throw error;
   }
+
+  return processGoogleResult(credential, code);
 }
 
 export async function signInWithAppleAccount(activationCode?: string | null) {

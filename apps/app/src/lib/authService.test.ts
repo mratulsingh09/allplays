@@ -183,6 +183,7 @@ import {
   sendResetEmail,
   signInWithEmail,
   signInWithAppleAccount,
+  reauthenticateCurrentUserForDeletion,
   signInWithGoogleAccount,
   mapLegacyRedirectToAppRoute,
   signOut,
@@ -1944,16 +1945,59 @@ describe('signInWithGoogleAccount invite redemption', () => {
     expect(deleteUser).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['auth/popup-closed-by-user', 'ACT12345'],
+    ['auth/popup-closed-by-user', null],
+    ['auth/cancelled-popup-request', 'ACT12345'],
+    ['auth/cancelled-popup-request', null]
+  ])('rejects %s without redirect or invite redemption (code: %s)', async (code, activationCode) => {
+    const popupError = Object.assign(new Error('Popup ended'), { code });
+    signInWithPopupMock.mockRejectedValue(popupError);
+
+    await expect(signInWithGoogleAccount(activationCode)).rejects.toBe(popupError);
+
+    expect(describeAuthError(popupError)).toBe('Google sign-in was cancelled.');
+    expect(signInWithRedirectMock).not.toHaveBeenCalled();
+    expect(legacyAuthMocks.validateAccessCode).not.toHaveBeenCalled();
+    expect(legacyAuthMocks.redeemParentInvite).not.toHaveBeenCalled();
+    expect(window.sessionStorage.getItem('pendingActivationCode')).toBeNull();
+  });
+
+  it.each(['ACT12345', null])('preserves existing invite handling for unrelated popup failures (code: %s)', async (activationCode) => {
+    const popupError = Object.assign(new Error('Network failure'), { code: 'auth/network-request-failed' });
+    signInWithPopupMock.mockRejectedValue(popupError);
+
+    await expect(signInWithGoogleAccount(activationCode)).rejects.toBe(popupError);
+
+    expect(signInWithRedirectMock).not.toHaveBeenCalled();
+    expect(window.sessionStorage.getItem('pendingActivationCode')).toBe(activationCode);
+  });
+
+  it('leaves the newer attempt’s activation code in place when an older popup is cancelled', async () => {
+    const popupError = Object.assign(new Error('Popup superseded'), { code: 'auth/cancelled-popup-request' });
+    let rejectFirst!: (error: Error) => void;
+    signInWithPopupMock
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectFirst = reject; }))
+      .mockRejectedValueOnce(Object.assign(new Error('Popup blocked'), { code: 'auth/popup-blocked' }));
+    signInWithRedirectMock.mockResolvedValue(undefined);
+
+    const first = signInWithGoogleAccount('ACT12345');
+    await expect(signInWithGoogleAccount('ACT12345')).resolves.toBeNull();
+    rejectFirst(popupError);
+    await expect(first).rejects.toBe(popupError);
+
+    expect(window.sessionStorage.getItem('pendingActivationCode')).toBe('ACT12345');
+  });
+
   it.each(['auth/popup-closed-by-user', 'auth/cancelled-popup-request'])(
-    'does not redirect the page when Google popup sign-in ends with %s',
+    'rejects Google account deletion reauthentication on %s',
     async (code) => {
-      const popupError = Object.assign(new Error(`Popup ended (${code})`), { code });
+      const popupError = Object.assign(new Error('Popup ended'), { code });
       signInWithPopupMock.mockRejectedValue(popupError);
 
-      await expect(signInWithGoogleAccount('ACT12345')).rejects.toBe(popupError);
+      await expect(reauthenticateCurrentUserForDeletion('google')).rejects.toBe(popupError);
 
       expect(signInWithRedirectMock).not.toHaveBeenCalled();
-      expect(window.sessionStorage.getItem('pendingActivationCode')).toBeNull();
     }
   );
 
