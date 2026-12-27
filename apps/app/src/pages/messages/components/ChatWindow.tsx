@@ -482,11 +482,11 @@ export function ChatWindow({
   const recipientOptionsPromiseRef = useRef<Promise<ChatRecipientOption[]> | null>(null);
   const recipientOptionsRequestIdRef = useRef(0);
   const currentTeamIdRef = useRef(teamId);
-  const sendPrincipal = JSON.stringify([teamId, auth.user?.uid]);
-  const currentSendPrincipalRef = useRef(sendPrincipal);
+  const viewerId = auth.user?.uid;
+  const currentSendPrincipalRef = useRef({ teamId, viewerId });
   useLayoutEffect(() => {
-    currentSendPrincipalRef.current = sendPrincipal;
-  }, [sendPrincipal]);
+    currentSendPrincipalRef.current = { teamId, viewerId };
+  }, [teamId, viewerId]);
   const programmaticScrollRef = useRef(false);
   const mountedRef = useRef(true);
   const scheduledViewportFrameRef = useRef<number | null>(null);
@@ -1592,7 +1592,8 @@ export function ChatWindow({
         skipInteractionTiming: true
       });
       if (result.createdConversation?.type === 'direct') {
-        if (!mountedRef.current || currentSendPrincipalRef.current !== sendPrincipal) return;
+        const principal = currentSendPrincipalRef.current;
+        if (!mountedRef.current || principal.teamId !== teamId || principal.viewerId !== request.user.uid) return;
         // The authorized send already returned the exact record. A recent-page
         // refresh can omit it, leaving the selected thread without its audience.
         const conversation = result.createdConversation;
@@ -1656,7 +1657,7 @@ export function ChatWindow({
       setPendingSendCount((current) => Math.max(0, current - 1));
       setComposerNotice('');
     }
-  }, [effectiveConversationId, reloadConversations, sendPrincipal, setConversations, setSelectedConversationId, teamId]);
+  }, [effectiveConversationId, reloadConversations, setConversations, setSelectedConversationId, teamId]);
 
   const enqueueChatSend = useCallback((request: PendingChatSendRequest) => {
     setPendingSendCount((current) => current + 1);
