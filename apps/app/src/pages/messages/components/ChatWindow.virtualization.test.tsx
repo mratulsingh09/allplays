@@ -1117,6 +1117,35 @@ describe('ChatWindow conversation switching', () => {
       expect(openStaff()).toHaveAttribute('aria-pressed', 'true');
     });
 
+    it.each([false, true])('keeps Staff only scoped to the committed selection after a direct send (moved: %s)', async (moved) => {
+      type SendResult = Awaited<ReturnType<typeof sendTeamChatMessage>>;
+      const direct: ChatConversation = { id: 'new-direct', type: 'direct', participantIds: ['coach-1', 'parent-1'] };
+      let finishSend!: (result: SendResult) => void;
+      vi.mocked(sendTeamChatMessage).mockReturnValueOnce(new Promise((resolve) => { finishSend = resolve; }));
+      mockChatTeamState.setSelectedConversationId.mockImplementation((update) => {
+        mockChatTeamState.selectedConversationId = update(mockChatTeamState.selectedConversationId);
+      });
+      const view = render(mount());
+      fireEvent.change(screen.getByPlaceholderText('Message Bears'), { target: { value: 'Message already in flight' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+      await waitFor(() => expect(sendTeamChatMessage).toHaveBeenCalledTimes(1));
+      if (moved) {
+        mockChatTeamState.selectedConversationId = 'another-thread';
+        view.rerender(mount());
+      }
+
+      const attempt = deferredStaff();
+      fireEvent.click(openStaff());
+      await act(() => finishSend({ conversationId: direct.id, createdConversation: direct, wantsAi: false }));
+      view.rerender(mount());
+
+      expect(mockChatTeamState.selectedConversationId).toBe(moved ? 'another-thread' : direct.id);
+      expect(openStaff()).toHaveProperty('disabled', moved);
+      await attempt.resolve();
+      expect(mockChatTeamState.selectedConversationId).toBe(moved ? staff.id : direct.id);
+      expect(mockChatTeamState.switchConversation).toHaveBeenCalledTimes(moved ? 1 : 0);
+    });
+
     it('gates a preferred thread through effect replay, failed opening and one retry', async () => {
       mockChatTeamState.selectedConversationId = staff.id;
       const first = deferredStaff();

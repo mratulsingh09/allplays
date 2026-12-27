@@ -1081,26 +1081,57 @@ describe('parent coverage contract boundary', () => {
 
     it('models P26 friendship request and acceptance as one bounded restoration', () => {
         const button = (name) => ({ kind: 'role', role: 'button', name, exact: true });
-        const friendship = validContract({
+        const context = parentCoverageAuthoringContext('P26');
+        expect(context.actionConstraints.fill.target).toMatchObject({
+            kinds: ['placeholder'],
+            name: 'Message',
+            exact: false
+        });
+        const friendship = {
+            ...validContract(),
             workflowId: 'P26', title: catalog.workflows[25].title, actors: ['primary', 'peer'],
             mutatesProduction: true, cleanupRequired: true,
             steps: [
-                { action: 'click', actor: 'primary', target: button('Add friend'), mutationId: 'friendship', scope: '{RUN_MARKER}', commitMutation: true },
-                { action: 'click', actor: 'peer', target: button('Accept'), mutationId: 'friendship', scope: '{RUN_MARKER}', commitMutation: true },
-                { action: 'fill', actor: 'primary', target: { kind: 'label', name: 'Message', exact: true }, value: '{RUN_MARKER}', mutationId: 'friend-message' },
-                { action: 'click', actor: 'primary', target: button('Send'), mutationId: 'friend-message', scope: '{RUN_MARKER}', commitMutation: true },
+                { action: 'login', actor: 'primary' },
+                { action: 'login', actor: 'peer' },
+                { action: 'click', actor: 'primary', target: button('Add friend'), mutationId: 'friendship', commitMutation: true },
+                { action: 'click', actor: 'peer', target: button('Accept'), mutationId: 'friendship', commitMutation: true },
+                { action: 'fill', actor: 'primary', target: { kind: 'placeholder', name: 'Message', exact: false }, value: '{RUN_MARKER}', mutationId: 'friend-message' },
+                { action: 'click', actor: 'primary', target: button('Send message'), mutationId: 'friend-message', commitMutation: true },
                 { action: 'expectText', actor: 'peer', target: { kind: 'text', name: '{RUN_MARKER}', exact: true }, value: '{RUN_MARKER}' }
             ],
             cleanupSteps: [
-                { action: 'click', actor: 'primary', target: button('Delete message'), mutationId: 'friend-message', scope: '{RUN_MARKER}' },
+                { action: 'click', actor: 'primary', target: button('Delete'), mutationId: 'friend-message', scope: '{RUN_MARKER}' },
                 { action: 'restoreFriendship', actor: 'primary', mutationId: 'friendship' }
             ]
-        });
+        };
         expect(validateContract(friendship, catalog, 'P26').workflowId).toBe('P26');
         expect(() => validateContract({
             ...friendship,
             cleanupSteps: [...friendship.cleanupSteps, friendship.cleanupSteps[1]]
         }, catalog, 'P26')).toThrow(/one actor|target-specific inverse/);
+        expect(() => validateContract({
+            ...friendship,
+            steps: friendship.steps.map((step) => step.action === 'click' && step.target?.name === 'Send message'
+                ? { ...step, target: button('Send') }
+                : step)
+        }, catalog, 'P26')).toThrow(/outside the trusted P26\/primary mutation capability/);
+        for (const [index, patch] of [
+            [2, { scope: '{RUN_MARKER}' }],
+            [2, { target: button('Remove') }],
+            [3, { actor: 'primary' }],
+            [4, { value: 'other' }],
+            [4, { target: { kind: 'label', name: 'Message', exact: true } }],
+            [5, { actor: 'peer' }],
+            [6, { target: { kind: 'text', name: 'Message', exact: true } }]
+        ]) {
+            const steps = friendship.steps.map((step, i) => i === index ? { ...step, ...patch } : step);
+            expect(() => validateContract({ ...friendship, steps }, catalog, 'P26')).toThrow();
+        }
+        for (const patch of [{ actor: 'peer' }, { scope: undefined }, { target: button('Delete message') }]) {
+            const cleanupSteps = [{ ...friendship.cleanupSteps[0], ...patch }, friendship.cleanupSteps[1]];
+            expect(() => validateContract({ ...friendship, cleanupSteps }, catalog, 'P26')).toThrow();
+        }
     });
 
     it('models a P22 ride request and owner confirmation as one cancellable lifecycle', () => {

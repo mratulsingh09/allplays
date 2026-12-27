@@ -279,6 +279,26 @@ function getUserParticipantId(participantId: unknown) {
   return normalizedId.includes(':') ? '' : normalizedId;
 }
 
+// Identify the effective audience, not a requested compose URL or fallback heading.
+export function activeDirectPeer(
+  viewer: string,
+  conversationId: string,
+  conversation: ChatConversation | null,
+  target: ChatTargetType,
+  recipients: string[]
+) {
+  if (!viewer) return undefined;
+  if (isDefaultTeamConversation(conversationId)) {
+    if (target !== 'individuals' || recipients.length !== 1) return undefined;
+    const peer = getUserParticipantId(recipients[0]);
+    return peer && peer !== viewer ? peer : undefined;
+  }
+  if (conversation?.id !== conversationId || conversation.type !== 'direct') return undefined;
+  const ids = (conversation.participantIds || []).map(getUserParticipantId);
+  if (ids.length !== 2 || !ids.includes(viewer)) return undefined;
+  return ids.find((id) => id && id !== viewer);
+}
+
 export function getChatThreadHeading({
   conversation,
   currentUserId,
@@ -349,6 +369,7 @@ export function getDirectConversationLookupIds(currentUserId: string, recipientI
   const recipientParticipantId = getUserParticipantId(recipientId);
   if (!currentParticipantId || !recipientParticipantId || currentParticipantId === recipientParticipantId) return [];
   return [
+    [currentParticipantId, recipientParticipantId],
     [currentParticipantId, `user:${recipientParticipantId}`],
     [recipientParticipantId, `user:${currentParticipantId}`]
   ].map((participantIds) => {
@@ -357,7 +378,7 @@ export function getDirectConversationLookupIds(currentUserId: string, recipientI
 }
 
 export function getReverseDirectConversationId(currentUserId: string, recipientId: string) {
-  return getDirectConversationLookupIds(currentUserId, recipientId)[1] || '';
+  return getDirectConversationLookupIds(currentUserId, recipientId)[2] || '';
 }
 
 export function ChatWindow({
@@ -468,6 +489,11 @@ export function ChatWindow({
   const recipientOptionsPromiseRef = useRef<Promise<ChatRecipientOption[]> | null>(null);
   const recipientOptionsRequestIdRef = useRef(0);
   const currentTeamIdRef = useRef(teamId);
+  const viewerId = auth.user?.uid;
+  const currentSendPrincipalRef = useRef({ teamId, viewerId });
+  useLayoutEffect(() => {
+    currentSendPrincipalRef.current = { teamId, viewerId };
+  }, [teamId, viewerId]);
   const programmaticScrollRef = useRef(false);
   const mountedRef = useRef(true);
   const scheduledViewportFrameRef = useRef<number | null>(null);
@@ -1581,7 +1607,17 @@ export function ChatWindow({
         },
         skipInteractionTiming: true
       });
-      if (result.createdConversation) {
+      if (result.createdConversation?.type === 'direct') {
+        const principal = currentSendPrincipalRef.current;
+        if (!mountedRef.current || principal.teamId !== teamId || principal.viewerId !== request.user.uid) return;
+        // The authorized send already returned the exact record. A recent-page
+        // refresh can omit it, leaving the selected thread without its audience.
+        const conversation = result.createdConversation;
+        setConversations((current) => [
+          ...current.filter((candidate) => candidate.id !== conversation.id),
+          conversation
+        ]);
+      } else if (result.createdConversation) {
         await reloadConversations();
       }
       const resultConversationId = normalizeConversationId(result.conversationId);
@@ -1591,8 +1627,15 @@ export function ChatWindow({
           : candidate
       )));
       if (resultConversationId !== effectiveConversationId) {
-        cancelStaffOpen();
-        setSelectedConversationId(resultConversationId);
+        if (result.createdConversation?.type === 'direct') {
+          // Only a committed selection change invalidates Staff only here:
+          // a late direct send can be ignored by this guarded updater.
+          setSelectedConversationId((current) => normalizeConversationId(current) === request.selectedConversationId
+            ? resultConversationId : current);
+        } else {
+          cancelStaffOpen();
+          setSelectedConversationId(resultConversationId);
+        }
       }
 
       if (result.wantsAi) {
@@ -1633,7 +1676,7 @@ export function ChatWindow({
       setPendingSendCount((current) => Math.max(0, current - 1));
       setComposerNotice('');
     }
-  }, [cancelStaffOpen, effectiveConversationId, reloadConversations, setSelectedConversationId, teamId]);
+  }, [cancelStaffOpen, effectiveConversationId, reloadConversations, setConversations, setSelectedConversationId, teamId]);
 
   const enqueueChatSend = useCallback((request: PendingChatSendRequest) => {
     setPendingSendCount((current) => current + 1);
@@ -1932,8 +1975,10 @@ export function ChatWindow({
   const handleDelete = useCallback(async (message: ChatMessage) => {
     setActionMessageId('');
     if (!window.confirm('Delete this message?')) return;
+    setStatus(null);
     try {
       await deleteTeamChatMessage(teamId, message.id, effectiveConversationId);
+      setStatus({ tone: 'success', message: 'Message deleted.' });
     } catch (deleteError: any) {
       setStatus({ tone: 'error', message: deleteError?.message || 'Failed to delete message.' });
     }
@@ -1984,7 +2029,16 @@ export function ChatWindow({
   }
 
   return (
-    <div className={`chat-window ${embedded ? 'chat-window-embedded' : 'chat-window-mobile'}`}>
+    <div
+      className={`chat-window ${embedded ? 'chat-window-embedded' : 'chat-window-mobile'}`}
+      data-direct-peer={loadingContext || loadingMessages ? undefined : activeDirectPeer(
+        auth.user?.uid || '', effectiveConversationId, selectedConversation, selectedRecipientTarget, selectedRecipientIds
+      )}
+      data-chat-team={teamId}
+      data-chat-viewer={auth.user?.uid}
+      data-chat-thread={isDefaultTeamConversation(effectiveConversationId) ? 'draft' : 'existing'}
+      data-chat-conversation={isDefaultTeamConversation(effectiveConversationId) ? undefined : effectiveConversationId}
+    >
       <section className={`chat-topbar ${embedded ? 'rounded-xl' : 'safe-top sticky top-0'} ${!embedded && !isDesktopWeb ? 'pr-28' : ''} z-20 border border-gray-200 bg-white/95 px-3 py-3 shadow-app backdrop-blur`}>
         <div className="flex items-center gap-2">
           {!embedded ? (
@@ -2622,7 +2676,7 @@ const MessageBubble = memo(function MessageBubble({
   }
 
   return (
-    <div className={`message-bubble group flex items-end gap-2 ${isOwn ? 'justify-end' : 'justify-start'}`}>
+    <div data-message-owner={isOwn ? 'self' : 'other'} className={`message-bubble group flex items-end gap-2 ${isOwn ? 'justify-end' : 'justify-start'}`}>
       {!isOwn ? <MessageAvatar message={message} label={senderLabel} /> : null}
       <div className={`relative max-w-[74%] ${isOwn ? 'items-end' : 'items-start'}`}>
         <div className={`mb-1 flex items-center gap-2 text-[11px] font-bold text-gray-500 ${isOwn ? 'justify-end' : 'justify-start'}`}>
