@@ -1227,9 +1227,10 @@
         }
 
         function getPracticePacketRowsForEvent(event) {
-            const childId = event?.childId || event?.playerId || '';
+            const eventChildIds = event?.childIds?.length ? event.childIds : [event?.childId || event?.playerId].filter(Boolean);
             return allPracticePacketSessions.filter(row => row.teamId === event?.teamId &&
-                getScopedPracticePacketRow(row, childId).visibleChildren.length);
+                row.children.some(child => isPacketChildEligible(row, child) &&
+                    (!eventChildIds.length || eventChildIds.includes(child.id))));
         }
 
         function isPacketChildEligible(row, child) {

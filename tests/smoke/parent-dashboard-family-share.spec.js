@@ -659,6 +659,11 @@ for (const surface of ['card', 'preview']) {
         await expect(cards).toContainText('Packet Completed: 1/1');
         if (surface === 'card') await cards.getByText('Open Packet').first().click();
         await expect(preview.getByRole('button')).toHaveText(['Completed: two']);
+        await page.locator('#packet-preview-modal button[onclick]').click();
+        await page.click('#schedule-view-calendar');
+        await page.locator('#schedule-calendar-grid [onclick*="openScheduleDayModal"]').first().click();
+        await page.locator('#schedule-day-modal-content').getByText('Open Packet').first().click();
+        await expect(preview.getByRole('button')).toHaveText(['Completed: two']);
     });
 }
 
