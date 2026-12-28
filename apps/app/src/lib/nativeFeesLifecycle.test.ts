@@ -173,6 +173,59 @@ it('latches pagehide, re-proves on show, and deduplicates only the same persiste
   expect(h.nativePromise).toHaveBeenCalledTimes(8);
 });
 
+it.each([5009, 5010])('keeps the restore deadline across reentrant readiness at %i', async (time) => {
+  const h = setup();
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+  h.controller.start(); await flush();
+  const first = h.lease();
+  clock.mockReturnValue(10);
+  let wasCurrent: boolean | undefined;
+  h.onChange.mockImplementationOnce(() => {
+    wasCurrent = first.isCurrent();
+    clock.mockReturnValue(time);
+    window.dispatchEvent(new Event('online'));
+  });
+  page('pageshow', true); await flush();
+  expect(wasCurrent).toBe(false);
+  expect(h.kinds()).toEqual(['eligible', 'off', time < 5010 ? 'eligible' : 'unavailable']);
+  expect(h.nativePromise).toHaveBeenCalledTimes(time < 5010 ? 4 : 2);
+  expect(h.listeners).toHaveLength(time < 5010 ? 4 : 2);
+  if (time < 5010) expect(h.lease().deadline).toBe(5010);
+  else expect(vi.getTimerCount()).toBe(1);
+});
+
+it.each(['restore', 're-entry'])('allows a genuine nested %s to replace the restore deadline', async (edge) => {
+  const h = setup();
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+  h.controller.start(); await flush();
+  clock.mockReturnValue(10);
+  h.onChange.mockImplementationOnce(() => {
+    clock.mockReturnValue(5010);
+    if (edge === 're-entry') page('pagehide');
+    page('pageshow', edge === 'restore');
+  });
+  page('pageshow', true); await flush();
+  expect(h.kinds()).toEqual(['eligible', 'off', 'eligible']);
+  expect(h.lease().deadline).toBe(10010);
+  expect(h.nativePromise).toHaveBeenCalledTimes(4);
+  expect(h.removed).toEqual(['1', '2']);
+});
+
+it.each(['resolve', 'reject'] as const)('ignores stale sample %s after a persisted restore', async (outcome) => {
+  const h = setup(), stale = deferred();
+  h.nativePromise.mockReturnValueOnce(stale.promise);
+  h.controller.start(); await flush();
+  page('pageshow', true); await flush();
+  const replacement = h.lease();
+  stale[outcome](outcome === 'resolve' ? asleep : Error());
+  await flush();
+  expect(replacement.isCurrent()).toBe(true);
+  expect(h.kinds()).toEqual(['eligible']);
+  expect(h.removed).toEqual(['1', '2']);
+  expect(h.observers.map(({ dispose }) => dispose.mock.calls.length)).toEqual([1, 0]);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
 it.each([
   ['app', {}], ['app', []], ['app', null], ['app', Object.create(active)], ['app', { get isActive() { throw Error(); } }],
   ['auth', Object.create(signedOut)], ['auth', { user: Object.create(user('inherited')) }], ['auth', { user: user(' ') }]

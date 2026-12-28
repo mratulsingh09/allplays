@@ -50,6 +50,7 @@ export function createNativeFeesLifecycle<A extends { readonly currentUser: unkn
   let started = false, stopped = false, shown = true, ready = false;
   let attempt: Attempt | undefined;
   let state: NativeFeesState = { kind: 'off' };
+  let pendingRestore: symbol | undefined;
   let recovery: ReturnType<typeof setTimeout> | undefined;
   const restored = new WeakSet<Event>(), dom: Array<() => void> = [];
   const browserReady = () => shown && navigator.onLine === true && document.visibilityState === 'visible';
@@ -91,7 +92,19 @@ export function createNativeFeesLifecycle<A extends { readonly currentUser: unkn
   function reconcileBrowser(reset = false) {
     if (stopped) return;
     const deadline = fresh();
-    if (reset || !browserReady()) retire('off');
+    if (!browserReady()) {
+      pendingRestore = undefined;
+      retire('off');
+      return;
+    }
+    if (reset) {
+      // Reserve this edge before retirement can notify or dispose reentrantly.
+      const restore = Symbol();
+      pendingRestore = restore;
+      retire('off');
+      if (pendingRestore !== restore) return;
+      pendingRestore = undefined;
+    } else if (pendingRestore) return;
     if (ready && !stopped && browserReady() && !attempt && recovery === undefined) begin(deadline);
   }
 
@@ -272,6 +285,7 @@ export function createNativeFeesLifecycle<A extends { readonly currentUser: unkn
     stop() {
       if (stopped) return;
       stopped = true;
+      pendingRestore = undefined;
       state = { kind: 'off' };
       retire('off');
       dom.splice(0).forEach(dispose);
