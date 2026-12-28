@@ -14,16 +14,16 @@ describe('transitive browser cache graph guard', () => {
 
     it('detects unchanged and mixed consumer keys for changed wrapper modules', () => {
         const previousImports = collectVersionedModuleImports([
-            { path: 'team.html', source: "import './js/team-admin-banner.js?v=443382';" },
-            { path: 'game.html', source: "import './js/team-admin-banner.js?v=443382';" }
+            { path: 'team.html', source: "import './js/team-admin-banner.js?v=4';" },
+            { path: 'game.html', source: "import './js/team-admin-banner.js?v=4';" }
         ]);
         const unchangedImports = collectVersionedModuleImports([
-            { path: 'team.html', source: "import './js/team-admin-banner.js?v=443382';" },
-            { path: 'game.html', source: "import './js/team-admin-banner.js?v=443382';" }
+            { path: 'team.html', source: "import './js/team-admin-banner.js?v=4';" },
+            { path: 'game.html', source: "import './js/team-admin-banner.js?v=4';" }
         ]);
         const mixedImports = collectVersionedModuleImports([
-            { path: 'team.html', source: "import './js/team-admin-banner.js?v=443382';" },
-            { path: 'game.html', source: "import './js/team-admin-banner.js?v=443382';" }
+            { path: 'team.html', source: "import './js/team-admin-banner.js?v=5';" },
+            { path: 'game.html', source: "import './js/team-admin-banner.js?v=4';" }
         ]);
 
         expect(findStaleVersionedModuleImports({
