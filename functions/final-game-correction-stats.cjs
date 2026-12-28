@@ -1,0 +1,161 @@
+'use strict';
+
+const text = (value) => String(value || '').trim();
+const lower = (value) => text(value).toLowerCase();
+const slug = (value) => lower(value).replace(/[^a-z0-9_]+/g, '');
+const groups = ['pts points pt', 'reb rebs rebounds', 'ast assists assist', 'goal goals', 'foul fouls']
+  .map((group) => group.split(' '));
+const family = (id) => groups.find((keys) => keys.includes(id))?.[0] || id;
+const map = (value) => value != null && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+const entries = (row) => Object.entries(map(row?.stats) ? row.stats : {});
+const count = (value) => Number.isSafeInteger(value) && value >= 0;
+const scalar = (value) => value === null || Number.isFinite(value) ||
+  typeof value === 'string' || typeof value === 'boolean';
+const metadata = new Set(('proto prototype constructor id name firstname lastname fullname number notes photourl ' +
+  'playerid playername jersey jerseynumber teamid didnotplay participated participationstatus participationsource ' +
+  'time timems min mins minute minutes playingtime playingtimems minutesplayed secondsplayed ' +
+  'updatedat createdat livestatsversion livestatsepoch').split(' '));
+function safeKey(key) {
+  const id = slug(key).replaceAll('_', '');
+  return key === key.trim() && !!id && !/[./]/.test(key) && !/^__.*__$/s.test(key) &&
+    !/^(opponent|metadata|clock|liveclock)/.test(id) && !metadata.has(id);
+}
+
+function normalize(doc) {
+  const data = doc.data();
+  if (!map(data)) throw new Error('Invalid stat catalog');
+  const raw = { id: doc.id, ...data };
+  const columns = Array.isArray(raw.columns) ? raw.columns.map((column) => text(column) || 'Stat') : [];
+  const definitions = new Map();
+  const duplicates = new Set();
+  function add(id, definition, seen) {
+    if (!id) return;
+    if (seen.has(id)) duplicates.add(id);
+    seen.add(id);
+    definitions.set(id, definition);
+  }
+  const base = new Set();
+  for (const column of columns) add(slug(column), {}, base);
+  const supplied = new Set();
+  for (const definition of Array.isArray(raw.statDefinitions) ? raw.statDefinitions : []) {
+    const { id, acronym, label, scope, visibility, formula, type } = definition;
+    add(slug(id || text(acronym || label) || 'Stat'), {
+      team: lower(scope) === 'team', private: lower(visibility) === 'private',
+      derived: !!text(formula) || lower(type) === 'derived'
+    }, supplied);
+  }
+  return { id: text(raw.id), sport: lower(raw.baseType), columns, definitions, duplicates };
+}
+
+// Match buildConfiguredStatFields over the complete legacy and React key sets.
+function variations(column) {
+  const key = column.toLowerCase();
+  const keys = [key, key.endsWith('s') ? key.slice(0, -1) : key + 's'];
+  if (['pts', 'points', 'goals'].includes(key)) keys.push('pts', 'points', 'pt', 'goals', 'goal');
+  if (['rebs', 'reb'].includes(key)) keys.push('rebs', 'reb', 'rebounds');
+  if (['ast', 'assists'].includes(key)) keys.push('ast', 'assists', 'assist');
+  return keys;
+}
+
+function publicTargets(config, docs) {
+  if (!config) return new Map(groups.flatMap((keys) => keys.map((id) => [id, keys])));
+  const raw = new Set();
+  const projected = new Set();
+  for (const doc of docs) {
+    for (const [key, value] of entries(doc.data())) {
+      raw.add(key.toLowerCase());
+      if (scalar(value)) projected.add(key.toLowerCase());
+    }
+  }
+  const choices = new Map();
+  const allowed = (id) => {
+    const def = config.definitions.get(id);
+    return !config.duplicates.has(id) && !def?.team && !def?.private && !def?.derived;
+  };
+  for (const column of config.columns) {
+    const keys = variations(column);
+    const winner = keys.find((key) => raw.has(key)) ?? keys[0];
+    const id = slug(winner);
+    const agreed = winner === (keys.find((key) => projected.has(key)) ?? keys[0]);
+    choices.set(id, !choices.has(id) && agreed && safeKey(winner) &&
+      safeKey(column) && allowed(slug(column)) && allowed(id) ? keys : null);
+  }
+  if (!choices.has('fouls') && allowed('fouls')) choices.set('fouls', groups[4]);
+  return choices;
+}
+
+function currentEpoch(game) {
+  const id = typeof game.liveResetEventId === 'string' && game.liveResetEventId.trim();
+  if (id) return 'id:' + id;
+  const value = game.liveResetAt;
+  const time = typeof value?.toMillis === 'function' ? value.toMillis()
+    : typeof value?.toDate === 'function' ? value.toDate().getTime()
+      : value instanceof Date ? value.getTime() : typeof value === 'number' ? value : Date.parse(value);
+  return Number.isFinite(time) && time > 0 ? 'time:' + time : '';
+}
+
+const dnp = (row) => row?.didNotPlay === true || row?.participated === false ||
+  row?.participationStatus === 'did-not-appear';
+
+function selectStatTargets(game, team, [catalog, publicRows, privateRows, teamDoc], validId) {
+  const configs = catalog.map(normalize);
+  const id = text(game.statTrackerConfigId);
+  const sport = lower(game.sport || team.sport);
+  const config = (id && configs.find((item) => item.id === id)) ||
+    (sport && configs.find((item) => item.sport === sport && item.columns.length)) ||
+    (configs.length === 1 && configs[0].columns.length ? configs[0] : null);
+  const publicKeys = publicTargets(config, publicRows);
+  const epoch = currentEpoch(game);
+  const current = (row) => row && (row.liveStatsVersion === 1 && row.liveStatsEpoch === epoch ||
+    !epoch && !Object.hasOwn(row, 'liveStatsVersion') && !Object.hasOwn(row, 'liveStatsEpoch'));
+  const players = new Map();
+  const teamTargets = new Map();
+  const privateById = new Map(privateRows.map((doc) => [doc.id, doc]));
+  const publicById = new Map(publicRows.map((doc) => [doc.id, doc]));
+
+  function select(sources, targets) {
+    const leaves = sources.flatMap(([kind, doc, row]) => {
+      const eligible = current(row);
+      return entries(row).map(([key, value]) => ({ kind, doc, key, value, eligible, id: slug(key) }));
+    });
+    const frequencies = new Map();
+    for (const leaf of leaves) frequencies.set(family(leaf.id), (frequencies.get(family(leaf.id)) || 0) + 1);
+    const colliding = new Set();
+    for (const leaf of leaves) {
+      if (leaf.kind !== 'public') continue;
+      const aliases = publicKeys.get(leaf.id);
+      if (!aliases) continue;
+      for (const other of leaves) {
+        if (other !== leaf && aliases.some((alias) => slug(alias) === other.id)) {
+          colliding.add(leaf.id);
+          colliding.add(other.id);
+        }
+      }
+    }
+    for (const { kind, doc, key, value, eligible, id } of leaves) {
+      const def = config?.definitions.get(id);
+      const aliases = kind === 'public' && publicKeys.get(id);
+      if (!safeKey(key) || !count(value) || !eligible || colliding.has(id) ||
+          config?.duplicates.has(id) || def?.derived || frequencies.get(family(id)) !== 1) continue;
+      if (kind === 'public' ? !!aliases : def && (kind === 'team' ? def.team : !def.team && def.private)) {
+        targets.set(key, { ref: doc.ref, value });
+      }
+    }
+  }
+
+  for (const playerId of [...new Set([...publicById.keys(), ...privateById.keys()])].sort()) {
+    const pub = publicById.get(playerId);
+    const priv = privateById.get(playerId);
+    const row = pub?.data();
+    const restricted = priv?.data();
+    if (!validId(playerId) || dnp(row) || dnp(restricted)) continue;
+    const stats = new Map();
+    select([['public', pub, row], ['private', priv, restricted]], stats);
+    if (stats.size) players.set(playerId, { stats, timeMs: current(row) && count(row.timeMs) &&
+      game.excludePlayingTime !== true && team.excludePlayingTime !== true ? row.timeMs : null });
+  }
+  select([['team', teamDoc, teamDoc?.data()]], teamTargets);
+  return { players, teamTargets };
+}
+
+module.exports = { selectStatTargets };

@@ -5,6 +5,9 @@ import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { GameReportSectionContent } from './GameReportSectionContent';
 import { loadGameReportPlays, loadGameReportSections } from '../../lib/gameReportService';
+import { catalogEntries } from '../../../../../tests/fixtures/report-stat-catalog.js';
+import { buildConfiguredStatFields } from '@legacy/game-report-stats.js';
+import { mapGameReportAggregatedStatsRecord } from '../../lib/firestore/mappers';
 import { getTeamScorePair } from '@legacy/season-record.js';
 
 const db = vi.hoisted(() => ({
@@ -69,12 +72,21 @@ it.each([
     getAuth: () => ({ getUser: async () => ({ uid: 'manager' }) }),
     assertSensitiveEmailVerified: async () => undefined,
     firestore: {
-      doc: (path: string) => path,
+      doc: (path: string) => ({ path }),
+      collection: (path: string) => ({ path, query: [] as object[], orderBy: (field: string, direction: string) =>
+        ({ path, query: [{ field, direction }] }) }),
       async runTransaction(run: (tx: unknown) => Promise<unknown>) {
         const updates = new Map<string, object>();
+        const snapshot = (path: string) => ({ id: path.slice(path.lastIndexOf('/') + 1), ref: { path }, exists: records.has(path),
+          data: () => records.get(path), updateTime: { seconds: 1, nanoseconds: 0 } });
         const result = await run({
-          get: (path: string) => ({ exists: records.has(path), data: () => records.get(path), updateTime: { seconds: 1, nanoseconds: 0 } }),
-          update: (path: string, patch: object) => updates.set(path, patch)
+          get: ({ path, query }: { path: string; query?: { field: string; direction: string }[] }) => {
+            if (!query) return snapshot(path);
+            const rows = [...records].filter(([key]) => key.slice(0, key.lastIndexOf('/')) === path);
+            const docs = catalogEntries(rows, query).map(([key]) => snapshot(key));
+            return { docs, size: docs.length };
+          },
+          update: ({ path }: { path: string }, patch: object) => updates.set(path, patch)
         });
         for (const [path, patch] of updates) records.set(path, { ...records.get(path), ...patch });
         return result;
@@ -85,7 +97,26 @@ it.each([
   db.getGame.mockImplementation(async (teamId, gameId) => records.get(`teams/${teamId}/games/${gameId}`));
   const context = { auth: { uid: 'manager', token: { firebase: { sign_in_provider: 'password' } } } };
   const target = { teamId: `t${side}`, gameId: `g${side}` };
+  const prefix = `teams/t${side}/games/g${side}/aggregatedStats`;
+  records.set(`teams/t${side}/statTrackerConfigs/chosen`, { name: 'Chosen', columns: ['PTS'] });
+  const total = { stats: { points: 8 } };
+  const displaced = { stats: { pts: { ignored: true } } };
+  records.set(`${prefix}/a`, total);
+  records.set(`${prefix}/b`, displaced);
+  expect(buildConfiguredStatFields(['PTS'], [total.stats, displaced.stats])[0].fieldName).toBe('pts');
+  expect(buildConfiguredStatFields(['PTS'], [
+    mapGameReportAggregatedStatsRecord('a', total).stats, mapGameReportAggregatedStatsRecord('b', displaced).stats
+  ])[0].fieldName).toBe('points');
+  expect((await correction.begin(target, context)).players).toEqual([]);
+  records.set(`${prefix}/b`, { stats: { pts: null } });
+  expect((await correction.begin(target, context)).players).toEqual([]);
+  records.set(`${prefix}/b`, { stats: { pts: 0 } });
+  expect((await correction.begin(target, context)).players).toEqual([
+    { playerId: 'b', stats: { pts: 0 }, didNotPlay: false, timeMs: null }
+  ]);
+  records.delete(`${prefix}/b`);
   const draft = await correction.begin(target, context);
+  expect(draft.players).toEqual([{ playerId: 'a', stats: { points: 8 }, didNotPlay: false, timeMs: null }]);
   const field = side === 1 ? draft.teamScoreField : draft.opponentScoreField;
   await correction.save({ ...target, revision: draft.revision, patch: { [field]: 43 } }, context);
   for (const [n, teamScore, opponentScore] of [

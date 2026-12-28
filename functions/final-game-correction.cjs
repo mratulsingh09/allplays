@@ -5,6 +5,8 @@ const { hasTeamAdminAccess } = require('./team-admin-access-core.cjs');
 const { getTeamScorePair } = require('./score-orientation-core.cjs');
 const { getGameNotificationLifecycle } = require('./game-notification-core.cjs');
 
+const { selectStatTargets } = require('./final-game-correction-stats.cjs');
+
 const DRAFT_TTL_MS = 15 * 60 * 1000;
 const SCORES = ['homeScore', 'awayScore'];
 const NON_DIRECT_FIELDS = ['sharedGameId', 'sharedGamePath', '_sharedGamePath', 'diamondSharedGamePath'];
@@ -153,58 +155,102 @@ function createFinalGameCorrection({
       const tokenEmail = String(token.email || '').trim().toLowerCase();
       const email = token.email_verified === true && tokenEmail === currentEmail ? currentEmail : '';
       const team = await tx.get(teamRef);
+      if (typeof team?.exists !== 'boolean') throw new Error('Incomplete local team read');
       if (!team.exists || !hasTeamAdminAccess({ team: team.data(), uid, email })) throw denied();
       const gameSnap = await tx.get(gameRef);
+      if (typeof gameSnap?.exists !== 'boolean') throw new Error('Incomplete local game read');
       const game = gameSnap.exists ? gameSnap.data() : null;
       if (!isLocallyEligible(game, data)) throw unsupported();
       const teamVersion = snapshotVersion(team);
       const gameVersion = snapshotVersion(gameSnap);
       if (!teamVersion || !gameVersion) throw stale();
       const local = [teamId, gameId, teamVersion, gameVersion];
-      const pair = scoreFields(game);
-      if (!pair) throw unsupported();
-      let binding = [uid, 'single', local];
-      let peer;
-      if (LINK_FIELDS.some((field) => game[field] != null)) {
+      const scoreAuthority = async () => {
+        const pair = scoreFields(game);
+        if (!pair) return {};
+        if (!LINK_FIELDS.some((field) => game[field] != null)) return { pair };
+
         const target = { teamId: game.sharedScheduleOpponentTeamId, gameId: game.sharedScheduleOpponentGameId };
         const sharedId = linkId(game);
         if (!sharedId || !validId(target.teamId) || target.teamId === teamId ||
-            !validGameId(target.gameId) || !pointsTo(game, target)) throw unsupported();
+            !validGameId(target.gameId) || !pointsTo(game, target)) return {};
 
-        const otherTeamRef = firestore.doc(`teams/${target.teamId}`);
-        const otherTeam = await tx.get(otherTeamRef);
+        const otherTeam = await tx.get(firestore.doc(`teams/${target.teamId}`));
+        if (otherTeam?.exists === false) return {};
+        if (otherTeam?.exists !== true) throw new Error('Incomplete peer team read');
         const otherTeamVersion = snapshotVersion(otherTeam);
-        if (!otherTeam.exists || !otherTeamVersion ||
-            !hasTeamAdminAccess({ team: otherTeam.data(), uid, email })) throw unsupported();
+        if (!otherTeamVersion) throw unsupported();
+        if (!hasTeamAdminAccess({ team: otherTeam.data(), uid, email })) return {};
 
         const ref = firestore.doc(`teams/${target.teamId}/games/${target.gameId}`);
         const otherSnap = await tx.get(ref);
-        const other = otherSnap.exists ? otherSnap.data() : null;
+        if (otherSnap?.exists === false) return {};
+        if (otherSnap?.exists !== true) throw new Error('Incomplete peer game read');
         const otherVersion = snapshotVersion(otherSnap);
-        if (!otherVersion || !isLocallyEligible(other, target) || linkId(other) !== sharedId ||
+        if (!otherVersion) throw unsupported();
+        const other = otherSnap.data();
+        if (!isLocallyEligible(other, target) || linkId(other) !== sharedId ||
             !pointsTo(other, data) || !(validSource(game, teamId, other) ||
-              validSource(other, target.teamId, game))) throw unsupported();
+              validSource(other, target.teamId, game))) return {};
         const mapping = scoreFields(other);
         if (!mapping || game[pair.teamScore] !== other[mapping.opponentScore] ||
-            game[pair.opponentScore] !== other[mapping.teamScore]) throw unsupported();
-        peer = { ref, game: other, mapping };
-        binding = [uid, 'linked', local, [target.teamId, target.gameId, otherTeamVersion, otherVersion], sharedId];
+            game[pair.opponentScore] !== other[mapping.teamScore]) return {};
+        return { pair, peer: { ref, game: other, mapping },
+          linked: [target.teamId, target.gameId, otherTeamVersion, otherVersion, sharedId] };
+      };
+      const { pair, peer, linked } = await scoreAuthority();
+
+      const query = async (ref, ordered = false) => {
+        const result = await tx.get(ordered ? ref.orderBy('name', 'asc') : ref);
+        if (!Array.isArray(result?.docs) || result.size !== result.docs.length ||
+            result.docs.some((doc) => doc?.exists !== true || doc.ref?.path !== `${ref.path}/${doc.id}`)) {
+          throw new Error('Incomplete stat query');
+        }
+        return ordered ? result.docs : [...result.docs].sort((a, b) => a.ref.path < b.ref.path ? -1 : 1);
+      };
+      const singleton = firestore.doc(`${gameRef.path}/teamStats/team`);
+      const [configs, publicRows, privateRows, teamStats] = await Promise.all([
+        query(firestore.collection(`${teamRef.path}/statTrackerConfigs`), true),
+        query(firestore.collection(`${gameRef.path}/aggregatedStats`)),
+        query(firestore.collection(`${gameRef.path}/privatePlayerStats`)),
+        tx.get(singleton)
+      ]);
+      if (typeof teamStats?.exists !== 'boolean' || teamStats.ref?.path !== singleton.path) {
+        throw new Error('Incomplete team stats read');
       }
+      const versionedPath = (snapshot) => {
+        const version = snapshotVersion(snapshot);
+        if (!version) throw stale();
+        return [snapshot.ref.path, version];
+      };
+      const statBinding = [configs, publicRows, privateRows].map((docs) => docs.map(versionedPath));
+      statBinding.push(teamStats.exists ? versionedPath(teamStats) : [singleton.path, null]);
+      const targets = selectStatTargets(game, team.data(),
+        [configs, publicRows, privateRows, teamStats.exists ? teamStats : null], validId);
+      const binding = [uid, pair ? (peer ? 'linked' : 'single') : 'local-only', local, linked ?? null, statBinding];
+      if (!pair && !targets.players.size && !targets.teamTargets.size) throw unsupported();
 
       if (!saving) {
         const expiry = now() + DRAFT_TTL_MS;
+        const values = (stats) => Object.fromEntries([...stats].map(([key, { value }]) => [key, value]));
         return {
+          scoreEditable: !!pair,
+          players: [...targets.players].map(([playerId, { stats, timeMs }]) =>
+            ({ playerId, stats: values(stats), didNotPlay: false, timeMs })),
+          teamStats: values(targets.teamTargets),
           homeScore: game.homeScore,
           awayScore: game.awayScore,
           scoreOrientation: typeof game.scoreOrientation === 'string' ? game.scoreOrientation : null,
-          teamScoreField: pair.teamScore,
-          opponentScoreField: pair.opponentScore,
+          teamScoreField: pair?.teamScore ?? null,
+          opponentScoreField: pair?.opponentScore ?? null,
           expiresAt: expiry,
           revision: `${expiry}.${revisionMac(key, binding, expiry).toString('base64url')}`
         };
       }
 
       if (!revision || !timingSafeEqual(revision.mac, revisionMac(key, binding, revision.expiry))) throw stale();
+      if (now() >= revision.expiry) throw stale();
+      if (!pair) throw unsupported();
       const markers = { status: 'completed', liveStatus: 'completed' };
       const updates = { ...markers };
       const peerUpdates = { ...markers };

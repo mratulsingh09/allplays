@@ -19,6 +19,11 @@ const score = { homeScore: 42, awayScore: 38 };
 const final = { ...score, status: 'live', liveStatus: ' FiNaL ' };
 const teamPath = 'teams/team-1';
 const gamePath = teamPath + '/games/game-1';
+const catalog = teamPath + '/statTrackerConfigs';
+const publicStats = gamePath + '/aggregatedStats';
+const privateStats = gamePath + '/privatePlayerStats';
+const singleton = gamePath + '/teamStats/team';
+const statReads = [catalog, publicStats, privateStats, singleton];
 
 function harness(options = {}) {
   const { createFinalGameCorrection } = require('../final-game-correction.cjs');
@@ -30,9 +35,14 @@ function harness(options = {}) {
   };
   h.records = new Map();
   h.writePaths = [];
-  h.record = (path) => h.records.get(path) ?? (path.includes('/games/')
-    ? [h.game, h.version] : [h.team, h.teamVersion]);
+  h.record = (path) => h.records.get(path) ?? (path === gamePath ? [h.game, h.version] :
+    path === teamPath ? [h.team, h.teamVersion] : [null, null]);
+  const snapshot = (path) => {
+    const [value, updateTime] = h.record(path);
+    return { id: path.split('/').at(-1), ref: { path }, exists: value != null, data: () => value, updateTime };
+  };
   const firestore = {
+    collection: (path) => ({ path, constraints: [], orderBy: (field, direction) => ({ path, constraints: [{ field, direction }] }) }),
     doc: (path) => ({ path, get: async () => {
       assert.equal(path, 'securityPolicies/verifiedEmail');
       h.reads.push(path);
@@ -43,13 +53,22 @@ function harness(options = {}) {
         const proposed = new Map();
         const seen = new Map();
         const result = await run({
-          async get({ path }) {
-            assert.match(path, /^teams\/[^/]+(?:\/games\/[^/]+)?$/);
+          async get({ path, constraints }) {
             h.reads.push(path);
+            if (h.holds?.has(path)) await h.holds.get(path);
             if (h.readError === path) throw new Error('read failed');
-            const [value, version] = h.record(path);
-            seen.set(path, version && JSON.stringify(version));
-            return { exists: value != null, data: () => value, updateTime: version };
+            if (constraints) {
+              const records = [...h.records].filter(([key, [value]]) =>
+                key.slice(0, key.lastIndexOf('/')) === path && value != null);
+              const docs = (path.endsWith('/statTrackerConfigs')
+                ? (await import('../../tests/fixtures/report-stat-catalog.js')).catalogEntries(records.map(
+                  ([key, [value]]) => [key, value]), constraints)
+                : records).map(([key]) => snapshot(key));
+              return { docs, size: docs.length };
+            }
+            const snap = snapshot(path);
+            seen.set(path, snap.updateTime && JSON.stringify(snap.updateTime));
+            return snap;
           },
           update({ path }, patch) {
             assert.ok(seen.has(path) && !proposed.has(path));
@@ -144,17 +163,18 @@ test('T2: canonical and verified email grants only, with no game read on denial'
     [null, {}, {}, false]
   ]) {
     const h = harness();
+    h.records.set(publicStats + '/a', [{ stats: { points: 8 } }, h.version]);
     const draft = await h.begin();
     Object.assign(h, { team, user: user && { ...h.user, ...user }, reads: [] });
     const ctx = { auth: { ...context.auth, token: { ...context.auth.token, ...token } } };
     if (allowed) {
-      assert.equal((await h.begin(ids, ctx)).homeScore, 42);
+      assert.deepEqual(await h.begin(ids, ctx), draft);
       assert.deepEqual(await h.save(draft.revision, undefined, ids, ctx), { saved: true });
     } else {
       const denial = { code: 'permission-denied', message: 'Team management required.' };
       await assert.rejects(h.begin(ids, ctx), denial);
       await assert.rejects(h.save(draft.revision, undefined, ids, ctx), denial);
-      assert.equal(h.reads.includes(gamePath), false);
+      assert.equal(h.reads.some((path) => path === gamePath || statReads.includes(path)), false);
       assert.deepEqual(h.writes, []);
     }
   }
@@ -199,7 +219,7 @@ test('T4/T5: fresh begins, mapped raw scores and minimal writes', async () => {
     const opponentScoreField = teamScoreField === 'homeScore' ? 'awayScore' : 'homeScore';
     assert.deepEqual(draft, { ...Object.fromEntries(Object.keys(score).map((key) => [key, game[key]])),
       teamScoreField, opponentScoreField, scoreOrientation: game.scoreOrientation ?? null,
-      expiresAt: h.now + 900000, revision: draft.revision });
+      expiresAt: h.now + 900000, revision: draft.revision, scoreEditable: true, players: [], teamStats: {} });
     assert.equal(typeof draft.revision, 'string');
     const reopened = await h.begin();
     assert.deepEqual(h.writes, []);
@@ -211,7 +231,7 @@ test('T4/T5: fresh begins, mapped raw scores and minimal writes', async () => {
       assert.deepEqual(h.writes.at(-1), { ...patch, status: 'completed', liveStatus: 'completed' });
     }
     assert.deepEqual(h.game, { ...before, homeScore: 4, awayScore: 9, status: 'completed', liveStatus: 'completed' });
-    assert.deepEqual(h.reads, Array.from({ length: 7 }, () => [teamPath, gamePath]).flat());
+    assert.deepEqual(h.reads, Array.from({ length: 7 }, () => [teamPath, gamePath, ...statReads]).flat());
   }
 });
 
@@ -235,6 +255,9 @@ test('T7/T8: revisions bind caller, target, fresh versions and expiry; commit is
   await assert.rejects(h.save(revision + 'A'), stale);
   const offset = revision.indexOf('.') + 1;
   await assert.rejects(h.save(revision.slice(0, offset) + (revision[offset] === 'A' ? 'B' : 'A') + revision.slice(offset + 1)), stale);
+  h.records.set(teamPath + '/games/game-2', [h.game, h.version]);
+  h.records.set('teams/team-2', [h.team, h.teamVersion]);
+  h.records.set('teams/team-2/games/game-1', [h.game, h.version]);
   await assert.rejects(h.save(revision, undefined, { ...ids, gameId: 'game-2' }), stale);
   await assert.rejects(h.save(revision, undefined, { ...ids, teamId: 'team-2' }), stale);
   h.team.adminEmails = ['owner@example.invalid'];
@@ -301,7 +324,10 @@ test('T9: unsupported records veto begin, save, and retries without reading othe
     h.retry = () => { h.game = unsupported; };
     await assert.rejects(h.save(revision), error);
     assert.deepEqual(h.writes, []);
-    assert.deepEqual([...new Set(h.reads)], [teamPath, gamePath]);
+    const localVeto = !require('../final-game-correction.cjs').isLocallyEligible(unsupported, ids);
+    const attempt = [teamPath, gamePath, ...statReads];
+    const rejected = localVeto ? [teamPath, gamePath] : attempt;
+    assert.deepEqual(h.reads, [...attempt, ...rejected, ...rejected, ...attempt, ...rejected]);
   }
   const h = harness();
   for (const gameId of ['shared_x', 'shared::x', 'sharedh_x', 'x/y', '.', '..', '__reserved__', '']) {
@@ -369,7 +395,7 @@ test('T5–T7: real mirrors from either end use role, not raw field position or 
       const before = [h.game, h.record(peerGame)[0]];
       const draft = await h.begin(from);
       assert.deepEqual(Object.keys(draft).sort(), [
-        'awayScore', 'expiresAt', 'homeScore', 'opponentScoreField', 'revision', 'scoreOrientation', 'teamScoreField'
+        'awayScore', 'expiresAt', 'homeScore', 'opponentScoreField', 'players', 'revision', 'scoreEditable', 'scoreOrientation', 'teamScoreField', 'teamStats'
       ]);
       const localPatch = { ...markers, [options.legacy ? 'homeScore' : 'awayScore']: 43, teamScore: 43 };
       const peerPatch = { ...markers, awayScore: 43, opponentScore: 43 };
@@ -437,7 +463,7 @@ test('T2–T4/T7: any ineligible counterpart blocks begin, save and a retried sa
     const h = await linked();
     h.game.sharedScheduleOpponentGameId = gameId;
     await assert.rejects(h.begin(), unavailable);
-    assert.deepEqual(h.reads, [teamPath, gamePath]);
+    assert.deepEqual(h.reads, [teamPath, gamePath, ...statReads]);
   }
   const h = await linked();
   h.game.opponentScore = '38';
@@ -522,4 +548,151 @@ test('T11: committed linked scores and existing open slots do not send notificat
     assert.deepEqual([env.messagingCalls, env.inboxWrites, env.auditWrites], [[], [], []]);
     assert.equal(env.counts.dedupTransactions, 0);
   } finally { cleanup(); }
+});
+
+test('D1/D5: opening a populated draft is read-only and score saves preserve counts', async () => {
+  const h = harness();
+  const row = { playerId: 'stored-id', name: 'Synthetic display label', stats: { points: 8 }, timeMs: 0 };
+  const path = gamePath + '/aggregatedStats/player-a';
+  h.records.set(path, [row, h.version]);
+  const draft = await h.begin();
+  const players = [{ playerId: 'player-a', stats: { points: 8 }, didNotPlay: false, timeMs: 0 }];
+  assert.deepEqual(draft, { ...score, scoreOrientation: null, teamScoreField: 'homeScore',
+    opponentScoreField: 'awayScore', expiresAt: h.now + 900000, revision: draft.revision,
+    scoreEditable: true, players, teamStats: {} });
+  assert.deepEqual(await h.begin(), draft);
+  assert.deepEqual(h.writes, []);
+  for (const patch of [{ players: [] }, { teamStats: {} }, { homeScore: 0, players: [] }]) {
+    await assert.rejects(h.save(draft.revision, patch), { code: 'invalid-argument' });
+  }
+  assert.deepEqual(h.writes, []);
+  await h.save(draft.revision);
+  assert.deepEqual(h.record(path)[0], row);
+  assert.deepEqual((await h.begin()).players, players);
+  assert.deepEqual(h.writePaths, [gamePath]);
+});
+
+test('D8: score save retries bind even unselected stat snapshot versions', async () => {
+  const h = harness();
+  const path = gamePath + '/privatePlayerStats/player-a';
+  h.records.set(path, [{ stats: { unconfigured: 1 } }, h.version]);
+  const { revision } = await h.begin();
+  h.retry = () => h.records.set(path, [h.record(path)[0], { ...h.version, nanoseconds: 1001 }]);
+  await assert.rejects(h.save(revision), { code: 'aborted' });
+  assert.deepEqual(h.writes, []);
+  await h.save((await h.begin()).revision);
+});
+
+test('D2: drafts honor the ordered report catalog and distinguish explicit empty from null', async () => {
+  const { reportCatalogCases } = await import('../../tests/fixtures/report-stat-catalog.js');
+  const { normalizeStatTrackerConfig } = await import('../../js/stat-leaderboards.js');
+  const { resolveLiveStatConfig } = await import('../../js/live-game-state.js');
+  const { buildConfiguredStatFields } = await import('../../js/game-report-stats.js');
+  for (const fixture of reportCatalogCases) {
+    const h = harness();
+    const stats = { points: 8, reb: 1, stl: 2 };
+    h.team.sport = 'Basketball';
+    Object.assign(h.game, fixture.game);
+    h.records.set(publicStats + '/a', [{ stats }, h.version]);
+    for (const [id, value] of fixture.rows) h.records.set(catalog + '/' + id, [value, h.version]);
+    const ordered = fixture.rows.filter(([, value]) => Object.hasOwn(value, 'name')).sort(
+      ([a, x], [b, y]) => x.name.localeCompare(y.name) || a.localeCompare(b));
+    const resolved = resolveLiveStatConfig({ configs: ordered.map(([id, value]) =>
+      normalizeStatTrackerConfig({ id, ...value })), ...h });
+    const keys = resolved ? buildConfiguredStatFields(resolved.columns, [stats]).map(({ fieldName }) => fieldName)
+      : ['points', 'reb'];
+    const draft = await h.begin();
+    assert.deepEqual(draft.players[0]?.stats ?? {}, Object.fromEntries(keys.filter((key) =>
+      Object.hasOwn(stats, key)).map((key) => [key, stats[key]])), fixture.name);
+  }
+  const h = harness();
+  h.records.set(catalog + '/a', [{ name: 'Bad', statDefinitions: [null] }, h.version]);
+  await assert.rejects(h.begin(), { code: 'unavailable' });
+});
+
+test('D3/D4: preserve exact private and team keys, respect both epochs and count invalid collisions', async () => {
+  const h = harness();
+  Object.assign(h.game, { liveResetEventId: ' reset ', liveResetAt: 1234, statTrackerConfigId: ' override ' });
+  const stamp = { liveStatsVersion: 1, liveStatsEpoch: 'id:reset' };
+  const put = (path, row) => h.records.set(path, [row, h.version]);
+  put(catalog + '/actual', { id: ' override ', name: 'Config', columns: ['PTS', 'REB', 'STL', 'TimeMs'],
+    statDefinitions: [
+      { id: 'coach_note', visibility: 'private' }, { id: 'coachnote', visibility: 'private' },
+      { id: 'STL', formula: 'reb + 1' }, { id: 'Turnovers', scope: 'team' },
+      { id: 'duplicate', visibility: 'private' }, { id: 'Duplicate', visibility: 'private' }
+    ] });
+  put(catalog + '/other', { name: 'Other', columns: ['AST'] });
+  put(publicStats + '/a', { ...stamp, timeMs: 0, stats: { Points: 8, reb: 0, stl: 1, TimeMs: 5 } });
+  put(privateStats + '/a', { liveStatsVersion: 1, stats: { pts: null, Coach_Note: 2 } });
+  put(privateStats + '/b', { ...stamp, stats: { Coach_Note: 0, coachnote: 2, duplicate: 9 } });
+  put(singleton, { ...stamp, stats: { Turnovers: 3, reb: 4, 'turn.overs': 5 } });
+  const playerA = { playerId: 'a', stats: { reb: 0 }, didNotPlay: false, timeMs: 0 };
+  const playerB = { playerId: 'b', stats: { Coach_Note: 0, coachnote: 2 }, didNotPlay: false, timeMs: null };
+  assert.deepEqual((await h.begin()).players, [playerA, playerB]);
+  assert.deepEqual((await h.begin()).teamStats, {});
+  put(singleton, { ...stamp, stats: { Turnovers: 3, reb: 4 } });
+  assert.deepEqual((await h.begin()).teamStats, { Turnovers: 3 });
+  for (const marker of [{ didNotPlay: true }, { participated: false }, { participationStatus: 'did-not-appear' }]) {
+    put(privateStats + '/a', { ...marker, liveStatsEpoch: null });
+    assert.deepEqual((await h.begin()).players, [playerB]);
+  }
+  put(privateStats + '/a', { ...stamp, stats: { pts: -1 } });
+  h.team.excludePlayingTime = true;
+  assert.deepEqual((await h.begin()).players, [{ ...playerA, timeMs: null }, playerB]);
+});
+
+test('D6: a score veto leaves a local-only draft, not a score write or peer stat read', async () => {
+  const h = await linked();
+  h.records.set(publicStats + '/a', [{ stats: { points: 8 } }, h.version]);
+  h.records.set(peerGame + '/aggregatedStats/a', [{ stats: { points: 99 } }, h.version]);
+  const editable = await h.begin();
+  const peerAccess = h.record(peerTeam);
+  h.records.set(peerTeam, [{ ownerId: 'other' }, peerAccess[1]]);
+  h.reads.length = 0;
+  const localOnly = await h.begin();
+  assert.deepEqual(localOnly, { ...editable, revision: localOnly.revision,
+    scoreEditable: false, teamScoreField: null, opponentScoreField: null });
+  assert.deepEqual(h.reads, [teamPath, gamePath, peerTeam, ...statReads]);
+  await assert.rejects(h.save(editable.revision), { code: 'aborted' });
+  await assert.rejects(h.save(localOnly.revision), { code: 'failed-precondition' });
+  h.records.set(peerTeam, peerAccess);
+  await assert.rejects(h.save(localOnly.revision), { code: 'aborted' });
+  assert.deepEqual(h.writes, []);
+  assert.equal(h.reads.some((path) => path.startsWith(peerGame + '/')), false);
+});
+
+test('D7: pending and rejected stat reads cannot acknowledge begin or save', async () => {
+  for (const path of statReads) {
+    const h = harness();
+    const { revision } = await h.begin();
+    for (const invoke of [h.begin, () => h.save(revision)]) {
+      const { promise, reject } = Promise.withResolvers();
+      h.holds = new Map([[path, promise]]);
+      let done = false;
+      const pending = invoke().finally(() => { done = true; });
+      await new Promise(setImmediate);
+      assert.equal(done, false);
+      assert.deepEqual(h.writes, []);
+      h.holds.clear();
+      assert.equal((await h.begin()).scoreEditable, true);
+      reject(new Error('private read detail'));
+      await assert.rejects(pending, { code: 'unavailable', message: 'Score corrections are unavailable.' });
+    }
+  }
+});
+
+test('D8: membership, including explicit singleton absence and newly named configs, is bound', async () => {
+  for (const [path, data] of [[catalog + '/a', { name: 'New', columns: [] }],
+    [publicStats + '/a', { stats: {} }], [privateStats + '/a', { stats: {} }], [singleton, { stats: {} }]]) {
+    const h = harness();
+    if (path.startsWith(catalog)) h.records.set(path, [{ columns: [] }, h.version]);
+    for (const change of [() => h.records.set(path, [data, h.version]), () => h.records.delete(path)]) {
+      const { revision } = await h.begin();
+      h.retry = change;
+      await assert.rejects(h.save(revision), { code: 'aborted' });
+      assert.deepEqual(h.writes, []);
+    }
+    h.records.set(path, [data, null]);
+    await assert.rejects(h.begin(), { code: 'aborted' });
+  }
 });

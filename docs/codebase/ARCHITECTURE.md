@@ -78,9 +78,8 @@ event without `createdAt` and bind it to the initiating scorer, active game
 session and epoch. An exact match acknowledges the immutable row without a
 write; this helper is not wired into the tracker yet.
 
-The default-off final score correction callables only support direct, unlinked games
-and bind short-lived revisions to both document versions. If a save result is
-uncertain, begin again to read the committed score instead of replaying the save.
+The default-off Final correction callables support direct team games. If a save
+result is uncertain, begin again to read committed values instead of replaying the save.
 
 The React game hub saves score corrections separately from optional live posts.
 It shares the final and stale checks in `liveScoreEligibility.ts` with the web
@@ -128,7 +127,7 @@ it must not become an application-data bypass.
 | Staging scripts | Reproducible static/deploy artifacts | Production credential acquisition | `scripts/stage-pages-bundle.mjs` |
 | Trusted deploy jobs | Artifact verification, OIDC, exact-target deploy | Execution of untrusted PR code | Trusted workflow files |
 
-The disabled Final score correction service checks local eligibility separately from linked score authority. It resolves reciprocal direct game records from stored links, binds the draft to both team and game versions, and commits score fields and existing aliases together without running a separate mirror sync.
+The disabled Final score correction service checks local eligibility separately from linked score authority. It resolves reciprocal direct game records from stored links and commits score fields and existing aliases together without running a separate mirror sync. Drafts expose only eligible local counts, and revisions bind the score mode, team and game versions, and complete local catalog and aggregate snapshots (including explicit team totals absence); none of the stat targets can be saved yet.
 
 The legacy basketball Match Report derives quarter scores from the existing authorized event snapshot; it does not store separate period totals. It omits the table when the snapshot is not current, a required scoring configuration may have changed since the recorded plays, or the quarters cannot independently reconcile with both final scores.
 
