@@ -151,6 +151,7 @@ const els = {
   awayScore: q('#away-score'),
   period: q('#period'),
   clock: q('#clock'),
+  clockUnavailable: q('#clock-unavailable'),
   liveBadge: q('#live-badge'),
   viewerCount: q('#viewer-count'),
   connectionBanner: q('#connection-banner'),
@@ -1959,13 +1960,22 @@ function syncViewerClock(snapshot = {}, receivedAt = Date.now()) {
 }
 
 function renderViewerClock() {
+  const isActiveLive = !state.isReplay && hasActiveLiveLifecycle(state.game);
   if (!state.isReplay && state.liveClockSnapshot) {
     state.gameClockMs = getOverlayLiveClockMs({
       ...state.liveClockSnapshot,
-      isCompleted: !hasActiveLiveLifecycle(state.game)
+      isCompleted: !isActiveLive
     });
   }
-  if (els.clock) els.clock.textContent = formatClock(state.gameClockMs);
+
+  // Match the overlay's display ceiling without changing the underlying clock.
+  const clockUnavailable = isActiveLive && state.gameClockMs >= 6 * 60 * 60 * 1000;
+  if (els.clockUnavailable) els.clockUnavailable.hidden = !clockUnavailable;
+  if (els.clock) {
+    els.clock.textContent = clockUnavailable ? '--:--' : formatClock(state.gameClockMs);
+    if (clockUnavailable) els.clock.setAttribute('aria-hidden', 'true');
+    else els.clock.removeAttribute('aria-hidden');
+  }
 }
 
 function renderScoreboard(animate = false) {
