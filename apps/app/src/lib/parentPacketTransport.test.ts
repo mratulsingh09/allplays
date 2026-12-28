@@ -11,7 +11,7 @@ vi.mock('./adapters/legacyFirebaseAppCheck', () => ({ getPrimaryAppCheckHeaders:
 vi.mock('./adapters/legacyScheduleDb', async () => ({
   ...await import('@legacy/parent-packet-completion.js'), upsertPracticePacketCompletion: save
 }));
-vi.mock('@legacy/firebase.js?v=4433197', () => ({ auth, db: {}, doc: (_: unknown, ...parts: string[]) => parts.join('/') }));
+vi.mock('@legacy/firebase.js?v=4433199', () => ({ auth, db: {}, doc: (_: unknown, ...parts: string[]) => parts.join('/') }));
 vi.mock('@legacy/vendor/firebase-firestore.js', () => ({ getDocFromServer: read }));
 const uid = 'u?%', target = { teamId: 't%', sessionId: 's?', childId: '球' };
 const input = { parentUserId: uid, childId: target.childId };

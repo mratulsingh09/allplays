@@ -209,7 +209,7 @@ test('non-platform team admin atomically revokes private profile parent and user
   // Non-platform team admin invokes callable
   const res = await handler(
     { teamId: 'team-1', playerId: 'player-1', parentUserId: 'parent-1' },
-    { auth: { uid: 'admin-uid', token: { email: 'assistant@example.com' } } }
+    { auth: { uid: 'admin-uid', token: { email: 'assistant@example.com', email_verified: true } } }
   );
 
   assert.deepEqual(res, { ok: true });
@@ -236,7 +236,7 @@ test('non-platform team admin atomically revokes private profile parent and user
   const writesBefore = firestore.writeLog.length;
   const second = await handler(
     { teamId: 'team-1', playerId: 'player-1', parentUserId: 'parent-1' },
-    { auth: { uid: 'admin-uid', token: { email: 'assistant@example.com' } } }
+    { auth: { uid: 'admin-uid', token: { email: 'assistant@example.com', email_verified: true } } }
   );
   assert.deepEqual(second, { ok: true });
   assert.equal(firestore.writeLog.length, writesBefore);
@@ -378,4 +378,60 @@ test('rejects ambiguous IDs and invalid stored arrays without writing', async ()
   }
   await assert.rejects(handler(input, context), { code: 'failed-precondition' });
   assert.deepEqual(firestore.writeLog, []);
+});
+
+test('email-based admin and legacy owner authorization requires a verified token', async () => {
+  const email = 'manager@example.test';
+  for (const team of [{ ownerId: 'other', adminEmails: [email] }, { ownerEmail: email }]) {
+    for (const verification of [{}, { email_verified: false }, { email_verified: true }]) {
+      const targetPath = 'users/parent-1';
+      const target = { parentPlayerKeys: ['team-1::player-1'] };
+      const firestore = createTransactionalFakeFirestore({
+        'teams/team-1': team,
+        'users/manager': { email },
+        [targetPath]: target
+      });
+      const handler = createRemoveParentFromPlayerHandler({ firestore, HttpsError: FakeHttpsError });
+      const removal = handler({ teamId: 'team-1', playerId: 'player-1', parentUserId: 'parent-1' },
+        { auth: { uid: 'manager', token: { email, ...verification } } });
+      if (verification.email_verified) {
+        assert.deepEqual(await removal, { ok: true });
+        assert.equal(firestore.writeLog.length, 1);
+        assert.deepEqual(firestore.store.get(targetPath).parentPlayerKeys, []);
+      } else {
+        await assert.rejects(removal, { code: 'permission-denied' });
+        assert.deepEqual(firestore.writeLog, []);
+        assert.deepEqual(firestore.store.get(targetPath), target);
+      }
+    }
+  }
+});
+
+test('revokes legacy childId links and preserves keyless siblings through the parent fee reader', () => {
+  const { readFileSync } = require('node:fs');
+  const { join } = require('node:path');
+  const { normalizeStablePrincipalUid } = require('../team-discovery-core.cjs');
+  const source = readFileSync(join(__dirname, '../index.js'), 'utf8');
+  const start = source.indexOf('function normalizeParentFeePlayerLinks(');
+  const end = source.indexOf('function getParentFeeRecipientTeamId(', start);
+  const readFeeLinks = new Function('normalizeStablePrincipalUid',
+    source.slice(start, end) + '\nreturn normalizeParentFeePlayerLinks;')(normalizeStablePrincipalUid);
+
+  const removed = { teamId: 'team-1', childId: 'player-1' };
+  const sibling = { teamId: 'team-1', childId: 'player-2', displayName: 'Keep me' };
+  const canonical = { teamId: 'team-1', playerId: 'player-3', childId: 'player-1' };
+  const key = (player) => 'team-1::' + player;
+  for (const survivors of [[], [sibling], [canonical]]) {
+    const user = { parentOf: [removed, ...survivors], parentTeamIds: ['team-1'], parentPlayerKeys: [] };
+    assert.ok(readFeeLinks(user).some(({ playerKey }) => playerKey === key('player-1')));
+    const grants = buildUpdatedUserParentGrants(user, 'team-1', 'player-1');
+    assert.deepEqual(grants, {
+      changed: true,
+      parentOf: survivors,
+      parentPlayerKeys: [],
+      parentTeamIds: survivors.length ? ['team-1'] : []
+    });
+    assert.deepEqual(readFeeLinks(grants).map(({ playerKey }) => playerKey),
+      survivors.map((entry) => key(entry.playerId || entry.childId)));
+  }
 });

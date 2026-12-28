@@ -22,12 +22,14 @@ function buildUpdatedUserParentGrants(userData, teamId, playerId) {
   const targetKey = `${teamId}::${playerId}`;
   const currentLinks = readArray(userData, 'parentOf');
   const currentKeys = readArray(userData, 'parentPlayerKeys');
-  const parentOf = currentLinks.filter((link) => !(link?.teamId === teamId && link?.playerId === playerId));
+  // Match the current parent readers: a canonical playerId takes precedence over childId.
+  const linkedPlayerId = (link) => link?.playerId || link?.childId;
+  const parentOf = currentLinks.filter((link) => !(link?.teamId === teamId && linkedPlayerId(link) === playerId));
   const parentPlayerKeys = currentKeys.filter((key) => key !== targetKey);
   const changed = parentOf.length !== currentLinks.length || parentPlayerKeys.length !== currentKeys.length;
   const currentTeams = readArray(userData, 'parentTeamIds');
   const prefix = `${teamId}::`;
-  const hasSibling = parentOf.some((link) => link?.teamId === teamId && isKeyComponent(link.playerId)) ||
+  const hasSibling = parentOf.some((link) => link?.teamId === teamId && isKeyComponent(linkedPlayerId(link))) ||
     parentPlayerKeys.some((key) => typeof key === 'string' && key.startsWith(prefix) &&
       isKeyComponent(key.slice(prefix.length)));
   return {
@@ -59,7 +61,8 @@ function createRemoveParentFromPlayerHandler({ firestore, HttpsError, nowProvide
     if (!isKeyComponent(teamId) || !isKeyComponent(playerId) || !isDocId(parentUserId)) {
       fail('invalid-argument', 'Valid team, player and parent IDs are required.');
     }
-    const email = context.auth.token?.email;
+    const token = context.auth.token;
+    const email = token?.email_verified === true ? token.email : '';
     const teamRef = firestore.doc(`teams/${teamId}`);
     const callerRef = firestore.doc(`users/${callerUid}`);
     const playerRef = firestore.doc(`teams/${teamId}/players/${playerId}`);

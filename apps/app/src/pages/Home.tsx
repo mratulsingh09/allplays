@@ -1,3 +1,4 @@
+import { getTeamCreateRevision, subscribeTeamCreateRevision } from '../lib/appDataCache';
 import { HomeAssignments } from '../components/assignments/HomeAssignments';
 import { resourcePacketsAvailable } from '../lib/resourcePacketsService';
 import { FormEvent, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
@@ -200,13 +201,14 @@ export function Home({ auth }: { auth: AuthState }) {
   const [failedHomeDetailsUserId, setFailedHomeDetailsUserId] = useState<string | null>(null);
   const [homeLoadError, setHomeLoadError] = useState<AppServiceError | null>(null);
   const { loading, error, clearError, run: runPrimaryLoad } = useAsyncOperation();
-  const { loading: socialLoading, run: runSecondaryLoad } = useAsyncOperation();
+  const { loading: socialLoading, invalidate: invalidateSecondaryLoad, run: runSecondaryLoad } = useAsyncOperation();
   const hasStartedInitialHomeLoadRef = useRef(false);
   const homeSectionNavRef = useRef<HTMLElement | null>(null);
 
   const authUserId = auth.user?.uid || null;
   const currentAuthUserIdRef = useRef(authUserId);
   const homeLoadGenerationRef = useRef(0);
+  const startedRevision = useRef<string | null>(null);
   currentAuthUserIdRef.current = authUserId;
   const hasHomePreview = Boolean(authUserId) && authUserId === previewHomeUserId;
   const hasLoadedHomeDetails = Boolean(authUserId) && authUserId === loadedHomeDetailsUserId;
@@ -220,9 +222,13 @@ export function Home({ auth }: { auth: AuthState }) {
     if (!user) return;
     const loadGeneration = homeLoadGenerationRef.current + 1;
     homeLoadGenerationRef.current = loadGeneration;
+    const revision = getTeamCreateRevision(user.uid);
+    startedRevision.current = revision;
+    invalidateSecondaryLoad();
     const isCurrentHomeLoad = () => (
       currentAuthUserIdRef.current === user.uid
       && homeLoadGenerationRef.current === loadGeneration
+      && getTeamCreateRevision(user.uid) === revision
     );
     let secondaryLoadPromise: Promise<unknown> | null = null;
     let receivedHomePreview = preserveCurrentHome;
@@ -385,6 +391,7 @@ export function Home({ auth }: { auth: AuthState }) {
           {
             rethrow: false,
             ignoreStale: true,
+            shouldHandleError: isCurrentHomeLoad,
             getErrorMessage: (secondaryError) => getHomeSecondaryErrorMessage(toAppServiceError(secondaryError, 'Unable to refresh Home details.')),
             onError: (secondaryError) => {
               if (!isCurrentHomeLoad()) return;
@@ -419,6 +426,7 @@ export function Home({ auth }: { auth: AuthState }) {
         getErrorMessage: (loadError) => getHomeLoadErrorMessage(toAppServiceError(loadError, 'Unable to load Home.'), hasExistingHome),
         rethrow: false,
         ignoreStale: true,
+        shouldHandleError: isCurrentHomeLoad,
         onError: (loadError) => {
           if (!isCurrentHomeLoad()) return;
           const appError = toAppServiceError(loadError, 'Unable to load Home.');
@@ -448,9 +456,16 @@ export function Home({ auth }: { auth: AuthState }) {
       homeLoadGenerationRef.current += 1;
       return undefined;
     }
+    const uid = auth.user.uid;
+    const unsubscribe = subscribeTeamCreateRevision(uid, (revision) => {
+      if (currentAuthUserIdRef.current === uid && startedRevision.current !== revision) {
+        void refreshHome({ force: true });
+      }
+    });
     hasStartedInitialHomeLoadRef.current = true;
     refreshHome();
     return () => {
+      unsubscribe();
       homeLoadGenerationRef.current += 1;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

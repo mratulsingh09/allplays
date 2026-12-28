@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { StrictMode } from 'react';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { clearAppDataCache } from '../lib/appDataCache';
+import { clearAppDataCache, getTeamsSummaryBootstrapCacheKey, invalidateCachedAppData } from '../lib/appDataCache';
 import { Teams } from './Teams';
 import type { ParentHomeModel } from '../lib/homeLogic';
 import type { AuthState } from '../lib/types';
@@ -197,6 +197,30 @@ describe('Teams empty state', () => {
 
   afterEach(() => {
     cleanup();
+  });
+
+  it.each(['success', 'failure', 'explicit'] as const)('restarts obsolete bootstrap (%s) without enriching its scope', async (outcome) => {
+    const key = 'allplays:team-create-revision:' + auth.user!.uid;
+    const obsolete = deferred<ReturnType<typeof makeTeamSummaryBootstrap>>();
+    const current = makeTeamSummaryBootstrap(emptyHome);
+    homeServiceMocks.loadParentTeamsSummaryBootstrap.mockReturnValueOnce(obsolete.promise).mockResolvedValue(current);
+    renderTeams();
+    try {
+      if (outcome === 'explicit') invalidateCachedAppData(getTeamsSummaryBootstrapCacheKey(auth.user!.uid));
+      else localStorage.setItem(key, 'new');
+      await act(async () => {
+        if (outcome === 'failure') obsolete.reject(new Error('obsolete offline'));
+        else obsolete.resolve({ ...current, scheduleScope: { profile: { id: 'old' }, children: [] } });
+      });
+      await waitFor(() => expect(homeServiceMocks.loadParentHomeSummary).toHaveBeenCalledTimes(1));
+      expect(homeServiceMocks.loadParentHomeSummary.mock.lastCall?.[1].scheduleScope).toBe(current.scheduleScope);
+      expect(homeServiceMocks.loadParentTeamsSummaryBootstrap.mock.lastCall?.[1].force).toBe(false);
+      await act(async () => window.dispatchEvent(new StorageEvent('storage', { key })));
+      expect(homeServiceMocks.loadParentTeamsSummaryBootstrap).toHaveBeenCalledTimes(2);
+      expect(screen.queryByText(/obsolete offline/)).toBeNull();
+    } finally {
+      localStorage.removeItem(key);
+    }
   });
 
   it('renders a verified streamed team while complete scope discovery is still pending', async () => {

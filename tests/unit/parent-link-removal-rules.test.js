@@ -115,7 +115,7 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('post-removal private prof
 
         const remove = createRemoveParentFromPlayerHandler({ firestore });
         await expect(remove({ teamId: 'team-1', playerId: 'player-1', parentUserId: 'parent-1' }, {
-            auth: { uid: 'admin-1', token: { email: 'admin@example.com' } }
+            auth: { uid: 'admin-1', token: { email: 'admin@example.com', email_verified: true } }
         })).resolves.toEqual({ ok: true });
         expect((await firestore.doc(targetProfile).get()).data().parents).toEqual([]);
 
