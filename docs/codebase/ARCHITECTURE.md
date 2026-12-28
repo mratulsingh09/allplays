@@ -132,6 +132,8 @@ The disabled Final score correction service checks local eligibility separately 
 
 The legacy basketball Match Report derives quarter scores from the existing authorized event snapshot; it does not store separate period totals. It omits the table when the snapshot is not current, a required scoring configuration may have changed since the recorded plays, or the quarters cannot independently reconcile with both final scores.
 
+The unused native fees bridge observes the live Capacitor transport rather than cached plugin proxies. If exact transport identity is lost, new bindings wait for restoration and old listener cleanup; this adapter does not interpret events or decide checkout policy.
+
 ## 4) Reused Patterns
 
 The dormant linked-Final schedule API in `js/db.js` pins both canonical game records in a server transaction. Its session-bound baseline is single-use for a write attempt; an unconfirmed attempt requires a fresh open, not a fallback or replay.

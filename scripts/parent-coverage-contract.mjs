@@ -63,6 +63,10 @@ const baseWorkflowActions = [
     'login', 'goto', 'reload', 'expectVisible', 'expectHidden', 'expectText',
     'expectNoText', 'expectRoute', 'logout'
 ];
+const p22Route = '/schedule/{TEAM_ID}/{EVENT_ID}?section=rideshare';
+const p22RoutePattern = /^\/schedule\/\{TEAM_ID\}\/\{EVENT_ID\}\?section=rideshare$/;
+const p22Confirmed = /^Your request for [^:\r\n]+: confirmed$/;
+
 const workflowCapabilities = new Map(Object.entries({
     P01: { mode: 'readOnly', routes: ['/accept-invite'], actions: [] },
     P02: { mode: 'lifecycle', routes: ['/auth', '/verify-pending'], actions: ['fill', 'fillActorEmail', 'fillActorPassword', 'click'] },
@@ -95,7 +99,7 @@ const workflowCapabilities = new Map(Object.entries({
     P19: { mode: 'reversible', routes: ['/schedule/{TEAM_ID}/{EVENT_ID}'], actions: ['rememberControl', 'check', 'uncheck', 'click', 'restoreControl'] },
     P20: { mode: 'reversible', routes: ['/schedule/{TEAM_ID}/{EVENT_ID}'], actions: ['fill', 'click'] },
     P21: { mode: 'reversible', routes: ['/schedule/{TEAM_ID}/{EVENT_ID}'], actions: ['fill', 'select', 'click'] },
-    P22: { mode: 'reversible', routes: ['/schedule/{TEAM_ID}/{EVENT_ID}'], actions: ['fill', 'click'] },
+    P22: { mode: 'reversible', routes: [p22Route], actions: ['click'] },
     P23: { mode: 'reversible', routes: ['/messages', '/messages/{TEAM_ID}'], actions: ['fill', 'check', 'uncheck', 'click'] },
     P24: { mode: 'reversible', routes: ['/messages/{TEAM_ID}'], actions: ['fill', 'click', 'uploadSyntheticImage'] },
     P25: { mode: 'reversible', routes: ['/home', '/messages/*', '/schedule/*', '/players/*', '/teams/*', '/profile/settings'], actions: ['rememberControl', 'fill', 'check', 'uncheck', 'click', 'clickAndExpectRoute', 'restoreControl'] },
@@ -301,11 +305,15 @@ const workflowCoverageRequirements = new Map(Object.entries({
         { action: 'click', phase: 'cleanup', actor: 'primary', target: /^Close$/, scope: '{RUN_MARKER}' }
     ],
     P22: [
-        { action: 'click', actor: 'peer', target: /^request spot$/i },
-        { actions: ['expectVisible', 'expectText'], actor: 'primary', target: /ride request|pending|peer/i },
-        { action: 'click', actor: 'primary', target: /^confirm$/i },
-        { actions: ['expectVisible', 'expectText'], actor: 'peer', target: /confirmed/i, value: /confirmed/i },
-        { action: 'click', phase: 'cleanup', actor: 'peer', target: /cancel/i }
+        { action: 'login', actor: 'peer' },
+        { action: 'login', actor: 'primary' },
+        { action: 'goto', actor: 'peer', route: p22RoutePattern },
+        { action: 'click', actor: 'peer', target: /^Request spot$/, scope: '{RUN_MARKER}' },
+        { action: 'goto', actor: 'primary', route: p22RoutePattern },
+        { action: 'expectText', actor: 'primary', target: /^pending$/, value: /^pending$/, scope: '{RUN_MARKER}' },
+        { action: 'click', actor: 'primary', target: /^Confirm$/, scope: '{RUN_MARKER}' },
+        { action: 'expectText', actor: 'peer', target: p22Confirmed, value: p22Confirmed, scope: '{RUN_MARKER}' },
+        { action: 'click', phase: 'cleanup', actor: 'peer', target: /^Cancel$/, scope: '{RUN_MARKER}' }
     ],
     P23: [
         { action: 'fill', actor: 'primary', target: /^message$/i, value: /\{RUN_MARKER\}/ },
@@ -473,8 +481,8 @@ const mutationTargetCapabilities = new Map(Object.entries({
     },
     P21: { primary: /^(?:offer ride|seats|direction|note|save|close|reopen)$/i },
     P22: {
-        primary: /^(?:confirm|waitlist|decline|cancel)$/i,
-        peer: /^(?:request spot|cancel)$/i
+        primary: /^Confirm$/,
+        peer: /^(?:Request spot|Cancel)$/
     },
     P23: {
         primary: /^(?:message|send message|delete)$/i,
@@ -620,7 +628,7 @@ function parentCoverageActionConstraint(workflowId, capability, action) {
     };
     if (fields.includes('target')) {
         if (exactSemanticTargetActions.has(action)) {
-            constraint.target = { kinds: ['role'], roles: workflowId === 'P21' ? ['button'] : ['button', 'link'], exact: true };
+            constraint.target = { kinds: ['role'], roles: ['P21', 'P22'].includes(workflowId) ? ['button'] : ['button', 'link'], exact: true };
         } else if (
             exactControlTargetActions.has(action) &&
             (capability.mode !== 'readOnly' || workflowId === 'P16')
@@ -645,6 +653,11 @@ function parentCoverageActionConstraint(workflowId, capability, action) {
         if (exactTargetsByActor && Object.keys(exactTargetsByActor).length > 0) {
             constraint.target.byActor = exactTargetsByActor;
         }
+    }
+    if (workflowId === 'P22' && action === 'expectText') {
+        constraint.target = { kinds: ['text'], exact: true };
+        constraint.scope = '{RUN_MARKER}';
+        constraint.value = 'Must equal the exact request status text target name';
     }
     if (workflowId === 'P26' && action === 'click') {
         constraint.target.roles = ['button'];
@@ -685,7 +698,7 @@ export function parentCoverageAuthoringContext(workflowId) {
     const capability = workflowCapabilities.get(workflowId);
     if (!capability) throw new Error(`unknown parent coverage workflow ${workflowId}`);
 
-    const allowedActions = workflowId === 'P33'
+    const allowedActions = ['P22', 'P33'].includes(workflowId)
         ? [...new Set(workflowCoverageRequirements.get(workflowId).map(({ action }) => action))]
         : [...new Set([...baseWorkflowActions, ...capability.actions])];
     const mutationTargets = mutationTargetCapabilities.get(workflowId) || {};
@@ -813,7 +826,7 @@ function validateLocator(locator, label) {
 }
 
 function routeMatchesCapability(route, capabilityRoute, resolved = false) {
-    const routePath = String(route).split('?')[0];
+    const routePath = capabilityRoute.includes('?') ? String(route) : String(route).split('?')[0];
     if (resolved) {
         const source = capabilityRoute
             .split(/(\{[A-Z0-9_]+\}|\*)/g)
@@ -918,7 +931,9 @@ function workflowStepRouteAllowed(workflowId, action, route) {
 export function assertParentCoverageStepCapability(workflowId, step, phase = 'execution', defaultActor = '') {
     const capability = workflowCapabilities.get(workflowId);
     if (!capability) throw new Error(`${phase} has no trusted workflow capability for ${workflowId}`);
-    const allowedActions = new Set([...baseWorkflowActions, ...capability.actions]);
+    const allowedActions = new Set(workflowId === 'P22'
+        ? workflowCoverageRequirements.get(workflowId).map(({ action }) => action)
+        : [...baseWorkflowActions, ...capability.actions]);
     if (!allowedActions.has(step.action)) {
         throw new Error(`${phase} action ${step.action} is not allowed for ${workflowId}`);
     }
@@ -1562,6 +1577,17 @@ export function validateContract(contract, catalog, expectedWorkflowId = '') {
         }
     }
     if (contract.workflowId === 'P21') validateRideSequence(contract);
+    if (contract.workflowId === 'P22') {
+        const clicks = phasedSteps.filter((step) => step.action === 'click');
+        const statuses = phasedSteps.filter((step) => step.action === 'expectText');
+        if (phasedSteps.length !== workflowCoverageRequirements.get('P22').length ||
+            clicks.some((step) => step.target.kind !== 'role' || step.target.role !== 'button' ||
+                !step.target.exact || step.mutationId !== clicks[0].mutationId) ||
+            statuses.some((step) => step.target.kind !== 'text' || !step.target.exact ||
+                step.target.name !== step.value)) {
+            throw new Error('P22 requires one ordered request lifecycle with exact buttons and request status text');
+        }
+    }
     const executionActions = new Set(contract.steps.map(({ action }) => action));
     if (!['expectVisible', 'expectHidden', 'expectText', 'expectNoText', 'expectRoute'].some((action) => executionActions.has(action))) {
         throw new Error(`contract must assert an observable trusted ${contract.workflowId} workflow outcome`);

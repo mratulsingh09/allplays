@@ -852,3 +852,13 @@ describe('P13 profile photo persistence', () => {
         ]);
     });
 });
+
+it('blocks P22 at setup before opening a browser context or signing in', async () => {
+    const browser = { newContext: vi.fn() };
+    signInToApp.mockClear();
+    const result = createParentCoverageRuntime(browser, { workflowId: 'P22' }, 'https://fixture.invalid/app/');
+    await expect(result).rejects.toThrow(/P22 QA fixture.*attempt-bound cleanup/);
+    expect(classifyParentCoverageError(await result.catch((error) => error))).toBe('fixture-setup-failed');
+    expect(browser.newContext).not.toHaveBeenCalled();
+    expect(signInToApp).not.toHaveBeenCalled();
+});

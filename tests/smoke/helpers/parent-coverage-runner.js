@@ -432,6 +432,12 @@ export async function restoreHouseholdAccess(page, email, appBaseUrl, reload, ru
 }
 
 export async function createParentCoverageRuntime(browser, contract, appBaseUrl) {
+    if (contract.workflowId === 'P22') {
+        // A run-marker locator cannot identify a newly created request. Keep setup
+        // closed until the runner can verify the QA offer, peer and selected player,
+        // then compare persisted attempt identity and version on decision and cleanup.
+        throw new Error('P22 QA fixture blocked pending verified offer and attempt-bound cleanup');
+    }
     const actors = new Map();
     const rememberedControls = new Map();
     const pendingControlRestorations = new Map();
