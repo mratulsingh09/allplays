@@ -71,7 +71,9 @@ const authObserverMocks = vi.hoisted(() => ({
 }));
 
 const webAuthRuntimeMocks = vi.hoisted(() => ({
-  signInWithCustomToken: vi.fn(),
+  exchangeWebViewUser: vi.fn(),
+  updateCurrentUser: vi.fn(),
+  beforeAuthStateChanged: vi.fn(),
   signOut: vi.fn()
 }));
 
@@ -117,7 +119,10 @@ vi.mock('./firebaseAuthRuntime', () => ({
   isSignInWithEmailLink: vi.fn(),
   onAuthStateChanged: authObserverMocks.onAuthStateChanged,
   signInWithEmailAndPassword: vi.fn(),
-  signInWithCustomToken: webAuthRuntimeMocks.signInWithCustomToken,
+  withNativeWebViewUser: async (token: string, apply: (user: unknown) => Promise<unknown>) =>
+    apply(await webAuthRuntimeMocks.exchangeWebViewUser(token)),
+  updateCurrentUser: webAuthRuntimeMocks.updateCurrentUser,
+  beforeAuthStateChanged: webAuthRuntimeMocks.beforeAuthStateChanged,
   signInWithEmailLink: vi.fn(),
   signInWithPopup: vi.fn(),
   signInWithRedirect: vi.fn(),
@@ -168,7 +173,6 @@ import {
   clearPendingInvite,
   classifyAuthConnectivity,
   describeAuthError,
-  ensureNativeWebViewAuthSession,
   getNativeAuthIdToken,
   getNativeAuthUserId,
   getRouteForUser,
@@ -196,12 +200,20 @@ beforeEach(() => {
   nativeCallableMocks.callNativeFirebaseFunctionWithAuth.mockResolvedValue({
     customToken: 'native-web-custom-token'
   });
-  webAuthRuntimeMocks.signInWithCustomToken.mockReset();
-  webAuthRuntimeMocks.signInWithCustomToken.mockImplementation(async () => {
+  webAuthRuntimeMocks.exchangeWebViewUser.mockReset();
+  webAuthRuntimeMocks.exchangeWebViewUser.mockImplementation(async () => {
     const session = JSON.parse(window.localStorage?.getItem('allplays-native-auth-session') || 'null');
-    const user = { uid: session?.uid || 'native-user', email: session?.email || null };
-    authState.currentUser = user as never;
-    return { user };
+    return { uid: session?.uid || 'native-user', email: session?.email || null };
+  });
+  let beforeChange: ((user: unknown) => void) | undefined;
+  webAuthRuntimeMocks.beforeAuthStateChanged.mockReset().mockImplementation((_auth, callback) => {
+    beforeChange = callback;
+    return () => { beforeChange = undefined; };
+  });
+  webAuthRuntimeMocks.updateCurrentUser.mockReset().mockImplementation(async (_auth, stagedUser) => {
+    const candidate = { ...stagedUser };
+    beforeChange?.(candidate);
+    authState.currentUser = candidate as never;
   });
   webAuthRuntimeMocks.signOut.mockReset();
   webAuthRuntimeMocks.signOut.mockImplementation(async () => {
@@ -483,7 +495,11 @@ describe('getNativeAuthIdToken', () => {
 });
 
 describe('native WebView Firebase auth bridge', () => {
-  beforeEach(() => {
+  let bridge: typeof import('./authService');
+
+  beforeEach(async () => {
+    vi.resetModules();
+    bridge = await import('./authService');
     authState.currentUser = null;
     window.localStorage.clear();
     vi.mocked(Capacitor.isNativePlatform).mockReturnValue(true);
@@ -503,7 +519,7 @@ describe('native WebView Firebase auth bridge', () => {
   });
 
   afterEach(async () => {
-    await signOut();
+    await bridge.signOut();
     window.localStorage.clear();
   });
 
@@ -516,8 +532,8 @@ describe('native WebView Firebase auth bridge', () => {
         })
     );
 
-    const first = ensureNativeWebViewAuthSession('native-user');
-    const second = ensureNativeWebViewAuthSession('native-user');
+    const first = bridge.ensureNativeWebViewAuthSession('native-user');
+    const second = bridge.ensureNativeWebViewAuthSession('native-user');
     await vi.waitFor(() => {
       expect(nativeCallableMocks.callNativeFirebaseFunctionWithAuth).toHaveBeenCalledTimes(1);
     });
@@ -539,7 +555,7 @@ describe('native WebView Firebase auth bridge', () => {
         errorLabel: 'Native WebView authentication'
       }
     );
-    expect(webAuthRuntimeMocks.signInWithCustomToken).toHaveBeenCalledWith(authState, 'caller-bound-custom-token');
+    expect(webAuthRuntimeMocks.exchangeWebViewUser).toHaveBeenCalledWith('caller-bound-custom-token');
   });
 
   it('never trims or conflates opaque native Firebase uids', async () => {
@@ -557,12 +573,12 @@ describe('native WebView Firebase auth bridge', () => {
     });
     authState.currentUser = { uid: opaqueUid.trim() } as never;
 
-    await expect(ensureNativeWebViewAuthSession(opaqueUid)).resolves.toEqual(expect.objectContaining({ uid: opaqueUid }));
+    await expect(bridge.ensureNativeWebViewAuthSession(opaqueUid)).resolves.toEqual(expect.objectContaining({ uid: opaqueUid }));
 
     expect(webAuthRuntimeMocks.signOut).toHaveBeenCalledWith(authState);
     expect(nativeCallableMocks.callNativeFirebaseFunctionWithAuth).toHaveBeenCalledTimes(1);
-    expect(webAuthRuntimeMocks.signInWithCustomToken).toHaveBeenCalledTimes(1);
-    expect(getNativeAuthUserId()).toBe(opaqueUid);
+    expect(webAuthRuntimeMocks.exchangeWebViewUser).toHaveBeenCalledTimes(1);
+    expect(bridge.getNativeAuthUserId()).toBe(opaqueUid);
   });
 
   it('allows a delayed custom-token response and retries one timed-out attempt', async () => {
@@ -577,10 +593,10 @@ describe('native WebView Firebase auth bridge', () => {
     vi.useFakeTimers();
 
     try {
-      const bridge = ensureNativeWebViewAuthSession('native-user');
+      const pending = bridge.ensureNativeWebViewAuthSession('native-user');
       await vi.advanceTimersByTimeAsync(4000);
 
-      await expect(bridge).resolves.toEqual(expect.objectContaining({ uid: 'native-user' }));
+      await expect(pending).resolves.toEqual(expect.objectContaining({ uid: 'native-user' }));
       expect(nativeCallableMocks.callNativeFirebaseFunctionWithAuth).toHaveBeenCalledTimes(2);
       expect(nativeCallableMocks.callNativeFirebaseFunctionWithAuth).toHaveBeenLastCalledWith(
         'createNativeWebAuthToken',
@@ -593,21 +609,17 @@ describe('native WebView Firebase auth bridge', () => {
     }
   });
 
-  it('fails closed and clears the WebView if the exchanged account does not match', async () => {
-    webAuthRuntimeMocks.signInWithCustomToken.mockImplementationOnce(async () => {
-      const user = { uid: 'different-user' };
-      authState.currentUser = user as never;
-      return { user };
-    });
+  it('does not publish an unconfirmed WebView account', async () => {
+    webAuthRuntimeMocks.exchangeWebViewUser.mockResolvedValueOnce({ uid: 'different-user' });
 
-    await expect(ensureNativeWebViewAuthSession('native-user')).rejects.toThrow('did not match the current account');
-    expect(webAuthRuntimeMocks.signOut).toHaveBeenCalledWith(authState);
+    await expect(bridge.ensureNativeWebViewAuthSession('native-user')).rejects.toThrow('did not match the current account');
+    expect(webAuthRuntimeMocks.updateCurrentUser).not.toHaveBeenCalled();
     expect(authState.currentUser).toBeNull();
   });
 
   it('treats the native plugin identity as authoritative over a stale WebView user', () => {
     authState.currentUser = { uid: 'stale-web-user' } as never;
-    expect(getNativeAuthUserId()).toBe('native-user');
+    expect(bridge.getNativeAuthUserId()).toBe('native-user');
   });
 });
 
@@ -2469,7 +2481,7 @@ describe('observeFirebaseUser', () => {
       expect(callback).toHaveBeenCalledWith(expect.objectContaining({ uid: 'native-user' }));
     });
     expect(nativeCallableMocks.callNativeFirebaseFunctionWithAuth).toHaveBeenCalledTimes(1);
-    expect(webAuthRuntimeMocks.signInWithCustomToken).toHaveBeenCalledTimes(1);
+    expect(webAuthRuntimeMocks.exchangeWebViewUser).toHaveBeenCalledTimes(1);
     expect(callback.mock.calls[0][0]).not.toHaveProperty('isNativeRestSession', true);
 
     observer.current?.(authState.currentUser);
@@ -2524,7 +2536,7 @@ describe('observeFirebaseUser', () => {
 
       observer.current?.(authState.currentUser);
 
-      expect(webAuthRuntimeMocks.signInWithCustomToken).toHaveBeenCalledTimes(1);
+      expect(webAuthRuntimeMocks.exchangeWebViewUser).toHaveBeenCalledTimes(1);
       expect(callback).toHaveBeenCalledTimes(1);
     } finally {
       unsubscribe();
@@ -2580,7 +2592,7 @@ describe('observeFirebaseUser', () => {
       observer.current?.(authState.currentUser);
 
       expect(nativeCallableMocks.callNativeFirebaseFunctionWithAuth).toHaveBeenCalledTimes(1);
-      expect(webAuthRuntimeMocks.signInWithCustomToken).toHaveBeenCalledTimes(1);
+      expect(webAuthRuntimeMocks.exchangeWebViewUser).toHaveBeenCalledTimes(1);
       expect(callback).toHaveBeenCalledTimes(2);
     } finally {
       unsubscribe();
@@ -2638,7 +2650,7 @@ describe('observeFirebaseUser', () => {
       observer.current?.(authState.currentUser);
 
       expect(nativeCallableMocks.callNativeFirebaseFunctionWithAuth).toHaveBeenCalledTimes(2);
-      expect(webAuthRuntimeMocks.signInWithCustomToken).toHaveBeenCalledTimes(1);
+      expect(webAuthRuntimeMocks.exchangeWebViewUser).toHaveBeenCalledTimes(1);
       expect(callback).toHaveBeenCalledTimes(2);
     } finally {
       unsubscribe();
@@ -2871,6 +2883,132 @@ describe('packet session lifecycle', () => {
     await expect(old).rejects.toThrow();
     expect(JSON.parse(localStorage.getItem(key)!)).toMatchObject({ displayName: 'Latest' });
     a.assertPacketSession(current, true);
+  });
+
+  function holdWebViewConfirmation() {
+    let signalStarted!: () => void;
+    let resolve!: (stagedUser: typeof user) => void;
+    let reject!: (error: Error) => void;
+    const started = new Promise<void>(done => { signalStarted = done; });
+    const exchange = new Promise<typeof user>((done, fail) => { resolve = done; reject = fail; });
+    webAuthRuntimeMocks.exchangeWebViewUser.mockImplementationOnce(() => {
+      signalStarted();
+      return exchange;
+    });
+    return { started, resolve, reject };
+  }
+
+  it.each([
+    ['sign-out', false, false, false],
+    ['sign-out', true, false, false],
+    ['sign-out', false, true, false],
+    ['sign-out', false, false, true],
+    ['native sign-out', false, false, false],
+    ['native account change', false, false, false]
+  ] as const)('requires current WebView confirmation after %s (cleanup error: %s, startup: %s, UI: %s)',
+    async (transition, cleanupError, startup, observe) => {
+      const a = await import('./authService');
+      store();
+      legacyAuthMocks.updateUserProfile.mockResolvedValue(undefined);
+      nativeAuthenticationMocks.signInWithEmailAndPassword.mockResolvedValue({ user });
+      vi.stubGlobal('fetch', vi.fn(async () => createJsonResponse({ users: [] })));
+      const stop = observe ? a.observeFirebaseUser(vi.fn()) : undefined;
+      try {
+        const exchange = holdWebViewConfirmation();
+        const pending = startup ? a.ensureNativeWebViewAuthSession('u') :
+          a.signInWithEmail('parent@example.test', 'example-password');
+        const rejected = expect(pending).rejects.toThrow();
+        await exchange.started;
+        const nativeUser = transition === 'native account change' ? { uid: 'other' } : null;
+        nativeAuthenticationMocks.getCurrentUser.mockResolvedValue({ user: nativeUser });
+        if (transition === 'sign-out') {
+          if (cleanupError) webAuthRuntimeMocks.signOut.mockRejectedValueOnce(Error('cleanup unavailable'));
+          await a.signOut();
+        } else {
+          const listener = nativeAuthenticationMocks.addListener.mock.calls.find(([event]) => event === 'authStateChange')![1];
+          listener({ user: nativeUser });
+        }
+        exchange.resolve(user);
+        await rejected;
+        expect(authState.currentUser).toBeNull();
+        expect(a.getNativeAuthUserId()).toBeNull();
+        expect(() => a.capturePacketSession('u')).toThrow();
+
+        nativeAuthenticationMocks.getCurrentUser.mockResolvedValue({ user });
+        await a.signInWithEmail('parent@example.test', 'example-password');
+        a.assertPacketSession(a.capturePacketSession('u'), true);
+      } finally {
+        stop?.();
+      }
+    }
+  );
+
+  it.each([
+    ['u', false, false],
+    ['u', false, true],
+    ['other', false, false],
+    ['other', true, false]
+  ] as const)('preserves confirmed WebView identity %s (earlier error: %s, UI: %s)',
+    async (confirmedUid, earlierError, observe) => {
+      const a = await import('./authService');
+      const latestUser = { ...user, uid: confirmedUid, displayName: 'Confirmed' };
+      legacyAuthMocks.updateUserProfile.mockResolvedValue(undefined);
+      nativeAuthenticationMocks.signInWithEmailAndPassword
+        .mockResolvedValueOnce({ user })
+        .mockResolvedValueOnce({ user: latestUser });
+      vi.stubGlobal('fetch', vi.fn(async () => createJsonResponse({ users: [] })));
+      const stop = observe ? a.observeFirebaseUser(vi.fn()) : undefined;
+      try {
+        const exchange = holdWebViewConfirmation();
+        const pending = a.signInWithEmail('parent@example.test', 'example-password');
+        const rejected = expect(pending).rejects.toThrow();
+        await exchange.started;
+        nativeAuthenticationMocks.getCurrentUser.mockResolvedValue({ user: latestUser });
+        await a.signInWithEmail('parent@example.test', 'example-password');
+        const confirmed = a.capturePacketSession(confirmedUid);
+        if (earlierError) exchange.reject(Error('confirmation unavailable'));
+        else exchange.resolve(user);
+        await rejected;
+        expect(authState.currentUser).toBe(confirmed.sdk);
+        expect(a.getNativeAuthUserId()).toBe(confirmedUid);
+        a.assertPacketSession(confirmed, true);
+      } finally {
+        stop?.();
+      }
+    }
+  );
+
+  it('confirms a new WebView session only after an earlier local SDK commit settles', async () => {
+    const a = await import('./authService');
+    legacyAuthMocks.updateUserProfile.mockResolvedValue(undefined);
+    nativeAuthenticationMocks.signInWithEmailAndPassword.mockResolvedValue({ user });
+    vi.stubGlobal('fetch', vi.fn(async () => createJsonResponse({ users: [] })));
+    let release!: () => void;
+    let signalStarted!: () => void;
+    const started = new Promise<void>(resolve => { signalStarted = resolve; });
+    const heldCommit = new Promise<void>(resolve => { release = resolve; });
+    const earlier = { ...user };
+    webAuthRuntimeMocks.updateCurrentUser.mockImplementationOnce(async () => {
+      webAuthRuntimeMocks.beforeAuthStateChanged.mock.lastCall![1](earlier);
+      authState.currentUser = earlier as never;
+      signalStarted();
+      await heldCommit;
+    });
+    const pending = a.signInWithEmail('parent@example.test', 'example-password');
+    const rejected = expect(pending).rejects.toThrow();
+    await started;
+    const latest = a.signInWithEmail('parent@example.test', 'example-password');
+    try {
+      await vi.waitFor(() => expect(webAuthRuntimeMocks.exchangeWebViewUser).toHaveBeenCalledTimes(2));
+    } finally {
+      release();
+      await Promise.allSettled([pending, latest]);
+    }
+    await rejected;
+    await latest;
+    const confirmed = a.capturePacketSession('u');
+    expect(confirmed.sdk).not.toBe(earlier);
+    a.assertPacketSession(confirmed, true);
   });
 
   it('pins plugin credentials, not mutable metadata, and checks retirement after listener registration', async () => {

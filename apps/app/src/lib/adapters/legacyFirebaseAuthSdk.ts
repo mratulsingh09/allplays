@@ -1,5 +1,7 @@
-import { getApp as legacyGetApp, getApps as legacyGetApps, initializeApp as legacyInitializeApp } from '@legacy/vendor/firebase-app.js';
+import { deleteApp as legacyDeleteApp, getApp as legacyGetApp, getApps as legacyGetApps, initializeApp as legacyInitializeApp } from '@legacy/vendor/firebase-app.js';
 import {
+  beforeAuthStateChanged as legacyBeforeAuthStateChanged,
+  updateCurrentUser as legacyUpdateCurrentUser,
   applyActionCode as legacyApplyActionCode,
   confirmPasswordReset as legacyConfirmPasswordReset,
   createUserWithEmailAndPassword as legacyCreateUserWithEmailAndPassword,
@@ -54,3 +56,7 @@ export const setPersistence = legacySetPersistence as (...args: any[]) => Promis
 export const updatePassword = legacyUpdatePassword as (...args: any[]) => Promise<any>;
 export const verifyPasswordResetCode = legacyVerifyPasswordResetCode as (...args: any[]) => Promise<any>;
 export const resolvePrimaryFirebaseConfig = legacyResolvePrimaryFirebaseConfig as (...args: any[]) => Promise<any>;
+
+export const deleteApp = legacyDeleteApp as (app: any) => Promise<void>;
+export const beforeAuthStateChanged = legacyBeforeAuthStateChanged as (auth: any, callback: (user: any) => void) => () => void;
+export const updateCurrentUser = legacyUpdateCurrentUser as (auth: any, user: any) => Promise<void>;

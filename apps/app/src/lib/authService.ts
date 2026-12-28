@@ -11,7 +11,9 @@ import {
   isSignInWithEmailLink,
   onAuthStateChanged,
   signInWithEmailAndPassword,
-  signInWithCustomToken,
+  beforeAuthStateChanged,
+  updateCurrentUser,
+  withNativeWebViewUser,
   signInWithEmailLink,
   signInWithPopup,
   signInWithRedirect,
@@ -155,6 +157,7 @@ type NativeWebAuthBridgeRequest = {
 };
 let nativeWebAuthBridgeGeneration = 0;
 let nativeWebAuthBridgeRequest: NativeWebAuthBridgeRequest | null = null;
+let nativeWebAuthPublication = Promise.resolve();
 type NativeSignInAttempt = { uid?: string };
 let activeNativeSignIn: NativeSignInAttempt | null = null;
 
@@ -810,7 +813,12 @@ export async function ensureNativeWebViewAuthSession(expectedUid = getNativeAuth
 
   const uid = normalizeNativeAuthUid(expectedUid);
   if (!uid) return null;
-  if (auth.currentUser?.uid === uid) return auth.currentUser;
+  if (packetNativeRetired && activeNativeSignIn?.uid !== uid) {
+    throw new Error('Native sign-in is no longer current.');
+  }
+  if (!packetTransitions && auth.currentUser?.uid === uid && !retiredSdk?.has(auth.currentUser)) {
+    return auth.currentUser;
+  }
 
   const generation = nativeWebAuthBridgeGeneration;
   const pendingRequest = nativeWebAuthBridgeRequest;
@@ -850,26 +858,17 @@ export async function ensureNativeWebViewAuthSession(expectedUid = getNativeAuth
     if (!customToken) {
       throw new Error('Native WebView authentication response is invalid.');
     }
-    if (generation !== nativeWebAuthBridgeGeneration || getNativeAuthUserId() !== uid) {
-      throw new Error('Native authentication changed before the WebView session was applied.');
-    }
-
-    if (auth.currentUser && auth.currentUser.uid !== uid) {
-      await signOutWebAuth(auth);
-      if (generation !== nativeWebAuthBridgeGeneration || getNativeAuthUserId() !== uid) {
-        throw new Error('Native authentication changed before the WebView session was applied.');
+    const check = () => {
+      if (generation !== nativeWebAuthBridgeGeneration || getNativeAuthFallbackUser()?.uid !== uid) {
+        throw new Error('Native authentication changed while applying the WebView session.');
       }
-    }
-    const credential = (await signInWithCustomToken(auth, customToken)) as UserCredential;
-    if (generation !== nativeWebAuthBridgeGeneration) {
-      throw new Error('Native authentication changed while applying the WebView session.');
-    }
-    const bridgedUser = credential?.user;
-    if (!bridgedUser?.uid || bridgedUser.uid !== uid || getNativeAuthUserId() !== uid) {
-      await signOutWebAuth(auth).catch(() => undefined);
-      throw new Error('Native WebView authentication did not match the current account.');
-    }
-    return bridgedUser;
+    };
+    check();
+    const user = await withNativeWebViewUser(customToken, (stagedUser: FirebaseUser) =>
+      publishNativeWebViewUser(stagedUser, uid, check)
+    );
+    check();
+    return user;
   })().finally(() => {
     if (nativeWebAuthBridgeRequest?.promise === promise) {
       nativeWebAuthBridgeRequest = null;
@@ -878,6 +877,48 @@ export async function ensureNativeWebViewAuthSession(expectedUid = getNativeAuth
 
   nativeWebAuthBridgeRequest = { uid, generation, promise };
   return promise;
+}
+
+function publishNativeWebViewUser(stagedUser: FirebaseUser, uid: string, check: () => void) {
+  // Serialize only the local SDK commit, not network exchanges. A newer
+  // confirmed sign-in can complete even if a superseded exchange is pending.
+  const result = nativeWebAuthPublication.then(async () => {
+    check();
+    if (stagedUser?.uid !== uid) {
+      throw new Error('Native WebView authentication did not match the current account.');
+    }
+
+    if (auth.currentUser && auth.currentUser.uid !== uid) {
+      await signOutWebAuth(auth);
+      check();
+    }
+
+    let candidate: FirebaseUser | null = null;
+    const unsubscribe = beforeAuthStateChanged(auth, (user: FirebaseUser | null) => {
+      if (!user) return; // Never block sign-out.
+      check();
+      candidate = user;
+    });
+    packetTransitions++;
+    try {
+      await updateCurrentUser(auth, stagedUser);
+      check();
+      if (!candidate || auth.currentUser !== candidate) throw new Error('WebView session was not confirmed.');
+      return candidate;
+    } catch (error) {
+      // If retirement raced the local SDK commit, retire only our own SDK
+      // object. Even if sign-out fails, it cannot back a new packet session.
+      if (candidate && auth.currentUser === candidate) {
+        await runBestEffortAuthCleanup('Unconfirmed WebView session cleanup', () => signOutWebAuth(auth));
+      }
+      throw error;
+    } finally {
+      unsubscribe();
+      endPacketTransition();
+    }
+  });
+  nativeWebAuthPublication = result.then(() => undefined, () => undefined);
+  return result;
 }
 
 async function getNativeAccessCodeValidationOptions(result: UserCredential) {
@@ -1476,7 +1517,7 @@ export function observeFirebaseUser(callback: (user: FirebaseUser | null) => voi
       .then((bridgedUser) => {
         clearBridgeRetry();
         bridgeRetryAttempt = 0;
-        // signInWithCustomToken normally reaches the SDK observer first. This
+        // SDK publication normally reaches the observer first. This
         // keeps bootstrap deterministic in tests and unusual WebView runtimes.
         if (!webAuthUserObserved) {
           const bootstrapUser = bridgedUser || fallbackUser;
@@ -1486,8 +1527,9 @@ export function observeFirebaseUser(callback: (user: FirebaseUser | null) => voi
       })
       .catch((error) => {
         logger.warn('Unable to authenticate the WebView Firebase session.', { error });
-        emitNativeFallback(fallbackUser);
-        shouldRetryBridge = true;
+        const currentFallback = packetNativeRetired ? null : getNativeAuthFallbackUser();
+        emitNativeFallback(currentFallback);
+        shouldRetryBridge = Boolean(currentFallback);
       })
       .finally(() => {
         bootstrapRequest = null;
@@ -1527,7 +1569,7 @@ export function observeFirebaseUser(callback: (user: FirebaseUser | null) => voi
       fallbackEmitted = false;
       clearBridgeRetry();
       bridgeRetryAttempt = 0;
-      // signInWithCustomToken may resolve just before Firebase dispatches its
+      // SDK publication may resolve just before Firebase dispatches its
       // observer. The bootstrap path already exposed this exact principal, so
       // suppress the one redundant callback that would otherwise hydrate and
       // load Home twice on native startup.
