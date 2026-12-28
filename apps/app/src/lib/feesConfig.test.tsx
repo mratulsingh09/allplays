@@ -10,9 +10,11 @@ afterEach(() => {
   cleanup();
   native.mockReset().mockReturnValue(false);
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 it('shares the web store through StrictMode and retires notifications on synchronous remount', async () => {
+  vi.useFakeTimers();
   const sdkLoad = vi.fn(() => new Promise(() => {}));
   const store = createBrowserFeesConfigStore(window, sdkLoad) as typeof legacyStore;
   vi.stubGlobal(Symbol.for('allplays.feesConfigStore.v1'), store);
@@ -22,7 +24,10 @@ it('shares the web store through StrictMode and retires notifications on synchro
   expect(sdkLoad).not.toHaveBeenCalled();
   const hook = renderHook(useFeesConfig, { wrapper: StrictMode });
   expect(hook.result.current).toBe(store.getSnapshot());
-  expect(sdkLoad).toHaveBeenCalledTimes(2);
+  expect(sdkLoad).not.toHaveBeenCalled();
+  act(() => vi.advanceTimersByTime(1));
+  // The StrictMode probe unmounts before its queued transport starts.
+  expect(sdkLoad).toHaveBeenCalledTimes(1);
   hook.unmount();
 
   let removePeer = () => {};
@@ -37,7 +42,9 @@ it('shares the web store through StrictMode and retires notifications on synchro
   act(() => store.retry());
   expect(peer).not.toHaveBeenCalled();
   expect(replacement).not.toHaveBeenCalled();
-  expect(sdkLoad).toHaveBeenCalledTimes(4);
+  expect(sdkLoad).toHaveBeenCalledTimes(1);
+  act(() => vi.advanceTimersByTime(1));
+  expect(sdkLoad).toHaveBeenCalledTimes(2);
   removeReplacement();
   expect(store.getSnapshot()).toMatchObject({ state: 'checking', enabled: false });
 });

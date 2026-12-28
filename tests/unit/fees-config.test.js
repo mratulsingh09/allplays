@@ -26,7 +26,7 @@ it('decodes only exact existence and an own boolean data property', () => {
 });
 
 describe('browser fees store', () => {
-    function fixture() {
+    function fixture(beforeLifecycle) {
         const win = new EventTarget();
         win.navigator = { onLine: true };
         win.document = Object.assign(new EventTarget(), { visibilityState: 'visible' });
@@ -45,11 +45,14 @@ describe('browser fees store', () => {
             })
         };
         const load = vi.fn(async () => firebase);
+        beforeLifecycle?.(win);
         const store = createBrowserFeesConfigStore(win, load);
-        const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
+        const task = () => vi.advanceTimersByTimeAsync(1);
+        const flush = async () => { await task(); await task(); };
         async function confirmAuth() {
             await flush();
             authCallbacks.at(-1)(auth.currentUser);
+            await task();
             return streams.at(-1);
         }
         return { win, auth, authCallbacks, firebase, load, store, flush, confirmAuth };
@@ -70,6 +73,7 @@ describe('browser fees store', () => {
         expect(stream.options).toEqual({ includeMetadataChanges: true });
         for (const enabled of [undefined, false, true, false, true]) {
             stream.next(snap(enabled === undefined ? undefined : { enabled }));
+            await f.flush();
             expect(f.store.getSnapshot()).toMatchObject({ state: 'ready', enabled: enabled === true, exists: enabled !== undefined });
         }
         const ready = f.store.getSnapshot();
@@ -84,6 +88,7 @@ describe('browser fees store', () => {
         vi.advanceTimersByTime(10000);
         expect(f.store.getSnapshot().state).toBe('unavailable');
         stream.next(snap({ enabled: true }));
+        await f.flush();
         expect(f.store.getSnapshot().enabled).toBe(true);
         expect(a.mock.calls.length).toBe(b.mock.calls.length);
         stopA(); stopB();
@@ -107,6 +112,7 @@ describe('browser fees store', () => {
         for (const enabled of [false, true]) {
             old.next(snap({ enabled: true })); old.fail();
             fresh.next(snap({ enabled }));
+            await f.flush();
             const snapshot = f.store.getSnapshot();
             old.next(snap({ enabled: !enabled })); old.fail();
             expect(f.store.getSnapshot()).toBe(snapshot);
@@ -167,7 +173,10 @@ describe('browser fees store', () => {
             await f.flush();
             const attached = ['snapshot', 'retry', 'retry timer'].includes(phase);
             const old = attached ? await f.confirmAuth() : undefined;
-            if (phase === 'retry') old.next(snap({ enabled: true }));
+            if (phase === 'retry') {
+                old.next(snap({ enabled: true }));
+                await f.flush();
+            }
             if (phase === 'retry timer') old.fail();
             received.length = 0;
 
@@ -208,6 +217,7 @@ describe('browser fees store', () => {
             old?.fail();
             expect(f.store.getSnapshot()).toMatchObject({ state: 'checking', enabled: false });
             fresh.next(snap({ enabled: true }));
+            await f.flush();
             expect(f.store.getSnapshot().enabled).toBe(true);
             stop();
             expect(fresh.stop).toHaveBeenCalledTimes(1);
@@ -233,6 +243,7 @@ describe('browser fees store', () => {
             });
             const old = await f.confirmAuth();
             old.next(snap({ enabled: true }));
+            await f.flush();
 
             f.win.addEventListener('pagehide', () => {
                 if (remount === 'later pagehide handler') replacement = f.store.subscribe(observe);
@@ -261,9 +272,78 @@ describe('browser fees store', () => {
             expect(f.firebase.onSnapshot).toHaveBeenCalledTimes(2);
             expect(f.store.getSnapshot().enabled).toBe(false);
             fresh.next(snap({ enabled: true }));
+            await f.flush();
             expect(seen).toContain(true);
             replacement();
             expect(fresh.stop).toHaveBeenCalledTimes(1);
+            expect(vi.getTimerCount()).toBe(0);
+        }
+    );
+
+    it.each(['snapshot', 'retry', 'remount', 'auth', 'import'])(
+        'blocks %s forwarded through a nested event in an earlier pagehide handler', async action => {
+            const f = fixture(win => win.addEventListener('pagehide', () => {
+                const nested = new Event('app-signal');
+                win.event = nested; // Window exposes the inner event, not pagehide.
+                try { win.dispatchEvent(nested); } finally { delete win.event; }
+            }, { once: true }));
+            const seen = [];
+            const observe = () => seen.push(f.store.getSnapshot().enabled);
+            const attached = ['snapshot', 'retry', 'remount'].includes(action);
+            let stop, old, finishImport;
+            if (action === 'import') f.load.mockReturnValueOnce(new Promise(resolve => { finishImport = resolve; }));
+            f.win.addEventListener('app-signal', () => {
+                if (action === 'snapshot') old.next(snap({ enabled: true }));
+                if (action === 'retry') f.store.retry();
+                if (action === 'remount') {
+                    stop();
+                    stop = f.store.subscribe(observe);
+                }
+                if (action === 'auth') f.authCallbacks[0](null);
+                if (action === 'import') finishImport(f.firebase);
+            });
+            stop = f.store.subscribe(observe);
+            if (attached) old = await f.confirmAuth();
+            else await f.flush();
+
+            f.win.dispatchEvent(new Event('pagehide'));
+            await f.flush();
+            expect(f.win.document.visibilityState).toBe('visible');
+            expect(seen).not.toContain(true);
+            expect(f.load).toHaveBeenCalledTimes(1);
+            expect(f.firebase.onSnapshot).toHaveBeenCalledTimes(attached ? 1 : 0);
+            expect(f.store.getSnapshot().enabled).toBe(false);
+            expect(vi.getTimerCount()).toBe(0);
+
+            f.win.dispatchEvent(new Event('pageshow'));
+            const fresh = await f.confirmAuth();
+            old?.next(snap({ enabled: true }));
+            old?.fail();
+            expect(f.store.getSnapshot().enabled).toBe(false);
+            fresh.next(snap({ enabled: true }));
+            await f.flush();
+            expect(f.store.getSnapshot().enabled).toBe(true);
+            expect(f.load).toHaveBeenCalledTimes(2);
+            expect(f.firebase.onSnapshot).toHaveBeenCalledTimes(attached ? 2 : 1);
+            stop();
+            expect(vi.getTimerCount()).toBe(0);
+        }
+    );
+
+    it.each(['false', 'cache', 'error', 'account switch'])(
+        'retires queued enabled evidence when superseded by %s', async invalidation => {
+            const f = fixture(), seen = [];
+            const stop = f.store.subscribe(() => seen.push(f.store.getSnapshot().enabled));
+            const old = await f.confirmAuth();
+            old.next(snap({ enabled: true }));
+            if (invalidation === 'false') old.next(snap({ enabled: false }));
+            if (invalidation === 'cache') old.next(snap({ enabled: true }, { fromCache: true }));
+            if (invalidation === 'error') old.fail();
+            if (invalidation === 'account switch') f.auth.currentUser = { uid: 'next' };
+            await f.flush();
+            expect(seen).not.toContain(true);
+            expect(f.store.getSnapshot().enabled).toBe(false);
+            stop();
             expect(vi.getTimerCount()).toBe(0);
         }
     );
@@ -282,6 +362,7 @@ describe('browser fees store', () => {
         fresh.next(snap({ enabled: true }));
         f.win.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
         expect(f.store.getSnapshot().enabled).toBe(false);
+        await f.flush();
         f.win.dispatchEvent(new Event('pagehide'));
         f.win.navigator.onLine = false;
         f.win.dispatchEvent(new Event('offline'));
@@ -293,6 +374,9 @@ describe('browser fees store', () => {
         expect(f.load).toHaveBeenCalledTimes(3);
         f.win.document.visibilityState = 'visible';
         f.win.document.dispatchEvent(new Event('visibilitychange'));
+        expect(f.load).toHaveBeenCalledTimes(3);
+        // Start the import, then stop before its queued auth registration.
+        vi.advanceTimersByTime(1);
         expect(f.load).toHaveBeenCalledTimes(4);
         stop();
         await f.flush();

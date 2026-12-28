@@ -51,6 +51,7 @@ export function createFeesConfigStore({ watchEligibility, isEligible = () => tru
         const value = install(off(state), true);
         clearTimeout(retryTimer);
         clearTimeout(retired?.timer);
+        retired?.tasks.forEach(timer => clearTimeout(timer));
         retired?.cleanups.forEach(cleanup => cleanup());
         stop?.();
         notify(value);
@@ -73,7 +74,7 @@ export function createFeesConfigStore({ watchEligibility, isEligible = () => tru
 
     function start() {
         if (!eligibleNow()) return;
-        const owner = { cleanups: [], deadline: Infinity, timer: undefined };
+        const owner = { cleanups: [], tasks: new Set(), deadline: Infinity, timer: undefined };
         attempt = owner;
         const owns = () => attempt === owner && eligibleNow();
         function fail() {
@@ -90,9 +91,24 @@ export function createFeesConfigStore({ watchEligibility, isEligible = () => tru
             owner.deadline = performance.now() + WAIT_MS;
             owner.timer = setTimeout(fail, WAIT_MS);
         }
+        // A native pagehide handler registered earlier can dispatch nested events
+        // or yield to microtasks before our latch runs. A new task cannot run
+        // inside that dispatch. Recheck ownership and eligibility at delivery.
+        function afterDispatch(run) {
+            if (!live()) return;
+            const timer = setTimeout(() => {
+                owner.tasks.delete(timer);
+                if (live()) run();
+            }, 0);
+            owner.tasks.add(timer);
+            return () => {
+                owner.tasks.delete(timer);
+                clearTimeout(timer);
+            };
+        }
         arm();
         const transport = {
-            live, fail,
+            live, fail, afterDispatch,
             reset: () => { if (live()) reset('checking'); },
             attach(cleanup) {
                 if (live()) owner.cleanups.push(cleanup);
@@ -107,11 +123,13 @@ export function createFeesConfigStore({ watchEligibility, isEligible = () => tru
                 notify(install(confirmed ? next : off('checking')));
             }
         };
-        try {
-            Promise.resolve(connect(transport)).catch(fail);
-        } catch {
-            fail();
-        }
+        afterDispatch(() => {
+            try {
+                Promise.resolve(connect(transport)).catch(fail);
+            } catch {
+                fail();
+            }
+        });
     }
 
     function subscribe(listener) {
@@ -146,17 +164,14 @@ export function createFeesConfigStore({ watchEligibility, isEligible = () => tru
 }
 
 const pageLifecycles = new WeakMap();
-const dispatchingPagehide = win => win.event?.type === 'pagehide';
 
 function pageLifecycle(win) {
     let page = pageLifecycles.get(win);
     if (page) return page;
-    page = { shown: !dispatchingPagehide(win), watchers: new Set() };
+    page = { shown: true, watchers: new Set() };
     pageLifecycles.set(win, page);
 
     // Once observed, keep the document latch even between subscriptions.
-    // Prefer capture, but Window can also invoke handlers in registration order
-    // at the target. Eligibility checks the in-flight event in that case.
     win.addEventListener('pagehide', () => {
         page.shown = false;
         for (const update of [...page.watchers]) update();
@@ -170,12 +185,11 @@ function pageLifecycle(win) {
 }
 
 function browserEligibility(win) {
-    let page;
-    const isEligible = () => page?.shown === true && !dispatchingPagehide(win)
+    const page = win && pageLifecycle(win);
+    const isEligible = () => page?.shown === true
         && win.navigator.onLine === true && win.document.visibilityState === 'visible';
     function watchEligibility(change) {
         if (!win) return () => {};
-        page = pageLifecycle(win);
         const update = (restored = false) => change(isEligible(), restored);
         const refresh = () => update();
         page.watchers.add(update);
@@ -208,14 +222,16 @@ export function createBrowserFeesConfigStore(win, load = async () => (await impo
                 work.reset();
                 return false;
             }
-            work.attach(sdk.onAuthStateChanged(sdk.auth, user => {
-                if (!current() || principal !== uid(user) || listening) return;
-                listening = true;
+            function listen() {
+                if (!current()) return;
                 try {
                     const ref = sdk.doc(sdk.db, ...FEES_CONFIG_PATH);
                     if (!current()) return;
+                    let cancelEnabled, delivery = 0;
                     work.attach(sdk.onSnapshot(ref, { includeMetadataChanges: true }, result => {
                         if (!current()) return;
+                        const ticket = ++delivery;
+                        cancelEnabled?.();
                         let confirmed = false;
                         try {
                             confirmed = result?.metadata?.fromCache === false && result.metadata.hasPendingWrites === false;
@@ -223,12 +239,27 @@ export function createBrowserFeesConfigStore(win, load = async () => (await impo
                             // Unknown metadata cannot enable fees.
                         }
                         const decoded = confirmed ? decodeFeesConfig(result) : null;
-                        if (current()) work.receive(decoded, confirmed);
+                        if (ticket !== delivery || !current()) return;
+                        // Invalidation stays synchronous. New enabled evidence must
+                        // survive dispatch and any newer delivery from this stream.
+                        if (decoded?.enabled) {
+                            cancelEnabled = work.afterDispatch(() => {
+                                if (current()) work.receive(decoded, true);
+                            });
+                        } else work.receive(decoded, confirmed);
                     }, () => { if (current()) work.fail(); }));
                 } catch {
                     if (current()) work.fail();
                 }
-            }, () => { if (current()) work.fail(); }));
+            }
+            work.afterDispatch(() => {
+                if (!current()) return;
+                work.attach(sdk.onAuthStateChanged(sdk.auth, user => {
+                    if (!current() || principal !== uid(user) || listening) return;
+                    listening = true;
+                    work.afterDispatch(listen);
+                }, () => { if (current()) work.fail(); }));
+            });
         }
     });
 }
