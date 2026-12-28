@@ -10,6 +10,7 @@ import {
   getGame,
   getGames,
   getPracticePacketCompletions,
+  validPacketId,
   getPracticeSession,
   getPracticeSessionByEvent,
   getPracticeSessions,
@@ -114,7 +115,8 @@ import {
   playerListsParent,
   profileHasParentScope
 } from './parentAccessScope';
-import { firebaseAuth, getNativeAuthIdToken } from './authService';
+import { assertPacketSession, capturePacketSession, firebaseAuth, getNativeAuthIdToken, type PacketSession } from './authService';
+import { nativePackets, sdkPackets } from './parentPacketTransport';
 import { callNativeFirebaseFunction } from './nativeCallable';
 import { startUxTimer } from './uxTiming';
 import { isNativeRuntime } from './nativeRuntime';
@@ -9242,6 +9244,198 @@ async function nativeUpsertPracticePacketCompletion(teamId: string, sessionId: s
     completedAt: new Date(),
     updatedAt: new Date()
   });
+}
+
+export type ScopedParentPracticePacket = ParentPracticePacket & { unavailableChildIds: string[] };
+type PacketTarget = Parameters<typeof sdkPackets.read>[1];
+type PacketBinding = Pick<ParentPracticePacket, 'teamId' | 'eventId' | 'sessionId'> & {
+  session: PacketSession;
+  children: Map<ParentPracticePacketChild, ParentPracticePacketChild>;
+};
+
+// Public packets are display data, not authority to choose a write destination.
+const packetBindings = new WeakMap<ScopedParentPracticePacket, PacketBinding>();
+const pendingMarks = new Map<string, Promise<PracticePacketCompletion>>();
+const uncertainMarks = new Set<string>();
+let packetGeneration = '';
+
+function markKey(s: PacketSession, t: PacketTarget) {
+  return JSON.stringify([s.uid, s.epoch, s.generation, t.teamId, t.sessionId, t.childId]);
+}
+
+function packetRefused(error: unknown) {
+  return /(^|\/)(permission-denied|unauthenticated|invalid-argument)$/i.test(String((error as { code?: unknown })?.code));
+}
+
+async function packetAccess(s: PacketSession, teamId: string, fixedRoute?: typeof sdkPackets) {
+  assertPacketSession(s);
+  let api = fixedRoute ?? (s.sdk ? sdkPackets : nativePackets);
+  let profile;
+  try {
+    profile = await api.profile(s);
+  } catch (error) {
+    assertPacketSession(s);
+    if (fixedRoute || api !== sdkPackets || !isNativeRuntime() || packetRefused(error) || !isRetryableReadTransportError(error)) throw error;
+    api = nativePackets;
+    profile = await api.profile(s);
+  } finally {
+    assertPacketSession(s);
+  }
+  if (!profile || Object.prototype.toString.call(profile) !== '[object Object]') throw Error('Invalid packet profile');
+  const array = (key: string): unknown[] => {
+    if (!Object.prototype.hasOwnProperty.call(profile, key)) return [];
+    if (!Array.isArray(profile[key])) throw Error('Invalid packet links');
+    return profile[key];
+  };
+  const links = array('parentOf'), teams = array('parentTeamIds'), keys = array('parentPlayerKeys');
+  const allows = (childId: string) => teams.includes(teamId) && keys.includes(teamId + '::' + childId) &&
+    links.some(link => !!link && typeof link === 'object' && !Array.isArray(link) &&
+      'teamId' in link && link.teamId === teamId && 'playerId' in link && link.playerId === childId);
+  return { api, allows };
+}
+
+function packetStatus(row: Record<string, unknown> | null) {
+  if (row === null) return null;
+  const { id, parentUserId, parentName, childId, childName, status, completedAt, updatedAt } = row;
+  const [result] = normalizePracticePacketCompletions([{ id, parentUserId, parentName, childId, childName, status, completedAt, updatedAt }]);
+  if (!result) throw Error('Invalid packet status');
+  return result;
+}
+
+function publishedPractice(row: ParentScheduleEvent) {
+  return row?.type === 'practice' && !!row.practiceHomePacketSummary && hasHomePacket({ homePacketContent: row.practiceHomePacket });
+}
+
+export async function loadScopedParentPracticePacket(
+  event: ParentScheduleEvent, childEvents: ParentScheduleEvent[], viewerUid: string
+): Promise<ScopedParentPracticePacket | null> {
+  if (!publishedPractice(event)) return null;
+  const { teamId, id: eventId, childId: selected, isStaffTeamScope: eventIsStaff } = event;
+  const sessionId = event.practiceSessionId ?? eventId;
+  if (!Array.isArray(childEvents) || ![viewerUid, teamId, eventId, sessionId].every(validPacketId) ||
+      (selected != null && !validPacketId(selected))) throw Error('Invalid practice packet scope.');
+  const s = capturePacketSession(viewerUid);
+  assertPacketSession(s);
+  const generation = JSON.stringify([s.uid, s.epoch, s.generation]);
+  if (generation !== packetGeneration) {
+    packetGeneration = generation;
+    pendingMarks.clear();
+    uncertainMarks.clear();
+  }
+  const rows = childEvents.filter(row => publishedPractice(row) && row.teamId === teamId && row.id === eventId &&
+    (row.practiceSessionId ?? row.id) === sessionId && validPacketId(row.childId) &&
+    !row.isStaffTeamScope && !row.childId.startsWith('staff-team-'));
+  const candidates = rows.length ? getPracticePacketChildren(rows, rows[0]) : [];
+  // Keep the display fallback out of the persisted label.
+  const names = new Map<string, string>();
+  for (const row of rows) if (!names.has(row.childId)) names.set(row.childId, row.childName || '');
+  const packet: ScopedParentPracticePacket = {
+    teamId, eventId, sessionId, title: event.title || 'Practice', date: new Date(event.date),
+    location: getScheduleLocationLabel(event), homePacket: structuredClone(event.practiceHomePacket!),
+    children: [], completions: [], unavailableChildIds: []
+  };
+  try {
+    const { api, allows } = await packetAccess(s, teamId);
+    assertPacketSession(s);
+    const children = candidates.filter(child => allows(child.id));
+    if (eventIsStaff || (selected != null && !children.some(child => child.id === selected))) return packet;
+    packet.children = children;
+    const statuses = await Promise.allSettled(children.map(async ({ id: childId }) => {
+      const target = { teamId, sessionId, childId }, key = markKey(s, target);
+      const unsettled = () => pendingMarks.has(key) || uncertainMarks.has(key);
+      const startedPending = unsettled();
+      assertPacketSession(s);
+      try {
+        const status = packetStatus(await api.read(s, target));
+        if (!status && (startedPending || unsettled())) throw Error('Unconfirmed packet status');
+        return status;
+      } finally {
+        assertPacketSession(s);
+      }
+    }));
+    assertPacketSession(s);
+    statuses.forEach((result, index) => {
+      if (result.status === 'rejected') packet.unavailableChildIds.push(children[index].id);
+      else if (result.value) packet.completions.push(result.value);
+    });
+    const bound = new Map(children.map(c => [c, { id: c.id, name: names.get(c.id)! }]));
+    packetBindings.set(packet, { session: s, teamId, eventId, sessionId, children: bound });
+    return packet;
+  } catch {
+    throw Error('Could not load practice packet. Please try again.');
+  } finally {
+    assertPacketSession(s);
+  }
+}
+
+async function saveScopedMark(s: PacketSession, target: PacketTarget, key: string, payload: Parameters<typeof sdkPackets.write>[2]) {
+  async function granted(route?: typeof sdkPackets) {
+    const { api, allows } = await packetAccess(s, target.teamId, route);
+    assertPacketSession(s);
+    if (!allows(target.childId)) throw Error('Packet access unavailable');
+    return api;
+  }
+  async function confirm(route?: typeof sdkPackets) {
+    const api = await granted(route);
+    assertPacketSession(s);
+    const row = await api.read(s, target);
+    assertPacketSession(s);
+    if (row === null) return null;
+    const status = packetStatus(row);
+    uncertainMarks.delete(key);
+    return status;
+  }
+  // Only a new explicit attempt may send after a confirmed absence.
+  if (uncertainMarks.has(key)) {
+    const found = await confirm();
+    assertPacketSession(s);
+    if (found) return found;
+  }
+  const api = await granted();
+  assertPacketSession(s);
+  try {
+    await api.write(s, target, payload);
+  } catch (error) {
+    assertPacketSession(s);
+    if (api === sdkPackets && packetRefused(error)) throw error;
+    uncertainMarks.add(key);
+    const found = await confirm(api);
+    assertPacketSession(s);
+    if (!found) throw error;
+    return found;
+  }
+  assertPacketSession(s);
+  uncertainMarks.delete(key);
+  return { ...payload, id: s.uid + '__' + target.childId, status: 'completed', completedAt: new Date(), updatedAt: new Date() };
+}
+
+export async function markScopedParentPracticePacketComplete(
+  packet: ScopedParentPracticePacket, user: AuthUser, child: ParentPracticePacketChild
+): Promise<PracticePacketCompletion> {
+  const binding = packetBindings.get(packet), bound = binding?.children.get(child);
+  if (!binding || !bound || child.id !== bound.id || user?.uid !== binding.session.uid || packet.teamId !== binding.teamId ||
+      packet.eventId !== binding.eventId || packet.sessionId !== binding.sessionId) throw Error('Invalid practice packet selection.');
+  const { session: s, teamId, sessionId } = binding;
+  assertPacketSession(s);
+  const target = { teamId, sessionId, childId: bound.id }, key = markKey(s, target);
+  const { parentUserId, parentName, childId, childName } = buildPracticePacketCompletionPayloadBase({
+    currentUserId: s.uid, currentUser: { displayName: user.displayName, email: user.email }, childId: bound.id, childName: bound.name
+  });
+  if (parentUserId !== s.uid || childId !== bound.id || typeof parentName !== 'string' ||
+      (childName !== null && typeof childName !== 'string')) throw Error('Invalid practice packet labels.');
+  let work = pendingMarks.get(key);
+  if (!work) {
+    work = Promise.resolve().then(() => saveScopedMark(s, target, key, { parentUserId, parentName, childId, childName }));
+    pendingMarks.set(key, work);
+  }
+  try {
+    return await work;
+  } catch {
+    throw Error('Could not confirm practice packet completion. Please try again.');
+  } finally {
+    if (pendingMarks.get(key) === work) pendingMarks.delete(key);
+    assertPacketSession(s);
+  }
 }
 
 export async function loadParentPracticePacket(event: ParentScheduleEvent, childEvents: ParentScheduleEvent[] = []): Promise<ParentPracticePacket | null> {

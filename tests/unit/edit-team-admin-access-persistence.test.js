@@ -1205,10 +1205,21 @@ describe('edit team admin access persistence', () => {
         }
     });
 
-    it('creates a team before uploading and saving its final team-owned photo', async () => {
+    it.each([
+        ['manual', 'normal'], ['registration', 'normal'], ['registration', 'deny removal'],
+        ['manual', 'deny marker'], ['manual', 'no storage'], ['registration', 'rejected'], ['manual', 'setup fails']
+    ])('retires creator caches before photo setup after a %s save (%s)', async (mode, fault) => {
         const operations = [];
+        let cacheAtUpload;
+        const keys = ['parent-schedule-scope', 'teams-summary-bootstrap', 'app-schedule-summary', 'home-secondary']
+            .map((prefix) => 'allplays:appDataCache:' + encodeURIComponent(prefix + ':owner:1'));
+        const peerKey = keys[0] + 'peer';
+        const revisionKey = 'allplays:team-create-revision:owner%3A1';
+        const storage = new Map([...keys, peerKey].map((key) => [key, 'warm']));
+        let commit, rejectWrite;
+        const write = new Promise((resolve, reject) => { commit = resolve; rejectWrite = reject; });
         const initialState = {
-            currentUser: { uid: 'owner-1', email: 'owner@example.com' },
+            currentUser: { uid: 'owner:1', email: 'owner@example.com' },
             createCalls: [],
             updateCalls: []
         };
@@ -1216,10 +1227,16 @@ describe('edit team admin access persistence', () => {
             db: {
                 async createTeam(teamData) {
                     operations.push({ type: 'create', teamData: deepClone(teamData) });
-                    return 'team-created';
+                    return write;
+                },
+                async getRegistrationSources() {
+                    return [{ provider: 'Sports Connect', sourceId: 'fixture-source', externalTeamId: 'external-1',
+                        externalTeamName: 'Imported Team', sport: 'Basketball' }];
                 },
                 async uploadTeamPhoto(file, options) {
+                    cacheAtUpload = [...storage.keys()];
                     operations.push({ type: 'upload', file, options: deepClone(options) });
+                    if (fault === 'setup fails' && operations.length === 2) throw new Error('photo fixture unavailable');
                     return {
                         url: 'https://cdn.example.test/team-created.jpg',
                         path: 'profile-photos/teams/team-created/team/team.jpg'
@@ -1235,8 +1252,50 @@ describe('edit team admin access persistence', () => {
             env.elements.get('sport').value = 'Basketball';
             env.elements.get('photo-upload').files = [{ name: 'team.jpg', type: 'image/jpeg', size: 123 }];
 
-            await env.elements.get('team-form').requestSubmit();
+            if (mode === 'registration') {
+                const modeQuery = 'input[name="teamCreateMode"]:checked';
+                env.document.querySelector = (selector) => selector === modeQuery ? { value: mode } : null;
+                const picker = env.elements.get('registration-source-select');
+                picker.value = '0';
+                await picker.dispatchEvent(new MockEvent('change'));
+            }
+            Object.defineProperty(env.window, 'localStorage', { get() {
+                if (fault === 'no storage') throw new Error(fault);
+                return {
+                    removeItem(key) {
+                        if (fault === 'deny removal') throw new Error(fault);
+                        storage.delete(key);
+                    },
+                    setItem(key, value) {
+                        if (fault === 'deny marker') throw new Error(fault);
+                        storage.set(key, value);
+                    }
+                };
+            } });
+            const submit = env.elements.get('team-form').requestSubmit();
+            expect([...storage.keys()]).toEqual([...keys, peerKey]);
+            if (fault === 'rejected') {
+                rejectWrite(new Error('write rejected'));
+                await submit;
+                expect([...storage.keys()]).toEqual([...keys, peerKey]);
+                expect(env.alerts.at(-1)).toContain('write rejected');
+                return;
+            }
+            commit('team-created');
+            await submit;
 
+            const retained = fault === 'deny removal' || fault === 'no storage' ? keys : [];
+            const markers = fault === 'deny marker' || fault === 'no storage' ? [] : [revisionKey];
+            expect(cacheAtUpload).toEqual([...retained, peerKey, ...markers]);
+            if (fault === 'setup fails') {
+                expect(env.alerts.at(-1)).toContain('its photo could not be saved');
+                const revision = storage.get(revisionKey);
+                await env.elements.get('team-form').requestSubmit();
+                expect(operations.filter(({ type }) => type === 'create')).toHaveLength(1);
+                expect(storage.get(revisionKey)).toBe(revision);
+                return;
+            }
+            if (mode === 'registration') expect(operations[0].teamData.registrationSource).toMatchObject({ sourceId: 'fixture-source', externalTeamId: 'external-1' });
             expect(operations.map(({ type }) => type)).toEqual(['create', 'upload', 'update']);
             expect(operations[0].teamData).toMatchObject({ photoUrl: null, photoPath: null });
             expect(operations[1].options).toEqual({ returnUpload: true, teamId: 'team-created' });

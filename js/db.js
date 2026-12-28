@@ -97,8 +97,9 @@ import {
     createSharedScheduleId,
     buildMirroredGamePayload,
     buildSharedScheduleSourceUpdate,
-    buildSharedScheduleDetachUpdate
-} from './shared-schedule-sync.js?v=3';
+    buildSharedScheduleDetachUpdate,
+    createFinalSchedulePairWriter
+} from './shared-schedule-sync.js?v=7';
 import { normalizeTeamNotificationPreferences } from './notification-preferences.js?v=1';
 import { normalizeAdSpaceSponsors, normalizeLocalAttractionSponsors } from './local-attractions.js?v=2';
 import { generateJoinCode, normalizeJoinCode } from './join-code.js?v=3';
@@ -117,7 +118,7 @@ import {
     collectAthleteProfileMediaCleanupPaths,
     summarizeAthleteProfileCareer,
     collectAthleteGameClipsForPlayer
-} from './athlete-profile-utils.js?v=5';
+} from './athlete-profile-utils.js?v=6';
 import { loadCompleteAthleteProfileSeasonStats } from './diamond-legacy-game-context.js?v=3';
 import {
     DIAMOND_PLAYER_STAT_CATALOG,
@@ -335,6 +336,26 @@ export function normalizeOfficialDraft(draft = {}) {
 
 function getTeamGameDocRef(teamId, gameId) {
     return doc(db, 'teams', teamId, 'games', gameId);
+}
+
+let finalSchedulePairWriter;
+
+function getFinalSchedulePairWriter() {
+    return finalSchedulePairWriter ??= createFinalSchedulePairWriter({
+        currentUser: () => auth.currentUser,
+        gameRef: getTeamGameDocRef,
+        transact: (operation) => runTransaction(db, operation),
+        Timestamp,
+        deleteField
+    });
+}
+
+export async function openFinalSchedulePair(teamId, gameId) {
+    return getFinalSchedulePairWriter().openFinalSchedulePair(teamId, gameId);
+}
+
+export async function saveFinalSchedulePair(baseline, patch) {
+    return getFinalSchedulePairWriter().saveFinalSchedulePair(baseline, patch);
 }
 
 function getTeamGameCollectionRef(teamId) {
@@ -827,7 +848,7 @@ export async function uploadStatSheetPhoto(teamId, gameId, file, options = {}) {
         : downloadURL;
 }
 
-import { resolveZip } from './utils.js?v=443402'; // Import resolveZip
+import { resolveZip } from './utils.js?v=443406'; // Import resolveZip
 
 function normalizePublicTeamSearchValue(value, { uppercase = false } = {}) {
     const normalized = String(value || '').trim();

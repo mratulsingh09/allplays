@@ -20,12 +20,12 @@ import {
   updateGame,
   uploadGameClip,
   deleteUploadedMediaObjects
-} from './db.js?v=4433226';
-import { getUrlParams, escapeHtml, renderHeader, renderFooter, formatShortDate, formatTime, shareOrCopy } from './utils.js?v=443402';
+} from './db.js?v=4433231';
+import { getUrlParams, escapeHtml, renderHeader, renderFooter, formatShortDate, formatTime, shareOrCopy } from './utils.js?v=443406';
 import { hasFullTeamAccess } from './team-access.js?v=44339';
 import { buildScoreLinkedClipRecord, isScoredPlayEvent, validateGameClipFile } from './game-clips.js?v=1';
 import { computePanelVisibility } from './live-stream-utils.js?v=2';
-import { checkAuth } from './auth.js?v=4433231';
+import { checkAuth } from './auth.js?v=4433235';
 import { isViewerChatEnabled } from './live-game-chat.js?v=4';
 import { createPlayAnnouncer } from './live-game-announcer.js?v=2';
 import {
@@ -43,7 +43,7 @@ import { buildGameReportShareUrl, buildGameWatchShareUrl } from './game-share-li
 import { TEAM_PASS_FEATURES, canAccessPremiumFanFeature, getTeamEntitlementStatus, isRecordedReplayTeamPassGateEnabled, resolveTeamEntitlementSeasonId } from './team-entitlements.js?v=11';
 import { getAI, getGenerativeModel, GoogleAIBackend } from './firebase-ai.js?v=1';
 import { getApp } from './vendor/firebase-app.js';
-import { resolveOpponentDisplayName, normalizeLiveStatColumns, resolveLiveStatColumns, renderViewerLineupSections, renderOpponentStatsCards, applyResetEventState, applyViewerEventToState, shouldResetViewerFromGameDoc, collectVisibleLiveEventsSequentially } from './live-game-state.js?v=74';
+import { resolveOpponentDisplayName, normalizeLiveStatColumns, resolveLiveStatColumns, renderViewerLineupSections, renderOpponentStatsCards, applyResetEventState, applyViewerEventToState, shouldResetViewerFromGameDoc, collectVisibleLiveEventsSequentially } from './live-game-state.js?v=78';
 import { getDefaultLivePeriod } from './live-sport-config.js?v=2';
 import { BROADCAST_STREAM_HEARTBEAT_MS, buildBroadcastRuntimeSession } from './game-day-broadcast.js?v=5';
 import { createSafeImageElement, resolveSafeProfilePhotoUrl, resolveSafeProfilePhotoWriteUrl } from './safe-image-url.js?v=1';
@@ -1915,10 +1915,14 @@ function initRecordedReplayControls() {
   }
 }
 
+function isManagedTeamInAwaySlot(game) {
+  return getTeamScorePair({ ...game, homeScore: 0, awayScore: 1 }).teamScore === 1;
+}
+
 function renderGameInfo() {
   const managedTeam = { name: state.team?.name || 'Home Team', photo: state.team?.photoUrl };
   const opponent = { name: resolveOpponentDisplayName(state.game), photo: state.game?.opponentTeamPhoto };
-  const venueAway = getTeamScorePair({ ...state.game, homeScore: 0, awayScore: 1 }).teamScore === 1;
+  const venueAway = isManagedTeamInAwaySlot(state.game);
   const [home, away] = venueAway ? [opponent, managedTeam] : [managedTeam, opponent];
   els.homeTeamName.textContent = home.name;
   els.awayTeamName.textContent = away.name;
@@ -3140,18 +3144,25 @@ function handleGameUpdate(gameDoc) {
   syncViewerClock(gameDoc);
   const gameStatus = String(gameDoc.status || '').trim().toLowerCase();
   const isCancelled = gameStatus === 'cancelled' || gameStatus === 'canceled';
+  const hasActiveLifecycle = hasActiveLiveLifecycle(gameDoc) && !isCancelled;
+  const placementChanged = hasActiveLifecycle
+    && !state.isReplay
+    && state.game?.trackingEngine !== DIAMOND_ENGINE
+    && gameDoc.trackingEngine !== DIAMOND_ENGINE
+    && isManagedTeamInAwaySlot(state.game) !== isManagedTeamInAwaySlot(gameDoc);
   state.game = isCancelled && gameDoc.liveStatus === 'live'
     ? { ...gameDoc, liveStatus: 'cancelled' }
     : gameDoc;
   refreshVideoPanel();
   renderGameInfo();
   const resetAt = getTimestampMs(gameDoc.liveResetAt) || 0;
-  if (resetAt > state.lastResetAt) {
-    state.lastResetAt = resetAt;
+  const hasNewReset = resetAt > state.lastResetAt;
+  if (hasNewReset || shouldResetViewerFromGameDoc(gameDoc, state)) {
+    if (hasNewReset) state.lastResetAt = resetAt;
     resetViewerStateFromGameDoc(gameDoc, 'Game reset. Waiting for plays...');
-  }
-  if (shouldResetViewerFromGameDoc(gameDoc, state)) {
-    resetViewerStateFromGameDoc(gameDoc, 'Game reset. Waiting for plays...');
+  } else if (placementChanged) {
+    // The retained scores belong to the teams, not the previous DOM slots.
+    [state.homeScore, state.awayScore] = [state.awayScore, state.homeScore];
   }
   if (gameDoc.liveLineup) {
     state.onCourt = Array.isArray(gameDoc.liveLineup.onCourt) ? gameDoc.liveLineup.onCourt : state.onCourt;
@@ -3159,8 +3170,8 @@ function handleGameUpdate(gameDoc) {
     renderLineup();
   }
   if (!state.events.length) {
-    state.homeScore = gameDoc.homeScore || state.homeScore;
-    state.awayScore = gameDoc.awayScore || state.awayScore;
+    state.homeScore = gameDoc.homeScore ?? state.homeScore;
+    state.awayScore = gameDoc.awayScore ?? state.awayScore;
     state.period = gameDoc.period || state.period;
     if (Number.isFinite(gameDoc.liveClockMs)) {
       state.gameClockMs = gameDoc.liveClockMs;
@@ -3168,9 +3179,10 @@ function handleGameUpdate(gameDoc) {
       state.gameClockMs = gameDoc.gameClockMs;
     }
     renderScoreboard();
+  } else if (placementChanged) {
+    renderScoreboard();
   }
 
-  const hasActiveLifecycle = hasActiveLiveLifecycle(gameDoc) && !isCancelled;
   const canUseEngagements = !state.isReplay
     && !isCancelled
     && isViewerChatEnabled(gameDoc, { isReplay: false });

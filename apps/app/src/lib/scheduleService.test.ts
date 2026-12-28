@@ -1,3 +1,8 @@
+import { loadScopedParentPracticePacket as loadPacket, markScopedParentPracticePacketComplete as markPacket } from './scheduleService';
+import { decodeFirestoreFields } from './firestore/mappers';
+import { getPracticePacketCompletions } from './adapters/legacyScheduleDb';
+import { saveProfileDocument } from './profileService';
+
 import { buildGameDayRsvpBreakdown } from '@legacy/game-day-rsvp-breakdown.js';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -48,7 +53,15 @@ const mocks = vi.hoisted(() => {
   return { transactionSet, transactionGet, transactionDelete, getDoc, runTransactionMock };
 });
 
-vi.mock('./adapters/legacyScheduleDb', () => ({
+const packetIO = vi.hoisted(() => ({
+  auth: { currentUser: { uid: 'u' } }, epoch: 0, native: false, get: vi.fn(), put: vi.fn()
+}));
+vi.mock('@legacy/firebase.js?v=4433197', () => ({
+  auth: packetIO.auth, db: {}, doc: (_: unknown, ...parts: string[]) => parts.join('/')
+}));
+vi.mock('@legacy/vendor/firebase-firestore.js', () => ({ getDocFromServer: packetIO.get }));
+vi.mock('./adapters/legacyScheduleDb', async () => ({
+  ...await import('@legacy/parent-packet-completion.js'),
   db: {},
   doc: vi.fn((first: any, ...rest: any[]) => ({ path: typeof first?.path === 'string' ? [first.path, ...rest].filter(Boolean).join('/') : rest.filter(Boolean).join('/') })),
   collection: vi.fn((_db: unknown, path: string) => ({ path })),
@@ -130,10 +143,10 @@ vi.mock('./adapters/legacyScheduleDb', () => ({
   postSharedGameCancellationNotification: vi.fn(),
   updatePracticeAttendance: vi.fn(),
   updateTeam: vi.fn(),
-  upsertPracticePacketCompletion: vi.fn()
+  upsertPracticePacketCompletion: packetIO.put
 }));
 
-vi.mock('./adapters/legacyScheduleHelpers', () => ({
+vi.mock('./adapters/legacyScheduleHelpers', async () => ({
   sendPublicRsvpReminderEmails: vi.fn(),
   normalizeOfficialLinkEmail: vi.fn((value: unknown) => String(value || '').trim().toLowerCase()),
   normalizeOfficialLinkPhone: vi.fn((value: unknown) => String(value || '').replace(/\D+/g, '')),
@@ -158,7 +171,7 @@ vi.mock('./adapters/legacyScheduleHelpers', () => ({
   isPracticeEvent: vi.fn(),
   isTrackedCalendarEvent: vi.fn(),
   filterVisiblePracticeSessions: vi.fn((items) => items),
-  buildPracticePacketCompletionPayload: vi.fn(),
+  buildPracticePacketCompletionPayload: (await import('@legacy/parent-dashboard-packets.js')).buildPracticePacketCompletionPayload,
   resolveMyRsvpByChildForGame: vi.fn((_events: any[], _teamId: string, _gameId: string, rsvps: any[]) => (
     (Array.isArray(rsvps) ? rsvps : []).reduce<Record<string, string>>((acc, rsvp) => {
       if (rsvp?.playerId && rsvp?.response) acc[rsvp.playerId] = rsvp.response;
@@ -220,6 +233,11 @@ vi.mock('./profileService', () => ({
   saveProfileDocument: vi.fn()
 }));
 vi.mock('./authService', () => ({
+  capturePacketSession: (uid: string) => ({ uid, epoch: packetIO.epoch, generation: 1, sdk: !packetIO.native }),
+  assertPacketSession: (s: { uid: string; epoch: number }) => {
+    if (s.uid !== packetIO.auth.currentUser.uid || s.epoch !== packetIO.epoch) throw Error('Packet session changed');
+  },
+  packetToken: async () => 'test',
   firebaseAuth: { app: { options: { projectId: 'allplays-test' } } },
   getNativeAuthIdToken: vi.fn()
 }));
@@ -9642,5 +9660,266 @@ describe('adjustGameScore', () => {
   it('rejects when the game or user is missing', async () => {
     await expect(adjustGameScore('', 'game-1', { homeScore: 1, awayScore: 0 } as any, user)).rejects.toThrow('A scheduled game is required');
     await expect(adjustGameScore('team-1', 'game-1', { homeScore: 1, awayScore: 0 } as any, null as any)).rejects.toThrow('Sign in');
+  });
+});
+
+describe.each(['sdk', 'rest'])('scoped packet %s', route => {
+  const path = 'teams/t/practiceSessions/s/packetCompletions/', key = path + 'u__a';
+  const grant = { parentOf: ['a', 'b', 'c', 'staff-team-t'].map(playerId => ({ teamId: 't', playerId })),
+    parentTeamIds: ['t'], parentPlayerKeys: ['t::a', 't::b', 't::c', 't::staff-team-t'] };
+  const event = (childId = 'a', extra = {}): any => ({
+    id: 'e', teamId: 't', practiceSessionId: 's', childId, childName: childId, type: 'practice',
+    date: new Date(1000), practiceHomePacketSummary: '1 drill', practiceHomePacket: { blocks: [{ duration: 2 }] },
+    practicePacketCompletions: [{ childId: 'b', status: 'completed' }], isTeamAdmin: true, ...extra
+  });
+  const load = async (rows = [event()], root = event()) => (await loadPacket(root, rows, 'u'))!;
+  const user: Parameters<typeof markPacket>[1] = { uid: 'u', displayName: '', email: '', roles: ['coach', 'parent'], ...grant };
+  const mark = (p: Parameters<typeof markPacket>[0], i = 0) => markPacket(p, user, p.children[i]);
+  const done = { parentUserId: 'u', childId: 'a', status: 'completed' };
+  const docs = new Map<string, any>(), read = vi.fn(), write = vi.fn();
+  const offline = Error('offline internal detail');
+  const fields = (data: any): any => Object.fromEntries(Object.entries(data).map(([k, v]) => [k, encode(v)]));
+  const encode = (v: any): any => Array.isArray(v) ? { arrayValue: { values: v.map(encode) } } :
+    v instanceof Date ? { timestampValue: v.toISOString() } : v === null ? { nullValue: null } :
+    typeof v === 'object' ? { mapValue: { fields: fields(v) } } : { stringValue: v };
+  const request = vi.fn(async (url: string, options: RequestInit) => {
+    const name = new URL(url).pathname.slice(4), ref = name.split('/documents/')[1];
+    const data = options.body ? await write(ref, decodeFirestoreFields(JSON.parse(String(options.body)).fields)) : await read(ref);
+    return data ? new Response(JSON.stringify({ name, fields: fields(data) })) :
+      new Response(JSON.stringify({ error: { code: 404, status: 'NOT_FOUND', message: 'Document (' + name + ') not found.' } }), { status: 404 });
+  });
+  beforeEach(() => {
+    vi.clearAllMocks();
+    packetIO.epoch++;
+    packetIO.auth.currentUser = { uid: 'u' };
+    packetIO.native = route === 'rest';
+    capacitorCoreMock.isNativePlatform.mockReturnValue(true);
+    vi.stubGlobal('fetch', request);
+    docs.clear();
+    docs.set('users/u', grant);
+    read.mockReset().mockImplementation(ref => docs.get(ref) ?? null);
+    write.mockReset().mockImplementation((ref, data) => docs.set(ref, { ...docs.get(ref), ...data }).get(ref));
+    packetIO.get.mockReset().mockImplementation(async ref => {
+      const data = await read(ref);
+      return { ...playerSnapshot(ref.split('/').pop(), data), metadata: { fromCache: false, hasPendingWrites: false } };
+    });
+    packetIO.put.mockReset().mockImplementation((t, s, data) => write(
+      'teams/' + t + '/practiceSessions/' + s + '/packetCompletions/' + data.parentUserId + '__' + data.childId,
+      { ...data, status: 'completed', completedAt: new Date(), updatedAt: new Date() }));
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    capacitorCoreMock.isNativePlatform.mockReturnValue(false);
+    expect(getPracticePacketCompletions).not.toHaveBeenCalled();
+    expect(saveProfileDocument).not.toHaveBeenCalled();
+  });
+
+  it('filters before deduplication and isolates failed statuses from confirmed absence', async () => {
+    docs.set(key, { ...done, id: 'legacy', hidden: 'secret' });
+    const rows = [{ practiceSessionId: 'old' }, { teamId: 'x' }, { id: 'x' }, { isStaffTeamScope: true },
+      { type: 'game' }, { practiceHomePacket: null }].map(change => event('a', { childName: 'wrong', ...change }));
+    for (const failure of [offline, Error('permission-denied'), Error('timeout'), { ...done, childId: 'x' }]) {
+      read.mockClear().mockImplementation(ref => {
+        if (ref !== path + 'u__c') return docs.get(ref) ?? null;
+        if (failure instanceof Error) throw failure;
+        return failure;
+      });
+      const p = await load([...rows, event(), event('b'), event(), event('c'), event('staff-team-t'), event('x'), event(' a')]);
+      expect(read.mock.calls.flat()).toEqual(['users/u', key, path + 'u__b', path + 'u__c']);
+      expect(p.children).toEqual(['a', 'b', 'c'].map(id => ({ id, name: id })));
+      expect(p.completions).toEqual([{ ...done, id: 'u__a', parentName: null, childName: null }]);
+      expect(p.unavailableChildIds).toEqual(['c']);
+      expect(JSON.stringify(p)).not.toContain('secret');
+    }
+    for (const practiceSessionId of [undefined, null]) {
+      const row = event('a', { practiceSessionId });
+      expect((await load([row], row)).sessionId).toBe('e');
+      expect(read).toHaveBeenLastCalledWith(key.replace('/s/', '/e/'));
+    }
+  });
+
+  it('requires valid published scope, explicit rows and fresh links, regardless of role', async () => {
+    for (const change of [{ practiceHomePacket: { blocks: [] } }, { practiceHomePacketSummary: null }, { type: 'game' }])
+      expect(await load([], event('a', change))).toBeNull();
+    for (const field of ['teamId', 'id', 'practiceSessionId', 'childId'])
+      for (const bad of ['', ' s', '..', 'x/y']) await expect(load([], event('a', { [field]: bad }))).rejects.toThrow();
+    for (const bad of [undefined, null, {}]) await expect(loadPacket(event(), bad as never, 'u')).rejects.toThrow();
+    for (const uid of ['', ' u', 'other']) await expect(loadPacket(event(), [event()], uid)).rejects.toThrow();
+    expect(read).not.toHaveBeenCalled();
+    expect((await load([event()], event('a', { isStaffTeamScope: true }))).children).toEqual([]);
+    for (const rows of [[], [event('b')]]) expect((await load(rows)).children).toEqual([]);
+    const p = await load();
+    read.mockClear();
+    for (const field of Object.keys(grant)) {
+      docs.set('users/u', { ...grant, [field]: [] });
+      expect((await load()).children).toEqual([]);
+      await expect(mark(p)).rejects.toThrow();
+      docs.set('users/u', { ...grant, [field]: null });
+      await expect(load()).rejects.toThrow();
+    }
+    for (const role of ['admin', 'owner', 'coach', 'assistant', 'scorekeeper', 'volunteer', 'player', 'visitor']) {
+      docs.set('users/u', { ...grant, role, parentOf: [{ teamId: 't', childId: 'a' }, { teamId: 'x', playerId: 'a' }, grant.parentOf[1]] });
+      expect((await load([event(), event('b')])).children).toEqual([]);
+    }
+    docs.set('users/u', {});
+    expect((await load()).children).toEqual([]);
+    docs.clear();
+    await expect(load()).rejects.toThrow();
+    read.mockRejectedValue(offline);
+    await expect(load()).rejects.toThrow('Could not load practice packet. Please try again.');
+    expect(new Set(read.mock.calls.flat())).toEqual(new Set(['users/u']));
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  function pause(mock: typeof read) {
+    let resume!: (value: unknown) => void, start!: () => void;
+    const started = new Promise<void>(r => { start = r; });
+    mock.mockImplementationOnce(() => new Promise(resolve => { resume = resolve; start(); }));
+    return { started, resume: (v: unknown) => resume(v) };
+  }
+
+  it('binds snapshots and shares only valid same-target marks until confirmed', async () => {
+    const row = event(), label = '球'.repeat(300), who = { ...user, displayName: label };
+    read.mockResolvedValueOnce(grant).mockRejectedValueOnce(Error('permission-denied'));
+    const loading = load([row, event('b')], row);
+    row.date.setTime(0);
+    row.practiceHomePacket.blocks[0].duration = 4;
+    row.teamId = row.childName = row.childId = 'x';
+    const p = await loading, second = await load(), child = p.children[0];
+    expect(p).toMatchObject({ date: new Date(1000), homePacket: { blocks: [{ duration: 2 }] }, unavailableChildIds: ['a'] });
+    docs.set(key, { other: 'kept' });
+    docs.set(path + 'v__a', { ...done, parentUserId: 'v' });
+    const gate = pause(read), saving = markPacket(p, who, child), joined = mark(second);
+    who.uid = who.displayName = child.name = 'changed';
+    await gate.started;
+    for (const attempt of [mark({ ...p }), markPacket(p, user, { ...child }), markPacket(p, who, child), markPacket(p, user, second.children[0])])
+      await expect(attempt).rejects.toThrow();
+    child.id = 'b';
+    await expect(mark(p)).rejects.toThrow();
+    p.sessionId = 'other';
+    await expect(mark(p, 1)).rejects.toThrow();
+    expect(write).not.toHaveBeenCalled();
+    gate.resume(grant);
+    expect(await saving).toEqual(await joined);
+    const data = { parentUserId: 'u', childId: 'a', parentName: label, childName: 'a' };
+    const stored = { ...data, status: 'completed', completedAt: expect.any(Date), updatedAt: expect.any(Date) };
+    expect(write.mock.calls).toEqual([[key, stored]]);
+    expect(docs.get(key)).toEqual({ ...stored, other: 'kept' });
+    if (route === 'sdk') expect(packetIO.put.mock.calls).toEqual([['t', 's', data]]);
+    else {
+      const [url, options] = request.mock.calls.find(([, o]) => o.method === 'PATCH')!;
+      expect(new URL(url).searchParams.getAll('updateMask.fieldPaths').sort()).toEqual(Object.keys(stored).sort());
+      expect(JSON.parse(String(options.body)).fields.completedAt.timestampValue).toMatch(/Z$/);
+    }
+    const reopened = await load([event(), event('b', { childName: '' })], event('a', { childId: null }));
+    expect(reopened.completions).toEqual([{ ...stored, id: 'u__a' }]);
+    await Promise.all([mark(reopened), mark(reopened, 1)]);
+    expect(write.mock.calls.map(([k]) => k)).toEqual([key, key, path + 'u__b']);
+    expect(docs.get(key).parentName).toBe('Parent');
+    expect(docs.get(path + 'u__b').childName).toBeNull();
+    packetIO.auth.currentUser = { uid: 'v' };
+    docs.set('users/v', { ...grant, parentTeamIds: ['t', 'x'], parentOf: [...grant.parentOf, { teamId: 'x', playerId: 'a' }] });
+    const other = (await loadPacket(event(), [event()], 'v'))!;
+    expect(other.completions[0].parentUserId).toBe('v');
+    await markPacket(other, { ...user, uid: 'v' }, other.children[0]);
+    expect(write.mock.calls[3][0]).toBe(path + 'v__a');
+  });
+
+  it('rechecks uncertain merges without replaying or reporting pending absence', async () => {
+    const p = await load();
+    vi.useFakeTimers({ now: new Date('2026-01-01T03:00:00-06:00') });
+    vi.stubGlobal('window', { location: { protocol: 'https:' }, setTimeout, clearTimeout });
+    read.mockResolvedValueOnce(grant);
+    const initial = pause(read), loading = load();
+    await initial.started;
+    const late = pause(write), pending = expect(mark(p)).rejects.toThrow(/packet/i);
+    await late.started;
+    initial.resume(null);
+    expect((await loading).unavailableChildIds).toEqual(['a']);
+    expect((await load()).unavailableChildIds).toEqual(['a']);
+    read.mockResolvedValueOnce(grant);
+    const reconciliation = pause(read);
+    await vi.advanceTimersByTimeAsync(15001);
+    await reconciliation.started;
+    const joined = expect(mark(p)).rejects.toThrow(/packet/i);
+    reconciliation.resume(null);
+    await Promise.all([pending, joined]);
+    const next = await load();
+    expect(next.unavailableChildIds).toEqual(['a']);
+    read.mockResolvedValueOnce(grant).mockRejectedValueOnce(offline);
+    await expect(mark(next)).rejects.toThrow();
+    docs.set(key, done);
+    late.resume(done);
+    expect((await mark(next)).id).toBe('u__a');
+    expect(write).toHaveBeenCalledTimes(1);
+    docs.delete(key);
+    write.mockRejectedValueOnce(offline);
+    await expect(mark(p)).rejects.toThrow();
+    read.mockResolvedValueOnce(grant).mockResolvedValueOnce(null).mockResolvedValueOnce({});
+    await expect(mark(p)).rejects.toThrow();
+    expect(write).toHaveBeenCalledTimes(2);
+    write.mockImplementationOnce(() => { docs.set(key, done); throw offline; });
+    expect((await mark(p)).id).toBe('u__a');
+    expect(write).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['profile', 'status', 'grant', 'write', 'reconcile'])('retires late %s outcomes independently', async stage => {
+    for (const reject of [false, true]) for (const uid of ['', 'v', 'u']) {
+      const p = await load();
+      if (stage === 'status' || stage === 'reconcile') read.mockResolvedValueOnce(grant);
+      if (stage === 'reconcile') {
+        write.mockRejectedValueOnce(offline);
+        read.mockResolvedValueOnce(grant);
+      }
+      const old = pause(stage === 'write' ? write : read);
+      const result = expect(stage === 'profile' || stage === 'status' ? load() : mark(p)).rejects.toThrow(/session/i);
+      await old.started;
+      packetIO.epoch++;
+      packetIO.auth.currentUser = { uid };
+      await expect(mark(p)).rejects.toThrow();
+      packetIO.auth.currentUser = { uid: 'u' };
+      const fresh = await load(), gate = pause(read), saving = mark(fresh);
+      await gate.started;
+      if (reject) { gate.resume(grant); await saving; }
+      const count = write.mock.calls.length;
+      old.resume(reject ? Promise.reject(offline) : stage === 'profile' || stage === 'grant' ? grant : done);
+      await result;
+      expect(write).toHaveBeenCalledTimes(count);
+      if (!reject) {
+        const joined = mark(fresh);
+        gate.resume(grant);
+        await Promise.all([saving, joined]);
+        expect(write).toHaveBeenCalledTimes(count + 1);
+      }
+    }
+  });
+
+  if (route === 'sdk') it('selects fallback only for packaged profile transport failures', async () => {
+    const denied = Object.assign(Error('offline'), { code: 'firestore/permission-denied' });
+    const p = await load();
+    for (const error of [denied, { code: 'unauthenticated', message: 'offline' }, { code: 'invalid-argument', message: 'timeout' }, Error('invalid')]) {
+      packetIO.get.mockRejectedValueOnce(error);
+      await expect(load()).rejects.toThrow();
+    }
+    packetIO.put.mockRejectedValueOnce(denied);
+    await expect(mark(p)).rejects.toThrow();
+    await mark(p);
+    expect(packetIO.put).toHaveBeenCalledTimes(2);
+    capacitorCoreMock.isNativePlatform.mockReturnValue(false);
+    packetIO.get.mockRejectedValueOnce(offline);
+    await expect(load()).rejects.toThrow();
+    expect(request).not.toHaveBeenCalled();
+    capacitorCoreMock.isNativePlatform.mockReturnValue(true);
+    packetIO.get.mockRejectedValueOnce(offline);
+    await mark(p);
+    expect(request.mock.calls.map(([, o]) => o.method)).toEqual(['GET', 'PATCH']);
+    packetIO.get.mockRejectedValueOnce({ code: 'unavailable' });
+    const gate = pause(read), pending = expect(load()).rejects.toThrow(/session/i);
+    await gate.started;
+    packetIO.epoch++;
+    gate.resume(grant);
+    await pending;
+    expect(request).toHaveBeenCalledTimes(3);
   });
 });
