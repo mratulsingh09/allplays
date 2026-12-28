@@ -178,14 +178,18 @@ export function createNativeFeesLifecycle<A extends { readonly currentUser: unkn
     return owns(a) && state.kind === 'eligible' && state.generation === generation;
   }
 
-  function accept<T>(a: Attempt, input: Feed<T>, sample: boolean, value: T) {
+  function accept<T extends boolean | string | null>(a: Attempt, input: Feed<T>, sample: boolean, value: T) {
     if (!check(a)) return;
     if (!sample) input.events++;
     else input.sampled = true;
     if (!sample || input.atSample === input.events) {
       const changed = input.value !== undefined && input.value !== value;
       input.value = value;
-      if (changed && !a.proving) edge(a);
+      if (changed && !a.proving) {
+        // Healthy sleep revokes without starting proof; even a wake inside the sink owns its cutoff.
+        if (value === false) publish({ kind: 'off' });
+        else edge(a);
+      }
     }
     evaluate(a);
   }

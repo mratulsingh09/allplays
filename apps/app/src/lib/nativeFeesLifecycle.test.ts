@@ -128,6 +128,52 @@ it('orders retained events versus in-flight duplicate events and keeps inactive 
   expect(h.lease().isCurrent()).toBe(true);
 });
 
+it.each([200, 5100])('starts a fresh budget for reentrant native wake at %i', async (wakeTime) => {
+  const h = setup();
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+  h.controller.start(); await flush();
+  const first = h.lease();
+  clock.mockReturnValue(100);
+  let wasCurrent: boolean | undefined;
+  let idleTimers: number | undefined;
+  h.onChange.mockImplementationOnce(() => {
+    wasCurrent = first.isCurrent();
+    idleTimers = vi.getTimerCount();
+    clock.mockReturnValue(wakeTime);
+    h.listeners[0](active);
+    h.listeners[0](active);
+  });
+  h.listeners[0](asleep);
+  expect(wasCurrent).toBe(false);
+  expect(h.kinds()).toEqual(['eligible', 'off', 'eligible']);
+  expect(h.lease().deadline).toBe(wakeTime + 5000);
+  expect(h.lease().isCurrent()).toBe(true);
+  expect(idleTimers).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
+  expect(h.listeners).toHaveLength(2);
+  expect(h.nativePromise).toHaveBeenCalledTimes(2);
+  expect(h.observers[0].dispose).not.toHaveBeenCalled();
+  expect(h.removed).toEqual([]);
+});
+
+it('does not extend an outstanding WebView confirmation when native sleeps and wakes', async () => {
+  const h = setup();
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+  h.controller.start(); await flush();
+  const first = h.lease();
+  clock.mockReturnValue(100);
+  h.auth.currentUser = user('changed');
+  expect(first.isCurrent()).toBe(false);
+  h.listeners[0](asleep);
+  clock.mockReturnValue(5100);
+  h.listeners[0](active);
+  h.observers[0].next(h.auth.currentUser);
+  expect(h.kinds()).toEqual(['eligible', 'off', 'unavailable']);
+  expect(h.nativePromise).toHaveBeenCalledTimes(2);
+  expect(h.removed).toEqual(['1', '2']);
+  expect(vi.getTimerCount()).toBe(1);
+});
+
 it('blocks live WebView mismatch across stale delivery and live revert until a matching delivery', async () => {
   const h = setup();
   h.auth.currentUser = user('web-only');
