@@ -303,6 +303,7 @@ describe('Schedule', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     cleanup();
   });
 
@@ -3114,7 +3115,248 @@ describe('Schedule', () => {
     expect(scheduleServiceMocks.createScheduledTournamentBlockForApp).not.toHaveBeenCalled();
   });
 
+  const reviewTournament = () => fireEvent.click(screen.getByRole('button', { name: /^Create tournament$/ }));
+  const tournamentConfirmation = () => screen.queryByRole('button', { name: 'Create tournament anyway' });
+  const editTournament = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+
+  async function fillTournament(starts: string[]) {
+    fireEvent.click(await screen.findByRole('button', { name: 'New tournament block' }));
+    editTournament('Tournament division', '10U Gold');
+    editTournament('Tournament bracket', 'Gold Bracket');
+    editTournament('Tournament round', 'Semifinal');
+    starts.forEach((start, index) => {
+      const game = index + 1;
+      if (index) fireEvent.click(screen.getByRole('button', { name: 'Add another game' }));
+      editTournament(`Game ${game} opponent`, `Opponent ${game}`);
+      editTournament(`Game ${game} starts`, start);
+      editTournament(`Game ${game} ends`, '2026-06-25T20:00');
+    });
+  }
+
+  const pastTournamentStart = '2026-06-23T18:30';
+  const futureTournamentStart = '2026-06-25T18:30';
+  const tournamentNow = '2026-06-24T18:30';
+
+  async function openTournamentTools() {
+    vi.setSystemTime(new Date(tournamentNow));
+    scheduleServiceMocks.loadParentSchedule.mockResolvedValueOnce(buildStaffScheduleResult());
+    renderSchedule();
+    fireEvent.click(await screen.findByRole('button', { name: /manage schedule/i }));
+  }
+
+  it('reviews every past tournament row and only saves the full block on separate confirmation', async () => {
+    await openTournamentTools();
+    const starts = [pastTournamentStart, futureTournamentStart, pastTournamentStart];
+    await fillTournament(starts);
+    let finishSave!: () => void;
+    scheduleServiceMocks.createScheduledTournamentBlockForApp.mockImplementationOnce(() => new Promise<void>((resolve) => { finishSave = resolve; }));
+    scheduleServiceMocks.loadParentSchedule.mockResolvedValueOnce(buildStaffScheduleResult());
+
+    reviewTournament();
+    expect(scheduleServiceMocks.createScheduledTournamentBlockForApp).not.toHaveBeenCalled();
+    reviewTournament();
+    expect(scheduleServiceMocks.createScheduledTournamentBlockForApp).not.toHaveBeenCalled();
+    expect(scheduleServiceMocks.loadParentSchedule).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('Tournament created and schedule refreshed.')).toBeNull();
+    const localStart = new Date(pastTournamentStart).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+    expect(screen.getByRole('alert').textContent).toContain(`Game 1 (${localStart}); Game 3 (${localStart})`);
+    expect(screen.getByDisplayValue('Opponent 2')).toBeTruthy();
+
+    const confirm = tournamentConfirmation()!;
+    act(() => {
+      confirm.click();
+      confirm.click();
+    });
+    expect((screen.getByRole('button', { name: 'Creating tournament' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(scheduleServiceMocks.createScheduledTournamentBlockForApp).toHaveBeenCalledTimes(1);
+    expect(scheduleServiceMocks.createScheduledTournamentBlockForApp).toHaveBeenCalledWith('team-1', expect.objectContaining({
+      games: starts.map((startDate, index) => expect.objectContaining({
+        startDate: new Date(startDate), opponent: `Opponent ${index + 1}`
+      }))
+    }), auth.user);
+    await act(async () => finishSave());
+    expect(await screen.findByText('Tournament created and schedule refreshed.')).toBeTruthy();
+    expect(scheduleServiceMocks.loadParentSchedule).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole('button', { name: 'New tournament block' }));
+    expect((screen.getByLabelText('Tournament division') as HTMLInputElement).value).toBe('');
+  });
+
+  it('validates invalid tournament rows before presenting any past-start warning', async () => {
+    await openTournamentTools();
+    await fillTournament([pastTournamentStart, futureTournamentStart]);
+    for (const [start, error] of [
+      ['', 'Game start time is required.'],
+      ['2026-06-25T20:00', 'Game end time must be after the start time.']
+    ]) {
+      editTournament('Game 2 starts', start);
+      reviewTournament();
+      expect(screen.getAllByText(error).length).toBeGreaterThan(0);
+      expect(tournamentConfirmation()).toBeNull();
+      expect(screen.getByDisplayValue('Opponent 1')).toBeTruthy();
+    }
+    expect(scheduleServiceMocks.createScheduledTournamentBlockForApp).not.toHaveBeenCalled();
+    expect(scheduleServiceMocks.loadParentSchedule).toHaveBeenCalledTimes(1);
+  });
+
+  it('discards tournament consent on edits and permits corrected future-only starts immediately', async () => {
+    await openTournamentTools();
+    await fillTournament([pastTournamentStart, futureTournamentStart]);
+    reviewTournament();
+    for (const change of [
+      () => editTournament('Game 2 starts', '2026-06-25T19:00'),
+      () => editTournament('Game 1 opponent', 'Edited opponent'),
+      () => { fireEvent.click(screen.getByRole('button', { name: 'Add another game' })); fireEvent.click(screen.getByRole('button', { name: 'Remove game 3' })); },
+      () => { editTournament('Game 1 starts', futureTournamentStart); editTournament('Game 1 starts', pastTournamentStart); }
+    ]) {
+      expect(tournamentConfirmation()).toBeTruthy();
+      change();
+      expect(tournamentConfirmation()).toBeNull();
+      reviewTournament();
+      expect(scheduleServiceMocks.createScheduledTournamentBlockForApp).not.toHaveBeenCalled();
+    }
+    editTournament('Game 1 starts', futureTournamentStart);
+    scheduleServiceMocks.createScheduledTournamentBlockForApp.mockResolvedValueOnce(['game-1', 'game-2']);
+    scheduleServiceMocks.loadParentSchedule.mockResolvedValueOnce(buildStaffScheduleResult());
+    reviewTournament();
+    expect(await screen.findByText('Tournament created and schedule refreshed.')).toBeTruthy();
+    expect(scheduleServiceMocks.createScheduledTournamentBlockForApp.mock.calls[0][1].games[0].opponent).toBe('Edited opponent');
+  });
+
+  it.each([0, 1])('resamples tournament starts on confirmation (%i ms past the boundary)', async (offset) => {
+    await openTournamentTools();
+    await fillTournament([pastTournamentStart, futureTournamentStart]);
+    scheduleServiceMocks.createScheduledTournamentBlockForApp.mockResolvedValueOnce(['game-1', 'game-2']);
+    scheduleServiceMocks.loadParentSchedule.mockResolvedValueOnce(buildStaffScheduleResult());
+    reviewTournament();
+    vi.setSystemTime(new Date(futureTournamentStart).getTime() + offset);
+    fireEvent.click(tournamentConfirmation()!);
+    if (offset) {
+      expect(scheduleServiceMocks.createScheduledTournamentBlockForApp).not.toHaveBeenCalled();
+      expect(screen.getByRole('alert').textContent).toMatch(/Game 1.*Game 2/);
+      fireEvent.click(tournamentConfirmation()!);
+    }
+    expect(await screen.findByText('Tournament created and schedule refreshed.')).toBeTruthy();
+    expect(scheduleServiceMocks.createScheduledTournamentBlockForApp).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires fresh consent on a tournament retry and keeps the service error visible during review', async () => {
+    await openTournamentTools();
+    await fillTournament([pastTournamentStart]);
+    scheduleServiceMocks.createScheduledTournamentBlockForApp.mockRejectedValueOnce(new Error('Tournament save denied.'));
+    reviewTournament();
+    fireEvent.click(tournamentConfirmation()!);
+    expect(await screen.findByText('Tournament save denied.')).toBeTruthy();
+    expect(tournamentConfirmation()).toBeNull();
+    expect(screen.getByDisplayValue('Opponent 1')).toBeTruthy();
+    reviewTournament();
+    expect(screen.getByText('Tournament save denied.')).toBeTruthy();
+    expect(scheduleServiceMocks.createScheduledTournamentBlockForApp).toHaveBeenCalledTimes(1);
+    expect(scheduleServiceMocks.loadParentSchedule).toHaveBeenCalledTimes(1);
+
+    scheduleServiceMocks.createScheduledTournamentBlockForApp.mockResolvedValueOnce(['game-1']);
+    scheduleServiceMocks.loadParentSchedule.mockResolvedValueOnce(buildStaffScheduleResult());
+    fireEvent.click(tournamentConfirmation()!);
+    expect(await screen.findByText('Tournament created and schedule refreshed.')).toBeTruthy();
+    expect(scheduleServiceMocks.createScheduledTournamentBlockForApp).toHaveBeenCalledTimes(2);
+  });
+
+  it('retires the tournament confirmation when canceling, closing, or pressing Escape', async () => {
+    await openTournamentTools();
+    for (const close of [
+      () => fireEvent.click(screen.getByRole('button', { name: /^Cancel$/ })),
+      () => fireEvent.click(screen.getByRole('button', { name: 'Close tournament shell' })),
+      () => fireEvent.keyDown(screen.getByRole('dialog', { name: 'Create tournament block' }), { key: 'Escape' })
+    ]) {
+      await fillTournament([pastTournamentStart]);
+      expect(tournamentConfirmation()).toBeNull();
+      reviewTournament();
+      expect(tournamentConfirmation()).toBeTruthy();
+      close();
+      expect(screen.queryByRole('dialog', { name: 'Create tournament block' })).toBeNull();
+    }
+    expect(scheduleServiceMocks.createScheduledTournamentBlockForApp).not.toHaveBeenCalled();
+  });
+
+  async function renderScopedTournamentTools() {
+    vi.setSystemTime(new Date(tournamentNow));
+    const { ScheduleStaffTools } = await import('../components/schedule/ScheduleStaffTools');
+    const teams = [
+      { teamId: 'team-1', teamName: 'Bears', playerCount: 0, eventCount: 0, calendarUrls: [] },
+      { teamId: 'team-2', teamName: 'Wolves', playerCount: 0, eventCount: 0, calendarUrls: [] }
+    ];
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    const onStatusMessage = vi.fn();
+    const onClearError = vi.fn();
+    const tools = (teamId: string, currentAuth: AuthState, open: boolean) => (
+      <ScheduleStaffTools {...{ open, onRefresh, onStatusMessage, onClearError }}
+        auth={currentAuth} selectedTeamId={teamId} manageableTeamOptions={teams} />
+    );
+    const view = render(tools('team-1', auth, true));
+    return {
+      setScope: (teamId: string, currentAuth = auth, open = true) => view.rerender(tools(teamId, currentAuth, open)),
+      onRefresh,
+      onStatusMessage
+    };
+  }
+
+  const otherTournamentUser = { ...auth, user: { ...auth.user!, uid: 'other-user' } };
+
+  it('retires tournament consent when the staff section, team, or account changes', async () => {
+    const { setScope } = await renderScopedTournamentTools();
+    for (const switchScope of [
+      () => { setScope('team-1', auth, false); setScope('team-1'); },
+      () => { setScope('team-2'); setScope('team-1'); },
+      () => setScope('team-1', otherTournamentUser)
+    ]) {
+      await fillTournament([pastTournamentStart]);
+      reviewTournament();
+      expect(tournamentConfirmation()).toBeTruthy();
+      switchScope();
+      expect(screen.queryByRole('dialog', { name: 'Create tournament block' })).toBeNull();
+    }
+    await fillTournament([pastTournamentStart]);
+    reviewTournament();
+    expect(tournamentConfirmation()).toBeTruthy();
+    expect(scheduleServiceMocks.createScheduledTournamentBlockForApp).not.toHaveBeenCalled();
+  });
+
+  it.each(['save success', 'save failure', 'refresh'])('ignores retired tournament %s after team or account changes', async (phase) => {
+    const { setScope, onRefresh, onStatusMessage } = await renderScopedTournamentTools();
+    let settle!: () => void;
+    const pending = new Promise<void>((resolve, reject) => {
+      settle = phase === 'save failure' ? () => reject(new Error('Retired tournament error')) : resolve;
+    });
+    const save = scheduleServiceMocks.createScheduledTournamentBlockForApp;
+    if (phase === 'refresh') {
+      save.mockResolvedValueOnce(['game-1']);
+      onRefresh.mockReturnValueOnce(pending);
+    } else {
+      save.mockReturnValueOnce(pending);
+    }
+    await fillTournament([pastTournamentStart]);
+    reviewTournament();
+    fireEvent.click(tournamentConfirmation()!);
+    expect(save).toHaveBeenCalledTimes(1);
+    if (phase === 'refresh') {
+      await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+      expect((screen.getByRole('button', { name: 'New tournament block' }) as HTMLButtonElement).disabled).toBe(true);
+      setScope('team-2');
+    } else {
+      setScope('team-1', otherTournamentUser);
+    }
+
+    await fillTournament([pastTournamentStart]);
+    reviewTournament();
+    await act(async () => settle());
+    expect(tournamentConfirmation()).toBeTruthy();
+    expect(screen.queryByText('Retired tournament error')).toBeNull();
+    expect(onStatusMessage).not.toHaveBeenCalledWith('Tournament created and schedule refreshed.');
+    expect(onRefresh).toHaveBeenCalledTimes(phase === 'refresh' ? 1 : 0);
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
   it('shows tournament game field errors without losing entered values', async () => {
+    vi.setSystemTime(new Date('2026-06-24T18:30'));
     scheduleServiceMocks.loadParentSchedule
       .mockResolvedValueOnce(buildStaffScheduleResult())
       .mockResolvedValueOnce(buildStaffScheduleResult());
@@ -3148,6 +3390,7 @@ describe('Schedule', () => {
     fireEvent.change(screen.getByLabelText('Game 1 opponent'), { target: { value: 'Tigers' } });
     fireEvent.change(screen.getByLabelText('Game 1 starts'), { target: { value: '2026-06-24T18:30' } });
     fireEvent.change(screen.getByLabelText('Game 1 ends'), { target: { value: '2026-06-24T20:00' } });
+    editTournament('Game 1 arrival', '2026-06-24T18:00');
     fireEvent.click(screen.getByRole('button', { name: /^create tournament$/i }));
 
     await waitFor(() => {
@@ -3165,6 +3408,7 @@ describe('Schedule', () => {
   });
 
   it('validates, submits, and reloads every game in a multi-game tournament block', async () => {
+    vi.setSystemTime(new Date('2026-06-24T18:30'));
     scheduleServiceMocks.loadParentSchedule
       .mockResolvedValueOnce(buildStaffScheduleResult())
       .mockResolvedValueOnce({
@@ -3239,6 +3483,7 @@ describe('Schedule', () => {
   });
 
   it('shows tournament save errors without refreshing or clearing the attempted block', async () => {
+    vi.setSystemTime(new Date('2026-06-24T18:30'));
     scheduleServiceMocks.loadParentSchedule.mockResolvedValueOnce(buildStaffScheduleResult());
     scheduleServiceMocks.createScheduledTournamentBlockForApp.mockRejectedValueOnce(new Error('Tournament save denied.'));
 
