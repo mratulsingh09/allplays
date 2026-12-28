@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { principalHasDeletionMarker } = require('./account-deletion-core.cjs');
 const {
   REPLAY_ARCHIVE_MIGRATION_CONTROL_PATH,
   getReplayClipYouTubeIdentityRecord,
@@ -54,8 +55,10 @@ function hasOwn(value, key) {
   return Object.prototype.hasOwnProperty.call(value || {}, key);
 }
 
+class ProjectionError extends Error {}
+
 function fail(code, message) {
-  const error = new Error(message);
+  const error = new ProjectionError(message);
   error.code = code;
   throw error;
 }
@@ -493,15 +496,23 @@ function createAthleteProfileProjectionSaveHandler({
           migrationControlSnap,
           boundaryControlSnap,
           mutationSnap,
+          operationSnap,
+          deletingAccount,
           ...identitySnaps
         ] = await Promise.all([
           transaction.get(profileRef),
           transaction.get(migrationControlRef),
           transaction.get(boundaryControlRef),
           transaction.get(mutationRef),
+          transaction.get(firestore.doc(`athleteProfilePrivacyOperations/${input.profileId}`)),
+          principalHasDeletionMarker(transaction, firestore, uid, { requireDefinite: true }),
           ...[...protectedByPath.keys()].map((path) => transaction.get(firestore.doc(path))),
           ...clipRecords.map((record) => transaction.get(firestore.doc(record.path)))
         ]);
+        if ([profileSnap, migrationControlSnap, boundaryControlSnap, mutationSnap, operationSnap,
+          ...identitySnaps].some((snapshot) => typeof snapshot?.exists !== 'boolean')) {
+          throw new Error('Profile save read was incomplete.');
+        }
         if (!profileSnap.exists) {
           throw new HttpsError(
             'failed-precondition',
@@ -511,6 +522,9 @@ function createAthleteProfileProjectionSaveHandler({
         const existing = profileSnap.data() || {};
         if (existing.parentUserId !== uid) {
           throw new HttpsError('permission-denied', 'You do not have permission to edit this athlete profile.');
+        }
+        if (operationSnap.exists || hasOwn(existing, 'mediaHold') || deletingAccount) {
+          fail('failed-precondition', 'Reload the saved profile and try again.');
         }
         const compatibilityBoundary = !migrationControlSnap.exists && !boundaryControlSnap.exists;
         const finalizedBoundary = migrationControlSnap.exists
@@ -532,6 +546,13 @@ function createAthleteProfileProjectionSaveHandler({
             'failed-precondition',
             'Reserve this athlete profile before saving it.'
           );
+        }
+
+        const savedPrivacy = hasOwn(existing, 'privacy') ? existing.privacy : 'private';
+        const reservationFields = ['parentUserId', 'mediaUploadReservation', 'privacy', 'createdAt', 'updatedAt'];
+        if (hasSavedProjection ? savedPrivacy !== input.profile.privacy
+          : savedPrivacy !== 'private' || Object.keys(existing).some((key) => !reservationFields.includes(key))) {
+          fail('failed-precondition', 'Reload the saved profile and try again.');
         }
 
         const storedMutation = getStoredMutation(existing);
@@ -625,7 +646,10 @@ function createAthleteProfileProjectionSaveHandler({
         };
       });
     } catch (error) {
-      throw toHttpsError(error, HttpsError);
+      if (error instanceof HttpsError || error instanceof ProjectionError) {
+        throw toHttpsError(error, HttpsError);
+      }
+      throw new HttpsError('unavailable', 'Athlete profile save failed. Try again.');
     }
   };
 }
