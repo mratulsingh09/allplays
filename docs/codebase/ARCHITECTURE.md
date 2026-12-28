@@ -116,7 +116,6 @@ The legacy basketball Match Report derives quarter scores from the existing auth
 
 The dormant linked-Final schedule API in `js/db.js` pins both canonical game records in a server transaction. Its session-bound baseline is single-use for a write attempt; an unconfirmed attempt requires a fresh open, not a fallback or replay.
 
-
 | Pattern | Where found | Why it exists |
 | --- | --- | --- |
 | Firebase singleton/config resolver | `js/firebase.js`, `js/firebase-runtime-config.js` | Share initialized SDK state across many static pages and hosts |

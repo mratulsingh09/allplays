@@ -336,13 +336,25 @@ function getTeamGameDocRef(teamId, gameId) {
     return doc(db, 'teams', teamId, 'games', gameId);
 }
 
-export const { openFinalSchedulePair, saveFinalSchedulePair } = createFinalSchedulePairWriter({
-    currentUser: () => auth.currentUser,
-    gameRef: getTeamGameDocRef,
-    transact: (operation) => runTransaction(db, operation),
-    Timestamp,
-    deleteField
-});
+let finalSchedulePairWriter;
+
+function getFinalSchedulePairWriter() {
+    return finalSchedulePairWriter ??= createFinalSchedulePairWriter({
+        currentUser: () => auth.currentUser,
+        gameRef: getTeamGameDocRef,
+        transact: (operation) => runTransaction(db, operation),
+        Timestamp,
+        deleteField
+    });
+}
+
+export async function openFinalSchedulePair(teamId, gameId) {
+    return getFinalSchedulePairWriter().openFinalSchedulePair(teamId, gameId);
+}
+
+export async function saveFinalSchedulePair(baseline, patch) {
+    return getFinalSchedulePairWriter().saveFinalSchedulePair(baseline, patch);
+}
 
 function getTeamGameCollectionRef(teamId) {
     return collection(db, `teams/${teamId}/games`);
