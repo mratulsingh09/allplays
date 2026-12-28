@@ -14,7 +14,7 @@ const firebaseMocks = vi.hoisted(() => ({
     query: vi.fn((collectionRef, ...constraints) => ({ collectionRef, constraints }))
 }));
 
-vi.mock('../../js/firebase.js?v=4433197', () => ({
+vi.mock('../../js/firebase.js?v=4433199', () => ({
     db: {},
     auth: { currentUser: null },
     storage: {},

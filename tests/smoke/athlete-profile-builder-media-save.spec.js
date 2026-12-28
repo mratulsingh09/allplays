@@ -160,6 +160,7 @@ export async function saveAthleteProfile(userId, draft, options = {}) {
     state.events.push('save:' + options.profileId);
     state.savedProfiles = [saved];
     state.profiles = { ...(state.profiles || {}), [saved.id]: saved };
+    if (state.persistProfiles) sessionStorage.setItem('smoke-profiles', JSON.stringify(state.profiles));
     return clone(saved);
 }
 
@@ -182,6 +183,8 @@ async function mockBuilderModules(page, scenario = {}) {
             shared: [],
             ...value
         };
+        const saved = value.persistProfiles && sessionStorage.getItem('smoke-profiles');
+        if (saved) window.__athleteProfileSmoke.profiles = JSON.parse(saved);
     }, scenario);
 
     await page.route('https://www.googletagmanager.com/**', (route) => route.fulfill({
@@ -351,3 +354,41 @@ for (const width of [390, 1280]) {
         await expect(page.locator('[data-clip-id] :is(a,img,video)')).toHaveCount(2);
     });
 }
+
+test('valid stored highlight destinations survive a legacy bio edit and reload', async ({ page, baseURL }) => {
+    const links = [
+        'https://media.example.test/watch?id=123',
+        "https://media.example.test/coach's-picks/goal.mp4",
+        'https://video.example.test/highlights/niños.mp4',
+        'https://[2001:db8::1]/clip'
+    ];
+    const destinations = links.map(url => new URL(url).href);
+    await mockBuilderModules(page, {
+        persistProfiles: true,
+        profiles: {
+            'profile-public-1': {
+                id: 'profile-public-1', privacy: 'public', athlete: { name: 'Pat Star' },
+                seasons: [{ seasonKey: 'team-1::player-1' }],
+                clips: links.map((url, i) => ({ id: 'clip-' + i, url, source: 'external', mediaType: 'link' }))
+            }
+        }
+    });
+    const publicUrl = buildUrl(baseURL, '/athlete-profile.html?profileId=profile-public-1');
+    const anchors = page.locator('[data-athlete-clip-card] a');
+    async function expectDestinations() {
+        await expect(anchors).toHaveCount(destinations.length);
+        expect(await anchors.evaluateAll(nodes => nodes.map(node => node.href))).toEqual(destinations);
+    }
+    await page.goto(publicUrl);
+    await expectDestinations();
+
+    await page.goto(buildUrl(baseURL, '/athlete-profile-builder.html?profileId=profile-public-1'));
+    await page.locator('#athlete-hometown').fill('Kansas City');
+    await page.locator('#save-profile-btn').click();
+    await expect(page.locator('#save-status')).toHaveText('Athlete profile saved.');
+    await page.reload();
+    await expect(page.locator('#athlete-hometown')).toHaveValue('Kansas City');
+
+    await page.goto(publicUrl);
+    await expectDestinations();
+});

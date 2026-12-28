@@ -301,6 +301,15 @@ describe('athlete profile helpers', () => {
         expect(normalizeAthleteProfileDraft({ athlete: {}, bio: {}, privacy: 'secret', clips: [] }).privacy).toBe('private');
     });
 
+    it.each([
+        'https://media.example.test/watch?id=123',
+        "https://media.example.test/coach's-picks/goal.mp4",
+        'https://video.example.test/highlights/niños.mp4',
+        'https://[2001:db8::1]/clip'
+    ])('preserves the normalized destination of an existing highlight: %s', (url) => {
+        expect(normalizeAthleteProfileClipUrl(url)).toBe(new URL(url).href);
+    });
+
     it('canonicalizes valid HTTP/HTTPS clip URLs and omits unsafe or malformed clip URLs (#4911)', () => {
         expect(normalizeAthleteProfileClipUrl(' https://example.com/clip ')).toBe('https://example.com/clip');
         expect(normalizeAthleteProfileClipUrl('http://example.com/watch?v=123')).toBe('http://example.com/watch?v=123');

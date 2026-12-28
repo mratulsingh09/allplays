@@ -10,7 +10,7 @@ const firebaseMocks = vi.hoisted(() => ({
     getDocs: vi.fn()
 }));
 
-vi.mock('../../js/firebase.js?v=4433197', () => ({
+vi.mock('../../js/firebase.js?v=4433199', () => ({
     db: {},
     auth: { currentUser: null },
     storage: {},

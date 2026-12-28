@@ -133,8 +133,8 @@ function getAthleteProfileProjectionRequestHash(profileId, profile) {
     .digest('hex');
 }
 
-// Match the Firestore clip grammar before URL parsing can repair malformed input.
-const CLIP_URL = /^https?:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?::[0-9]{1,5})?(?:[/?#][a-z0-9._~:/?#@!$&()*+,;=%-]*)?$/i;
+// Check the raw authority and path before URL parsing; the parser validates the IPv6 address.
+const CLIP_URL = /^[hH][tT][tT][pP][sS]?:\/\/(?:(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?|\[[0-9a-fA-F:.]+\])(?::[0-9]{1,5})?(?:[/?#][a-zA-Z0-9._~:/?#@!$&'()*+,;=%\u00a0-\u2027\u202a-\u{10ffff}-]*)?$/u;
 
 function validClipUrl(value) {
   // Validate without changing the projection bound to the submitted request hash.

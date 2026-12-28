@@ -340,6 +340,11 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('stored image URL rules en
 
         const unsafeUrls = [
             'http://invalid..example/path',
+            'https://[2001:::1]/clip',
+            'https://[1:2:3:4:5:6:7:8:9]/clip',
+            'https://[2001:db8::1]:65536/clip',
+            'https://user@[2001:db8::1]/clip',
+            'https://example.com/path\u0085text',
             'https://example.com:65536/',
             'https://example.com/' + 'a'.repeat(2048),
             'javascript:alert(1)',
@@ -369,4 +374,30 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('stored image URL rules en
             }))
         }));
     });
+
+    it('round-trips existing athleteProfiles highlights on create and a bio-only update', async () => {
+        const db = testEnv.authenticatedContext('owner-1', {
+            email: 'owner@example.com', email_verified: true
+        }).firestore();
+        const anonDb = testEnv.unauthenticatedContext().firestore();
+        const existingLinks = [
+            'https://media.example.test/watch?id=123',
+            "https://media.example.test/coach's-picks/goal.mp4",
+            'https://video.example.test/highlights/niños.mp4',
+            'https://[2001:db8::1]/clip',
+            'http://[::]:8080/clip',
+            'https://[1:2:3:4:5:6:7:8]/clip',
+            'https://[::ffff:192.0.2.1]/clip'
+        ];
+        const legacy = doc(db, 'athleteProfiles/legacy-links');
+        const clips = existingLinks.map(url => ({ url, source: 'external', mediaType: 'link' }));
+        await assertSucceeds(setDoc(legacy, { parentUserId: 'owner-1', privacy: 'public', clips }));
+        await assertSucceeds(updateDoc(legacy, { bio: { summary: 'Updated bio' } }));
+        await assertSucceeds(updateDoc(legacy, {
+            clips: clips.map(clip => ({ ...clip, url: new URL(clip.url).href }))
+        }));
+        const reloaded = await assertSucceeds(getDoc(doc(anonDb, 'athleteProfiles/legacy-links')));
+        expect(reloaded.data().clips.map(clip => clip.url)).toEqual(existingLinks.map(url => new URL(url).href));
+        await assertSucceeds(updateDoc(legacy, { clips: Array(10).fill({ url: existingLinks[3] }) }));
+    }, 15000);
 });

@@ -648,6 +648,21 @@ test('profile writer validates manual clips before persisting or reserving ident
   assert.equal(firestore.snapshot('athleteProfiles/profile-1').clips.length, 10);
 });
 
+test('profile writer preserves existing valid link destinations on a bio edit', async () => {
+  const links = [
+    'https://media.example.test/watch?id=123',
+    "https://media.example.test/coach's-picks/goal.mp4",
+    'https://video.example.test/highlights/niños.mp4',
+    'https://[2001:db8::1]/clip'
+  ];
+  const clips = links.map(url => ({ url, source: 'external', mediaType: 'link' }));
+  const { handler, firestore } = makeHandler();
+  await handler(requestFor(baseProfile({ clips, bio: { summary: 'Updated bio' } })), context());
+  const stored = firestore.snapshot('athleteProfiles/profile-1');
+  assert.deepEqual(stored.clips, clips);
+  assert.equal(stored.bio.summary, 'Updated bio');
+});
+
 test('generated clips allow replay-only entries but reject invalid media in matching summaries', () => {
   const input = (url) => {
     const gameClips = [{ id: 'generated', url }];

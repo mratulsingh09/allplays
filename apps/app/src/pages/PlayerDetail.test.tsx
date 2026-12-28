@@ -1315,6 +1315,42 @@ describe('PlayerDetail athlete profile season selection', () => {
     });
   });
 
+  it('retains saved highlight destinations when only the profile bio changes', async () => {
+    const links = [
+      'https://media.example.test/watch?id=123',
+      "https://media.example.test/coach's-picks/goal.mp4",
+      'https://video.example.test/highlights/niños.mp4',
+      'https://[2001:db8::1]/clip'
+    ];
+    const existing = buildDetailData().athleteProfile;
+    const athleteProfile = {
+      ...existing,
+      profile: {
+        id: 'profile-1',
+        athlete: { name: 'Sam Player' },
+        bio: {},
+        privacy: 'public',
+        seasons: [{ seasonKey: 'team-current::player-current' }],
+        clips: links.map((url, index) => ({ id: 'clip-' + index, source: 'external', mediaType: 'link', url }))
+      }
+    };
+    playerServiceMocks.loadParentPlayerDetail.mockResolvedValue(buildDetailData({ athleteProfile }));
+    playerServiceMocks.loadParentPlayerAthleteProfile.mockResolvedValue(athleteProfile);
+    renderPlayerDetail();
+
+    await screen.findByText('Sam Player');
+    fireEvent.click(screen.getByRole('button', { name: 'Profile' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Athlete Profile' }));
+    fireEvent.change(await screen.findByLabelText('Hometown'), { target: { value: 'Kansas City' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Publish Athlete Profile' }));
+
+    await waitFor(() => expect(playerServiceMocks.saveParentAthleteProfileDraft).toHaveBeenCalledTimes(1));
+    const { draft } = playerServiceMocks.saveParentAthleteProfileDraft.mock.calls[0][0];
+    expect(draft.bio.hometown).toBe('Kansas City');
+    expect(draft.privacy).toBe('public');
+    expect(draft.clips.map((clip: { url: string }) => clip.url)).toEqual(links.map((url) => new URL(url).href));
+  });
+
   it('falls back to the current linked season when season options are missing', async () => {
     playerServiceMocks.loadParentPlayerDetail.mockResolvedValue(
       buildDetailData({
