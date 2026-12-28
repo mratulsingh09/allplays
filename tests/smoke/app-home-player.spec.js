@@ -224,6 +224,8 @@ async function mockHomePlayerModules(page, { switchableSocialTargets = false, fa
                 export function rememberPendingInvite(code, type = 'parent') {
                     try { window.localStorage.setItem('pendingInvite', JSON.stringify({ code, type })); } catch {}
                 }
+                export function snapshotPendingInvite() { return null; }
+
                 export function readPendingInvite() { return { code: '', type: 'parent' }; }
                 export function clearPendingInvite() {}
                 export function getRouteForUser(user) { return user ? '/home' : '/auth'; }

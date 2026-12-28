@@ -24,6 +24,7 @@ const {
 } = require('./team-discovery-core.cjs');
 const { createInMemoryRateLimiter, getRequestIp } = require('./rate-limit.cjs');
 const { hasTeamAdminAccess } = require('./team-admin-access-core.cjs');
+const { createFinalGameCorrection } = require('./final-game-correction.cjs');
 const checkPublicOpportunityBrowseRateLimit = createInMemoryRateLimiter({
   windowMs: 60_000,
   maxRequests: 120,
@@ -718,6 +719,19 @@ const assertSensitiveEmailVerified = createVerifiedEmailSensitiveActionGuard({
     functions.config()?.security?.verified_email_mode ||
     'observe'
 });
+// Activation is a separate rollout after client and history checks.
+const FINAL_GAME_CORRECTIONS_ENABLED = false;
+const finalGameCorrection = createFinalGameCorrection({
+  enabled: FINAL_GAME_CORRECTIONS_ENABLED,
+  getSigningKey: () => process.env.FINAL_GAME_CORRECTION_SIGNING_KEY,
+  getAuth: () => admin.auth(),
+  firestore,
+  HttpsError: functions.https.HttpsError,
+  assertSensitiveEmailVerified
+});
+exports.beginFinalGameCorrection = functions.https.onCall(finalGameCorrection.begin);
+exports.saveFinalGameCorrection = functions.https.onCall(finalGameCorrection.save);
+
 const createNativeWebAuthToken = createNativeWebAuthTokenHandler({
   getAuth: () => admin.auth(),
   HttpsError: functions.https.HttpsError
