@@ -18,27 +18,8 @@
   <meta name="twitter:description" content="Keep families, coaches, and admins aligned with ALL PLAYS — team chat, RSVP, rideshare, and live-game chat.">
   <meta name="twitter:image" content="https://allplays.ai/img/logo_large.png">
 
-    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="css/tailwind.generated.css?v=1">
     <link rel="stylesheet" href="css/styles.css">
-    <script>
-      tailwind.config = {
-        theme: {
-          extend: {
-            colors: {
-              primary: {
-                50: '#eef2ff',
-                100: '#e0e7ff',
-                500: '#6366f1',
-                600: '#4f46e5',
-                700: '#4338ca',
-                800: '#3730a3',
-                900: '#312e81'
-              }
-            }
-          }
-        }
-      }
-    </script>
     <style>
       :root {
         --wf-bg: #f8fafc;
@@ -370,6 +351,7 @@
 <li>Use <code>@ALL PLAYS</code> when asking the assistant for help. For targeted delivery, use the recipient picker or open <strong>Conversations</strong>; person and group @ mentions are not supported.</li>
 <li>Open a conversation's mute control when you want to suppress live chat push notifications from that thread. Muting affects push delivery; it does not hide messages from the conversation.</li>
 <li>Use the notification bell or inbox sheet to review unread team activity, then tune category preferences for schedule, game-day, chat, fee, media, award, rideshare, officiating, and access notifications.</li>
+<li>In Messages, open the team conversation and choose New announcement to open Team Email. For full-team email, leave Also post to team chat checked to share it in chat too.</li>
 <li>For longer updates, open team email. Drafts, reusable templates, send history, and attachments are available for team-wide communication that should not be buried in chat.</li>
 </ol>
 <h3 id="path-b-rsvp-availability">Path B: RSVP Availability</h3>
@@ -441,8 +423,8 @@
     </main>
     <div id="footer-container"></div>
     <script type="module">
-      import { checkAuth } from './js/auth.js?v=4433223';
-      import { renderHeader, renderFooter } from './js/utils.js?v=443394';
+      import { checkAuth } from './js/auth.js?v=4433230';
+      import { renderHeader, renderFooter } from './js/utils.js?v=443401';
       renderHeader(document.getElementById('header-container'), null);
       renderFooter(document.getElementById('footer-container'));
       checkAuth((user) => {

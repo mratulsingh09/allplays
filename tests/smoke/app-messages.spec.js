@@ -135,6 +135,7 @@ async function mockMessagesModules(page, options = {}) {
         };
         window.__chatCalls = {
             sends: [],
+            emails: [],
             reactions: [],
             edits: [],
             deletes: [],
@@ -367,9 +368,9 @@ async function mockMessagesModules(page, options = {}) {
 
                 export async function loadChatTeamContext() {
                     return {
-                        team: { id: 'team-1', name: 'Bears', sport: 'Basketball' },
+                        team: { id: 'team-1', name: ${JSON.stringify(options.teamName || 'Bears')}, sport: 'Basketball', ownerId: ${options.canModerate !== false ? "'user-1'" : 'undefined'} },
                         profile: { fullName: 'Pat Parent', photoUrl: '' },
-                        canModerate: true
+                        canModerate: ${options.canModerate !== false}
                     };
                 }
 
@@ -388,17 +389,30 @@ async function mockMessagesModules(page, options = {}) {
                 }
 
                 export async function ensureStaffChatConversation() {
+                    if (${Boolean(options.deferStaffOpen)}) {
+                        const allowed = await new Promise((resolve) => { window.__finishStaffOpen = resolve; });
+                        if (!allowed) throw new Error('Simulated opening failure');
+                    }
                     return { id: 'group_role%3Astaff', type: 'group', name: 'Staff only', participantIds: ['user-1'], participantRoles: ['staff'] };
                 }
 
                 export async function loadChatRecipientOptions() {
+                    if (${Boolean(options.deferAndFailRecipients)} && !window.__recipientLoadDeferred) {
+                        window.__recipientLoadDeferred = true;
+                        await new Promise((resolve) => { window.__releaseRecipientLoad = resolve; });
+                        throw new Error('Recipient options offline');
+                    }
                     return [
                         { id: 'user:coach-1', name: 'Coach Jamie', detail: 'Staff' },
-                        { id: 'player:player-1', name: 'Pat', detail: '#9' }
+                        { id: 'player:player-1', name: ${JSON.stringify(options.playerLabel || 'Pat')}, detail: '#9' }
                     ];
                 }
 
                 export function subscribeToTeamChatMessages(teamId, conversationId, onMessages, onError) {
+                    if (${Boolean(options.deferStaffOpen)} && conversationId === 'group_role%3Astaff') {
+                        onMessages([], null);
+                        return { unsubscribe() {} };
+                    }
                     window.__chatCalls.subscriptions.push({ teamId, conversationId });
                     if (${Boolean(options.failFirstThreadLoad)}) {
                         window.__threadSubscriptionAttempts = (window.__threadSubscriptionAttempts || 0) + 1;
@@ -458,20 +472,28 @@ async function mockMessagesModules(page, options = {}) {
                     return true;
                 }
 
-                export async function sendTeamEmailMessage() {
-                    return { recipientCount: 1, status: 'queued' };
+                export async function sendTeamEmailMessage(input) {
+                    window.__chatCalls.emails.push(input);
+                    if (${Boolean(options.failFirstEmail)} && window.__chatCalls.emails.length === 1) {
+                        throw new Error('Email temporarily offline');
+                    }
+                    return { recipientCount: 1, status: 'queued', chatPostCreated: input.postToTeamChat };
                 }
 
                 export async function loadSentTeamEmails() {
                     return [];
                 }
 
+                export function mergeTeamEmailSavedItems(current, next) {
+                    return [...new Map([...current, ...next].map((item) => [item.id, item])).values()];
+                }
+
                 export async function loadTeamEmailDrafts() {
-                    return [];
+                    return { items: ${JSON.stringify(options.emailDrafts || [])}, nextCursor: null };
                 }
 
                 export async function loadTeamEmailTemplates() {
-                    return [];
+                    return { items: [], nextCursor: null };
                 }
 
                 export async function saveTeamEmailDraft(input) {
@@ -664,6 +686,10 @@ test('@visual messages inbox and team chat exercise real migrated chat UX', asyn
     await quickSwitcher.getByRole('button', { name: 'Switch to Staff only' }).click();
     await expect(page.getByRole('dialog', { name: 'Conversations' })).toHaveCount(0);
     await expect(quickSwitcher.getByRole('button', { name: 'Switch to Staff only' })).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByRole('button', { name: 'New announcement' })).toHaveCount(0);
+    await openStaffActions(page);
+    await expect(page.getByRole('menuitem', { name: 'Team Email' })).toBeVisible();
+    await staffActionsButton(page).click();
 
     await page.getByPlaceholder('Message Bears').fill('@ALL PLAYS who needs RSVP help?');
     await page.getByRole('button', { name: 'Send message' }).click();
@@ -709,6 +735,37 @@ test('@visual messages inbox and team chat exercise real migrated chat UX', asyn
         conversationId: 'team'
     });
 });
+
+for (const width of [320, 1440]) {
+    test(`Staff only opening is retryable and keeps the team draft at ${width}px`, async ({ page, baseURL }) => {
+        await page.setViewportSize({ width, height: 900 });
+        const url = appUrl(baseURL, '/messages/team-1');
+        await page.route('**/*', (route) => new URL(route.request().url()).origin === new URL(url).origin
+            ? route.fallback() : route.abort());
+        await mockMessagesModules(page, { deferStaffOpen: true });
+        await page.goto(url, { waitUntil: 'domcontentloaded' });
+        const pane = page.locator('.chat-window');
+        const staff = pane.getByRole('button', { name: 'Switch to Staff only' });
+        const team = pane.getByRole('button', { name: 'Switch to Bears Team Chat' });
+        const composer = pane.getByPlaceholder('Message Bears');
+        const activate = (key) => width === 320 ? staff.tap() : staff.press(key);
+        await activate('Enter');
+        await expect(staff).toBeDisabled();
+        await expect(team).toHaveAttribute('aria-pressed', 'true');
+        await composer.fill('Latest team draft');
+        await page.evaluate(() => window.__finishStaffOpen(false));
+        await expect(pane.getByRole('alert')).toHaveText('Unable to open staff chat. Please try again.');
+        await activate('Space');
+        await expect(staff).toBeDisabled();
+        await page.evaluate(() => window.__finishStaffOpen(true));
+        await expect(staff).toHaveAttribute('aria-pressed', 'true');
+        await expect(pane.getByText('No messages yet')).toBeVisible();
+        await expect(composer).toHaveValue('');
+        await expect.poll(() => page.evaluate(() => window.__chatCalls.sends)).toEqual([]);
+        await team.click();
+        await expect(composer).toHaveValue('Latest team draft');
+    });
+}
 
 test('messages team thread renders before deferred conversation hydration finishes', async ({ page, baseURL }) => {
     await mockMessagesModules(page, { conversationDelayMs: 1500 });
@@ -771,6 +828,233 @@ test('messages inbox stays interactive while previews hydrate on inbox and deskt
     await page.evaluate(() => window.__releaseChatPreviews());
     await expect(page.locator('.messages-list-pane')).toContainText('Coach Jamie: Practice packet is posted.', { timeout: 5000 });
     await expect(page.locator('.messages-list-pane')).toContainText('Coach Lee: Lineup card is ready.');
+});
+
+for (const width of [320, 1440]) {
+    test(`staff can open a new announcement with the keyboard at ${width}px`, async ({ page, baseURL }) => {
+        await page.setViewportSize({ width, height: 844 });
+        await page.route(/^https?:\/\//, (route) => {
+            if (new URL(route.request().url()).origin === new URL(appUrl(baseURL, '/messages')).origin) {
+                return route.fallback();
+            }
+            return route.abort();
+        });
+        await mockMessagesModules(page, { speech: true, teamName: 'A deliberately long synthetic team name' });
+        await page.goto(appUrl(baseURL, '/messages/team-1'), { waitUntil: 'domcontentloaded' });
+
+        const announcement = page.getByRole('button', { name: 'New announcement', exact: true });
+        const composer = page.getByPlaceholder('Message', { exact: true });
+        await waitForMessagesRoute(page, announcement);
+        await page.reload();
+        await expect(announcement).toBeVisible();
+        await expect(announcement).toHaveAccessibleDescription('Opens Team Email');
+        await expect(page.getByRole('button', { name: 'Send message' })).toBeDisabled();
+
+        for (const key of ['Enter', 'Space']) {
+            await openStaffActions(page);
+            for (const name of ['Add attachment', 'Voice to text', 'Open staff actions', 'New announcement']) {
+                const button = page.getByRole('button', { name, exact: true });
+                await expect(button).toBeInViewport({ ratio: 1 });
+                await button.click({ trial: true });
+            }
+            await staffActionsButton(page).focus();
+            await page.keyboard.press('Tab');
+            await expect(announcement).toBeFocused();
+            await expect(announcement).toHaveCSS('outline-style', 'solid');
+            await page.keyboard.press(key);
+            const email = page.getByRole('dialog', { name: 'Team Email', exact: true });
+            await expect(email).toHaveCount(1);
+            await expect(email).toBeVisible();
+            await expect(page.getByRole('menu', { name: 'Staff actions' })).toHaveCount(0);
+            await expect(announcement).toBeDisabled();
+            const crossPost = email.getByRole('checkbox', { name: 'Also post to team chat' });
+            await expect(crossPost).toBeChecked();
+            await crossPost.uncheck();
+            await expect(crossPost).not.toBeChecked();
+            await expect(email.getByRole('button', { name: 'Send email' })).toBeDisabled();
+            await email.getByRole('button', { name: 'Close Team Email' }).click();
+            await expect(composer).toHaveValue(key === 'Enter' ? '' : 'Unsent chat draft');
+            await composer.fill('Unsent chat draft');
+        }
+
+        expect(await page.evaluate(() => [window.__chatCalls.emails, window.__chatCalls.sends])).toEqual([[], []]);
+    });
+}
+
+test('announcement uses the existing email send and draft flow', async ({ page, baseURL }) => {
+    await page.route(/^https:\/\//, (route) => route.abort());
+    await mockMessagesModules(page, {
+        failFirstEmail: true,
+        emailDrafts: [{
+            id: 'selected-draft',
+            subject: 'Saved private draft',
+            body: 'For the selected player',
+            recipientIds: ['player:player-1'],
+            recipients: []
+        }]
+    });
+    await page.goto(appUrl(baseURL, '/messages/team-1'), { waitUntil: 'domcontentloaded' });
+    const composer = page.getByPlaceholder('Message Bears');
+    await waitForMessagesRoute(page, composer);
+    await composer.fill('Unsent chat draft');
+
+    const announcement = page.getByRole('button', { name: 'New announcement' });
+    const email = page.getByRole('dialog', { name: 'Team Email', exact: true });
+    const crossPost = email.getByRole('checkbox', { name: 'Also post to team chat' });
+    const subject = email.getByLabel('Subject');
+    const body = email.getByRole('textbox', { name: 'Message', exact: true });
+    const send = email.getByRole('button', { name: 'Send email' });
+    const close = email.getByRole('button', { name: 'Close Team Email' });
+
+    await openStaffActions(page);
+    await page.getByRole('menuitem', { name: 'Team Email' }).click();
+    const draft = email.getByRole('button', { name: /Saved private draft/ });
+    for (const reopen of [false, true]) {
+        if (reopen) await announcement.click();
+        await draft.click();
+        await expect(subject).toHaveValue('Saved private draft');
+        await expect(body).toHaveValue('For the selected player');
+        await expect(email).toContainText('Audience: Pat (#9)');
+        await expect(crossPost).toHaveCount(0);
+        await close.click();
+        await expect(composer).toHaveValue('Unsent chat draft');
+    }
+    expect(await page.evaluate(() => window.__chatCalls.emails)).toEqual([]);
+
+    await announcement.click();
+    await email.getByRole('button', { name: 'Edit audience' }).click();
+    const audience = page.getByRole('dialog', { name: 'Message audience' });
+    await audience.getByRole('button', { name: /Full team/ }).click();
+    await expect(audience).toBeHidden();
+    await expect(crossPost).toBeChecked();
+    await subject.fill('Schedule update');
+    await body.fill('   ');
+    await expect(send).toBeDisabled();
+    await body.fill('Practice starts at six.');
+    await send.click();
+    await expect(email.getByText('Email temporarily offline')).toBeVisible();
+    await expect(subject).toHaveValue('Schedule update');
+    await expect(body).toHaveValue('Practice starts at six.');
+    await send.click();
+    await expect(email.getByText('Queued 1 recipient for backend email delivery and posted to team chat.')).toBeVisible();
+    await close.click();
+
+    await announcement.click();
+    await expect(crossPost).toBeChecked();
+    await crossPost.uncheck();
+    await subject.fill('Email only');
+    await body.fill('Read this in your inbox.');
+    await send.click();
+    await expect(email.getByText('Queued 1 recipient for backend email delivery. No team chat post was created.')).toBeVisible();
+    const results = await page.evaluate(() => window.__chatCalls);
+    expect(results.emails.map(({ targetType, postToTeamChat }) => [targetType, postToTeamChat])).toEqual([
+        ['full_team', true], ['full_team', true], ['full_team', false]
+    ]);
+    expect(results.sends).toEqual([]);
+});
+
+test('ordinary team chat does not offer the announcement shortcut', async ({ page, baseURL }) => {
+    await page.route(/^https:\/\//, (route) => route.abort());
+    await mockMessagesModules(page, { canModerate: false });
+    await page.goto(appUrl(baseURL, '/messages/team-1'), { waitUntil: 'domcontentloaded' });
+    const composer = page.getByPlaceholder('Message Bears');
+    await waitForMessagesRoute(page, composer);
+    await expect(page.getByRole('button', { name: 'New announcement' })).toHaveCount(0);
+    await expect(staffActionsButton(page)).toHaveCount(0);
+    await composer.fill('Ordinary chat draft');
+    await expect(page.getByRole('button', { name: 'Send message' })).toBeEnabled();
+});
+
+for (const width of [390, 1440]) {
+    test(`editing Team Email keeps Team Chat unchanged at ${width}px`, async ({ page, baseURL }) => {
+        await page.setViewportSize({ width, height: 844 });
+        await page.route(/^https:\/\//, (route) => route.abort());
+        await mockMessagesModules(page);
+        await page.goto(appUrl(baseURL, '/messages/team-1'), { waitUntil: 'domcontentloaded' });
+        await waitForMessagesRoute(page, staffActionsButton(page));
+
+        const composer = page.getByPlaceholder('Message Bears');
+        await composer.fill('Unsent team update');
+        await openStaffActions(page);
+        await page.getByRole('menuitem', { name: 'Team Email' }).click();
+        const email = page.getByRole('dialog', { name: 'Team Email' });
+        await email.getByRole('button', { name: 'Edit audience' }).click();
+        const picker = page.getByRole('dialog', { name: 'Message audience' });
+        await picker.getByRole('button', { name: /Selected members/ }).click();
+        await picker.getByRole('checkbox', { name: /Pat/ }).check();
+        await expect(page.getByText('Direct message · Bears', { exact: true })).toHaveCount(0);
+        await expect(page.locator('.chat-messages-scroll')).toContainText('Latest ride update.');
+        await expect(composer).toHaveValue('Unsent team update');
+        await picker.getByRole('button', { name: 'Done' }).click();
+        await expect(email).toContainText('Audience: Pat (#9)');
+        await email.getByLabel('Subject').fill('Unsent email');
+        await email.getByLabel('Message', { exact: true }).fill('Unsent email body');
+        await email.getByRole('button', { name: 'Edit audience' }).click();
+        await picker.getByRole('checkbox', { name: /Pat/ }).uncheck();
+        await expect(picker.getByRole('button', { name: 'Done' })).toBeDisabled();
+        await page.keyboard.press('Escape');
+        await expect(email.getByRole('button', { name: 'Edit audience' })).toBeFocused();
+        await expect(email).toContainText('Choose at least one selected member before saving or sending email.');
+        await expect(email.getByRole('button', { name: 'Save draft' })).toBeDisabled();
+        await expect(email.getByRole('button', { name: 'Send email' })).toBeDisabled();
+        await email.getByRole('button', { name: 'Close Team Email' }).click();
+        await page.getByRole('button', { name: 'Bears Team Chat', exact: true }).first().click();
+        const conversations = page.getByRole('dialog', { name: 'Conversations' });
+        await conversations.getByRole('button', { name: 'Bears Team Chat Team conversation' }).click();
+        if (await conversations.isVisible()) await conversations.getByRole('button', { name: 'Close Conversations' }).click();
+        await openAudienceSheet(page, 'Full team');
+        await expect(picker.locator('input:checked')).toHaveCount(0);
+        await picker.getByRole('button', { name: 'Close Message audience' }).click();
+        await expect(composer).toHaveValue('Unsent team update');
+    });
+}
+
+test('announcement loads one email sheet and can retry an offline audience on mobile', async ({ page, baseURL }) => {
+    const playerLabel = 'Synthetic player with a deliberately long roster label for the mobile audience picker';
+    await page.route(/^https:\/\//, (route) => route.abort());
+    await mockMessagesModules(page, { deferAndFailRecipients: true, playerLabel });
+    let releaseSheet;
+    const sheetGate = new Promise((resolve) => { releaseSheet = resolve; });
+    await page.route(/\/TeamEmailSheet\.tsx(\?.*)?$/, async (route) => {
+        await sheetGate;
+        await route.fallback();
+    });
+
+    try {
+        await page.goto(appUrl(baseURL, '/messages/team-1'), { waitUntil: 'domcontentloaded' });
+        await waitForMessagesRoute(page, staffActionsButton(page));
+        const announcement = page.getByRole('button', { name: 'New announcement' });
+        await announcement.click();
+        const loading = page.getByRole('dialog', { name: 'Team Email' }).getByText('Loading Team Email...');
+        await expect(loading).toBeVisible();
+        await expect(announcement).toBeDisabled();
+        await expect(page.getByRole('dialog')).toHaveCount(1);
+    } finally {
+        releaseSheet();
+    }
+
+    const email = page.getByRole('dialog', { name: 'Team Email' });
+    const edit = email.getByRole('button', { name: 'Edit audience' });
+    await edit.click();
+    const picker = page.getByRole('dialog', { name: 'Message audience' });
+    await picker.getByRole('button', { name: /Selected members/ }).click();
+    await expect(picker.getByText('Loading recipient options...')).toBeVisible();
+    await page.evaluate(() => window.__releaseRecipientLoad());
+    await expect(picker.getByText('Recipient options offline')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(edit).toBeFocused();
+    await edit.click();
+    const retry = picker.getByRole('button', { name: 'Retry recipient load' });
+    if (await retry.isVisible()) await retry.click();
+    const player = picker.getByRole('checkbox', { name: new RegExp(playerLabel) });
+    await player.focus();
+    await page.keyboard.press('Space');
+    await expect(page.getByRole('dialog')).toHaveCount(1);
+    await picker.getByRole('button', { name: 'Done' }).click();
+    await expect(email).toContainText(`Audience: ${playerLabel} (#9)`);
+    await expect(edit).toBeFocused();
+    await email.getByRole('button', { name: 'Close Team Email' }).click();
+    await expectAudienceSummary(page, 'Full team');
 });
 
 test('messages selected-member, dictation, and validation flows stay usable on mobile', async ({ page, baseURL }) => {
@@ -916,6 +1200,23 @@ test('messages defer offscreen media requests until scroll or video interaction'
 
 test.describe('desktop messages workspace', () => {
     test.use({ viewport: { width: 1440, height: 900 }, hasTouch: false });
+
+    test('restores the pinned chat draft after clearing search', async ({ page, baseURL }) => {
+        await mockMessagesModules(page);
+        await page.goto(appUrl(baseURL, '/messages/team-1'), { waitUntil: 'domcontentloaded' });
+
+        const pane = page.locator('.messages-chat-pane');
+        const composer = pane.getByRole('textbox');
+        await composer.fill('Unsent practice update');
+
+        await page.getByPlaceholder('Search conversations').fill('Falcons');
+        await expect(pane.getByText('No open chat matches "Falcons"')).toBeVisible();
+        await expect(pane.locator('textarea')).toBeHidden();
+
+        await pane.getByRole('button', { name: 'Clear search' }).click();
+        await expect(composer).toBeVisible();
+        await expect(composer).toHaveValue('Unsent practice update');
+    });
 
     test('keeps inbox, thread, and composer inside the browser workspace', async ({ page, baseURL }) => {
         await mockMessagesModules(page);

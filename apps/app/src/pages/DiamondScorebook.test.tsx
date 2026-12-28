@@ -9,6 +9,8 @@ import {
   createDiamondLedger,
   executeDiamondCommand,
   reduceDiamondEvent,
+  replayDiamondLedger,
+  projectDiamondStats,
   type DiamondCommand as DomainDiamondCommand,
   type DiamondCommandPayloadMap,
   type DiamondCommandType as DomainDiamondCommandType,
@@ -27,6 +29,9 @@ import type {
 const dictationMocks = vi.hoisted(() => ({
   startNativeSpeechDictation: vi.fn()
 }));
+
+// Do not start the legacy image module's anonymous Firebase sign-in in this scorer fixture.
+vi.mock('../../../../js/firebase-images.js?v=18', () => ({ imageStorage: {}, ensureImageAuth: vi.fn(), requireImageAuth: vi.fn() }));
 
 vi.mock('../lib/dictation', () => ({
   appendDictationTranscript: (current: string, transcript: string) => `${current.trim()} ${transcript.trim()}`.trim(),
@@ -1190,6 +1195,9 @@ describe('DiamondScorebook', () => {
     const scoringRunner = destination.closest('fieldset')!;
     const cause = within(scoringRunner).getByLabelText(/Third .* cause/);
     const rbi = within(scoringRunner).getByRole('checkbox', { name: 'Credit RBI' });
+    expect(cause).toHaveValue('other');
+    expect(rbi).not.toBeChecked();
+    fireEvent.click(rbi);
     expect(rbi).toBeChecked();
 
     fireEvent.change(cause, { target: { value: 'wild_pitch' } });
@@ -2296,6 +2304,348 @@ describe('DiamondScorebook', () => {
     expect(fixture.submitCommand).not.toHaveBeenCalled();
     expect(fixture.client.enqueue).not.toHaveBeenCalled();
   });
+
+  it.each([false, true])('confirms a routine third-out strikeout (destination edited: %s)', async (editDestination) => {
+    const snapshot = buildSnapshot({
+      inning: { ...buildSnapshot().inning, outs: 2 },
+      bases: { first: null, second: null, third: null }
+    });
+    const fixture = createClient(snapshot);
+    renderScorebook(snapshot, fixture);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Strikeout' }));
+    const dialog = screen.getByRole('dialog', { name: 'Review Strikeout' });
+    if (editDestination) {
+      const destination = within(dialog).getByLabelText(/Batter .* destination/);
+      fireEvent.change(destination, { target: { value: 'first' } });
+      fireEvent.change(within(dialog).getByLabelText(/Batter .* cause/), { target: { value: 'wild_pitch' } });
+      fireEvent.change(destination, { target: { value: 'out' } });
+    }
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Confirm play' }));
+    await waitFor(() => expect(fixture.submitCommand).toHaveBeenCalledTimes(1));
+    expect(fixture.createCommand).toHaveBeenCalledTimes(1);
+    expect(fixture.createCommand).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'record_plate_appearance',
+        payload: expect.objectContaining({
+          result: 'strikeout',
+          batterAdvance: expect.objectContaining({ to: 'out', cause: 'other', outKind: 'strikeout' }),
+          runnerAdvances: [],
+          outsOnPlay: 1
+        })
+      })
+    );
+  });
+
+  it.each(
+    (['full', 'quick'] as const).flatMap((mode) =>
+      (['single', 'double', 'triple', 'loaded', 'third-out', 'passed-ball'] as const).map((scenario) => ({ mode, scenario }))
+    )
+  )('scores a $mode strikeout with $scenario from review through ledger replay', async ({ mode, scenario }) => {
+    let ledger = createDiamondLedger({
+      teamId: 'team-1',
+      gameId: 'game-1',
+      rulesProfileId: 'baseball-youth',
+      rulesProfileVersion: 1,
+      captureMode: mode
+    });
+    let sequence = 0;
+    const execute = (command: DomainDiamondCommand) => {
+      sequence += 1;
+      const execution = executeDiamondCommand(ledger, command, {
+        actorUid: 'coach-1',
+        eventId: `strikeout-test-${sequence}`,
+        serverTimestampMs: 1_788_000_000_000 + sequence
+      });
+      ledger = execution.ledger;
+      return execution.result;
+    };
+    const setup = <K extends DomainDiamondCommandType>(type: K, payload: DiamondCommandPayloadMap[K]) => {
+      const result = execute({
+        schemaVersion: DIAMOND_SCHEMA_VERSION,
+        commandId: `10000000-0000-4000-8000-${String(sequence + 1).padStart(12, '0')}`,
+        teamId: 'team-1',
+        gameId: 'game-1',
+        expectedRevision: ledger.state.revision,
+        rulesProfileId: 'baseball-youth',
+        rulesProfileVersion: 1,
+        type,
+        payload
+      } as DomainDiamondCommand);
+      expect(result, result.rejection?.message).toMatchObject({ outcome: 'accepted' });
+    };
+    const away = Array.from({ length: 6 }, (_, index) => ({ playerId: `away-${index + 1}`, slot: index + 1 }));
+    const home = [
+      { playerId: 'starter', slot: 1 },
+      { playerId: 'reliever', slot: 2 }
+    ];
+    setup('activate', { initialScorerUid: 'coach-1', captureMode: mode });
+    setup('set_lineup', { side: 'away', entries: away });
+    setup('set_lineup', { side: 'home', entries: home });
+    setup('set_defensive_alignment', {
+      side: 'home',
+      assignments: [
+        { position: 'P', playerId: 'starter' },
+        { position: 'C', playerId: 'reliever' }
+      ]
+    });
+    setup('set_defensive_alignment', { side: 'away', assignments: [{ position: 'P', playerId: 'away-1' }] });
+    setup('start', {});
+    const reach = scenario === 'third-out' ? 'walk' : scenario === 'double' || scenario === 'triple' ? scenario : 'single';
+    const base = reach === 'double' ? 'second' : reach === 'triple' ? 'third' : 'first';
+    for (let index = 0; index < (scenario === 'loaded' ? 3 : 1); index += 1) {
+      setup('record_plate_appearance', {
+        batterId: away[index]!.playerId,
+        pitcherId: 'starter',
+        result: reach,
+        batterAdvance: { to: base, cause: reach === 'walk' ? 'walk' : 'batted_ball' },
+        runnerAdvances: [
+          ...(index >= 1 ? [{ runnerId: away[index - 1]!.playerId, from: 'first', to: 'second', cause: 'batted_ball' } as const] : []),
+          ...(index === 2 ? [{ runnerId: 'away-1', from: 'second', to: 'third', cause: 'batted_ball' } as const] : [])
+        ],
+        outsOnPlay: 0
+      });
+    }
+    const heldMoves = (state: DiamondGameState): DiamondCommandPayloadMap['record_plate_appearance']['runnerAdvances'][number][] =>
+      (['third', 'second', 'first'] as const).flatMap((from) =>
+        state.bases[from] ? [{ runnerId: state.bases[from].runnerId, from, to: 'stay', cause: 'other' } as const] : []
+      );
+    if (scenario === 'third-out') {
+      for (const batterId of ['away-2', 'away-3']) {
+        setup('record_plate_appearance', {
+          batterId,
+          pitcherId: 'starter',
+          result: 'fly_out',
+          batterAdvance: { to: 'out', outKind: 'catch', cause: 'batted_ball' },
+          runnerAdvances: heldMoves(ledger.state),
+          outsOnPlay: 1
+        });
+      }
+    }
+    setup('set_defensive_alignment', {
+      side: 'home',
+      assignments: [
+        { position: 'P', playerId: 'reliever' },
+        { position: 'C', playerId: 'starter' }
+      ]
+    });
+    const snapshotFromState = (state: DiamondGameState) => {
+      const side = state.inning.half === 'top' ? 'away' : 'home';
+      const lineup = side === 'away' ? away : home;
+      const runner = (from: 'first' | 'second' | 'third') => {
+        const item = state.bases[from];
+        return (
+          item && {
+            playerId: item.runnerId,
+            name: item.runnerId,
+            number: null,
+            responsiblePitcherId: item.chargedToPitcherId,
+            reachedOnEventId: item.reachedOnEventId,
+            courtesyForPlayerId: item.courtesyForPlayerId
+          }
+        );
+      };
+      const player = (playerId: string) => ({ playerId, name: playerId, number: null });
+      return buildSnapshot({
+        revision: state.revision,
+        checkpointHash: checkpointForRevision(state.revision),
+        captureMode: mode,
+        inning: state.inning,
+        score: state.score,
+        nextBatterSlot: state.nextBatterSlot,
+        bases: { first: runner('first'), second: runner('second'), third: runner('third') },
+        currentBatter: player(lineup[state.nextBatterSlot[side]]!.playerId),
+        currentPitcher: player(side === 'away' ? 'reliever' : 'away-1'),
+        lineups: {
+          away: away.map((entry) => ({ ...player(entry.playerId), ...entry })),
+          home: home.map((entry) => ({ ...player(entry.playerId), ...entry }))
+        },
+        battingLineup: lineup.map((entry) => ({ ...player(entry.playerId), ...entry })),
+        completeness: { ...buildSnapshot().completeness, authoritativeRevision: state.revision }
+      });
+    };
+    const before = ledger.state;
+    const snapshot = snapshotFromState(before);
+    const fixture = createClient(snapshot);
+    vi.mocked(fixture.client.load).mockImplementation(async () => snapshotFromState(ledger.state));
+    fixture.submitCommand.mockImplementation(async (command) => {
+      const domain = { ...command, rulesProfileId: 'baseball-youth' } as unknown as DomainDiamondCommand;
+      if (domain.type === 'record_plate_appearance' && domain.payload.runnerAdvances.length > 0) {
+        const unchanged = ledger;
+        const rejected = execute({
+          ...domain,
+          payload: {
+            ...domain.payload,
+            runnerAdvances: domain.payload.runnerAdvances.map((advance) => ({ ...advance, cause: 'batted_ball' }))
+          }
+        });
+        expect(rejected.rejection?.code).toBe('runner-cause-result-mismatch');
+        expect(ledger).toBe(unchanged);
+      }
+      const result = execute(domain);
+      if (result.outcome === 'rejected') throw new Error(result.rejection?.message || 'Strikeout fixture command rejected.');
+      const next = snapshotFromState(ledger.state);
+      return {
+        outcome: result.outcome,
+        revision: next.revision,
+        eventId: result.eventId ?? null,
+        snapshot: next,
+        completeness: next.completeness
+      };
+    });
+    const rendered = renderScorebook(snapshot, fixture);
+    const openStrikeout = () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Strikeout' }));
+      return within(screen.getByRole('dialog', { name: 'Review Strikeout' }));
+    };
+    const review = openStrikeout();
+    const expectedMoves = heldMoves(before);
+    expect(review.getAllByLabelText(/ destination$/)).toHaveLength(expectedMoves.length + 1);
+    expect(review.getByLabelText(/Batter .* destination/)).toHaveValue('out');
+    expect(review.getByLabelText(/Batter .* cause/)).toHaveValue('other');
+    for (const { from } of expectedMoves) {
+      expect(review.getByLabelText(new RegExp(`^${from} .* destination$`, 'i'))).toHaveValue('stay');
+      expect(review.getByLabelText(new RegExp(`^${from} .* cause$`, 'i'))).toHaveValue('other');
+    }
+    if (scenario === 'passed-ball') {
+      const destination = review.getByLabelText(/First .* destination/);
+      fireEvent.change(destination, { target: { value: 'second' } });
+      fireEvent.change(destination, { target: { value: 'stay' } });
+      expect(review.getByLabelText(/First .* cause/)).toHaveValue('other');
+      fireEvent.change(destination, { target: { value: 'second' } });
+      fireEvent.change(review.getByLabelText(/First .* cause/), { target: { value: 'passed_ball' } });
+      expectedMoves.splice(0, 1, { ...expectedMoves[0]!, to: 'second', cause: 'passed_ball' });
+    }
+    const confirm = review.getByRole('button', { name: 'Confirm play' });
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    await waitFor(() => expect(fixture.submitCommand).toHaveBeenCalledTimes(1));
+    const [submitted] = fixture.submitCommand.mock.calls[0]!;
+    const batterId = snapshot.currentBatter!.playerId;
+    expect(submitted).toMatchObject({
+      type: 'record_plate_appearance',
+      payload: {
+        batterId,
+        pitcherId: 'reliever',
+        result: 'strikeout',
+        batterAdvance: { to: 'out', cause: 'other', outKind: 'strikeout' },
+        runnerAdvances: expectedMoves,
+        outsOnPlay: 1,
+        runsBattedIn: 0
+      }
+    });
+    expect(ledger.state.revision).toBe(before.revision + 1);
+    expect(ledger.state.inning.outs).toBe(before.inning.outs + 1);
+    expect(ledger.state.score).toEqual(before.score);
+    expect(ledger.state.nextBatterSlot.away).toBe(before.nextBatterSlot.away + 1);
+    expect(ledger.state.bases).toEqual(
+      scenario === 'passed-ball'
+        ? {
+            first: null,
+            second: { ...before.bases.first, reachedOnEventId: ledger.events[ledger.events.length - 1]!.eventId },
+            third: null
+          }
+        : before.bases
+    );
+    const command = { ...submitted, rulesProfileId: 'baseball-youth' } as unknown as DomainDiamondCommand;
+    const recorded = ledger;
+    expect(execute(command).outcome).toBe('duplicate');
+    expect(execute({ ...command, commandId: '20000000-0000-4000-8000-000000000001' }).rejection?.code).toBe('stale-revision');
+    expect(ledger).toBe(recorded);
+
+    if (scenario === 'third-out') {
+      fireEvent.click(await screen.findByRole('button', { name: 'Advance to bottom 1' }));
+      await screen.findByText(/Half inning advanced\. Authoritative revision/);
+      expect(ledger.state.inning).toMatchObject({ half: 'bottom', outs: 0 });
+      expect(ledger.state.bases).toEqual({ first: null, second: null, third: null });
+    } else {
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Strikeout' })).toBeEnabled());
+    }
+    const reloaded = replayDiamondLedger(ledger).state;
+    expect(reloaded).toEqual(ledger.state);
+    expect(reloaded.score).toEqual(before.score);
+    const stats = projectDiamondStats(ledger);
+    expect(stats.players[batterId]!.raw.batting).toMatchObject({ SO: 1, RBI: 0 });
+    expect(stats.players.reliever!.raw.pitching.SO).toBe(1);
+
+    const next = snapshotFromState(ledger.state);
+    if (scenario === 'third-out') {
+      const nextReview = openStrikeout();
+      expect(nextReview.getByLabelText(/Batter .* starter destination/)).toHaveValue('out');
+      expect(nextReview.getAllByLabelText(/ destination$/)).toHaveLength(1);
+      fireEvent.click(nextReview.getByRole('button', { name: 'Confirm play' }));
+      await waitFor(() => expect(fixture.submitCommand).toHaveBeenCalledTimes(3));
+      expect(fixture.submitCommand.mock.calls[2]![0].payload).toMatchObject({ batterId: 'starter', runnerAdvances: [] });
+      rendered.unmount();
+      renderScorebook(snapshotFromState(reloaded));
+      expect(openStrikeout().getAllByLabelText(/ destination$/)).toHaveLength(1);
+    } else {
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Review Strikeout' })).not.toBeInTheDocument());
+      const nextReview = openStrikeout();
+      expect(nextReview.getByLabelText(`Batter · ${next.currentBatter!.playerId} destination`)).toHaveValue('out');
+      expect(nextReview.getAllByLabelText(/ destination$/)).toHaveLength(expectedMoves.length + 1);
+    }
+  });
+
+  it.each([true, false])(
+    'preserves explicit causes and defaults only missing causes in strikeout corrections (retarget: %s)',
+    async (retarget) => {
+      const snapshot = buildSnapshot();
+      const history = buildPrivateHistoryItems();
+      history[6] = buildPrivateEvent('event-7', 7, {
+        payload: {
+          batterId: 'batter-1',
+          pitcherId: 'pitcher-1',
+          result: 'strikeout',
+          batterAdvance: { to: 'out', cause: 'other', outKind: 'strikeout' },
+          runnerAdvances: [
+            { runnerId: 'runner-3', from: 'third', to: 'stay' },
+            { runnerId: 'runner-1', from: 'first', to: 'second', cause: 'passed_ball' }
+          ],
+          outsOnPlay: 1,
+          runsBattedIn: 0
+        }
+      });
+      const fixture = createClient(snapshot);
+      fixture.loadPrivateHistory.mockResolvedValue(buildPrivateHistoryWindow(history, 7));
+      renderScorebook(snapshot, fixture);
+      fireEvent.click(screen.getByRole('button', { name: 'Load recent private history' }));
+      await screen.findByText(/Complete private history: 7 canonical events/);
+      fireEvent.change(screen.getByLabelText('Correction reason'), { target: { value: 'Verify runner advances.' } });
+      fireEvent.click(screen.getAllByRole('button', { name: 'Replace PA' })[0]!);
+      const review = within(screen.getByRole('dialog', { name: 'Review Strikeout replacement' }));
+      expect(review.getByLabelText(/Third .* cause/)).toHaveValue('other');
+      expect(review.getByLabelText(/First .* cause/)).toHaveValue('passed_ball');
+
+      if (retarget) {
+        const result = review.getByLabelText('Play result');
+        const firstDestination = review.getByLabelText(/First .* destination/);
+        const firstCause = review.getByLabelText(/First .* cause/);
+        for (const next of ['single', 'strikeout', 'single']) {
+          fireEvent.change(result, { target: { value: next } });
+          expect(firstDestination).toHaveValue(next === 'single' ? 'second' : 'stay');
+          expect(firstCause).toHaveValue(next === 'single' ? 'batted_ball' : 'other');
+        }
+      } else {
+        fireEvent.click(review.getByRole('button', { name: 'Confirm correction' }));
+        await waitFor(() => expect(fixture.submitCommand).toHaveBeenCalledTimes(1));
+        expect(fixture.submitCommand.mock.calls[0]![0]).toMatchObject({
+          type: 'supersede_event',
+          payload: {
+            replacement: {
+              payload: {
+                runnerAdvances: [
+                  { runnerId: 'runner-3', from: 'third', to: 'stay', cause: 'other' },
+                  { runnerId: 'runner-1', from: 'first', to: 'second', cause: 'passed_ball' }
+                ]
+              }
+            }
+          }
+        });
+      }
+    }
+  );
 
   it.each(['Strikeout', 'Dropped third strike'])('blocks a live %s reach with first occupied and fewer than two outs', (outcome) => {
     const snapshot = buildSnapshot({ inning: { ...buildSnapshot().inning, outs: 1 } });
@@ -4560,7 +4910,7 @@ describe('DiamondScorebook', () => {
     expect(fixture.createCommand).toHaveBeenCalledWith(expect.objectContaining({ type: 'start', payload: {} }));
   });
 
-  it('builds empty home and away lineups, preserves a secure manual ID through reorder, then unlocks Start', async () => {
+  it('builds empty home and away lineups, preserves unnumbered manual IDs through refresh and reorder, then unlocks Start', async () => {
     const snapshot = buildSnapshot({
       lifecycle: 'ready',
       currentBatter: null,
@@ -4572,6 +4922,10 @@ describe('DiamondScorebook', () => {
       bases: { first: null, second: null, third: null }
     });
     const fixture = createClient(snapshot);
+    const homeManualId = 'manual:22345678-1234-4234-9234-123456789abc';
+    vi.mocked(fixture.client.createSecureId)
+      .mockReturnValueOnce('12345678-1234-4234-9234-123456789abc')
+      .mockReturnValueOnce(homeManualId.slice('manual:'.length));
     renderScorebook(snapshot, fixture);
 
     const start = screen.getByRole('button', { name: 'Start game' });
@@ -4581,13 +4935,16 @@ describe('DiamondScorebook', () => {
     fireEvent.click(within(away).getByRole('button', { name: 'Add' }));
     fireEvent.click(within(away).getByText('Add manual opponent/player'));
     fireEvent.change(within(away).getByLabelText('Name'), { target: { value: 'Guest Nine' } });
-    fireEvent.change(within(away).getByLabelText('Number'), { target: { value: '9' } });
     fireEvent.click(within(away).getByRole('button', { name: 'Add manual player' }));
     fireEvent.click(within(away).getByRole('button', { name: 'Move Guest Nine up' }));
 
     const home = screen.getByRole('group', { name: 'Home · Bears' });
     fireEvent.change(within(home).getByLabelText('Add roster player to Bears'), { target: { value: 'batter-1' } });
     fireEvent.click(within(home).getByRole('button', { name: 'Add' }));
+    fireEvent.click(within(home).getByText('Add manual opponent/player'));
+    fireEvent.change(within(home).getByLabelText('Name'), { target: { value: 'Home Guest' } });
+    fireEvent.change(within(home).getByLabelText('Number'), { target: { value: '   ' } });
+    fireEvent.click(within(home).getByRole('button', { name: 'Add manual player' }));
 
     fireEvent.click(within(away).getByRole('button', { name: 'Save away lineup' }));
     await waitFor(() => expect(fixture.submitCommand).toHaveBeenCalledTimes(1), { timeout: 5_000 });
@@ -4605,7 +4962,6 @@ describe('DiamondScorebook', () => {
               slot: 1,
               playerId: 'manual:12345678-1234-4234-9234-123456789abc',
               displayName: 'Guest Nine',
-              jerseyNumber: '9',
               starter: true,
               battingRole: 'regular'
             },
@@ -4632,38 +4988,117 @@ describe('DiamondScorebook', () => {
               jerseyNumber: '12',
               starter: true,
               battingRole: 'regular'
+            },
+            {
+              slot: 2,
+              playerId: homeManualId,
+              displayName: 'Home Guest',
+              starter: true,
+              battingRole: 'regular'
             }
           ]
         }
       })
     ]);
-    expect(fixture.client.createSecureId).toHaveBeenCalledTimes(1);
+    await screen.findByText('Bears lineup saved. Authoritative revision 9.');
+    const refresh = screen.getByRole('button', { name: 'Refresh authoritative scorebook' });
+    await act(async () => fireEvent.click(refresh));
+    const load = vi.mocked(fixture.client.load);
+    load.mockResolvedValueOnce(snapshot);
+    await act(async () => fireEvent.click(refresh));
+
+    fireEvent.click(within(away).getByRole('button', { name: 'Move Guest Nine down' }));
+    fireEvent.click(within(away).getByRole('button', { name: 'Save away lineup' }));
+    await screen.findByText('Wolves lineup saved. Authoritative revision 10.');
+    const originalAway = lineupCalls[0].payload.entries as Array<Record<string, string | number | boolean>>;
+    expect(fixture.createCommand).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        expectedRevision: 9,
+        payload: {
+          side: 'away',
+          entries: [
+            { ...originalAway[1], slot: 1 },
+            { ...originalAway[0], slot: 2 }
+          ]
+        }
+      })
+    );
+    expect(fixture.client.createSecureId).toHaveBeenCalledTimes(2);
     expect(screen.getByRole('button', { name: 'Start game' })).toBeDisabled();
 
-    fireEvent.change(screen.getByLabelText('Wolves P'), { target: { value: 'bench-away' } });
+    fireEvent.change(screen.getByLabelText('Wolves P'), { target: { value: 'manual:12345678-1234-4234-9234-123456789abc' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save away defense' }));
-    await waitFor(() => expect(fixture.submitCommand).toHaveBeenCalledTimes(3), { timeout: 5_000 });
-    fireEvent.change(screen.getByLabelText('Bears P'), { target: { value: 'batter-1' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save home defense' }));
     await waitFor(() => expect(fixture.submitCommand).toHaveBeenCalledTimes(4), { timeout: 5_000 });
+    fireEvent.change(screen.getByLabelText('Bears P'), { target: { value: homeManualId } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save home defense' }));
+    await waitFor(() => expect(fixture.submitCommand).toHaveBeenCalledTimes(5), { timeout: 5_000 });
 
     const defenseCalls = fixture.createCommand.mock.calls
       .map(([input]) => input)
       .filter((input) => input.type === 'set_defensive_alignment');
     expect(defenseCalls).toEqual([
       expect.objectContaining({
-        expectedRevision: 9,
-        payload: { side: 'away', assignments: [{ position: 'P', playerId: 'bench-away' }] }
+        expectedRevision: 10,
+        payload: { side: 'away', assignments: [{ position: 'P', playerId: 'manual:12345678-1234-4234-9234-123456789abc' }] }
       }),
       expect.objectContaining({
-        expectedRevision: 10,
-        payload: { side: 'home', assignments: [{ position: 'P', playerId: 'batter-1' }] }
+        expectedRevision: 11,
+        payload: { side: 'home', assignments: [{ position: 'P', playerId: homeManualId }] }
       })
     ]);
     await waitFor(() => expect(screen.getByRole('button', { name: 'Start game' })).toBeEnabled(), { timeout: 5_000 });
     fireEvent.click(screen.getByRole('button', { name: 'Start game' }));
-    await waitFor(() => expect(fixture.submitCommand).toHaveBeenCalledTimes(5), { timeout: 5_000 });
-    expect(fixture.createCommand).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'start', expectedRevision: 11 }));
+    await waitFor(() => expect(fixture.submitCommand).toHaveBeenCalledTimes(6), { timeout: 5_000 });
+    expect(fixture.createCommand).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'start', expectedRevision: 12 }));
+  });
+
+  it('reconciles the original unnumbered lineup command after a lost response and reload', async () => {
+    const ready = buildSnapshot({ lifecycle: 'ready' });
+    const fixture = createClient(ready);
+    const submit = fixture.submitCommand.getMockImplementation()!;
+    const first = renderScorebook(ready, fixture);
+    const away = screen.getByRole('group', { name: 'Away · Wolves' });
+    const enqueue = vi.mocked(fixture.client.enqueue);
+    let persisted: ReturnType<typeof fixture.client.readQueue> = [];
+    enqueue.mockImplementation((command, identity) => (persisted = [{ ...identity, command, queuedAt: '2026-09-05T12:00:00.000Z' }]));
+    vi.mocked(fixture.client.readQueue).mockImplementation(() => persisted);
+    fixture.submitCommand.mockImplementationOnce(async (command) => {
+      await submit(command);
+      Object.defineProperty(window.navigator, 'onLine', { configurable: true, value: false });
+      window.dispatchEvent(new Event('offline'));
+      throw new DiamondScorebookError('unavailable', 'Response lost', { retryable: true });
+    });
+
+    fireEvent.click(within(away).getByText('Add manual opponent/player'));
+    fireEvent.change(within(away).getByLabelText('Name'), { target: { value: 'Away Guest' } });
+    fireEvent.click(within(away).getByRole('button', { name: 'Add manual player' }));
+    fireEvent.click(within(away).getByRole('button', { name: 'Save away lineup' }));
+    await screen.findByText(/The same command ID is queued/);
+    const sent = fixture.submitCommand.mock.calls[0][0];
+    expect(persisted.map(({ command }) => command)).toStrictEqual([sent]);
+    const accepted = await fixture.client.load(ready.teamId, ready.gameId);
+    expect(accepted.lineups.away.find(({ name }) => name === 'Away Guest')).toMatchObject({
+      playerId: 'manual:12345678-1234-4234-9234-123456789abc',
+      name: 'Away Guest',
+      number: null
+    });
+
+    first.unmount();
+    vi.mocked(fixture.client.reconcileQueue).mockImplementation(async () => {
+      expect(persisted.map(({ command }) => command)).toStrictEqual([sent]);
+      persisted = [];
+      return { accepted: 0, duplicates: 1, remaining: [], lastSnapshot: accepted };
+    });
+    renderScorebook(accepted, fixture);
+    act(() => {
+      Object.defineProperty(window.navigator, 'onLine', { configurable: true, value: true });
+      window.dispatchEvent(new Event('online'));
+    });
+    await screen.findByText('1 queued play is confirmed at revision 8.');
+    expect(screen.getByRole('button', { name: 'Move Away Guest up' })).toBeVisible();
+    expect(fixture.client.reconcileQueue).toHaveBeenCalledTimes(1);
+    expect(fixture.client.createSecureId).toHaveBeenCalledTimes(1);
+    expect(fixture.submitCommand).toHaveBeenCalledTimes(1);
   });
 
   it('derives initial batting roles from the pinned profile and never offers FLEX as a batting slot', async () => {

@@ -21,7 +21,12 @@ export function RideshareSection() {
   };
 
   return (
-    <section className="app-card overflow-hidden p-0">
+    <section
+      className="app-card overflow-hidden p-0"
+      data-ride-team={event.teamId}
+      data-ride-event={event.id}
+      data-ride-ready={Boolean(event.isDbGame && !event.isCancelled && rideOffers.ready)}
+    >
       <div className="border-b border-gray-100 p-4">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">

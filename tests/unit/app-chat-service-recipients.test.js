@@ -2,6 +2,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearAppDataCache } from '../../apps/app/src/lib/appDataCache.ts';
 
+const firestoreMocks = vi.hoisted(() => ({ doc: vi.fn(), getDoc: vi.fn() }));
+
 const dbMocks = vi.hoisted(() => ({
     canAccessTeamChat: vi.fn(),
     canModerateChat: vi.fn(),
@@ -61,6 +63,8 @@ vi.mock('../../apps/app/src/lib/adapters/legacyChatService.ts', async (importOri
 vi.mock('../../apps/app/src/lib/friendMessageService.ts', () => friendMessageMocks);
 vi.mock('../../apps/app/src/lib/profileService.ts', () => profileServiceMocks);
 vi.mock('../../js/firebase.js', () => ({
+    db: {},
+    ...firestoreMocks,
     functions: {},
     httpsCallable: vi.fn()
 }));
@@ -1152,14 +1156,13 @@ describe('React app chat recipient service', () => {
 
     it('loads an exact reverse direct conversation beyond the recent page', async () => {
         const reverseConversationId = 'direct_friend-2__user%3Acurrent-1';
-        dbMocks.getChatConversations.mockImplementation(async (_teamId, _user, options = {}) => [
-            { id: 'team', type: 'team', participantIds: [] },
-            ...(options.includeConversationId === reverseConversationId ? [{
-                id: reverseConversationId,
-                type: 'direct',
-                participantIds: ['friend-2', 'user:current-1']
-            }] : [])
-        ]);
+        const conversationRef = { id: reverseConversationId };
+        firestoreMocks.doc.mockReturnValueOnce(conversationRef);
+        firestoreMocks.getDoc.mockResolvedValueOnce({
+            id: reverseConversationId,
+            exists: () => true,
+            data: () => ({ type: 'direct', participantIds: ['friend-2', 'user:current-1'] })
+        });
 
         const { loadChatConversationById } = await import('../../apps/app/src/lib/chatService.ts');
         const conversation = await loadChatConversationById(
@@ -1170,16 +1173,9 @@ describe('React app chat recipient service', () => {
             reverseConversationId
         );
 
-        expect(dbMocks.getChatConversations).toHaveBeenCalledWith(
-            'team-1',
-            expect.objectContaining({ uid: 'current-1' }),
-            {
-                team: { id: 'team-1', name: 'Bears' },
-                canModerate: false,
-                includeConversationId: reverseConversationId,
-                strictIncludeConversationId: true
-            }
-        );
+        expect(firestoreMocks.doc).toHaveBeenCalledWith(expect.anything(), 'teams', 'team-1', 'chatConversations', reverseConversationId);
+        expect(firestoreMocks.getDoc).toHaveBeenCalledWith(conversationRef);
+        expect(dbMocks.getChatConversations).not.toHaveBeenCalled();
         expect(conversation).toEqual(expect.objectContaining({
             id: reverseConversationId,
             type: 'direct',
@@ -1188,7 +1184,7 @@ describe('React app chat recipient service', () => {
     });
 
     it('does not treat a failed exact direct conversation lookup as a missing thread', async () => {
-        dbMocks.getChatConversations.mockRejectedValueOnce(new Error('conversation lookup unavailable'));
+        firestoreMocks.getDoc.mockRejectedValueOnce(new Error('conversation lookup unavailable'));
         const { loadChatConversationById } = await import('../../apps/app/src/lib/chatService.ts');
 
         await expect(loadChatConversationById(
@@ -1201,7 +1197,7 @@ describe('React app chat recipient service', () => {
     });
 
     it('treats a denied missing direct conversation as absent for a non-moderator', async () => {
-        dbMocks.getChatConversations.mockRejectedValueOnce(Object.assign(
+        firestoreMocks.getDoc.mockRejectedValueOnce(Object.assign(
             new Error('Missing conversation reads are denied by Firestore rules.'),
             { code: 'permission-denied' }
         ));

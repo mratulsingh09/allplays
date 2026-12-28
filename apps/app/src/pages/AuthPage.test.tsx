@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { StrictMode, type ReactNode } from 'react';
+import { StrictMode, createContext, useContext, type ReactNode } from 'react';
 import App from '../App';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createMemoryRouter, MemoryRouter, Route, RouterProvider, Routes, useLocation } from 'react-router-dom';
@@ -43,7 +43,21 @@ const publicActionsMocks = vi.hoisted(() => ({
   openPublicUrl: vi.fn(async () => undefined)
 }));
 
-vi.mock('../lib/useAuth', () => ({ useAuth: () => auth }));
+// Exercise the actual Home UI and route boundary without calling data services.
+vi.mock('../lib/homeService', () => ({
+  loadParentHomeSummaryBootstrap: vi.fn(() => new Promise(() => {}))
+}));
+vi.mock('../lib/socialService', () => ({ loadSocialHome: vi.fn() }));
+vi.mock('../lib/opportunityService', () => ({
+  listPublicOpportunities: vi.fn().mockResolvedValue({ items: [], nextCursor: null })
+}));
+vi.mock('../lib/resourcePacketsService', () => ({ resourcePacketsAvailable: () => false }));
+vi.mock('../lib/scheduleService', () => ({
+  loadOfficialAssignmentsAccess: vi.fn().mockResolvedValue({ hasAccess: false, teamCount: 0, isPartial: false })
+}));
+
+const AuthOverride = createContext<AuthState | null>(null);
+vi.mock('../lib/useAuth', () => ({ useAuth: () => useContext(AuthOverride) ?? auth }));
 vi.mock('../components/AppShell', () => ({ AppShell: ({ children }: { children: ReactNode }) => <>{children}</> }));
 vi.mock('./DiamondScorebookRoute', () => ({ DiamondScorebookRoute: () => null }));
 vi.mock('./PlayerResourcePackets', () => ({
@@ -77,7 +91,8 @@ vi.mock('../lib/nativeRuntime', () => ({
 vi.mock('../lib/publicActions', () => publicActionsMocks);
 vi.mock('@capacitor/core', () => ({
   Capacitor: {
-    getPlatform: () => 'ios'
+    getPlatform: () => 'ios',
+    isNativePlatform: () => nativeRuntimeMocks.native
   }
 }));
 
@@ -259,6 +274,26 @@ describe('AuthPage native post-login routing', () => {
 
     await waitFor(() => expect(window.location.hash).toBe('#/home'));
     expect(window.location.reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('stays on auth and allows another attempt after a Google popup is cancelled', async () => {
+    const popupError = Object.assign(new Error('Popup closed'), { code: 'auth/popup-closed-by-user' });
+    authServiceMocks.signInWithGoogleAccount.mockRejectedValueOnce(popupError).mockResolvedValueOnce(null);
+    authServiceMocks.describeAuthError.mockReturnValueOnce('Google sign-in was cancelled.');
+    const router = renderNavigableAuthPage();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Continue with Google' }));
+
+    expect(await screen.findByText('Google sign-in was cancelled.')).toBeTruthy();
+    expect(authServiceMocks.describeAuthError).toHaveBeenCalledWith(popupError);
+    expect(router.state.location.pathname).toBe('/auth');
+    expect(window.location.reload).not.toHaveBeenCalled();
+
+    const button = screen.getByRole('button', { name: 'Continue with Google' });
+    expect((button as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(button);
+    await waitFor(() => expect(authServiceMocks.signInWithGoogleAccount).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByText('Google sign-in was cancelled.')).toBeNull());
   });
 
   it('reloads native Google sign-in to the home page', async () => {
@@ -1313,5 +1348,120 @@ describe('AuthPage password reset', () => {
     expect(await screen.findByText('If an account exists for that email, a reset email has been queued.')).toBeTruthy();
     expect(screen.getByRole('status')).toHaveTextContent('If an account exists for that email, a reset email has been queued.');
     expect(screen.queryByText(/no all plays account/i)).toBeNull();
+  });
+});
+
+describe('AuthPage first-login hydration fallback (#4424)', () => {
+  const user: AuthUser = { uid: 'first-login-parent', email: 'parent@example.invalid', displayName: 'Parent', roles: ['parent'] };
+
+  async function submitEmail() {
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: user.email } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'local-test-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+  }
+
+  function renderApp(path = '/auth') {
+    const router = createMemoryRouter([{ path: '*', element: <App /> }], { initialEntries: [path] });
+    const tree = () => <AuthOverride.Provider value={{ ...auth }}><RouterProvider router={router} /></AuthOverride.Provider>;
+    const view = render(tree());
+    return { router, rerenderApp: () => view.rerender(tree()) };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    auth.user = null;
+    auth.loading = false;
+    auth.refresh = vi.fn().mockResolvedValue(null);
+    authServiceMocks.hydrateFirebaseUser.mockReset().mockRejectedValue(new Error('Profile lookup timed out'));
+    authServiceMocks.signInWithEmail.mockReset().mockResolvedValue({ user: { uid: user.uid }, nativeRest: false });
+    authServiceMocks.signInWithGoogleAccount.mockReset().mockResolvedValue({ user: { uid: user.uid }, wasNewUser: false });
+    authServiceMocks.signInWithAppleAccount.mockReset().mockResolvedValue({ user: { uid: user.uid }, nativeRest: true });
+    nativeRuntimeMocks.native = false;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...window.location, hash: '#/auth', reload: vi.fn() }
+    });
+  });
+
+  it.each(['email', 'Google', 'Apple'])('awaits refresh before routing a successful %s sign-in to Home', async (provider) => {
+    const refresh = createDeferred<AuthUser | null>();
+    auth.refresh = vi.fn(() => refresh.promise);
+    const native = provider === 'Apple';
+    nativeRuntimeMocks.native = native;
+    if (provider === 'Google') authServiceMocks.hydrateFirebaseUser.mockResolvedValue(null);
+    const router = renderNavigableAuthPage();
+
+    if (provider === 'email') await submitEmail();
+    else fireEvent.click(screen.getByRole('button', { name: `Continue with ${provider}` }));
+
+    await waitFor(() => expect(auth.refresh).toHaveBeenCalledTimes(1));
+    expect(router.state.location.pathname).toBe('/auth');
+    expect(window.location.hash).toBe('#/auth');
+    expect(window.location.reload).not.toHaveBeenCalled();
+
+    await act(async () => refresh.resolve(user));
+    if (native) {
+      expect(window.location.hash).toBe('#/home');
+      expect(window.location.reload).toHaveBeenCalledTimes(1);
+    } else {
+      expect(router.state.location.pathname).toBe('/home');
+    }
+    expect(authServiceMocks.getRouteForUser).toHaveBeenCalledWith(user);
+  });
+
+  it('waits for the observed session on the real Home route when refresh has no user', async () => {
+    auth.refresh = vi.fn(async () => null);
+    auth.loading = true;
+    const { router, rerenderApp } = renderApp();
+
+    await submitEmail();
+    await waitFor(() => expect(router.state.location.pathname).toBe('/home'));
+    expect(await screen.findByText('Checking your account...')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Refresh Home' })).toBeNull();
+    expect(authServiceMocks.getRouteForUser).not.toHaveBeenCalledWith({ uid: user.uid });
+
+    auth.user = user;
+    auth.loading = false;
+    rerenderApp();
+    expect(await screen.findByRole('button', { name: 'Refresh Home' })).toBeTruthy();
+  });
+
+  it('shows only public Home when the observer settles without a session', async () => {
+    auth.refresh = vi.fn(async () => null);
+    auth.loading = true;
+    const { router, rerenderApp } = renderApp();
+
+    await submitEmail();
+    await waitFor(() => expect(router.state.location.pathname).toBe('/home'));
+    expect(await screen.findByText('Checking your account...')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Refresh Home' })).toBeNull();
+    auth.loading = false;
+    rerenderApp();
+    const signIn = await screen.findByRole('link', { name: 'Sign in' });
+    expect(screen.queryByRole('button', { name: 'Refresh Home' })).toBeNull();
+    fireEvent.click(signIn);
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeVisible();
+    expect(router.state.location.pathname).toBe('/auth');
+    expect(screen.queryByRole('button', { name: 'Refresh Home' })).toBeNull();
+  });
+
+  it('returns to auth without rendering a protected next route if no session arrives', async () => {
+    const { router } = renderApp('/auth?next=%2Fplayers%2Fteam-1%2Fchild-1%2Fresources');
+    await submitEmail();
+    await waitFor(() => expect(router.state.location.pathname).toBe('/players/team-1/child-1/resources'));
+    expect(await screen.findByText('Checking your account...')).toBeVisible();
+    expect(screen.queryByText(/Assignment destination/)).toBeNull();
+    await waitFor(() => expect(router.state.location.pathname).toBe('/auth'), { timeout: 2000 });
+    expect(await screen.findByRole('button', { name: 'Sign in' })).toBeVisible();
+    expect(screen.queryByText(/Assignment destination/)).toBeNull();
+  });
+
+  it('stays on auth when sign-in fails', async () => {
+    authServiceMocks.signInWithEmail.mockRejectedValue(new Error('Sign-in failed'));
+    const router = renderNavigableAuthPage();
+    await submitEmail();
+    expect(await screen.findByText('Sign-in failed')).toBeTruthy();
+    expect(auth.refresh).not.toHaveBeenCalled();
+    expect(router.state.location.pathname).toBe('/auth');
   });
 });

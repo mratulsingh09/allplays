@@ -11,7 +11,9 @@ import {
   isSignInWithEmailLink,
   onAuthStateChanged,
   signInWithEmailAndPassword,
-  signInWithCustomToken,
+  beforeAuthStateChanged,
+  updateCurrentUser,
+  withNativeWebViewUser,
   signInWithEmailLink,
   signInWithPopup,
   signInWithRedirect,
@@ -29,15 +31,23 @@ import {
 } from './adapters/legacyAuth';
 import { createLogger } from './logger';
 import { getPrimaryAppCheckHeaders } from './adapters/legacyFirebaseAppCheck';
+import { readMyParentMembershipRequests, readUserProfile, type AuthReadResult } from './adapters/authLinkReads';
 import { loadAuthProfileViaRest } from './adapters/legacyAuthProfileRest';
 import { raceFirstSuccessfulRead } from './adapters/legacyHedgedRead';
-import { clearAppDataCache } from './appDataCache';
+import {
+  clearAppDataCache,
+  getParentHomeSecondaryCacheKey,
+  getParentScheduleScopeCacheKey,
+  getParentScheduleSummaryCacheKey,
+  getTeamsSummaryBootstrapCacheKey,
+  invalidateCachedAppData
+} from './appDataCache';
 import { buildFirebaseSdkActionHref } from './appLinks';
-import { getSafeAuthNextRoute } from './authNextRoute';
+import { buildPendingInviteRoute, getVerificationContinuationRoute, isAcceptInviteRoute } from './authNextRoute';
 import { normalizeAppInviteType } from './inviteUrls';
 import { mergeOwnedTeamIds } from './teamAccess';
 import { callNativeFirebaseFunctionWithAuth } from './nativeCallable';
-import type { AuthUser, ProfileHydrationStatus, UserRole } from './types';
+import type { AuthUser, ParentLinkStatus, ProfileHydrationStatus, UserRole } from './types';
 
 export const firebaseAuth = auth;
 export const passwordResetConfirmationMessage = 'If an account exists for that email, a reset email has been queued.';
@@ -45,6 +55,7 @@ export const passwordResetConfirmationMessage = 'If an account exists for that e
 const pendingActivationCodeKey = 'pendingActivationCode';
 const pendingInviteCodeKey = 'allplays-app-pending-invite-code';
 const pendingInviteTypeKey = 'allplays-app-pending-invite-type';
+const verificationInviteKey = 'allplays-app-verification-invite';
 const authTimeoutMs = 15000;
 const nativeWebAuthBridgeTimeoutMs = 15000;
 const nativeWebAuthBridgeMaxAttempts = 2;
@@ -89,6 +100,7 @@ type HydratedUser = {
   user: AuthUser;
   profile: Record<string, unknown>;
   profileHydration: ProfileHydrationStatus;
+  parentLinkStatus: ParentLinkStatus;
 };
 
 type HydrateFirebaseUserOptions = {
@@ -136,6 +148,8 @@ let nativePluginTokenCache: NativePluginTokenCache | null = null;
 let nativePluginTokenRequest: NativePluginTokenRequest | null = null;
 let nativePluginUserVerificationRequest: NativePluginUserVerificationRequest | null = null;
 let nativePluginAuthStateListenerRegistration: Promise<void> | null = null;
+let nativePluginAuthStateDrain: Promise<void> | null = null;
+let nativePluginAuthStateDrained = false;
 let nativePluginTokenGeneration = 0;
 let nativePluginTokenSequence = 0;
 type NativeWebAuthBridgeRequest = {
@@ -145,6 +159,9 @@ type NativeWebAuthBridgeRequest = {
 };
 let nativeWebAuthBridgeGeneration = 0;
 let nativeWebAuthBridgeRequest: NativeWebAuthBridgeRequest | null = null;
+let nativeWebAuthPublication = Promise.resolve();
+type NativeSignInAttempt = { uid?: string; preparing: boolean; previousUid: string };
+let activeNativeSignIn: NativeSignInAttempt | null = null;
 
 function resetNativeWebAuthBridge() {
   nativeWebAuthBridgeGeneration += 1;
@@ -172,16 +189,23 @@ async function ensureNativePluginAuthStateListener() {
       resetNativePluginTokenBroker();
       const nativeUid = normalizeNativeAuthUid(event?.user?.uid);
       const storedUid = normalizeNativeAuthUid(readNativeAuthSession()?.uid);
-      if (!nativeUid || (storedUid && storedUid !== nativeUid)) {
-        clearNativeAuthSession();
+      const attempt = activeNativeSignIn;
+      const attemptUid = attempt?.preparing ? attempt.previousUid : attempt?.uid;
+      if (!nativeUid || (storedUid && storedUid !== nativeUid) || (attemptUid && attemptUid !== nativeUid)) {
+        // With no prior app session and no provider dispatched, draining retained
+        // events still retires credentials but cannot retire the pending login.
+        const coldStartReplay = attempt?.preparing && !attempt.previousUid && !nativePluginAuthStateDrained;
+        // A provider can announce the new principal before returning its result.
+        const expectedSwitch = nativeUid && attempt && !attempt.preparing && (!attemptUid || attemptUid === nativeUid);
+        clearNativeAuthSession(Boolean(coldStartReplay || expectedSwitch));
         clearCachedUserData();
-        void firebaseSignOut(auth).catch((error) => {
+        void signOutWebAuth(auth).catch((error) => {
           logger.warn('Unable to clear WebView authentication after a native auth change.', { error });
         });
         return;
       }
       if (auth.currentUser?.uid && auth.currentUser.uid !== nativeUid) {
-        void firebaseSignOut(auth).catch((error) => {
+        void signOutWebAuth(auth).catch((error) => {
           logger.warn('Unable to clear mismatched WebView authentication.', { error });
         });
       }
@@ -196,6 +220,23 @@ async function ensureNativePluginAuthStateListener() {
     });
   nativePluginAuthStateListenerRegistration = registration;
   return registration;
+}
+
+async function prepareNativePluginSignIn() {
+  await ensureNativePluginAuthStateListener();
+  if (!nativePluginAuthStateListenerRegistration || nativePluginAuthStateDrained) return;
+
+  // Capacitor's listener handle is not a native acknowledgment. A subsequent
+  // call through the same bridge follows registration and its retained events.
+  nativePluginAuthStateDrain ??= withTimeout(
+    FirebaseAuthentication.getCurrentUser(),
+    'Native auth listener setup timed out.'
+  ).then(() => {
+    nativePluginAuthStateDrained = true;
+  }).finally(() => {
+    nativePluginAuthStateDrain = null;
+  });
+  await nativePluginAuthStateDrain;
 }
 
 class NativeUserVerificationInterrupted extends Error {
@@ -413,6 +454,7 @@ function readNativeAuthSession(): NativeAuthSession | null {
     const parsed = JSON.parse(rawSession) as Partial<VolatileNativeRestSession>;
     if (!parsed?.uid) return null;
     if (parsed.idToken && parsed.refreshToken) {
+      packetEpoch++;
       volatileNativeRestSession = parsed as VolatileNativeRestSession;
       window.localStorage?.setItem(nativeAuthSessionStorageKey, JSON.stringify(sanitizeNativeAuthSession(parsed)));
       void clearFirebaseAuthStorageSession();
@@ -443,7 +485,8 @@ function writeNativeAuthSession(session: NativeAuthSession | VolatileNativeRestS
   }
 }
 
-function clearNativeAuthSession() {
+function clearNativeAuthSession(preserveSignIn = false) {
+  retirePacketSession(true, preserveSignIn);
   resetNativePluginTokenBroker();
   try {
     volatileNativeRestSession = null;
@@ -466,7 +509,7 @@ function clearCachedUserData() {
   }
 }
 
-async function clearFirebaseAuthStorageSession() {
+async function clearFirebaseAuthStorageSession(check?: () => void) {
   if (!window.indexedDB) {
     return;
   }
@@ -474,6 +517,7 @@ async function clearFirebaseAuthStorageSession() {
   let database: IDBDatabase | null = null;
   try {
     database = await openFirebaseAuthStorage();
+    check?.();
     await new Promise<void>((resolve, reject) => {
       const transaction = database?.transaction(firebaseAuthStorageStore, 'readwrite');
       if (!transaction) {
@@ -511,22 +555,19 @@ function openFirebaseAuthStorage(): Promise<IDBDatabase> {
   });
 }
 
-async function refreshNativeAuthSession(session: VolatileNativeRestSession) {
+async function refreshNativeAuthSession(session: VolatileNativeRestSession, check?: () => void) {
   const apiKey = session.apiKey || auth.app?.options?.apiKey || '';
   if (!apiKey || !session.refreshToken) {
     throw new Error('Native auth refresh is unavailable.');
   }
 
   const requestUrl = `https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(apiKey)}`;
+  const headers = await getPrimaryAppCheckHeaders({ 'Content-Type': 'application/x-www-form-urlencoded' }, requestUrl);
+  check?.();
   const response = await withTimeout(
     fetch(requestUrl, {
       method: 'POST',
-      headers: await getPrimaryAppCheckHeaders(
-        {
-          'Content-Type': 'application/x-www-form-urlencoded'
-        },
-        requestUrl
-      ),
+      headers,
       body: new URLSearchParams({
         grant_type: 'refresh_token',
         refresh_token: session.refreshToken
@@ -547,12 +588,16 @@ async function refreshNativeAuthSession(session: VolatileNativeRestSession) {
     refreshToken: payload.refresh_token || session.refreshToken,
     expirationTime: Date.now() + Math.max(expiresInSeconds - 30, 60) * 1000
   };
+  check?.();
+  if (check && (payload.user_id !== session.uid || typeof payload.id_token !== 'string' || !payload.id_token)) {
+    throw Error('Invalid packet session refresh');
+  }
   volatileNativeRestSession = nextSession;
   writeNativeAuthSession(nextSession);
   return nextSession;
 }
 
-async function getNativePluginToken(forceRefresh = false, expectedUid = '') {
+async function getNativePluginToken(forceRefresh = false, expectedUid = '', check?: () => void) {
   if (!(Capacitor as any).isPluginAvailable?.('FirebaseAuthentication')) {
     throw new Error('Native Firebase auth is unavailable.');
   }
@@ -562,6 +607,18 @@ async function getNativePluginToken(forceRefresh = false, expectedUid = '') {
     throw new Error('Native Firebase auth has no signed-in user.');
   }
   await ensureNativePluginAuthStateListener();
+  // Keep bounded packet work separate from shared token requests and their cache.
+  if (check) {
+    check();
+    if (!nativePluginAuthStateListenerRegistration) throw Error('Unconfirmed native packet session');
+    await verifyNativePluginUser(uid);
+    check();
+    const result = await FirebaseAuthentication.getIdToken({ forceRefresh });
+    check();
+    await verifyNativePluginUser(uid);
+    check();
+    return result.token;
+  }
   try {
     await verifyNativePluginUser(uid);
   } catch (error) {
@@ -670,6 +727,83 @@ function getNativeAuthFallbackUser(): FirebaseUser | null {
   };
 }
 
+// One lazy SDK observer, independent of UI subscriptions and UID-based delivery.
+let packetEpoch = 0;
+let packetTransitions = 0;
+let observedSdk: FirebaseUser | null | undefined;
+let retiredSdk: WeakSet<FirebaseUser> | undefined;
+let packetNativeRetired = false;
+
+function retirePacketSession(retireNative = false, preserveSignIn = false) {
+  // A cleanup attempt does not make the same SDK principal a fresh sign-in.
+  packetEpoch++;
+  if (retireNative) {
+    packetNativeRetired = true;
+    if (!preserveSignIn) activeNativeSignIn = null;
+  }
+  if (auth.currentUser) (retiredSdk ??= new WeakSet()).add(auth.currentUser);
+}
+
+function signOutWebAuth(authInstance: typeof auth) {
+  retirePacketSession();
+  packetTransitions++;
+  return (async () => firebaseSignOut(authInstance))().finally(endPacketTransition);
+}
+
+function endPacketTransition() {
+  packetTransitions--;
+}
+
+function trackPacketUser(user: FirebaseUser | null) {
+  if (observedSdk !== user) packetEpoch++;
+  observedSdk = user;
+}
+
+export function capturePacketSession(uid: string) {
+  if (!normalizeNativeAuthUid(uid) || uid.trim() !== uid || uid.includes('/') || uid === '.' || uid === '..') {
+    throw Error('Invalid packet account');
+  }
+  if (observedSdk === undefined) onAuthStateChanged(auth, trackPacketUser);
+  const sdk: FirebaseUser | null = auth.currentUser;
+  trackPacketUser(sdk);
+  const native = isNativeRuntime() ? readNativeAuthSession() : null;
+  const session = Object.freeze({ uid, sdk, provider: native?.provider, epoch: packetEpoch, generation: nativePluginTokenGeneration });
+  assertPacketSession(session);
+  if (native?.provider === 'native-plugin') void ensureNativePluginAuthStateListener();
+  return session;
+}
+
+export type PacketSession = ReturnType<typeof capturePacketSession>;
+
+export function assertPacketSession(s: PacketSession, requireSdk = false) {
+  const native = isNativeRuntime() ? readNativeAuthSession() : null;
+  trackPacketUser(auth.currentUser);
+  const retired = (s.sdk && retiredSdk?.has(s.sdk)) || (native && packetNativeRetired);
+  if (packetTransitions || activeNativeSignIn || retired || packetEpoch !== s.epoch || nativePluginTokenGeneration !== s.generation ||
+      s.sdk !== auth.currentUser || (s.sdk ? s.sdk.uid !== s.uid : requireSdk || !native) ||
+      native?.provider !== s.provider || (native && native.uid !== s.uid) ||
+      (s.provider === 'rest' && volatileNativeRestSession?.uid !== s.uid)) {
+    throw Error('Packet session changed');
+  }
+}
+
+export async function packetToken(s: PacketSession, force: boolean, deadline: () => void) {
+  const check = () => {
+    assertPacketSession(s);
+    deadline();
+  };
+  check();
+  try {
+    if (s.provider === 'native-plugin') return await getNativePluginToken(force, s.uid, check);
+    if (!s.provider) return await s.sdk?.getIdToken?.(force);
+    const current = volatileNativeRestSession!;
+    if (!force && current.expirationTime > Date.now() + 60000) return current.idToken;
+    return (await refreshNativeAuthSession(current, check)).idToken;
+  } finally {
+    check();
+  }
+}
+
 export async function getNativeAuthIdToken(forceRefresh = false): Promise<string | null> {
   const webUser = auth.currentUser;
   if (!isNativeRuntime() && webUser?.getIdToken) {
@@ -702,7 +836,12 @@ export async function ensureNativeWebViewAuthSession(expectedUid = getNativeAuth
 
   const uid = normalizeNativeAuthUid(expectedUid);
   if (!uid) return null;
-  if (auth.currentUser?.uid === uid) return auth.currentUser;
+  if (packetNativeRetired && activeNativeSignIn?.uid !== uid) {
+    throw new Error('Native sign-in is no longer current.');
+  }
+  if (!packetTransitions && auth.currentUser?.uid === uid && !retiredSdk?.has(auth.currentUser)) {
+    return auth.currentUser;
+  }
 
   const generation = nativeWebAuthBridgeGeneration;
   const pendingRequest = nativeWebAuthBridgeRequest;
@@ -742,20 +881,17 @@ export async function ensureNativeWebViewAuthSession(expectedUid = getNativeAuth
     if (!customToken) {
       throw new Error('Native WebView authentication response is invalid.');
     }
-    if (generation !== nativeWebAuthBridgeGeneration || getNativeAuthUserId() !== uid) {
-      throw new Error('Native authentication changed before the WebView session was applied.');
-    }
-
-    if (auth.currentUser && auth.currentUser.uid !== uid) {
-      await firebaseSignOut(auth);
-    }
-    const credential = (await signInWithCustomToken(auth, customToken)) as UserCredential;
-    const bridgedUser = credential?.user;
-    if (!bridgedUser?.uid || bridgedUser.uid !== uid || generation !== nativeWebAuthBridgeGeneration || getNativeAuthUserId() !== uid) {
-      await firebaseSignOut(auth).catch(() => undefined);
-      throw new Error('Native WebView authentication did not match the current account.');
-    }
-    return bridgedUser;
+    const check = () => {
+      if (generation !== nativeWebAuthBridgeGeneration || getNativeAuthFallbackUser()?.uid !== uid) {
+        throw new Error('Native authentication changed while applying the WebView session.');
+      }
+    };
+    check();
+    const user = await withNativeWebViewUser(customToken, (stagedUser: FirebaseUser) =>
+      publishNativeWebViewUser(stagedUser, uid, check)
+    );
+    check();
+    return user;
   })().finally(() => {
     if (nativeWebAuthBridgeRequest?.promise === promise) {
       nativeWebAuthBridgeRequest = null;
@@ -764,6 +900,48 @@ export async function ensureNativeWebViewAuthSession(expectedUid = getNativeAuth
 
   nativeWebAuthBridgeRequest = { uid, generation, promise };
   return promise;
+}
+
+function publishNativeWebViewUser(stagedUser: FirebaseUser, uid: string, check: () => void) {
+  // Serialize only the local SDK commit, not network exchanges. A newer
+  // confirmed sign-in can complete even if a superseded exchange is pending.
+  const result = nativeWebAuthPublication.then(async () => {
+    check();
+    if (stagedUser?.uid !== uid) {
+      throw new Error('Native WebView authentication did not match the current account.');
+    }
+
+    if (auth.currentUser && auth.currentUser.uid !== uid) {
+      await signOutWebAuth(auth);
+      check();
+    }
+
+    let candidate: FirebaseUser | null = null;
+    const unsubscribe = beforeAuthStateChanged(auth, (user: FirebaseUser | null) => {
+      if (!user) return; // Never block sign-out.
+      check();
+      candidate = user;
+    });
+    packetTransitions++;
+    try {
+      await updateCurrentUser(auth, stagedUser);
+      check();
+      if (!candidate || auth.currentUser !== candidate) throw new Error('WebView session was not confirmed.');
+      return candidate;
+    } catch (error) {
+      // If retirement raced the local SDK commit, retire only our own SDK
+      // object. Even if sign-out fails, it cannot back a new packet session.
+      if (candidate && auth.currentUser === candidate) {
+        await runBestEffortAuthCleanup('Unconfirmed WebView session cleanup', () => signOutWebAuth(auth));
+      }
+      throw error;
+    } finally {
+      unsubscribe();
+      endPacketTransition();
+    }
+  });
+  nativeWebAuthPublication = result.then(() => undefined, () => undefined);
+  return result;
 }
 
 async function getNativeAccessCodeValidationOptions(result: UserCredential) {
@@ -841,12 +1019,36 @@ function nativeMetadataToAuthMetadata(metadata: NativePluginUser['metadata'] = {
   };
 }
 
-async function persistNativePluginAuthSession(nativeResult: NativePluginSignInResult): Promise<FirebaseUser> {
+async function persistNativePluginAuthSession(signIn: () => Promise<NativePluginSignInResult>): Promise<FirebaseUser> {
+  const attempt: NativeSignInAttempt = {
+    preparing: true,
+    previousUid: normalizeNativeAuthUid(readNativeAuthSession()?.uid || auth.currentUser?.uid)
+  };
+  activeNativeSignIn = attempt;
+  resetNativePluginTokenBroker();
+  packetEpoch++;
+  try {
+    await prepareNativePluginSignIn();
+    if (activeNativeSignIn !== attempt) throw new Error('Native sign-in changed. Please sign in again.');
+    attempt.preparing = false;
+    return await establishNativeSession(await signIn(), attempt);
+  } finally {
+    if (activeNativeSignIn === attempt) activeNativeSignIn = null;
+  }
+}
+
+async function establishNativeSession(nativeResult: NativePluginSignInResult, attempt: NativeSignInAttempt): Promise<FirebaseUser> {
+  const check = () => {
+    if (activeNativeSignIn !== attempt) throw new Error('Native sign-in changed. Please sign in again.');
+  };
+  check();
   const currentUserResult = await FirebaseAuthentication.getCurrentUser().catch(() => ({ user: null }));
+  check();
   const pluginUser = nativeResult.user || (currentUserResult?.user as NativePluginUser | null);
   if (!pluginUser?.uid) {
     throw new Error('Native Firebase sign-in did not return a user.');
   }
+  attempt.uid = pluginUser.uid;
   const previousUid = auth.currentUser?.uid || readNativeAuthSession()?.uid || null;
   if (previousUid && previousUid !== pluginUser.uid) {
     resetNativePluginTokenBroker();
@@ -854,6 +1056,7 @@ async function persistNativePluginAuthSession(nativeResult: NativePluginSignInRe
   }
 
   const idToken = await getNativePluginToken(true, pluginUser.uid);
+  check();
   const lookupPayload = (await callFirebaseAuthRest('accounts:lookup', {
     idToken
   }).catch((error) => {
@@ -867,6 +1070,9 @@ async function persistNativePluginAuthSession(nativeResult: NativePluginSignInRe
   const metadata = nativeMetadataToAuthMetadata(pluginUser.metadata);
   const isNewUser = nativeResult.additionalUserInfo?.isNewUser === true;
 
+  check();
+  await clearFirebaseAuthStorageSession(check);
+  check();
   writeNativeAuthSession({
     uid: pluginUser.uid,
     email,
@@ -875,17 +1081,21 @@ async function persistNativePluginAuthSession(nativeResult: NativePluginSignInRe
     emailVerified: pluginUser.emailVerified === true || lookupUser.emailVerified === true,
     provider: 'native-plugin'
   });
-  await clearFirebaseAuthStorageSession();
+  let bridgedUser: FirebaseUser | null;
   try {
-    await ensureNativeWebViewAuthSession(pluginUser.uid);
+    bridgedUser = await ensureNativeWebViewAuthSession(pluginUser.uid);
   } catch (error) {
+    check();
     clearNativeAuthSession();
     clearCachedUserData();
-    await Promise.allSettled([FirebaseAuthentication.signOut(), firebaseSignOut(auth)]);
+    await Promise.allSettled([FirebaseAuthentication.signOut(), signOutWebAuth(auth)]);
     logger.warn('Unable to finish native WebView authentication.', { error });
     throw new Error('Unable to finish signing in. Check the connection and try again.');
   }
 
+  check();
+  if (bridgedUser) retiredSdk?.delete(bridgedUser);
+  packetNativeRetired = false;
   return {
     uid: pluginUser.uid,
     email,
@@ -960,6 +1170,7 @@ async function callFirebaseAuthRest(endpoint: string, payload: Record<string, un
 }
 
 async function deleteNativeAuthUser() {
+  retirePacketSession(true);
   const session = readNativeAuthSession();
   if (!session?.uid) {
     clearNativeAuthSession();
@@ -1075,6 +1286,7 @@ function toAuthUser(user: FirebaseUser, profile: Record<string, unknown>): AuthU
 }
 
 async function cleanupFailedNewUser(user: FirebaseUser | null, context: string, options: { activationCode?: string | null } = {}) {
+  retirePacketSession(isNativeRuntime());
   const activationCode = normalizeCode(options.activationCode);
   if (user?.uid && activationCode) {
     try {
@@ -1096,7 +1308,7 @@ async function cleanupFailedNewUser(user: FirebaseUser | null, context: string, 
   }
 
   try {
-    await firebaseSignOut(auth);
+    await signOutWebAuth(auth);
   } catch (signOutError) {
     logger.error('Error signing out after auth operation.', { context, error: signOutError });
   }
@@ -1105,14 +1317,15 @@ async function cleanupFailedNewUser(user: FirebaseUser | null, context: string, 
 export async function hydrateFirebaseUser(user: FirebaseUser, options: HydrateFirebaseUserOptions = {}): Promise<HydratedUser> {
   let profile: Record<string, unknown> = {};
   let profileHydration: ProfileHydrationStatus = 'success';
+  let parentLinkStatus: ParentLinkStatus = 'pending';
+  let profileServerConfirmed = false;
   const dbModulePromise = loadLegacyAuthDb();
-  let membershipRequestsResult: PromiseSettledResult<unknown[]> | undefined;
+  let membershipRequestsResult: PromiseSettledResult<AuthReadResult<unknown[]>> | undefined;
   let ownedTeamsResult: PromiseSettledResult<Array<Record<string, unknown>>> | undefined;
-  const membershipRequestsTask = dbModulePromise
-    .then((dbModule) => dbModule.listMyParentMembershipRequests(user.uid))
+  const membershipRequestsTask = readMyParentMembershipRequests(user.uid)
     .then(
-      (value): PromiseSettledResult<unknown[]> => ({ status: 'fulfilled', value }),
-      (reason): PromiseSettledResult<unknown[]> => ({ status: 'rejected', reason })
+      (value): PromiseSettledResult<AuthReadResult<unknown[]>> => ({ status: 'fulfilled', value }),
+      (reason): PromiseSettledResult<AuthReadResult<unknown[]>> => ({ status: 'rejected', reason })
     )
     .then((result) => {
       membershipRequestsResult = result;
@@ -1140,13 +1353,17 @@ export async function hydrateFirebaseUser(user: FirebaseUser, options: HydrateFi
 
   try {
     const profileResult = await raceFirstSuccessfulRead({
-      primary: () => dbModulePromise.then((dbModule) => dbModule.getUserProfile(user.uid)),
-      fallback: () => loadAuthProfileViaRest({ auth, user, timeoutMs: profileHydrationTimeoutMs }),
+      primary: () => readUserProfile(user.uid),
+      fallback: async () => ({
+        value: await loadAuthProfileViaRest({ auth, user, timeoutMs: profileHydrationTimeoutMs }),
+        serverConfirmed: true
+      }),
       label: 'Profile load',
       fallbackDelayMs: profileRestHedgeDelayMs,
       primaryTimeoutMs: profileHydrationTimeoutMs
     });
-    profile = profileResult.value || {};
+    profile = profileResult.value.value || {};
+    profileServerConfirmed = profileResult.value.serverConfirmed;
     if (profileResult.source === 'fallback') {
       logger.warn('Loaded profile through authenticated REST after the SDK read was slow.', {
         error: profileResult.primaryError || new Error('Profile SDK read exceeded the REST hedge delay.')
@@ -1166,21 +1383,23 @@ export async function hydrateFirebaseUser(user: FirebaseUser, options: HydrateFi
   // signed-in shell wait.
   await accessEnrichmentDeadline;
 
-  const syncApprovedMemberships = async (result: PromiseSettledResult<unknown[]>): Promise<boolean> => {
+  const syncApprovedMemberships = async (result: PromiseSettledResult<AuthReadResult<unknown[]>>): Promise<void> => {
     try {
       if (result.status === 'rejected') throw result.reason;
       const { mergeApprovedParentMembershipRequests } = await loadLegacyParentMembershipUtils();
-      const parentRequestSync = mergeApprovedParentMembershipRequests(profile, result.value);
-      if (!parentRequestSync.changed) return false;
+      const parentRequestSync = mergeApprovedParentMembershipRequests(profile, result.value.value);
+      // Neither a cache hit nor an optimistic local write proves a link is absent.
+      const canConfirmEmpty = profileServerConfirmed && result.value.serverConfirmed;
+      parentLinkStatus = canConfirmEmpty || parentRequestSync.changed ? 'ready' : 'failed';
+      if (!parentRequestSync.changed) return;
       Object.assign(profile, parentRequestSync.userUpdate);
       const persistence = dbModulePromise
         .then((dbModule) => dbModule.updateUserProfile(user.uid, parentRequestSync.userUpdate))
         .catch((error) => logger.warn('Failed to persist approved parent membership sync.', { error }));
       void persistence;
-      return true;
     } catch (error) {
+      parentLinkStatus = 'failed';
       logger.warn('Failed to sync approved parent membership requests.', { error });
-      return false;
     }
   };
 
@@ -1213,7 +1432,8 @@ export async function hydrateFirebaseUser(user: FirebaseUser, options: HydrateFi
   const hydrated = {
     user: toAuthUser(user, profile),
     profile,
-    profileHydration
+    profileHydration,
+    parentLinkStatus
   };
 
   const publishAccessEnrichment = () => {
@@ -1224,7 +1444,8 @@ export async function hydrateFirebaseUser(user: FirebaseUser, options: HydrateFi
       callback({
         user: enrichedUser,
         profile: { ...profile },
-        profileHydration
+        profileHydration,
+        parentLinkStatus
       });
     } catch (error) {
       logger.warn('Failed to publish late auth access enrichment.', { error });
@@ -1233,7 +1454,8 @@ export async function hydrateFirebaseUser(user: FirebaseUser, options: HydrateFi
 
   if (!membershipRequestsResult) {
     void membershipRequestsTask.then(async (result) => {
-      if (await syncApprovedMemberships(result)) publishAccessEnrichment();
+      await syncApprovedMemberships(result);
+      publishAccessEnrichment();
     });
   }
   if (!ownedTeamsResult) {
@@ -1324,7 +1546,7 @@ export function observeFirebaseUser(callback: (user: FirebaseUser | null) => voi
       .then((bridgedUser) => {
         clearBridgeRetry();
         bridgeRetryAttempt = 0;
-        // signInWithCustomToken normally reaches the SDK observer first. This
+        // SDK publication normally reaches the observer first. This
         // keeps bootstrap deterministic in tests and unusual WebView runtimes.
         if (!webAuthUserObserved) {
           const bootstrapUser = bridgedUser || fallbackUser;
@@ -1334,8 +1556,9 @@ export function observeFirebaseUser(callback: (user: FirebaseUser | null) => voi
       })
       .catch((error) => {
         logger.warn('Unable to authenticate the WebView Firebase session.', { error });
-        emitNativeFallback(fallbackUser);
-        shouldRetryBridge = true;
+        const currentFallback = packetNativeRetired ? null : getNativeAuthFallbackUser();
+        emitNativeFallback(currentFallback);
+        shouldRetryBridge = Boolean(currentFallback);
       })
       .finally(() => {
         bootstrapRequest = null;
@@ -1368,14 +1591,14 @@ export function observeFirebaseUser(callback: (user: FirebaseUser | null) => voi
         webAuthUserObserved = false;
         fallbackEmitted = false;
         bridgedUidEmittedBeforeObserver = null;
-        void firebaseSignOut(auth).finally(bootstrapNativeWebAuth);
+        void signOutWebAuth(auth).finally(bootstrapNativeWebAuth);
         return;
       }
       webAuthUserObserved = true;
       fallbackEmitted = false;
       clearBridgeRetry();
       bridgeRetryAttempt = 0;
-      // signInWithCustomToken may resolve just before Firebase dispatches its
+      // SDK publication may resolve just before Firebase dispatches its
       // observer. The bootstrap path already exposed this exact principal, so
       // suppress the one redundant callback that would otherwise hydrate and
       // load Home twice on native startup.
@@ -1415,14 +1638,15 @@ export async function signInWithEmail(email: string, password: string) {
     if (!(Capacitor as any).isPluginAvailable?.('FirebaseAuthentication')) {
       throw new Error('Native Firebase auth is unavailable.');
     }
-    const nativeResult = await withTimeout(
-      FirebaseAuthentication.signInWithEmailAndPassword({
-        email: normalizedEmail,
-        password
-      }) as Promise<NativePluginSignInResult>,
-      'Firebase sign-in timed out.'
+    const user = await persistNativePluginAuthSession(() =>
+      withTimeout(
+        FirebaseAuthentication.signInWithEmailAndPassword({
+          email: normalizedEmail,
+          password
+        }) as Promise<NativePluginSignInResult>,
+        'Firebase sign-in timed out.'
+      )
     );
-    const user = await persistNativePluginAuthSession(nativeResult);
     updateUserProfile(user.uid, {
       email: normalizedEmail,
       lastLogin: new Date()
@@ -1448,10 +1672,12 @@ export async function signInWithEmail(email: string, password: string) {
 
 export async function signUpWithEmail(email: string, password: string, activationCode: string, requestedVerificationNextRoute = '') {
   const normalizedEmail = requireValidAuthEmail(email);
-  const verificationNextRoute = getSafeAuthNextRoute(requestedVerificationNextRoute);
-  const [dbModule, { redeemAdminInviteAcceptance }, { executeEmailPasswordSignup }, { queueCurrentUserVerificationEmail }] =
-    await Promise.all([loadLegacyAuthDb(), loadLegacyAdminInvite(), loadLegacySignupFlow(), loadLegacyAuthEmail()]);
-
+  const [dbModule, { redeemAdminInviteAcceptance }, { executeEmailPasswordSignup }] = await Promise.all([
+    loadLegacyAuthDb(),
+    loadLegacyAdminInvite(),
+    loadLegacySignupFlow()
+  ]);
+  let verificationRequested = false;
   const nativeSignup = isNativeRuntime();
   const signupAuth = nativeSignup
     ? {
@@ -1481,12 +1707,13 @@ export async function signUpWithEmail(email: string, password: string, activatio
             if (!(Capacitor as any).isPluginAvailable?.('FirebaseAuthentication')) {
               throw new Error('Native Firebase auth is unavailable.');
             }
-            const nativeResult = (await FirebaseAuthentication.createUserWithEmailAndPassword({
-              email: signupEmail,
-              password: signupPassword
-            })) as NativePluginSignInResult;
             return {
-              user: await persistNativePluginAuthSession(nativeResult),
+              user: await persistNativePluginAuthSession(() =>
+                FirebaseAuthentication.createUserWithEmailAndPassword({
+                  email: signupEmail,
+                  password: signupPassword
+                }) as Promise<NativePluginSignInResult>
+              ),
               nativeRest: true
             };
           }
@@ -1502,31 +1729,30 @@ export async function signUpWithEmail(email: string, password: string, activatio
       markAccessCodeAsUsed: dbModule.markAccessCodeAsUsed,
       getTeam: dbModule.getTeam,
       getUserProfile: dbModule.getUserProfile,
-      sendVerificationEmail: nativeSignup
-        ? async () => {
-            const idToken = await getNativeAuthIdToken();
-            if (!idToken) {
-              throw new Error('Native Firebase auth did not return an ID token.');
-            }
-            if (verificationNextRoute) {
-              await queueCurrentUserVerificationEmail(idToken, verificationNextRoute);
-            } else {
-              await queueCurrentUserVerificationEmail(idToken);
-            }
-          }
-        : async () =>
-            verificationNextRoute ? queueCurrentUserVerificationEmail('', verificationNextRoute) : queueCurrentUserVerificationEmail(),
+      // Defer delivery until the shared flow returns this signup's authoritative invite.
+      sendVerificationEmail: async () => {
+        verificationRequested = true;
+      },
       signOut: nativeSignup
         ? async () => {
             clearNativeAuthSession();
             await clearFirebaseAuthStorageSession();
             await FirebaseAuthentication.signOut();
           }
-        : firebaseSignOut
+        : signOutWebAuth
     }
   })) as UserCredential;
-  if (credential?.pendingFamilyInvite) {
-    rememberPendingInvite(credential.pendingFamilyInvite.code, credential.pendingFamilyInvite.type);
+  const { user, pendingFamilyInvite } = credential;
+  if (pendingFamilyInvite) {
+    rememberPendingInvite(pendingFamilyInvite.code, pendingFamilyInvite.type, user.uid);
+  }
+  if (verificationRequested) {
+    await queueVerificationForUser(user.uid, requestedVerificationNextRoute, () => pendingFamilyInvite, nativeSignup).catch(
+      (error: unknown) => {
+        // As in the shared signup flow, delivery failure must not undo account creation.
+        logger.warn('Unable to queue signup verification; recipient can retry from verification screen.', { error });
+      }
+    );
   }
   return credential;
 }
@@ -1537,12 +1763,13 @@ async function signInWithNativeGoogleCredential() {
   }
 
   logger.info('Native Google: requesting Google ID token.');
-  const result = await withTimeout(
-    FirebaseAuthentication.signInWithGoogle(getNativeGoogleSignInOptions()) as Promise<NativePluginSignInResult>,
-    'Native Google sign-in timed out.',
-    authTimeoutMs
+  const user = await persistNativePluginAuthSession(() =>
+    withTimeout(
+      FirebaseAuthentication.signInWithGoogle(getNativeGoogleSignInOptions()) as Promise<NativePluginSignInResult>,
+      'Native Google sign-in timed out.',
+      authTimeoutMs
+    )
   );
-  const user = await persistNativePluginAuthSession(result);
   return {
     user,
     nativeRest: true
@@ -1554,12 +1781,13 @@ async function signInWithNativeAppleCredential() {
     throw new Error('Sign in with Apple is available in the iOS app.');
   }
 
-  const result = await withTimeout(
-    FirebaseAuthentication.signInWithApple({ skipNativeAuth: false } as any) as Promise<NativePluginSignInResult>,
-    'Sign in with Apple timed out.',
-    authTimeoutMs
+  const user = await persistNativePluginAuthSession(() =>
+    withTimeout(
+      FirebaseAuthentication.signInWithApple({ skipNativeAuth: false } as any) as Promise<NativePluginSignInResult>,
+      'Sign in with Apple timed out.',
+      authTimeoutMs
+    )
   );
-  const user = await persistNativePluginAuthSession(result);
   return {
     user,
     nativeRest: true
@@ -1571,16 +1799,19 @@ export async function revokeCurrentAppleAuthorizationForDeletion() {
     throw new Error('Sign in with Apple account deletion is only available in the iOS app.');
   }
 
-  const result = await withTimeout(
-    FirebaseAuthentication.signInWithApple({ skipNativeAuth: false } as any) as Promise<NativePluginSignInResult>,
-    'Sign in with Apple timed out.',
-    authTimeoutMs
-  );
-  const authorizationCode = String(result?.credential?.authorizationCode || '').trim();
-  if (!authorizationCode) {
-    throw new Error('Sign in with Apple did not return an authorization code for account deletion.');
-  }
-  await persistNativePluginAuthSession(result);
+  let authorizationCode = '';
+  await persistNativePluginAuthSession(async () => {
+    const result = await withTimeout(
+      FirebaseAuthentication.signInWithApple({ skipNativeAuth: false } as any) as Promise<NativePluginSignInResult>,
+      'Sign in with Apple timed out.',
+      authTimeoutMs
+    );
+    authorizationCode = String(result?.credential?.authorizationCode || '').trim();
+    if (!authorizationCode) {
+      throw new Error('Sign in with Apple did not return an authorization code for account deletion.');
+    }
+    return result;
+  });
   await withTimeout(
     FirebaseAuthentication.revokeAccessToken({ token: authorizationCode }),
     'Apple authorization revocation timed out.',
@@ -1607,7 +1838,7 @@ async function processGoogleResult(
       } catch (error: any) {
         if (error?.details?.reason !== 'email-verification-required' || !result.user.email) throw error;
         const pendingType = error.details.inviteType || readPendingInvite().type;
-        rememberPendingInvite(code, pendingType);
+        rememberPendingInvite(code, pendingType, result.user.uid);
         result.pendingFamilyInvite = { code, type: pendingType };
         await resendVerificationEmail().catch((verificationError: unknown) => {
           logger.warn('Unable to queue verification for pending invitation.', { error: verificationError });
@@ -1622,7 +1853,7 @@ async function processGoogleResult(
       profileUpdate.fullName = result.user.displayName || '';
     }
     if (!options.preserveMissingProfileFields || result.user.photoURL) {
-      profileUpdate.photoUrl = result.user.photoURL || '';
+      profileUpdate.photoUrl = result.user.photoURL || null;
     }
     await dbModule.updateUserProfile(result.user.uid, profileUpdate).catch((error: unknown) => {
       logger.warn('Unable to update provider lastLogin; continuing sign-in.', { error });
@@ -1671,7 +1902,7 @@ async function processGoogleResult(
       .updateUserProfile(result.user.uid, {
         email: result.user.email || '',
         fullName: result.user.displayName || '',
-        photoUrl: result.user.photoURL || '',
+        photoUrl: result.user.photoURL || null,
         createdAt: new Date(),
         lastLogin: new Date()
       })
@@ -1684,7 +1915,7 @@ async function processGoogleResult(
     window.sessionStorage.removeItem(pendingActivationCodeKey);
     const pendingType = normalizeAppInviteType(validation.type);
     if (error?.details?.reason === 'email-verification-required' && pendingType && result.user.email) {
-      rememberPendingInvite(validation.data?.code || code, pendingType);
+      rememberPendingInvite(validation.data?.code || code, pendingType, result.user.uid);
       result.pendingFamilyInvite = { code: validation.data?.code || code, type: pendingType };
       await dbModule
         .updateUserProfile(result.user.uid, {
@@ -1709,43 +1940,57 @@ async function processGoogleResult(
   return result;
 }
 
+let latestGoogleSignInAttempt = 0;
+
 export async function signInWithGoogleAccount(activationCode?: string | null) {
+  const attempt = ++latestGoogleSignInAttempt;
   const code = normalizeCode(activationCode);
   if (code) {
     window.sessionStorage.setItem(pendingActivationCodeKey, code);
+  } else {
+    window.sessionStorage.removeItem(pendingActivationCodeKey);
   }
 
-  try {
-    if (Capacitor.isNativePlatform()) {
-      return await processGoogleResult(await signInWithNativeGoogleCredential(), code);
-    }
+  if (Capacitor.isNativePlatform()) {
+    return processGoogleResult(await signInWithNativeGoogleCredential(), code);
+  }
 
-    return await processGoogleResult(
-      await withTimeout(signInWithPopup(auth, new GoogleAuthProvider()) as Promise<UserCredential>, 'Google sign-in timed out.'),
-      code
+  let credential: UserCredential;
+  try {
+    credential = await withTimeout(
+      signInWithPopup(auth, new GoogleAuthProvider()) as Promise<UserCredential>,
+      'Google sign-in timed out.'
     );
   } catch (error: any) {
     if (
       error?.code === 'auth/popup-blocked' ||
-      error?.code === 'auth/popup-closed-by-user' ||
-      error?.code === 'auth/cancelled-popup-request' ||
       error?.code === 'auth/operation-not-supported-in-this-environment'
     ) {
       await signInWithRedirect(auth, new GoogleAuthProvider());
       return null;
     }
 
-    if (!code) {
+    // Cancellation is not a signal to redirect, and must not clear a newer attempt's code.
+    if (
+      (error?.code === 'auth/popup-closed-by-user' || error?.code === 'auth/cancelled-popup-request') &&
+      attempt === latestGoogleSignInAttempt &&
+      code &&
+      window.sessionStorage.getItem(pendingActivationCodeKey) === code
+    ) {
       window.sessionStorage.removeItem(pendingActivationCodeKey);
     }
     throw error;
   }
+
+  return processGoogleResult(credential, code);
 }
 
 export async function signInWithAppleAccount(activationCode?: string | null) {
   const code = normalizeCode(activationCode);
   if (code) {
     window.sessionStorage.setItem(pendingActivationCodeKey, code);
+  } else {
+    window.sessionStorage.removeItem(pendingActivationCodeKey);
   }
 
   try {
@@ -1803,31 +2048,67 @@ export async function sendResetEmail(email: string) {
   await queuePasswordResetEmail(requireValidAuthEmail(email));
 }
 
-export async function resendVerificationEmail(requestedVerificationNextRoute = '') {
+async function queueVerificationForUser(
+  uid: string,
+  requested: string,
+  getInvite: () => UserCredential['pendingFamilyInvite'],
+  native: boolean
+) {
   const { queueCurrentUserVerificationEmail } = await loadLegacyAuthEmail();
-  const verificationNextRoute = getSafeAuthNextRoute(requestedVerificationNextRoute);
-  const user = getCurrentFirebaseUser();
-  if (!user) {
-    const idToken = await getNativeAuthIdToken();
-    if (idToken) {
-      if (verificationNextRoute) {
-        await queueCurrentUserVerificationEmail(idToken, verificationNextRoute);
-      } else {
-        await queueCurrentUserVerificationEmail(idToken);
-      }
-      return;
-    }
-    throw new Error('No user is currently signed in.');
+  const idToken = native ? await getNativeAuthIdToken() : '';
+  if (native && !idToken) throw new Error('Native Firebase auth did not return an ID token.');
+  // Check again after async work. The callable uses web auth before any native token.
+  const webUser = getCurrentFirebaseUser();
+  if (!uid || getNativeAuthUserId() !== uid || (webUser && webUser.uid !== uid)) {
+    throw new Error('The signed-in account changed. Please try again.');
   }
 
-  if (typeof user.reload === 'function') {
-    await user.reload();
+  const route = getVerificationContinuationRoute(requested);
+  // A navigation URL alone cannot authorize including an invite in outgoing email.
+  const destination = isAcceptInviteRoute(route) ? '' : route;
+  const invite = getInvite();
+  const next = invite ? buildPendingInviteRoute(invite.code, normalizeAppInviteType(invite.type), destination) : destination;
+  if (next) await queueCurrentUserVerificationEmail(idToken || '', next);
+  else if (idToken) await queueCurrentUserVerificationEmail(idToken);
+  else await queueCurrentUserVerificationEmail();
+}
+
+function readVerificationInvite(): { uid: string; code: string; type: string } | undefined {
+  try {
+    const storage = window.localStorage;
+    const invite = JSON.parse(storage.getItem(verificationInviteKey) || 'null');
+    // Legacy writers can replace the code and type independently of this binding.
+    if (
+      invite?.uid &&
+      invite.code &&
+      invite.type &&
+      invite.code === storage.getItem(pendingInviteCodeKey) &&
+      invite.type === storage.getItem(pendingInviteTypeKey)
+    ) {
+      return invite;
+    }
+  } catch {
+    // Without a complete binding, resend only the ordinary continuation.
   }
-  if (verificationNextRoute) {
-    await queueCurrentUserVerificationEmail('', verificationNextRoute);
-  } else {
-    await queueCurrentUserVerificationEmail();
-  }
+}
+
+export async function resendVerificationEmail(requestedVerificationNextRoute = '') {
+  const user = getCurrentFirebaseUser();
+  const uid = user?.uid || getNativeAuthUserId();
+  if (!uid) throw new Error('No user is currently signed in.');
+  const invite = readVerificationInvite();
+  await user?.reload?.();
+  await queueVerificationForUser(
+    uid,
+    requestedVerificationNextRoute,
+    () => {
+      const current = readVerificationInvite();
+      if (invite?.uid === uid && current?.uid === uid && current.code === invite.code && current.type === invite.type) {
+        return invite;
+      }
+    },
+    !user
+  );
 }
 
 async function refreshNativeFallbackVerification() {
@@ -1901,10 +2182,10 @@ export async function completeEmailLink(email: string, url: string) {
     isNativeRuntime() && (Capacitor as any).isPluginAvailable?.('FirebaseAuthentication')
       ? ({
           user: await persistNativePluginAuthSession(
-            (await FirebaseAuthentication.signInWithEmailLink({
+            () => FirebaseAuthentication.signInWithEmailLink({
               email: normalizedEmail,
               emailLink
-            })) as NativePluginSignInResult
+            }) as Promise<NativePluginSignInResult>
           ),
           nativeRest: true
         } as UserCredential)
@@ -1981,7 +2262,12 @@ export async function redeemInviteForUser(userId: string, code: string, authEmai
     markAccessCodeAsUsed: dbModule.markAccessCodeAsUsed
   });
   try {
-    return await processInvite(userId, normalizedCode, authEmail || null);
+    const result = await processInvite(userId, normalizedCode, authEmail || null);
+    invalidateCachedAppData(getParentScheduleScopeCacheKey(userId));
+    invalidateCachedAppData(getTeamsSummaryBootstrapCacheKey(userId));
+    invalidateCachedAppData(getParentScheduleSummaryCacheKey(userId));
+    invalidateCachedAppData(getParentHomeSecondaryCacheKey(userId));
+    return result;
   } catch (error: any) {
     if (error?.details?.reason === 'email-verification-required' && validatedInviteType) {
       error.details = { ...error.details, inviteType: validatedInviteType };
@@ -1990,22 +2276,49 @@ export async function redeemInviteForUser(userId: string, code: string, authEmai
   }
 }
 
-export function rememberPendingInvite(code: string, type = 'parent') {
+export function rememberPendingInvite(code: string, type = 'parent', uid?: string) {
   const normalizedCode = normalizeCode(code);
-  if (normalizedCode) {
+  if (!normalizedCode) return;
+  try {
+    window.localStorage.removeItem(verificationInviteKey);
     window.localStorage.setItem(pendingInviteCodeKey, normalizedCode);
     window.localStorage.setItem(pendingInviteTypeKey, type);
+    if (uid) window.localStorage.setItem(verificationInviteKey, JSON.stringify({ uid, code: normalizedCode, type }));
+  } catch {
+    // Signup still carries its own invite when storage is unavailable.
   }
 }
 
-export function readPendingInvite() {
-  return {
-    code: window.localStorage.getItem(pendingInviteCodeKey) || window.localStorage.getItem('inviteCode') || '',
-    type: window.localStorage.getItem(pendingInviteTypeKey) || window.localStorage.getItem('inviteType') || 'parent'
-  };
+// Compare raw fields, including incomplete and legacy records. A usable invite
+// and an unchanged storage record are different checks.
+export function snapshotPendingInvite() {
+  try {
+    return JSON.stringify(
+      [pendingInviteCodeKey, pendingInviteTypeKey, verificationInviteKey, 'inviteCode', 'inviteType'].map((key) =>
+        window.localStorage.getItem(key)
+      )
+    );
+  } catch {
+    return null;
+  }
+}
+
+export function readPendingInvite(uid?: string) {
+  const empty = { code: '', type: 'parent' };
+  try {
+    const bound = uid && readVerificationInvite();
+    if (bound) return bound.uid === uid ? { code: bound.code, type: bound.type } : empty;
+    return {
+      code: window.localStorage.getItem(pendingInviteCodeKey) || window.localStorage.getItem('inviteCode') || '',
+      type: window.localStorage.getItem(pendingInviteTypeKey) || window.localStorage.getItem('inviteType') || 'parent'
+    };
+  } catch {
+    return empty;
+  }
 }
 
 export function clearPendingInvite() {
+  window.localStorage.removeItem(verificationInviteKey);
   window.localStorage.removeItem(pendingInviteCodeKey);
   window.localStorage.removeItem(pendingInviteTypeKey);
   window.localStorage.removeItem('inviteCode');
@@ -2036,6 +2349,11 @@ export function mapLegacyRedirectToAppRoute(redirectUrl?: string) {
 }
 
 export async function signOut() {
+  packetTransitions++;
+  return cleanUpSignOut().finally(endPacketTransition);
+}
+
+async function cleanUpSignOut() {
   clearNativeAuthSession();
   clearCachedUserData();
   await runBestEffortAuthCleanup('Firebase auth storage cleanup', clearFirebaseAuthStorageSession);
@@ -2044,5 +2362,8 @@ export async function signOut() {
       await FirebaseAuthentication.signOut();
     }
   });
-  await runBestEffortAuthCleanup('Web Firebase sign-out', () => firebaseSignOut(auth));
+  await runBestEffortAuthCleanup('Web Firebase sign-out', () => {
+    retirePacketSession();
+    return firebaseSignOut(auth);
+  });
 }

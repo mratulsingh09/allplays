@@ -91,34 +91,69 @@ beforeEach(() => {
 });
 
 describe('React app public URL actions', () => {
-    it('opens public URLs in a new browser context for web builds', async () => {
+    it.each([
+        [' HTTPS://ALLPLAYS.AI/live-game.html?teamId=team-1&gameId=game-1&replay=true ',
+            'https://allplays.ai/live-game.html?teamId=team-1&gameId=game-1&replay=true'],
+        ['http://video.example.test/drill', 'http://video.example.test/drill']
+    ])('opens %s once in an isolated tab without navigating the source', async (input, destination) => {
         const { openPublicUrl } = await loadPublicActions();
-        const open = vi.fn(() => ({ closed: false }));
-        vi.stubGlobal('window', {
-            open,
-            location: { href: '' }
+        const source = { location: { href: 'https://allplays.ai/current' } };
+        const blankDocument = document.implementation.createHTMLDocument();
+        const tab = { opener: source, document: blankDocument, close: vi.fn() };
+        const link = blankDocument.createElement('a');
+        const click = vi.spyOn(link, 'click').mockImplementation(() => {
+            expect(tab.opener).toBeNull();
+            expect(link.ownerDocument).toBe(blankDocument);
+            expect(link.href).toBe(destination);
+            expect(link.target).toBe('_self');
+            expect(link.relList.contains('noopener')).toBe(true);
+            expect(link.relList.contains('noreferrer')).toBe(true);
+            expect(link.referrerPolicy).toBe('no-referrer');
         });
+        vi.spyOn(blankDocument, 'createElement').mockReturnValue(link);
+        const open = vi.fn(() => tab);
+        vi.stubGlobal('window', { ...source, open });
 
-        await openPublicUrl('https://allplays.ai/live-game.html?teamId=team-1&gameId=game-1&replay=true');
+        await openPublicUrl(input);
 
-        expect(open).toHaveBeenCalledWith(
-            'https://allplays.ai/live-game.html?teamId=team-1&gameId=game-1&replay=true',
-            '_blank',
-            'noopener,noreferrer'
-        );
+        expect(open).toHaveBeenCalledExactlyOnceWith('about:blank', '_blank');
+        expect(blankDocument.createElement).toHaveBeenCalledExactlyOnceWith('a');
+        expect(click).toHaveBeenCalledTimes(1);
+        expect(tab.close).not.toHaveBeenCalled();
+        expect(source.location.href).toBe('https://allplays.ai/current');
     });
 
-    it('opens absolute HTTP URLs in a new browser context for web builds', async () => {
+    it('navigates the source once if the browser blocks the popup', async () => {
         const { openPublicUrl } = await loadPublicActions();
-        const open = vi.fn(() => ({ closed: false }));
-        vi.stubGlobal('window', {
-            open,
-            location: { href: '' }
-        });
+        const open = vi.fn(() => null);
+        const setHref = vi.fn();
+        vi.stubGlobal('window', { open, location: { set href(url) { setHref(url); } } });
 
-        await openPublicUrl('http://video.example.test/drill');
+        await openPublicUrl(' https://VIDEO.example.test/drill ');
 
-        expect(open).toHaveBeenCalledWith('http://video.example.test/drill', '_blank', 'noopener,noreferrer');
+        expect(open).toHaveBeenCalledExactlyOnceWith('about:blank', '_blank');
+        expect(setHref).toHaveBeenCalledExactlyOnceWith('https://video.example.test/drill');
+    });
+
+    it.each(['opener isolation', 'anchor creation'])('closes the reserved tab and rejects if %s fails', async (failure) => {
+        const { openPublicUrl } = await loadPublicActions();
+        const location = { href: 'https://allplays.ai/current' };
+        const tab = {
+            opener: location,
+            document: { createElement: vi.fn(() => { throw new Error('Cannot create link'); }) },
+            close: vi.fn()
+        };
+        if (failure === 'opener isolation') {
+            Object.defineProperty(tab, 'opener', { get: () => location, set: () => {} });
+        }
+        const open = vi.fn(() => tab);
+        vi.stubGlobal('window', { open, location });
+
+        await expect(openPublicUrl('https://video.example.test/drill')).rejects.toThrow();
+        expect(open).toHaveBeenCalledExactlyOnceWith('about:blank', '_blank');
+        expect(tab.close).toHaveBeenCalledTimes(1);
+        expect(tab.document.createElement).toHaveBeenCalledTimes(failure === 'opener isolation' ? 0 : 1);
+        expect(location.href).toBe('https://allplays.ai/current');
     });
 
     it.each([
@@ -163,6 +198,108 @@ describe('React app public URL actions', () => {
 
         expect(result).toBe('copied');
         expect(writeText).toHaveBeenCalledWith('Bears vs Falcons · May 21\nhttps://allplays.ai/game.html#teamId=team-1&gameId=game-1');
+    });
+
+    it('falls back to textarea execCommand copy when Web Share is unavailable and Clipboard API rejects or is absent (#5141)', async () => {
+        const { sharePublicUrl } = await loadPublicActions();
+        const writeText = vi.fn().mockRejectedValue(Object.assign(new Error('Write permission denied'), { name: 'NotAllowedError' }));
+        Object.defineProperty(navigator, 'share', { configurable: true, value: undefined });
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+        document.execCommand = vi.fn(() => true);
+
+        await expect(sharePublicUrl({
+            title: 'ALL PLAYS invite',
+            text: 'Join ALL PLAYS',
+            url: 'https://example.invalid/share-test',
+            clipboardText: 'https://example.invalid/share-test'
+        })).resolves.toBe('copied');
+        expect(writeText).toHaveBeenCalledWith('https://example.invalid/share-test');
+        expect(document.execCommand).toHaveBeenCalledWith('copy');
+
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+        document.execCommand = vi.fn(() => true);
+        await expect(sharePublicUrl({
+            title: 'ALL PLAYS invite',
+            text: 'Join ALL PLAYS',
+            url: 'https://example.invalid/share-test',
+            clipboardText: 'https://example.invalid/share-test'
+        })).resolves.toBe('copied');
+        expect(document.execCommand).toHaveBeenCalledWith('copy');
+    });
+
+    it('falls back to copyPublicText when Web Share rejects with a non-Abort error (#5141)', async () => {
+        const { sharePublicUrl } = await loadPublicActions();
+        const share = vi.fn().mockRejectedValue(Object.assign(new Error('Share unavailable'), { name: 'NotAllowedError' }));
+        const writeText = vi.fn().mockRejectedValue(new Error('Clipboard blocked'));
+        Object.defineProperty(navigator, 'share', { configurable: true, value: share });
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+        document.execCommand = vi.fn(() => true);
+
+        await expect(sharePublicUrl({
+            title: 'ALL PLAYS invite',
+            text: 'Join ALL PLAYS',
+            url: 'https://example.invalid/share-test',
+            clipboardText: 'https://example.invalid/share-test'
+        })).resolves.toBe('copied');
+        expect(share).toHaveBeenCalledTimes(1);
+        expect(document.execCommand).toHaveBeenCalledWith('copy');
+    });
+
+    it('returns failed only when both Web Share and all copy fallbacks fail (#5141)', async () => {
+        const { sharePublicUrl } = await loadPublicActions();
+        const writeText = vi.fn().mockRejectedValue(new Error('Clipboard blocked'));
+        Object.defineProperty(navigator, 'share', { configurable: true, value: undefined });
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+        document.execCommand = vi.fn(() => false);
+
+        await expect(sharePublicUrl({
+            title: 'ALL PLAYS invite',
+            text: 'Join ALL PLAYS',
+            url: 'https://example.invalid/share-test',
+            clipboardText: 'https://example.invalid/share-test'
+        })).resolves.toBe('failed');
+    });
+
+    it('returns cancelled without copying when Web Share rejects with AbortError (#5141)', async () => {
+        const { sharePublicUrl } = await loadPublicActions();
+        const share = vi.fn().mockRejectedValue(Object.assign(new Error('User cancelled'), { name: 'AbortError' }));
+        const writeText = vi.fn().mockResolvedValue(undefined);
+        Object.defineProperty(navigator, 'share', { configurable: true, value: share });
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+        document.execCommand = vi.fn(() => true);
+
+        await expect(sharePublicUrl({
+            title: 'ALL PLAYS invite',
+            text: 'Join ALL PLAYS',
+            url: 'https://example.invalid/share-test',
+            clipboardText: 'https://example.invalid/share-test'
+        })).resolves.toBe('cancelled');
+        expect(writeText).not.toHaveBeenCalled();
+        expect(document.execCommand).not.toHaveBeenCalled();
+    });
+
+    it('preserves native Share cancellation and failure semantics without silently copying (#5141)', async () => {
+        installNativeCapacitor(['Share']);
+        const { sharePublicUrl } = await loadPublicActions();
+        const writeText = vi.fn().mockResolvedValue(undefined);
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+        document.execCommand = vi.fn(() => true);
+
+        shareMocks.share.mockRejectedValueOnce(Object.assign(new Error('Cancelled'), { name: 'AbortError' }));
+        await expect(sharePublicUrl({
+            title: 'ALL PLAYS invite',
+            text: 'Join ALL PLAYS',
+            url: 'https://example.invalid/share-test'
+        })).resolves.toBe('cancelled');
+
+        shareMocks.share.mockRejectedValueOnce(new Error('Native share sheet failed'));
+        await expect(sharePublicUrl({
+            title: 'ALL PLAYS invite',
+            text: 'Join ALL PLAYS',
+            url: 'https://example.invalid/share-test'
+        })).resolves.toBe('failed');
+        expect(writeText).not.toHaveBeenCalled();
+        expect(document.execCommand).not.toHaveBeenCalled();
     });
 
     it('copies public text with clipboard and textarea fallback paths', async () => {

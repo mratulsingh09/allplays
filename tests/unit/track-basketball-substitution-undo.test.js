@@ -27,6 +27,7 @@ function extractFunction(sourceText, name) {
 
 function createHooks() {
     const factory = new Function('applySubstitution', `
+let trackerBusy = false;
 let subSequence = 0;
 let roster = [
     { id: 'p1', num: '1', name: 'Ava' },

@@ -106,6 +106,8 @@ function renderChat(initialEntry = '/ai', authState = auth) {
 describe('PrivateAiChat', () => {
     beforeEach(() => {
         vi.clearAllMocks();
+        privateAiServiceMocks.sendPrivateAiAttachmentMessage.mockReset();
+        privateAiServiceMocks.sendPrivateAiMessage.mockReset();
         Object.defineProperty(window, 'scrollTo', {
             value: vi.fn(),
             writable: true
@@ -461,6 +463,154 @@ describe('PrivateAiChat', () => {
         expect(screen.getByText('No app data was changed.')).toBeTruthy();
     });
 
+    it.each([
+        ['failed.png', 'image/png', 'image', 'image'],
+        ['failed.pdf', 'application/pdf', 'pdf', 'pdf'],
+        ['failed.csv', 'text/csv', 'csv', null]
+    ])('keeps the saved %s failure without reporting success', async (name, mimeType, kind, source) => {
+        const file = new File(['synthetic contents'], name, { type: mimeType });
+        const createdAt = new Date();
+        const conversationId = 'attachment-chat';
+        const prompt = 'Review the attachment.';
+        const reply = 'The file could not be read.';
+        privateAiServiceMocks.sendPrivateAiAttachmentMessage.mockImplementationOnce(async () => {
+            privateAiServiceMocks.loadPrivateAiConversations.mockResolvedValue([{
+                id: conversationId, title: 'Attachment chat', createdAt, updatedAt: createdAt
+            }]);
+            return {
+                userMessage: {
+                    id: 'request', role: 'user', text: prompt, createdAt, conversationId,
+                    attachment: { name, mimeType, kind }
+                },
+                assistantMessage: {
+                    id: 'failure', role: 'assistant', text: reply, createdAt, conversationId, error: true,
+                    artifacts: source ? [{
+                        type: 'document-analysis', source, fileName: name, mimeType,
+                        summary: { total: 0, errors: 1 }
+                    }] : []
+                },
+                toolResults: []
+            };
+        });
+
+        renderChat();
+        await screen.findByText('What do you need from ALL PLAYS?');
+        const attach = (selected: File) => fireEvent.change(screen.getByLabelText('Attach image, CSV, or PDF'), {
+            target: { files: [selected] }
+        });
+        const send = (text: string, withFile = true) => {
+            fireEvent.change(screen.getByPlaceholderText(withFile ? 'What should AI do with this file?' : 'Ask ALL PLAYS...'), {
+                target: { value: text }
+            });
+            fireEvent.click(screen.getByRole('button', { name: 'Send AI message' }));
+        };
+
+        attach(file);
+        fireEvent.click(screen.getByRole('button', { name: 'Remove attachment' }));
+        attach(file);
+        send(prompt);
+
+        expect(await screen.findByRole('alert')).toHaveTextContent(
+            'AI could not process the attachment. The attachment was cleared from the composer. Attach it again to retry.'
+        );
+        expect(screen.getAllByText(reply)).toHaveLength(1);
+        expect(screen.getAllByText(prompt)).toHaveLength(1);
+        expect(screen.getAllByText(/^AI received this /)).toHaveLength(1);
+        if (source) expect(screen.getByText('Attachment analysis failed')).toBeTruthy();
+        expect(screen.queryByText(/AI processed|attachment was restored/)).toBeNull();
+        expect(screen.queryByRole('button', { name: 'Remove attachment' })).toBeNull();
+        expect(screen.getByPlaceholderText('Ask ALL PLAYS...')).toHaveProperty('value', '');
+        expect(privateAiServiceMocks.sendPrivateAiAttachmentMessage).toHaveBeenCalledTimes(1);
+
+        const nextPrompt = 'Read the replacement.';
+        const nextResult = {
+            userMessage: { id: 'next-request', role: 'user', text: nextPrompt, conversationId, createdAt },
+            assistantMessage: { id: 'next-reply', role: 'assistant', text: 'Follow-up reply.', conversationId, createdAt },
+            toolResults: []
+        };
+        if (!source) {
+            privateAiServiceMocks.sendPrivateAiMessage.mockResolvedValueOnce(nextResult);
+            send(nextPrompt, false);
+            expect(await screen.findByText('Follow-up reply.')).toBeTruthy();
+            expect(privateAiServiceMocks.sendPrivateAiMessage).toHaveBeenCalledWith(auth.user, nextPrompt, conversationId);
+            expect(privateAiServiceMocks.sendPrivateAiAttachmentMessage).toHaveBeenCalledTimes(1);
+            expect(screen.queryByText(/AI processed/)).toBeNull();
+        } else {
+            const replacement = new File(['replacement'], 'replacement.pdf', { type: 'application/pdf' });
+            privateAiServiceMocks.sendPrivateAiAttachmentMessage.mockResolvedValueOnce({
+                ...nextResult,
+                userMessage: {
+                    ...nextResult.userMessage,
+                    attachment: { name: replacement.name, mimeType: replacement.type, kind: 'pdf' }
+                },
+                assistantMessage: {
+                    ...nextResult.assistantMessage,
+                    artifacts: [{
+                        type: 'schedule-import', confirmationId: 'review-schedule', teamId: 'synthetic-team',
+                        teamName: 'Synthetic team', source: 'pdf',
+                        summary: { total: 2, games: 1, practices: 0, errors: 1 }
+                    }]
+                }
+            });
+            attach(replacement);
+            expect(screen.queryByRole('alert')).toBeNull();
+            send(nextPrompt);
+            expect(await screen.findByText('AI processed replacement.pdf. The attachment was cleared from the composer.'))
+                .toHaveAttribute('role', 'status');
+            expect(screen.getAllByText('AI received this PDF')).toHaveLength(kind === 'pdf' ? 2 : 1);
+            expect(screen.getByText(replacement.name)).toBeTruthy();
+            expect(screen.getByText(/Schedule review/)).toBeTruthy();
+            expect(screen.getByText('1 errors')).toBeTruthy();
+            expect(screen.queryByText(/attachment was restored/)).toBeNull();
+            expect(privateAiServiceMocks.sendPrivateAiAttachmentMessage).toHaveBeenCalledTimes(2);
+            const [, input, savedId] = privateAiServiceMocks.sendPrivateAiAttachmentMessage.mock.calls[1];
+            expect(input.file).toBe(replacement);
+            expect(input.text).toBe(nextPrompt);
+            expect(savedId).toBe(conversationId);
+        }
+        expect(screen.queryByRole('alert')).toBeNull();
+    });
+
+    it('restores a definitively rejected attachment and draft for one explicit retry', async () => {
+        const file = new File(['synthetic contents'], 'retry.pdf', { type: 'application/pdf' });
+        const prompt = 'Read the retry document.';
+        const createdAt = new Date();
+        privateAiServiceMocks.sendPrivateAiAttachmentMessage.mockRejectedValueOnce(new Error('Write denied.'));
+        privateAiServiceMocks.sendPrivateAiAttachmentMessage.mockResolvedValueOnce({
+            userMessage: {
+                id: 'retry-user', role: 'user', text: prompt, createdAt, conversationId: 'default',
+                attachment: { name: file.name, mimeType: file.type, kind: 'pdf' }
+            },
+            assistantMessage: {
+                id: 'retry-assistant', role: 'assistant', text: 'Retry succeeded.', createdAt, conversationId: 'default'
+            },
+            toolResults: []
+        });
+        renderChat();
+        await screen.findByText('What do you need from ALL PLAYS?');
+        fireEvent.change(screen.getByLabelText('Attach image, CSV, or PDF'), { target: { files: [file] } });
+        fireEvent.change(screen.getByPlaceholderText('What should AI do with this file?'), { target: { value: prompt } });
+        const send = () => fireEvent.click(screen.getByRole('button', { name: 'Send AI message' }));
+        send();
+
+        expect(await screen.findByRole('alert')).toHaveTextContent(
+            'Write denied. The attachment was restored so you can try again.'
+        );
+        expect(screen.getByPlaceholderText('What should AI do with this file?')).toHaveProperty('value', prompt);
+        expect(screen.getByText(file.name)).toBeTruthy();
+        expect(screen.queryByText(prompt, { ignore: 'textarea' })).toBeNull();
+        expect(screen.queryByText(/Sending .* to AI|AI received this/)).toBeNull();
+        expect(privateAiServiceMocks.sendPrivateAiAttachmentMessage).toHaveBeenCalledTimes(1);
+
+        send();
+        expect(await screen.findByText('Retry succeeded.')).toBeTruthy();
+        expect(screen.getAllByText('AI received this PDF')).toHaveLength(1);
+        expect(screen.getAllByText(prompt)).toHaveLength(1);
+        expect(screen.queryByRole('alert')).toBeNull();
+        expect(privateAiServiceMocks.sendPrivateAiAttachmentMessage).toHaveBeenCalledTimes(2);
+        expect(privateAiServiceMocks.sendPrivateAiAttachmentMessage.mock.calls[1][1].file).toBe(file);
+    });
+
     it('keeps an open attachment input connected when saved conversations finish loading', async () => {
         let resolveConversations!: (value: unknown[]) => void;
         privateAiServiceMocks.loadPrivateAiConversations.mockImplementationOnce(() => new Promise((resolve) => {
@@ -529,6 +679,11 @@ describe('PrivateAiChat', () => {
         expect(screen.getByText('player-card.png')).toBeTruthy();
         expect(screen.getByPlaceholderText('Ask ALL PLAYS...')).toBeTruthy();
         expect(screen.queryByRole('button', { name: 'Remove attachment' })).toBeNull();
+
+        expect(screen.queryByText(/AI processed|could not process|attachment was restored/)).toBeNull();
+        fireEvent.click(screen.getByRole('button', { name: 'Send AI message' }));
+        fireEvent.keyDown(screen.getByPlaceholderText('Ask ALL PLAYS...'), { key: 'Enter' });
+        expect(privateAiServiceMocks.sendPrivateAiAttachmentMessage).toHaveBeenCalledTimes(1);
 
         resolveAttachment({
             userMessage: {

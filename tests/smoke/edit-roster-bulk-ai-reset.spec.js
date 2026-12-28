@@ -167,6 +167,8 @@ const FIREBASE_STUB = `
 export const auth = { currentUser: { uid: 'user-1', email: 'coach@example.com' } };
 export const db = {};
 export const storage = {};
+export const functions = {};
+export function httpsCallable() { return async () => ({ data: { queued: true } }); }
 export function onAuthStateChanged(_auth, callback) { callback(auth.currentUser); return () => {}; }
 export function collection() { return {}; }
 export function doc() { return {}; }

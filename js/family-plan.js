@@ -1,6 +1,6 @@
 import { readAccountPremiumEntitlement } from './premium-entitlements.js?v=10';
 import { PREMIUM_FEATURES } from './premium-access-core.js?v=1';
-import { buildAppJoinUrl, generateJoinCode } from './join-code.js?v=3';
+import { buildAppJoinUrl } from './join-code.js?v=3';
 
 export const MAX_FAMILY_PLAN_SLOTS = 4;
 
@@ -11,35 +11,6 @@ function normalizeString(value) {
 function normalizeStatus(value) {
     const status = normalizeString(value).toLowerCase();
     return ['pending', 'active', 'removed'].includes(status) ? status : 'pending';
-}
-
-function generateHouseholdInviteCode() {
-    return generateJoinCode();
-}
-
-async function createUniqueHouseholdAccessCode(firebase, accessCodeData) {
-    const { db, doc, runTransaction } = firebase;
-    if (typeof runTransaction !== 'function') {
-        throw new Error('Secure household invite creation is unavailable.');
-    }
-
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-        const code = generateHouseholdInviteCode();
-        const accessCodeRef = doc(db, 'accessCodes', code);
-        const created = await runTransaction(db, async (transaction) => {
-            const existing = await transaction.get(accessCodeRef);
-            if (existing.exists()) {
-                return false;
-            }
-            transaction.set(accessCodeRef, { ...accessCodeData, code });
-            return true;
-        });
-        if (created) {
-            return { accessCodeRef, code };
-        }
-    }
-
-    throw new Error('Could not generate a unique invite code. Please try again.');
 }
 
 function normalizePlayerLinks(playerLinks = []) {
@@ -317,7 +288,8 @@ export async function readHouseholdInvites(userId, { deps = {} } = {}) {
     return normalizeHouseholdInvites(snapshot.docs.map((docSnap) => ({ id: docSnap.id, ...dataFromSnapshot(docSnap) })));
 }
 
-export async function addPendingHouseholdInvite(userId, invite, { deps = {}, linkedPlayers = [], entitlementReader = readAccountPremiumEntitlement } = {}) {
+export async function addPendingHouseholdInvite(userId, invite, { deps = {}, linkedPlayers = [], entitlementReader = readAccountPremiumEntitlement, active = () => true } = {}) {
+    if (!active()) return;
     if (!userId) throw new Error('Missing signed-in user.');
     const normalizedPlayers = normalizeLinkedPlayers(linkedPlayers);
     const selectedKey = normalizeString(invite?.playerKey || `${normalizeString(invite?.teamId)}::${normalizeString(invite?.playerId)}`);
@@ -336,11 +308,13 @@ export async function addPendingHouseholdInvite(userId, invite, { deps = {}, lin
         feature: PREMIUM_FEATURES.FAMILY_PLAN,
         deps
     });
+    if (!active()) return;
     if (premiumAccess?.state !== 'unlocked') {
         throw new Error('Premium access is required to create a household invite.');
     }
 
     const { db, collection, addDoc, serverTimestamp } = await loadFirebase(deps);
+    if (!active()) return;
     const timestamp = typeof serverTimestamp === 'function' ? serverTimestamp() : new Date().toISOString();
     await addDoc(collection(db, `users/${userId}/householdInvites`), {
         contactName,
@@ -365,7 +339,8 @@ export async function removePendingHouseholdInvite(userId, inviteId, { deps = {}
     await deleteDoc(doc(db, `users/${userId}/householdInvites/${inviteId}`));
 }
 
-export async function addPendingFamilyMember(userId, member, { deps = {}, existingMembers = [], entitlementReader = readAccountPremiumEntitlement } = {}) {
+export async function addPendingFamilyMember(userId, member, { deps = {}, existingMembers = [], entitlementReader = readAccountPremiumEntitlement, active = () => true } = {}) {
+    if (!active()) return;
     if (!userId) throw new Error('Missing signed-in user.');
     if (!canAddFamilyMember(existingMembers)) {
         throw new Error(`Family Plan is limited to ${MAX_FAMILY_PLAN_SLOTS} active accounts or pending invites.`);
@@ -392,65 +367,41 @@ export async function addPendingFamilyMember(userId, member, { deps = {}, existi
         feature: PREMIUM_FEATURES.FAMILY_PLAN,
         deps
     });
+    if (!active()) return;
     if (premiumAccess?.state !== 'unlocked') {
         throw new Error('Premium access is required to create a parent or caregiver invite.');
     }
 
-    const { db, collection, addDoc, updateDoc, doc, runTransaction, serverTimestamp, Timestamp } = await loadFirebase(deps);
-    const timestamp = typeof serverTimestamp === 'function' ? serverTimestamp() : new Date().toISOString();
-    const membershipRef = await addDoc(collection(db, `users/${userId}/familyMemberships`), {
+    const { functions, httpsCallable } = await loadFirebase(deps);
+    if (!active()) return;
+    if (!functions || typeof httpsCallable !== 'function') {
+        throw new Error('Secure household invite creation is unavailable.');
+    }
+
+    const createInvite = httpsCallable(functions, 'createHouseholdInvite');
+    const result = await createInvite({
         email,
         displayName,
-        status: 'pending',
-        organizerUserId: userId,
         teamId,
         playerId,
         teamName: normalizeString(member?.teamName),
         playerName: normalizeString(member?.playerName),
         playerNumber: normalizeString(member?.playerNumber),
         playerPhotoUrl: normalizeString(member?.playerPhotoUrl),
-        relation: normalizeString(member?.relation) || 'Household contact',
-        invitedAt: timestamp,
-        updatedAt: timestamp,
+        relation: normalizeString(member?.relation) || 'Household contact'
     });
-
-    const expiresAt = Timestamp?.fromMillis
-        ? Timestamp.fromMillis(Date.now() + 7 * 24 * 60 * 60 * 1000)
-        : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-    const { accessCodeRef, code } = await createUniqueHouseholdAccessCode({ db, doc, runTransaction }, {
-        type: 'household_invite',
-        email,
-        displayName,
-        generatedBy: userId,
-        organizerUserId: userId,
-        familyMembershipId: membershipRef.id,
-        teamId,
-        playerId,
-        teamName: normalizeString(member?.teamName),
-        playerName: normalizeString(member?.playerName),
-        playerNum: normalizeString(member?.playerNumber),
-        playerPhotoUrl: normalizeString(member?.playerPhotoUrl),
-        relation: normalizeString(member?.relation) || 'Household contact',
-        createdAt: timestamp,
-        expiresAt,
-        used: false,
-        usedBy: null,
-        usedAt: null,
-        revoked: false
-    });
-    const inviteUrl = buildAppJoinUrl(code, 'household');
-    await updateDoc(doc(db, 'users', userId, 'familyMemberships', membershipRef.id), {
-        accessCodeId: accessCodeRef.id,
-        accessCode: code,
-        inviteUrl,
-        updatedAt: timestamp
-    });
+    const payload = result?.data || result || {};
+    const code = normalizeString(payload.code).toUpperCase();
+    if (!code) {
+        throw new Error('Unable to create household invite.');
+    }
+    const inviteUrl = normalizeString(payload.inviteUrl) || buildAppJoinUrl(code, 'household');
 
     return { code, inviteUrl };
 }
 
 
-async function revokeAccessCode(firebase, member, timestamp) {
+async function revokeAccessCode(firebase, member, timestamp, active) {
     const { db, doc, updateDoc, collection, query, where, getDocs } = firebase;
     const payload = {
         revoked: true,
@@ -464,13 +415,16 @@ async function revokeAccessCode(firebase, member, timestamp) {
     }
     if (member.inviteCode && collection && query && where && getDocs && updateDoc) {
         const snapshot = await getDocs(query(collection(db, 'accessCodes'), where('code', '==', member.inviteCode.toUpperCase())));
+        if (!active()) return;
         await Promise.all(snapshot.docs.map((codeDoc) => updateDoc(codeDoc.ref, payload)));
     }
 }
 
-export async function removeFamilyMember(userId, memberId, { deps = {} } = {}) {
+export async function removeFamilyMember(userId, memberId, { deps = {}, active = () => true } = {}) {
+    if (!active()) return;
     if (!userId || !memberId) throw new Error('Missing family member to remove.');
     const { functions, httpsCallable } = await loadFirebase(deps);
+    if (!active()) return;
     if (!functions || typeof httpsCallable !== 'function') {
         throw new Error('Household access revocation is unavailable.');
     }
@@ -483,20 +437,24 @@ export async function removeFamilyMember(userId, memberId, { deps = {} } = {}) {
     return payload;
 }
 
-export async function revokeHouseholdInvite(userId, inviteId, { deps = {} } = {}) {
+export async function revokeHouseholdInvite(userId, inviteId, { deps = {}, active = () => true } = {}) {
+    if (!active()) return;
     if (!userId || !inviteId) throw new Error('Missing household invite to revoke.');
     const firebase = await loadFirebase(deps);
+    if (!active()) return;
     const { db, doc, getDoc, updateDoc, serverTimestamp } = firebase;
     const timestamp = typeof serverTimestamp === 'function' ? serverTimestamp() : new Date().toISOString();
     const inviteRef = doc(db, 'users', userId, 'householdInvites', inviteId);
     const inviteSnap = getDoc ? await getDoc(inviteRef) : null;
+    if (!active()) return;
     const invite = normalizeHouseholdInvites([{ id: inviteId, ...dataFromSnapshot(inviteSnap) }])[0] || { id: inviteId };
 
     try {
-        await revokeAccessCode(firebase, invite, timestamp);
+        await revokeAccessCode(firebase, invite, timestamp, active);
     } catch (error) {
         throw new Error(error?.message || 'Unable to revoke the household invite access code.');
     }
+    if (!active()) return;
     await updateDoc(inviteRef, {
         status: 'removed',
         accessStatus: 'revoked',
@@ -521,8 +479,8 @@ export async function loadFamilyPlanState(user, { deps = {}, entitlementReader =
 }
 
 export async function renderFamilyPlanSection(container, user, options = {}) {
-    if (!container) return;
-    const { deps = {}, entitlementReader = readAccountPremiumEntitlement } = options;
+    const { deps = {}, entitlementReader = readAccountPremiumEntitlement, active = () => true } = options;
+    if (!container || !active()) return;
 
     try {
         const playerLinks = normalizePlayerLinks(options.playerLinks || options.linkedPlayers || []);
@@ -531,19 +489,22 @@ export async function renderFamilyPlanSection(container, user, options = {}) {
             playerLinks,
             linkedPlayers: playerLinks
         };
+        if (!active()) return;
         container.innerHTML = buildFamilyPlanSectionMarkup(state);
 
         const addButton = container.querySelector('#family-plan-add-member-btn');
         const validationEl = container.querySelector('#family-plan-validation');
         container.querySelectorAll('[data-family-plan-remove]').forEach((button) => {
             button.addEventListener('click', async () => {
+                if (!active()) return;
                 const memberId = button.getAttribute('data-family-plan-remove');
                 button.textContent = 'Revoking...';
                 button.disabled = true;
                 try {
-                    await removeFamilyMember(user.uid, memberId, { deps });
+                    await removeFamilyMember(user.uid, memberId, { deps, active });
                     await renderFamilyPlanSection(container, user, options);
                 } catch (error) {
+                    if (!active()) return;
                     if (validationEl) {
                         validationEl.textContent = error.message || 'Unable to revoke household access.';
                         validationEl.className = 'text-xs rounded-lg px-3 py-2 bg-red-50 text-red-700 border border-red-200';
@@ -555,6 +516,7 @@ export async function renderFamilyPlanSection(container, user, options = {}) {
         });
 
         addButton?.addEventListener('click', async () => {
+            if (!active()) return;
             const emailEl = container.querySelector('#family-plan-member-email');
             const nameEl = container.querySelector('#family-plan-member-name');
             const originalText = addButton.textContent;
@@ -568,9 +530,10 @@ export async function renderFamilyPlanSection(container, user, options = {}) {
                     displayName: nameEl?.value,
                     relation: container.querySelector('#family-plan-member-relation')?.value,
                     ...selectedPlayer,
-                }, { deps, existingMembers: state.members, entitlementReader });
+                }, { deps, existingMembers: state.members, entitlementReader, active });
                 await renderFamilyPlanSection(container, user, options);
             } catch (error) {
+                if (!active()) return;
                 if (validationEl) {
                     validationEl.textContent = error.message || 'Unable to add family member.';
                     validationEl.className = 'text-xs rounded-lg px-3 py-2 bg-red-50 text-red-700 border border-red-200';
@@ -583,13 +546,15 @@ export async function renderFamilyPlanSection(container, user, options = {}) {
         const householdValidationEl = container.querySelector('#household-invite-validation');
         container.querySelectorAll('[data-household-invite-revoke]').forEach((button) => {
             button.addEventListener('click', async () => {
+                if (!active()) return;
                 const inviteId = button.getAttribute('data-household-invite-revoke');
                 button.textContent = 'Revoking...';
                 button.disabled = true;
                 try {
-                    await revokeHouseholdInvite(user.uid, inviteId, { deps });
+                    await revokeHouseholdInvite(user.uid, inviteId, { deps, active });
                     await renderFamilyPlanSection(container, user, options);
                 } catch (error) {
+                    if (!active()) return;
                     if (householdValidationEl) {
                         householdValidationEl.textContent = error.message || 'Unable to revoke household invite.';
                         householdValidationEl.className = 'text-xs rounded-lg px-3 py-2 bg-red-50 text-red-700 border border-red-200';
@@ -602,6 +567,7 @@ export async function renderFamilyPlanSection(container, user, options = {}) {
 
         const householdButton = container.querySelector('#household-invite-add-btn');
         householdButton?.addEventListener('click', async () => {
+            if (!active()) return;
             const originalText = householdButton.textContent;
             householdButton.disabled = true;
             householdButton.textContent = 'Saving...';
@@ -612,9 +578,10 @@ export async function renderFamilyPlanSection(container, user, options = {}) {
                     email: container.querySelector('#household-invite-email')?.value,
                     relation: container.querySelector('#household-invite-relation')?.value,
                     teamAccessIntent: container.querySelector('#household-invite-team-access')?.checked === true,
-                }, { deps, linkedPlayers: state.linkedPlayers, entitlementReader });
+                }, { deps, linkedPlayers: state.linkedPlayers, entitlementReader, active });
                 await renderFamilyPlanSection(container, user, options);
             } catch (error) {
+                if (!active()) return;
                 if (householdValidationEl) {
                     householdValidationEl.textContent = error.message || 'Unable to create household invite.';
                     householdValidationEl.className = 'text-xs rounded-lg px-3 py-2 bg-red-50 text-red-700 border border-red-200';
@@ -625,6 +592,7 @@ export async function renderFamilyPlanSection(container, user, options = {}) {
         });
 
     } catch (error) {
+        if (!active()) return;
         console.error('[family-plan] Unable to load Family Plan section:', error);
         container.innerHTML = '<div class="p-6 rounded-2xl border border-amber-200 bg-amber-50 text-sm text-amber-800">Family Plan could not be loaded right now.</div>';
     }
