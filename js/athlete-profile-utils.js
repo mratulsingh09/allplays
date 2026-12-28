@@ -79,16 +79,20 @@ function buildScoreContext(clip = {}, game = {}) {
 
 export const MAX_ATHLETE_PROFILE_CLIPS = 10;
 
-// Check the raw authority and path before URL parsing; the parser validates the IPv6 address.
-const CLIP_URL = /^[hH][tT][tT][pP][sS]?:\/\/(?:(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?|\[[0-9a-fA-F:.]+\])(?::[0-9]{1,5})?(?:[/?#][a-zA-Z0-9._~:/?#@!$&'()*+,;=%\u00a0-\u2027\u202a-\u{10ffff}-]*)?$/u;
+export const MAX_ATHLETE_PROFILE_CLIP_TEXT_LENGTH = 160;
+
+// Check the raw syntax before the URL parser can discard controls or repair an authority.
+// Canonicalizing first lets the stored grammar validate punycode and encoded path segments.
+const RAW_CLIP_URL = /^https?:\/\/(?:\[[0-9a-f:.]+\]|[^\s\x00-\x1f\x7f-\x9f\\/?#@:%\[\]]+)(?::[0-9]{1,5})?(?:[/?#][^\x00-\x1f\x7f-\x9f\\\u2028\u2029]*)?$/iu;
+const CLIP_URL = /^[hH][tT][tT][pP][sS]?:\/\/(?:(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.?|\[[0-9a-fA-F:.]+\])(?::[0-9]{1,5})?(?:[/?#][a-zA-Z0-9._~:/?#@!$&'()*+,;=%\[\]\u00a0-\u2027\u202a-\u{10ffff}-]*)?$/u;
 
 export function normalizeAthleteProfileClipUrl(value) {
     if (typeof value !== 'string' || value.length > 2048) return '';
     const raw = value.replace(/^ +| +$/g, '');
-    if (!CLIP_URL.test(raw)) return '';
+    if (!RAW_CLIP_URL.test(raw)) return '';
     try {
         const url = new URL(raw).href;
-        return url.length <= 2048 ? url : '';
+        return url.length <= 2048 && CLIP_URL.test(url) ? url : '';
     } catch {
         return '';
     }
@@ -146,9 +150,9 @@ function normalizeClip(clip = {}) {
         id: toCleanString(clip.id),
         source,
         mediaType,
-        title: toCleanString(clip.title).slice(0, 160),
+        title: toCleanString(clip.title),
         url,
-        label: toCleanString(clip.label).slice(0, 160),
+        label: toCleanString(clip.label),
         storagePath: toCleanString(clip.storagePath),
         mimeType,
         sizeBytes: toFiniteNumber(clip.sizeBytes),

@@ -1,3 +1,4 @@
+import highlightDestinations from '../fixtures/athlete-highlight-destinations.json';
 import { test, expect } from '@playwright/test';
 
 function buildUrl(baseURL, path) {
@@ -356,13 +357,8 @@ for (const width of [390, 1280]) {
 }
 
 test('valid stored highlight destinations survive a legacy bio edit and reload', async ({ page, baseURL }) => {
-    const links = [
-        'https://media.example.test/watch?id=123',
-        "https://media.example.test/coach's-picks/goal.mp4",
-        'https://video.example.test/highlights/niños.mp4',
-        'https://[2001:db8::1]/clip'
-    ];
-    const destinations = links.map(url => new URL(url).href);
+    const links = highlightDestinations.map(({ stored }) => stored);
+    const destinations = highlightDestinations.map(({ destination }) => destination);
     await mockBuilderModules(page, {
         persistProfiles: true,
         profiles: {
@@ -383,9 +379,14 @@ test('valid stored highlight destinations survive a legacy bio edit and reload',
     await expectDestinations();
 
     await page.goto(buildUrl(baseURL, '/athlete-profile-builder.html?profileId=profile-public-1'));
+    const previews = page.locator('[data-clip-id] a');
+    await expect(previews).toHaveCount(destinations.length);
+    expect(await previews.evaluateAll(nodes => nodes.map(node => node.href))).toEqual(destinations);
     await page.locator('#athlete-hometown').fill('Kansas City');
     await page.locator('#save-profile-btn').click();
     await expect(page.locator('#save-status')).toHaveText('Athlete profile saved.');
+    const saved = await page.evaluate(() => window.__athleteProfileSmoke.saveCalls[0].draft.clips);
+    expect(saved.map(clip => clip.url)).toEqual(destinations);
     await page.reload();
     await expect(page.locator('#athlete-hometown')).toHaveValue('Kansas City');
 

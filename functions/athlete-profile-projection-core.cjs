@@ -133,13 +133,14 @@ function getAthleteProfileProjectionRequestHash(profileId, profile) {
     .digest('hex');
 }
 
-// Check the raw authority and path before URL parsing; the parser validates the IPv6 address.
-const CLIP_URL = /^[hH][tT][tT][pP][sS]?:\/\/(?:(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?|\[[0-9a-fA-F:.]+\])(?::[0-9]{1,5})?(?:[/?#][a-zA-Z0-9._~:/?#@!$&'()*+,;=%\u00a0-\u2027\u202a-\u{10ffff}-]*)?$/u;
+// Match the stored grammar; the URL parser additionally validates the host and port.
+const CLIP_URL = /^[hH][tT][tT][pP][sS]?:\/\/(?:(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.?|\[[0-9a-fA-F:.]+\])(?::[0-9]{1,5})?(?:[/?#][a-zA-Z0-9._~:/?#@!$&'()*+,;=%\[\]\u00a0-\u2027\u202a-\u{10ffff}-]*)?$/u;
 
 function validClipUrl(value) {
   // Validate without changing the projection bound to the submitted request hash.
-  return typeof value === 'string' && value.length <= 2048 && CLIP_URL.test(value)
-    && URL.canParse(value) && new URL(value).href.length <= 2048;
+  if (typeof value !== 'string' || value.length > 2048 || !CLIP_URL.test(value)) return false;
+  const href = URL.parse(value)?.href;
+  return !!href && href.length <= 2048 && CLIP_URL.test(href);
 }
 
 function validIntentionalClip(clip) {

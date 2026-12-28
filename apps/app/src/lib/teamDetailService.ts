@@ -15,6 +15,7 @@ import {
   db,
   deactivatePlayer,
   deleteLegacyImageUpload,
+  deleteTeam,
   describeScheduleReminderWindow,
   doc,
   getAdSpaceSponsors,
@@ -98,6 +99,7 @@ import { isRetryableReadTransportError, raceFirstSuccessfulRead } from './adapte
 import {
   clearAppDataCache,
   publicTeamsListingCachePrefix,
+  getParentHomeSecondaryCacheKey,
   getParentScheduleScopeCacheKey,
   getParentScheduleSummaryCacheKey,
   getTeamsSummaryBootstrapCacheKey,
@@ -695,17 +697,17 @@ function cacheTeamDetailBaseSnapshot(snapshot: TeamDetailBaseSnapshot) {
 
 async function loadTeamDetailBaseSnapshot(
   teamId: string,
-  options: { includeGamesAndConfigs?: boolean; user?: AuthUser | null } = {}
+  options: { includeGamesAndConfigs?: boolean; user?: AuthUser | null; refreshTeam?: boolean } = {}
 ): Promise<TeamDetailBaseSnapshot & { accessUser: AuthUser | null; recoverySession?: WebAuthSession }> {
   const normalizedTeamId = cleanString(teamId);
   const includeGamesAndConfigs = options.includeGamesAndConfigs !== false;
   const cachedSnapshot = teamDetailBaseSnapshotCache.get(normalizedTeamId);
-  if (!options.user?.uid && cachedSnapshot?.team && (!includeGamesAndConfigs || (cachedSnapshot.gamesLoaded && cachedSnapshot.configsLoaded))) {
+  if (!options.refreshTeam && !options.user?.uid && cachedSnapshot?.team && (!includeGamesAndConfigs || (cachedSnapshot.gamesLoaded && cachedSnapshot.configsLoaded))) {
     return { ...cachedSnapshot, accessUser: null };
   }
 
   const [{ team, players, accessUser, linkedPlayersOnly, recoverySession }, games, configs] = await Promise.all([
-    loadTeamDetailRoster(normalizedTeamId, options.user, cachedSnapshot),
+    loadTeamDetailRoster(normalizedTeamId, options.user, cachedSnapshot, false, options.refreshTeam),
     includeGamesAndConfigs
       ? cachedSnapshot?.gamesLoaded
         ? Promise.resolve(cachedSnapshot.games)
@@ -792,7 +794,7 @@ async function nativeFirestoreRequest(path: string, init: RequestInit = {}, sess
     }
     return payload;
   };
-  return !session && shouldDedupNativeRestRequest(path, init)
+  return !session && init.cache !== 'no-store' && shouldDedupNativeRestRequest(path, init)
     ? loadDedupedNativeRestRequest(getNativeRestDedupKey(url, init), runRequest)
     : runRequest();
 }
@@ -825,9 +827,9 @@ function decodeFirestoreDocument(document: any): FirestoreDocument | null {
   };
 }
 
-async function nativeGetDocument(path: string) {
+async function nativeGetDocument(path: string, init?: RequestInit) {
   try {
-    return decodeFirestoreDocument(await nativeFirestoreRequest(`/${path}`));
+    return decodeFirestoreDocument(await nativeFirestoreRequest(`/${path}`, init));
   } catch (error: any) {
     if (error?.status === 404) return null;
     throw error;
@@ -942,6 +944,23 @@ async function loadTeamDocument(teamId: string, verifyParentAccess = false) {
     () => verifyParentAccess ? readParentTeam(teamId) : Promise.resolve(getTeam(teamId, { includeInactive: true })),
     () => nativeGetDocument(`teams/${encodeURIComponent(teamId)}`)
   );
+}
+
+async function loadNativeTeamDocument(teamId: string) {
+  // Do not share an in-flight read or reuse a cached owner for a fresh access check.
+  return nativeGetDocument(`teams/${encodeURIComponent(teamId)}`, { cache: 'no-store' });
+}
+
+async function refreshNativeTeamProjection(teamId: string, team: FirestoreDocument | null) {
+  // A signed-out WebView can return either null or a public projection without ownerId.
+  if (team?.ownerId) return team;
+  try {
+    return await loadNativeTeamDocument(teamId);
+  } catch (error) {
+    logger.warn('Unable to refresh team with native authentication.', { teamId, error });
+    // A public viewer may legitimately lack access to the private team document.
+    return team;
+  }
 }
 
 /**
@@ -2009,6 +2028,36 @@ export async function reactivateRosterPlayerForApp(teamId: string, playerId: str
   invalidateTeamDetailBaseSnapshotCache(normalizedTeamId);
   clearAppDataCache('parent-schedule-scope:');
   clearAppDataCache('teams-summary-bootstrap:');
+}
+
+// Match the dashboard's owner-only soft delete (#5315). Check the current team, not a cached settings snapshot.
+export async function deleteTeamForApp(teamId: string, user: AuthUser | null) {
+  const normalizedTeamId = cleanString(teamId);
+  if (!normalizedTeamId) throw new Error('Team ID is required.');
+  if (!user?.uid) throw new Error('A signed-in account is required.');
+  const native = isNativeRuntime();
+  const team = native ? await loadNativeTeamDocument(normalizedTeamId) : await loadTeamDocument(normalizedTeamId);
+  if (!team) throw new Error('Team not found.');
+  if (team.ownerId !== user.uid) {
+    throw new Error('Only the team owner can delete this team.');
+  }
+  if (native) {
+    const { commitNativeFirestoreWrites } = await import('./nativeFirestoreMutation');
+    const now = new Date();
+    await commitNativeFirestoreWrites([
+      {
+        pathSegments: ['teams', normalizedTeamId],
+        data: { active: false, deactivatedAt: now, deactivatedBy: user.uid, updatedAt: now }
+      }
+    ]);
+  } else {
+    await deleteTeam(normalizedTeamId);
+  }
+  invalidateTeamDetailBaseSnapshotCache(normalizedTeamId);
+  invalidateCachedAppData(getTeamsSummaryBootstrapCacheKey(user.uid));
+  invalidateCachedAppData(getParentScheduleSummaryCacheKey(user.uid));
+  invalidateCachedAppData(getParentHomeSecondaryCacheKey(user.uid));
+  clearAppDataCache(publicTeamsListingCachePrefix);
 }
 
 export async function revokeScorekeeperAccessForApp(teamId: string, memberUserId: string) {
@@ -3345,11 +3394,13 @@ export async function loadParentTeamDetailBootstrap(
 ): Promise<TeamDetailModel> {
   const { team: loadedTeam, players: publicPlayers, accessUser, recoverySession } = await loadTeamDetailBaseSnapshot(teamId, {
     includeGamesAndConfigs: false,
+    // A saved link must not reopen a team deactivated since the last visit.
+    refreshTeam: true,
     user
   });
   const team = recoverySession ? loadedTeam : await recoverAuthoritativeManagedTeam(teamId, user, loadedTeam);
 
-  if (!team) throw new Error('Team not found.');
+  if (!team || !isTeamActive(team)) throw new Error('Team not found.');
 
   const players = await loadPrivilegedTeamPlayers(teamId, recoverySession ? accessUser : user, team, publicPlayers, recoverySession);
 
@@ -4777,11 +4828,11 @@ export async function loadTeamRosterCount(teamId: string, user: AuthUser): Promi
 }
 
 async function loadTeamDetailRoster(
-  teamId: string, user: AuthUser | null | undefined, cached?: TeamDetailBaseSnapshot, requireCurrent = false
+  teamId: string, user: AuthUser | null | undefined, cached?: TeamDetailBaseSnapshot, requireCurrent = false, refreshTeam = false
 ): Promise<{ team: any; players: any[]; accessUser: AuthUser | null; linkedPlayersOnly: boolean; recoverySession?: WebAuthSession }> {
   const readRoster = async (reuse?: TeamDetailBaseSnapshot, verifyParentAccess = false) => {
     const [team, players] = await Promise.all([
-      reuse?.team || loadTeamDocument(teamId, verifyParentAccess),
+      (!refreshTeam && reuse?.team) || loadTeamDocument(teamId, verifyParentAccess),
       reuse?.players || loadTeamPlayers(teamId, verifyParentAccess)
     ]);
     return { team, players };
@@ -4804,12 +4855,14 @@ async function loadTeamDetailRoster(
     const profile = await profileRead;
     const profileKeys = getParentScopeLinkKeys(profile);
     const [teamResult, rosterResult] = await Promise.allSettled([
-      reuse?.team || loadTeamDocument(teamId, requireCurrent || verify),
+      (!refreshTeam && reuse?.team) || loadTeamDocument(teamId, requireCurrent || verify),
       reuse?.players || loadTeamPlayers(teamId, requireCurrent || verify)
     ]);
     if (session) requireCurrentTeamSession(session);
     if (teamResult.status === 'rejected') throw teamResult.reason;
-    const team = teamResult.value;
+    const team = refreshTeam && isNativeRuntime()
+      ? await refreshNativeTeamProjection(teamId, teamResult.value)
+      : teamResult.value;
 
     let players: any[];
     const linkedPlayersOnly = rosterResult.status === 'rejected';

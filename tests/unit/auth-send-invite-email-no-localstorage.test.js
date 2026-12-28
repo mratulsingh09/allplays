@@ -17,7 +17,7 @@ vi.mock('../../js/firebase.js?v=4433199', () => ({
     updatePassword: vi.fn()
 }));
 
-vi.mock('../../js/db.js?v=4433232', () => ({
+vi.mock('../../js/db.js?v=4433233', () => ({
     validateAccessCode: vi.fn(),
     markAccessCodeAsUsed: vi.fn(),
     updateUserProfile: vi.fn(),

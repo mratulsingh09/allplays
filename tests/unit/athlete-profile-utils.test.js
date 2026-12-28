@@ -1,3 +1,4 @@
+import highlightDestinations from '../fixtures/athlete-highlight-destinations.json';
 import { describe, it, expect } from 'vitest';
 import {
     normalizeAthleteProfileDraft,
@@ -301,13 +302,8 @@ describe('athlete profile helpers', () => {
         expect(normalizeAthleteProfileDraft({ athlete: {}, bio: {}, privacy: 'secret', clips: [] }).privacy).toBe('private');
     });
 
-    it.each([
-        'https://media.example.test/watch?id=123',
-        "https://media.example.test/coach's-picks/goal.mp4",
-        'https://video.example.test/highlights/niños.mp4',
-        'https://[2001:db8::1]/clip'
-    ])('preserves the normalized destination of an existing highlight: %s', (url) => {
-        expect(normalizeAthleteProfileClipUrl(url)).toBe(new URL(url).href);
+    it.each(highlightDestinations)('preserves the normalized destination of $stored', ({ stored, destination }) => {
+        expect(normalizeAthleteProfileClipUrl(stored)).toBe(destination);
     });
 
     it('canonicalizes valid HTTP/HTTPS clip URLs and omits unsafe or malformed clip URLs (#4911)', () => {

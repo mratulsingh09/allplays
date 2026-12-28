@@ -27,8 +27,8 @@ describe('team fees admin page routing', () => {
         const adminSource = readFileSync(new URL('../../js/team-fees-admin.js', import.meta.url), 'utf8');
         const pageSource = readFileSync(new URL('../../team-fees.html', import.meta.url), 'utf8');
 
-        expect(adminSource).toContain("import('./db.js?v=4433232')");
-        expect(pageSource).toContain('<script type="module" src="./js/team-fees-admin.js?v=443397"></script>');
+        expect(adminSource).toContain("import('./db.js?v=4433233')");
+        expect(pageSource).toContain('<script type="module" src="./js/team-fees-admin.js?v=443398"></script>');
     });
 
     it('routes the manage view back link with the teamId hash parameter that team.html reads', () => {

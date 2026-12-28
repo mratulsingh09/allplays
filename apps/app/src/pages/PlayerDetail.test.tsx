@@ -1,3 +1,4 @@
+import highlightDestinations from '../../../../tests/fixtures/athlete-highlight-destinations.json';
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
@@ -1316,12 +1317,7 @@ describe('PlayerDetail athlete profile season selection', () => {
   });
 
   it('retains saved highlight destinations when only the profile bio changes', async () => {
-    const links = [
-      'https://media.example.test/watch?id=123',
-      "https://media.example.test/coach's-picks/goal.mp4",
-      'https://video.example.test/highlights/niños.mp4',
-      'https://[2001:db8::1]/clip'
-    ];
+    const links = highlightDestinations.map(({ stored }) => stored);
     const existing = buildDetailData().athleteProfile;
     const athleteProfile = {
       ...existing,
@@ -1348,7 +1344,7 @@ describe('PlayerDetail athlete profile season selection', () => {
     const { draft } = playerServiceMocks.saveParentAthleteProfileDraft.mock.calls[0][0];
     expect(draft.bio.hometown).toBe('Kansas City');
     expect(draft.privacy).toBe('public');
-    expect(draft.clips.map((clip: { url: string }) => clip.url)).toEqual(links.map((url) => new URL(url).href));
+    expect(draft.clips.map((clip: { url: string }) => clip.url)).toEqual(highlightDestinations.map(({ destination }) => destination));
   });
 
   it('falls back to the current linked season when season options are missing', async () => {

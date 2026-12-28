@@ -86,11 +86,13 @@ service cloud.firestore {
              request.query.limit <= maximumLimit;
     }
 
+    function teamDocumentData(id) {
+      return get(/databases/$(database)/documents/teams/$(id)).data;
+    }
+
     function isTeamOwnerOrAdmin(teamId) {
       return isSignedIn() &&
-             hasTeamOwnerOrAdminAccess(
-               get(/databases/$(database)/documents/teams/$(teamId)).data
-             );
+             hasTeamOwnerOrAdminAccess(teamDocumentData(teamId));
     }
 
     function hasTeamOwnerOrAdminAccess(team) {
@@ -457,9 +459,12 @@ service cloud.firestore {
              !('diamondScorebook' in data);
     }
 
+    function changesAny(k) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasAny(k);
+    }
+
     function keepsCalendarCredentialFieldsImmutable() {
-      return !request.resource.data.diff(resource.data).affectedKeys()
-        .hasAny(clientCalendarCredentialFields());
+      return !changesAny(clientCalendarCredentialFields());
     }
 
     function effectiveTeamSportForDiamond(data) {
@@ -487,6 +492,12 @@ service cloud.firestore {
       return request.resource.data.get(k, v) == resource.data.get(k, v);
     }
 
+    function preservesTeamLifecycleUnlessOwner() {
+      return !changesAny(['active', 'archived', 'status', 'deactivatedAt', 'deactivatedBy']) ||
+             isOwner(resource.data.get('ownerId', '')) ||
+             currentAuthEmailMatchesTeamOwner(resource.data);
+    }
+
     function keepsOwnerControlledTeamPrivilegeFieldsImmutable() {
       return keepsTeamFieldImmutable('ownerId', '') &&
              keepsTeamFieldImmutable('isAdmin', false) &&
@@ -510,7 +521,7 @@ service cloud.firestore {
     }
 
     function teamPermission(teamId, permissionName) {
-      return get(/databases/$(database)/documents/teams/$(teamId)).data
+      return teamDocumentData(teamId)
                .get('teamPermissions', {})
                .get(permissionName, {});
     }
@@ -593,7 +604,7 @@ service cloud.firestore {
     }
 
     function canStreamGame(teamId, gameId) {
-      let teamData = get(/databases/$(database)/documents/teams/$(teamId)).data;
+      let teamData = teamDocumentData(teamId);
       let gameData = resource.data;
       let permission = teamData.get('teamPermissions', {}).get('streaming', {});
       let mode = permission.get('mode', '');
@@ -614,7 +625,7 @@ service cloud.firestore {
     }
 
     function canReadScopedGameHelper(teamId, gameId) {
-      let t = get(/databases/$(database)/documents/teams/$(teamId)).data;
+      let t = teamDocumentData(teamId);
       let p = t.get('teamPermissions', {});
       let scorekeeping = p.get('scorekeeping', {});
       let videography = p.get('videography', {});
@@ -846,7 +857,7 @@ service cloud.firestore {
     }
 
     function isReplayArchiveMutation() {
-      return request.resource.data.diff(resource.data).affectedKeys().hasAny(replayArchiveFields());
+      return changesAny(replayArchiveFields());
     }
 
     function isReplayArchiveOnlyUpdate() {
@@ -935,7 +946,7 @@ service cloud.firestore {
              (canStreamGame(teamId, gameId) ||
               (canVideographGame(teamId, gameId) &&
                canReadPublicGameDocument(
-                 get(/databases/$(database)/documents/teams/$(teamId)).data,
+                 teamDocumentData(teamId),
                  resource.data
                ))) &&
              isValidStreamingBroadcastSession(nextSession) &&
@@ -1833,7 +1844,7 @@ service cloud.firestore {
     }
 
     function canAccessTeamChat(teamId) {
-      let team = get(/databases/$(database)/documents/teams/$(teamId)).data;
+      let team = teamDocumentData(teamId);
 
       // Check owner, admin email, or global admin first (no user doc needed)
       let isOwnerOrAdmin = hasTeamOwnerOrAdminAccess(team);
@@ -3566,7 +3577,7 @@ service cloud.firestore {
         return c.url is string && c.url.size() <= 2048 &&
                // IPv6 permits eight hextets or one compression marker; an IPv4 tail counts as two.
                // Keep the pattern literal so ten clips stay within the rules expression budget.
-               c.url.matches('[hH][tT][tT][pP][sS]?://(([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?[.])*[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?|\\[(([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|::([0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4}){0,6})?|[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4}){0,5})?|([0-9a-fA-F]{1,4}:){1}[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4}){0,4})?|([0-9a-fA-F]{1,4}:){2}[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4}){0,3})?|([0-9a-fA-F]{1,4}:){3}[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4}){0,2})?|([0-9a-fA-F]{1,4}:){4}[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4}){0,1})?|([0-9a-fA-F]{1,4}:){5}[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4})?|([0-9a-fA-F]{1,4}:){6}[0-9a-fA-F]{1,4}::|(([0-9a-fA-F]{1,4}:){6}|::([0-9a-fA-F]{1,4}:){0,5}|[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4}:){0,4}|([0-9a-fA-F]{1,4}:){1}[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4}:){0,3}|([0-9a-fA-F]{1,4}:){2}[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4}:){0,2}|([0-9a-fA-F]{1,4}:){3}[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4}:){0,1}|([0-9a-fA-F]{1,4}:){4}[0-9a-fA-F]{1,4}::)((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]|[0-9])[.]){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]|[0-9]))\\])(:([0-9]{1,4}|[0-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?([/?#][a-zA-Z0-9._~:/?#@!$&\\x27()*+,;=%\\x{00a0}-\\x{2027}\\x{202a}-\\x{10ffff}-]*)?') &&
+               c.url.matches('[hH][tT][tT][pP][sS]?://(([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?[.])*[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?[.]?|\\[(([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|::([0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4}){0,6})?|[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4}){0,5})?|([0-9a-fA-F]{1,4}:){1}[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4}){0,4})?|([0-9a-fA-F]{1,4}:){2}[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4}){0,3})?|([0-9a-fA-F]{1,4}:){3}[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4}){0,2})?|([0-9a-fA-F]{1,4}:){4}[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4}){0,1})?|([0-9a-fA-F]{1,4}:){5}[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4})?|([0-9a-fA-F]{1,4}:){6}[0-9a-fA-F]{1,4}::|(([0-9a-fA-F]{1,4}:){6}|::([0-9a-fA-F]{1,4}:){0,5}|[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4}:){0,4}|([0-9a-fA-F]{1,4}:){1}[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4}:){0,3}|([0-9a-fA-F]{1,4}:){2}[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4}:){0,2}|([0-9a-fA-F]{1,4}:){3}[0-9a-fA-F]{1,4}::([0-9a-fA-F]{1,4}:){0,1}|([0-9a-fA-F]{1,4}:){4}[0-9a-fA-F]{1,4}::)((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]|[0-9])[.]){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]|[0-9]))\\])(:([0-9]{1,4}|[0-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?([/?#][a-zA-Z0-9._~:/?#@!$&\\x27()*+,;=%\\x5b\\x5d\\x{00a0}-\\x{2027}\\x{202a}-\\x{10ffff}-]*)?') &&
                c.get('source', 'external') in ['external', 'upload'] &&
                c.get('mediaType', 'link') in ['link', 'image', 'video'] &&
                t is string && t.size() <= 160 && l is string && l.size() <= 160;
@@ -3754,6 +3765,7 @@ service cloud.firestore {
                        request.resource.data.ownerId == request.auth.uid &&
                        hasNoClientCalendarCredentialFields(request.resource.data);
       allow update: if isVerifiedForSensitiveWrite() &&
+                       preservesTeamLifecycleUnlessOwner() &&
                        ((isTeamOwnerOrGlobalAdmin(teamId) && keepsOwnerControlledTeamPrivilegeFieldsImmutable()) ||
                         (isTeamOwnerOrAdmin(teamId) && keepsTeamPrivilegeFieldsImmutable()));
       allow delete: if isVerifiedForSensitiveWrite() && isGlobalAdmin();
@@ -4443,7 +4455,7 @@ service cloud.firestore {
                      isOwnLinkedPlayerRsvpId(rsvpId, data)));
           }
           function teamAllowsTeamVisibleRsvpNotes(teamId) {
-            return get(/databases/$(database)/documents/teams/$(teamId)).data
+            return teamDocumentData(teamId)
                      .get('availabilityPreferences', {})
                      .get('noteVisibility', 'admins') == 'team';
           }

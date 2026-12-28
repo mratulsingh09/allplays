@@ -655,12 +655,18 @@ test('profile writer preserves existing valid link destinations on a bio edit', 
     'https://video.example.test/highlights/niños.mp4',
     'https://[2001:db8::1]/clip'
   ];
+  const highlightDestinations = require('../../tests/fixtures/athlete-highlight-destinations.json');
   const clips = links.map(url => ({ url, source: 'external', mediaType: 'link' }));
+  const canonicalClips = highlightDestinations.map(({ destination: url }) => ({ url, source: 'external', mediaType: 'link' }));
   const { handler, firestore } = makeHandler();
   await handler(requestFor(baseProfile({ clips, bio: { summary: 'Updated bio' } })), context());
   const stored = firestore.snapshot('athleteProfiles/profile-1');
   assert.deepEqual(stored.clips, clips);
   assert.equal(stored.bio.summary, 'Updated bio');
+  await handler(requestFor(baseProfile({ clips: canonicalClips, bio: { summary: 'Second bio' } }), {
+    mutationId: '22222222-2222-4222-8222-222222222222'
+  }), context());
+  assert.deepEqual(firestore.snapshot('athleteProfiles/profile-1').clips, canonicalClips);
 });
 
 test('generated clips allow replay-only entries but reject invalid media in matching summaries', () => {

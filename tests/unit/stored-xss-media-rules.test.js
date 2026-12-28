@@ -1,3 +1,4 @@
+import highlightDestinations from '../fixtures/athlete-highlight-destinations.json';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import {
@@ -398,6 +399,12 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('stored image URL rules en
         }));
         const reloaded = await assertSucceeds(getDoc(doc(anonDb, 'athleteProfiles/legacy-links')));
         expect(reloaded.data().clips.map(clip => clip.url)).toEqual(existingLinks.map(url => new URL(url).href));
+        const canonicalClips = highlightDestinations.map(({ destination: url }) => ({ url, title: 'a'.repeat(160), label: 'b'.repeat(160) }));
+        const canonical = doc(db, 'athleteProfiles/canonical-links');
+        await assertSucceeds(setDoc(canonical, { parentUserId: 'owner-1', privacy: 'public', clips: canonicalClips }));
+        await assertSucceeds(updateDoc(canonical, { bio: { summary: 'Updated bio' } }));
+        const canonicalReloaded = await assertSucceeds(getDoc(doc(anonDb, 'athleteProfiles/canonical-links')));
+        expect(canonicalReloaded.data().clips).toEqual(canonicalClips);
         await assertSucceeds(updateDoc(legacy, { clips: Array(10).fill({ url: existingLinks[3] }) }));
     }, 15000);
 });

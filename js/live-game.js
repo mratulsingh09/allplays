@@ -20,12 +20,12 @@ import {
   updateGame,
   uploadGameClip,
   deleteUploadedMediaObjects
-} from './db.js?v=4433232';
-import { getUrlParams, escapeHtml, renderHeader, renderFooter, formatShortDate, formatTime, shareOrCopy } from './utils.js?v=443407';
+} from './db.js?v=4433233';
+import { getUrlParams, escapeHtml, renderHeader, renderFooter, formatShortDate, formatTime, shareOrCopy } from './utils.js?v=443408';
 import { hasFullTeamAccess } from './team-access.js?v=44339';
 import { buildScoreLinkedClipRecord, isScoredPlayEvent, validateGameClipFile } from './game-clips.js?v=1';
 import { computePanelVisibility } from './live-stream-utils.js?v=2';
-import { checkAuth } from './auth.js?v=4433236';
+import { checkAuth } from './auth.js?v=4433237';
 import { isViewerChatEnabled } from './live-game-chat.js?v=4';
 import { createPlayAnnouncer } from './live-game-announcer.js?v=2';
 import {
@@ -43,7 +43,7 @@ import { buildGameReportShareUrl, buildGameWatchShareUrl } from './game-share-li
 import { TEAM_PASS_FEATURES, canAccessPremiumFanFeature, getTeamEntitlementStatus, isRecordedReplayTeamPassGateEnabled, resolveTeamEntitlementSeasonId } from './team-entitlements.js?v=13';
 import { getAI, getGenerativeModel, GoogleAIBackend } from './firebase-ai.js?v=1';
 import { getApp } from './vendor/firebase-app.js';
-import { resolveOpponentDisplayName, normalizeLiveStatColumns, resolveLiveStatColumns, renderViewerLineupSections, renderOpponentStatsCards, applyResetEventState, applyViewerEventToState, shouldResetViewerFromGameDoc, collectVisibleLiveEventsSequentially } from './live-game-state.js?v=79';
+import { resolveOpponentDisplayName, normalizeLiveStatColumns, resolveLiveStatColumns, renderViewerLineupSections, renderOpponentStatsCards, applyResetEventState, applyViewerEventToState, shouldResetViewerFromGameDoc, collectVisibleLiveEventsSequentially } from './live-game-state.js?v=80';
 import { getDefaultLivePeriod } from './live-sport-config.js?v=2';
 import { BROADCAST_STREAM_HEARTBEAT_MS, buildBroadcastRuntimeSession } from './game-day-broadcast.js?v=5';
 import { createSafeImageElement, resolveSafeProfilePhotoUrl, resolveSafeProfilePhotoWriteUrl } from './safe-image-url.js?v=1';
@@ -151,6 +151,7 @@ const els = {
   awayScore: q('#away-score'),
   period: q('#period'),
   clock: q('#clock'),
+  clockUnavailable: q('#clock-unavailable'),
   liveBadge: q('#live-badge'),
   viewerCount: q('#viewer-count'),
   connectionBanner: q('#connection-banner'),
@@ -1959,13 +1960,22 @@ function syncViewerClock(snapshot = {}, receivedAt = Date.now()) {
 }
 
 function renderViewerClock() {
+  const isActiveLive = !state.isReplay && hasActiveLiveLifecycle(state.game);
   if (!state.isReplay && state.liveClockSnapshot) {
     state.gameClockMs = getOverlayLiveClockMs({
       ...state.liveClockSnapshot,
-      isCompleted: !hasActiveLiveLifecycle(state.game)
+      isCompleted: !isActiveLive
     });
   }
-  if (els.clock) els.clock.textContent = formatClock(state.gameClockMs);
+
+  // Match the overlay's display ceiling without changing the underlying clock.
+  const clockUnavailable = isActiveLive && state.gameClockMs >= 6 * 60 * 60 * 1000;
+  if (els.clockUnavailable) els.clockUnavailable.hidden = !clockUnavailable;
+  if (els.clock) {
+    els.clock.textContent = clockUnavailable ? '--:--' : formatClock(state.gameClockMs);
+    if (clockUnavailable) els.clock.setAttribute('aria-hidden', 'true');
+    else els.clock.removeAttribute('aria-hidden');
+  }
 }
 
 function renderScoreboard(animate = false) {
