@@ -87,6 +87,15 @@ export function AcceptInvite({ auth }: { auth: AuthState }) {
     );
   }, [usesHashRouter, location.pathname, location.search, location.hash]);
 
+  const cancelRedirect = useCallback(() => {
+    if (redirectTimerRef.current !== null) {
+      window.clearTimeout(redirectTimerRef.current);
+      redirectTimerRef.current = null;
+    }
+  }, []);
+
+  useLayoutEffect(() => cancelRedirect, [routeKey, cancelRedirect]);
+
   useLayoutEffect(() => {
     const previous = sessionRef.current;
     // Keep the duplicate guard when React replays effects on the same route/account.
@@ -94,33 +103,33 @@ export function AcceptInvite({ auth }: { auth: AuthState }) {
       const pending = readPendingInvite(uid);
       const initialCode = normalizeInviteCode(new URLSearchParams(location.search).get('code')) || normalizeInviteCode(pending.code);
       const emailLink = emailLinkRef.current;
-      const continuingEmailLink = emailLink?.routeKey === routeKey && !!uid && (!emailLink.uid || emailLink.uid === uid);
-      if (continuingEmailLink) emailLink.uid = uid;
-      else emailLinkRef.current = null;
+      const continuingEmailLink =
+        previous?.routeKey === routeKey && !previous.uid && !!uid &&
+        emailLink?.routeKey === routeKey && (!emailLink.uid || emailLink.uid === uid);
       sessionRef.current = { routeKey, uid, active: true, autoStarted: continuingEmailLink, attempt: null };
       setManualCode(initialCode);
-      setState(continuingEmailLink ? 'processing' : 'idle');
-      setMessage(continuingEmailLink ? 'Completing sign-in link...' : '');
+      if (continuingEmailLink) {
+        // Auth hydration can commit after the email link already succeeded.
+        emailLink.uid = uid;
+      } else {
+        emailLinkRef.current = null;
+        cancelRedirect();
+        setState('idle');
+        setMessage('');
+      }
     }
     const session = sessionRef.current!;
     session.active = true;
     return () => {
       session.active = false;
-      if (redirectTimerRef.current !== null) {
-        window.clearTimeout(redirectTimerRef.current);
-        redirectTimerRef.current = null;
-      }
     };
-  }, [routeKey, location.search, uid]);
+  }, [routeKey, location.search, uid, cancelRedirect]);
 
   const scheduleRedirect = useCallback(
     (path: string, isCurrent: () => boolean) => {
       if (!path) return;
 
-      if (redirectTimerRef.current !== null) {
-        window.clearTimeout(redirectTimerRef.current);
-      }
-
+      cancelRedirect();
       redirectTimerRef.current = window.setTimeout(() => {
         redirectTimerRef.current = null;
         if (isCurrent()) {
@@ -128,7 +137,7 @@ export function AcceptInvite({ auth }: { auth: AuthState }) {
         }
       }, 700);
     },
-    [navigate, nextRoute]
+    [cancelRedirect, navigate, nextRoute]
   );
 
   const redeem = useCallback(
