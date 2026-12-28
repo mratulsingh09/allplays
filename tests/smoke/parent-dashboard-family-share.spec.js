@@ -451,6 +451,7 @@ for (const delayedStep of ['create', 'refresh']) {
 }
 
 test('parent dashboard preserves linked replay evidence while mapping a statsheet-completed game', async ({ page, baseURL }) => {
+    await page.clock.setFixedTime(new Date('2030-09-10T17:00:00Z'));
     const pageErrors = [];
     page.on('pageerror', (error) => pageErrors.push(error.message));
     await mockParentDashboardModules(page);
@@ -471,17 +472,29 @@ test('parent dashboard preserves linked replay evidence while mapping a statshee
                 date: '2030-09-11T19:00:00Z',
                 opponent: 'Bears',
                 liveStatus: 'completed'
+            },
+            {
+                id: 'next-game',
+                teamId: 'team-1',
+                date: '2030-09-12T19:00:00Z',
+                opponent: 'Next fixture',
+                status: 'scheduled'
             }
         ];
     });
 
     await page.goto(`${baseURL}/parent-dashboard.html`, { waitUntil: 'domcontentloaded' });
     await expect.poll(() => pageErrors).toEqual([]);
-    await expect(page.locator('#schedule-list').getByRole('link', { name: 'Watch Replay' }).first()).toHaveAttribute(
-        'href',
-        /live-game-overlay\.html\?teamId=team-1&gameId=(game-replay-1|game-timeline-1)&replay=true/
-    );
-    await expect(page.locator('#schedule-list').getByRole('link', { name: 'Watch Replay' })).toHaveCount(2);
+    const list = page.locator('#schedule-list');
+    await expect(list).toContainText('Next fixture');
+    await expect(list.getByRole('link', { name: 'Watch Replay' })).toHaveCount(0);
+    await page.locator('#schedule-filter-past-all').press('Enter');
+    const replayLinks = list.getByRole('link', { name: 'Watch Replay' });
+    await expect(replayLinks).toHaveCount(2);
+    for (const gameId of ['game-replay-1', 'game-timeline-1']) {
+        const href = `live-game-overlay.html?teamId=team-1&gameId=${gameId}&replay=true`;
+        await expect(replayLinks.and(list.locator(`a[href="${href}"]`))).toBeVisible();
+    }
 });
 
 for (const state of ['locked', 'allowed', 'server denied', 'account switch']) {

@@ -207,6 +207,8 @@ test('legacy family page shows a retry message without fallback reads after proj
 
 test('legacy family page shows replay CTAs only for publicly accessible completed games', async ({ page, baseURL }) => {
   const pageErrors = captureUnexpectedPageErrors(page);
+  // Keep every replay eligibility fixture in Past Events, including cancelled controls.
+  await page.clock.setFixedTime(new Date('2100-07-21T12:00:00Z'));
   await page.route(/https:\/\/www\.googletagmanager\.com\/.*/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: '' }));
   await page.route(/https:\/\/cdn\.tailwindcss\.com\/.*/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: 'window.tailwind = {};' }));
   await page.route(/\/js\/telemetry\.js(\?.*)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: '' }));
@@ -278,6 +280,8 @@ test('legacy family page shows replay CTAs only for publicly accessible complete
 
   await page.goto(`${baseURL}/family.html?token=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`, { waitUntil: 'domcontentloaded' });
 
+  await expect(page.getByRole('heading', { name: 'Replay Family' })).toBeVisible();
+  await page.locator('#schedule-filter-past-all').press('Enter');
   expect(pageErrors).toEqual([]);
   const cardFor = (opponent) => page.locator('#schedule-list > div').filter({ hasText: `vs. ${opponent}` });
   const canonicalCard = cardFor('Canonical Replay');
@@ -293,6 +297,7 @@ test('legacy family page shows replay CTAs only for publicly accessible complete
     'No Evidence',
     'Private Replay'
   ]) {
+    await expect(cardFor(opponent)).toBeVisible();
     await expect(cardFor(opponent).getByRole('link', { name: 'Watch Replay' })).toHaveCount(0);
   }
   await expect(cardFor('Timeline Replay').getByRole('link', { name: 'Watch Replay' })).toHaveCount(1);
