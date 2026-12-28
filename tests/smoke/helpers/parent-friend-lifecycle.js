@@ -56,6 +56,8 @@ export function createFriendLifecycle({
             await button(section, 'Search').click();
             scope = section.getByRole('region', { name: 'Search results', exact: true });
             card = scope.locator(selector);
+            // Wait for asynchronous results before checking uniqueness.
+            await expect(card).not.toHaveCount(0, timeout);
         }
         if (await card.count() > 1) throw new Error('ambiguous P26 card');
         await expect(card).toHaveCount(1, timeout);

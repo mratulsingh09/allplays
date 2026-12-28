@@ -440,3 +440,20 @@ it.each([
     await expect(remove('team-1', 'event-1')).rejects.toThrow('Permission denied');
     expect(legacyRemove).toHaveBeenCalledExactlyOnceWith('team-1', 'event-1');
 });
+
+vi.mock('@legacy/parent-packet-completion.js', () => ({
+    validPacketId: vi.fn(), getConfirmedPacketProfile: vi.fn(), getParentPracticePacketCompletion: vi.fn()
+}));
+
+it('keeps exact packet helpers separate from staff listing', async () => {
+    const adapter = await import('./legacyScheduleDb');
+    const packet = await import('@legacy/parent-packet-completion.js');
+    const db = await import('@legacy/db.js');
+    expect(adapter.validPacketId).toBe(packet.validPacketId);
+    expect(adapter.getConfirmedPacketProfile).toBe(packet.getConfirmedPacketProfile);
+    expect(adapter.getParentPracticePacketCompletion).toBe(packet.getParentPracticePacketCompletion);
+    await adapter.getParentPracticePacketCompletion('t', 's', 'u', 'c');
+    expect(db.getPracticePacketCompletions).not.toHaveBeenCalled();
+    await adapter.getPracticePacketCompletions('t', 's');
+    expect(db.getPracticePacketCompletions).toHaveBeenCalledWith('t', 's');
+});

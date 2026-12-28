@@ -69,6 +69,7 @@ async function fixture(context, scenario = '') {
                 if (target.id === 'delete' && !confirm('Delete this message?')) return;
                 if (target.id === 'send' && document.querySelector('textarea').value !== '${marker}') return;
                 if (target.id === 'search') searched = true;
+                if (target.id === 'search' && ${scenario === 'duplicate-result'}) await new Promise(resolve => setTimeout(resolve, 250));
                 await act(target.id);
                 await render();
                 document.querySelector(location.hash.startsWith('#/messages') ? 'main [role=status]' : 'body > [role=status]').textContent = {
