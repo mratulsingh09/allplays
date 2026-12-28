@@ -2,216 +2,102 @@
 
 const { hasTeamAdminAccess } = require('./team-admin-access-core.cjs');
 
-function createError(HttpsError, code, message) {
-  if (typeof HttpsError === 'function') {
-    return new HttpsError(code, message);
-  }
-  const err = new Error(message);
-  err.code = code;
-  return err;
+function isDocId(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 128 &&
+    value === value.trim() && !value.includes('/') && value !== '.' && value !== '..' &&
+    !/^__.*__$/.test(value);
 }
 
-function compactString(value) {
-  return value == null ? '' : String(value).trim();
+function isKeyComponent(value) {
+  return isDocId(value) && !value.includes(':');
 }
 
-function normalizeDocId(value, fieldName, HttpsError) {
-  const normalized = compactString(value);
-  if (!normalized || normalized.length > 128 || normalized.includes('/')) {
-    throw createError(HttpsError, 'invalid-argument', `A valid ${fieldName} is required.`);
-  }
-  return normalized;
+function readArray(data, field) {
+  if (!Object.hasOwn(data, field)) return [];
+  if (!Array.isArray(data[field])) throw new Error(`Invalid stored ${field} array.`);
+  return data[field];
 }
 
-function uniqueStrings(values = []) {
-  return [...new Set((Array.isArray(values) ? values : [])
-    .map(compactString)
-    .filter(Boolean))];
-}
-
-function extractTeamIdFromParentPlayerKey(key) {
-  const normalized = compactString(key);
-  if (!normalized) return '';
-  if (normalized.includes('::')) {
-    return compactString(normalized.split('::')[0]);
-  }
-  if (normalized.includes('__')) {
-    return compactString(normalized.split('__')[0]);
-  }
-  return '';
-}
-
-function matchesParentContactUserId(entry, parentUserId) {
-  if (!entry || typeof entry !== 'object') return false;
-  return compactString(entry.userId) === parentUserId || compactString(entry.uid) === parentUserId;
-}
-
-function buildUpdatedUserParentGrants(userData = {}, teamId, playerId) {
-  const targetCanonicalKey = `${teamId}::${playerId}`;
-  const targetLegacyKey = `${teamId}__${playerId}`;
-
-  const currentParentOf = Array.isArray(userData.parentOf) ? userData.parentOf : [];
-  const currentParentPlayerKeys = uniqueStrings(userData.parentPlayerKeys);
-  const currentParentTeamIds = uniqueStrings(userData.parentTeamIds);
-
-  const updatedParentOf = currentParentOf.filter((link) => !(
-    compactString(link?.teamId) === teamId && compactString(link?.playerId) === playerId
-  ));
-
-  const keysFromParentOf = updatedParentOf
-    .map((link) => {
-      const linkTeamId = compactString(link?.teamId);
-      const linkPlayerId = compactString(link?.playerId);
-      return linkTeamId && linkPlayerId ? `${linkTeamId}::${linkPlayerId}` : '';
-    })
-    .filter(Boolean);
-
-  const preservedKeys = currentParentPlayerKeys.filter(
-    (key) => key !== targetCanonicalKey && key !== targetLegacyKey
-  );
-
-  const updatedParentPlayerKeys = uniqueStrings([...keysFromParentOf, ...preservedKeys]);
-  const updatedParentTeamIds = uniqueStrings([
-    ...updatedParentOf.map((link) => link?.teamId),
-    ...updatedParentPlayerKeys.map(extractTeamIdFromParentPlayerKey)
-  ]);
-
-  const changed =
-    updatedParentOf.length !== currentParentOf.length ||
-    updatedParentPlayerKeys.length !== currentParentPlayerKeys.length ||
-    updatedParentPlayerKeys.some((key, idx) => currentParentPlayerKeys[idx] !== key) ||
-    updatedParentTeamIds.length !== currentParentTeamIds.length ||
-    updatedParentTeamIds.some((id, idx) => currentParentTeamIds[idx] !== id);
-
+function buildUpdatedUserParentGrants(userData, teamId, playerId) {
+  const targetKey = `${teamId}::${playerId}`;
+  const currentLinks = readArray(userData, 'parentOf');
+  const currentKeys = readArray(userData, 'parentPlayerKeys');
+  const parentOf = currentLinks.filter((link) => !(link?.teamId === teamId && link?.playerId === playerId));
+  const parentPlayerKeys = currentKeys.filter((key) => key !== targetKey);
+  const changed = parentOf.length !== currentLinks.length || parentPlayerKeys.length !== currentKeys.length;
+  const currentTeams = readArray(userData, 'parentTeamIds');
+  const prefix = `${teamId}::`;
+  const hasSibling = parentOf.some((link) => link?.teamId === teamId && isKeyComponent(link.playerId)) ||
+    parentPlayerKeys.some((key) => typeof key === 'string' && key.startsWith(prefix) &&
+      isKeyComponent(key.slice(prefix.length)));
   return {
-    parentOf: updatedParentOf,
-    parentTeamIds: updatedParentTeamIds,
-    parentPlayerKeys: updatedParentPlayerKeys,
+    parentOf,
+    parentPlayerKeys,
+    // Never add a grant on the removal path, even when a sibling is present.
+    parentTeamIds: changed && !hasSibling ? currentTeams.filter((id) => id !== teamId) : currentTeams,
     changed
   };
 }
 
-function createRemoveParentFromPlayerHandler({
-  firestore,
-  HttpsError,
-  nowProvider = () => new Date(),
-  syncPublicUserProfile = null
-}) {
-  return async (data = {}, context = {}) => {
-    const callerUid = compactString(context?.auth?.uid);
-    if (!callerUid) {
-      throw createError(HttpsError, 'unauthenticated', 'Authentication is required.');
+function getParentContactUid(entry) {
+  const value = entry?.userId || entry?.uid || entry?.authUid || entry?.accountUserId || entry?.memberUserId;
+  if (!value) return '';
+  if (typeof value !== 'string') throw new Error('Invalid stored parent contact ID.');
+  return value.trim();
+}
+
+function createRemoveParentFromPlayerHandler({ firestore, HttpsError, nowProvider = () => new Date() }) {
+  return async (data, context) => {
+    const fail = (code, message) => {
+      if (HttpsError) throw new HttpsError(code, message);
+      throw Object.assign(new Error(message), { code });
+    };
+    const callerUid = context?.auth?.uid;
+    if (!isDocId(callerUid)) fail('unauthenticated', 'Authentication is required.');
+
+    const { teamId, playerId, parentUserId } = data || {};
+    if (!isKeyComponent(teamId) || !isKeyComponent(playerId) || !isDocId(parentUserId)) {
+      fail('invalid-argument', 'Valid team, player and parent IDs are required.');
     }
-
-    const teamId = normalizeDocId(data?.teamId, 'teamId', HttpsError);
-    const playerId = normalizeDocId(data?.playerId, 'playerId', HttpsError);
-    const parentUserId = normalizeDocId(data?.parentUserId, 'parentUserId', HttpsError);
-    const callerEmail = compactString(context?.auth?.token?.email).toLowerCase();
-
+    const email = context.auth.token?.email;
     const teamRef = firestore.doc(`teams/${teamId}`);
     const callerRef = firestore.doc(`users/${callerUid}`);
     const playerRef = firestore.doc(`teams/${teamId}/players/${playerId}`);
     const privateProfileRef = firestore.doc(`teams/${teamId}/players/${playerId}/private/profile`);
     const targetUserRef = firestore.doc(`users/${parentUserId}`);
 
-    const outcome = await firestore.runTransaction(async (tx) => {
-      const [teamSnap, callerSnap, playerSnap, privateProfileSnap, targetUserSnap] = await Promise.all([
-        tx.get(teamRef),
-        tx.get(callerRef),
-        tx.get(playerRef),
-        tx.get(privateProfileRef),
-        tx.get(targetUserRef)
+    await firestore.runTransaction(async (tx) => {
+      const [team, caller] = await Promise.all([tx.get(teamRef), tx.get(callerRef)]);
+      if (!team.exists || !hasTeamAdminAccess({ team: team.data(), user: caller.data(), uid: callerUid, email })) {
+        fail('permission-denied', 'Only team owners and admins can remove parent connections.');
+      }
+
+      const [player, profile, parent] = await Promise.all([
+        tx.get(playerRef), tx.get(privateProfileRef), tx.get(targetUserRef)
       ]);
-
-      if (!teamSnap?.exists) {
-        throw createError(HttpsError, 'not-found', 'Team not found.');
-      }
-
-      const teamData = teamSnap.data() || {};
-      const callerData = callerSnap?.exists ? (callerSnap.data() || {}) : {};
-      if (!hasTeamAdminAccess({ team: teamData, user: callerData, uid: callerUid, email: callerEmail })) {
-        throw createError(
-          HttpsError,
-          'permission-denied',
-          'Only team owners and admins can remove parent connections.'
-        );
-      }
-
-      const now = nowProvider();
-      let privateProfileChanged = false;
-      let legacyPlayerChanged = false;
-      let targetUserChanged = false;
-
-      if (privateProfileSnap?.exists) {
-        const privateData = privateProfileSnap.data() || {};
-        const currentParents = Array.isArray(privateData.parents) ? privateData.parents : [];
-        const updatedParents = currentParents.filter((entry) => !matchesParentContactUserId(entry, parentUserId));
-        if (updatedParents.length !== currentParents.length) {
-          privateProfileChanged = true;
-          tx.update(privateProfileRef, {
-            parents: updatedParents,
-            updatedAt: now
-          });
+      const updates = [];
+      try {
+        for (const [ref, snap] of [[privateProfileRef, profile], [playerRef, player]]) {
+          if (!snap.exists) continue;
+          const stored = readArray(snap.data(), 'parents');
+          const parents = stored.filter((entry) => getParentContactUid(entry) !== parentUserId);
+          if (parents.length !== stored.length) updates.push([ref, { parents }]);
         }
-      }
-
-      if (playerSnap?.exists) {
-        const playerData = playerSnap.data() || {};
-        if (Array.isArray(playerData.parents)) {
-          const updatedLegacyParents = playerData.parents.filter(
-            (entry) => !matchesParentContactUserId(entry, parentUserId)
-          );
-          if (updatedLegacyParents.length !== playerData.parents.length) {
-            legacyPlayerChanged = true;
-            tx.update(playerRef, {
-              parents: updatedLegacyParents,
-              updatedAt: now
-            });
-          }
+        if (parent.exists) {
+          const { changed, ...grants } = buildUpdatedUserParentGrants(parent.data(), teamId, playerId);
+          if (changed) updates.push([targetUserRef, grants]);
         }
+      } catch {
+        fail('failed-precondition', 'Stored parent links could not be safely updated.');
       }
-
-      let updatedGrants = null;
-      if (targetUserSnap?.exists) {
-        const targetUserData = targetUserSnap.data() || {};
-        updatedGrants = buildUpdatedUserParentGrants(targetUserData, teamId, playerId);
-        if (updatedGrants.changed) {
-          targetUserChanged = true;
-          tx.update(targetUserRef, {
-            parentOf: updatedGrants.parentOf,
-            parentTeamIds: updatedGrants.parentTeamIds,
-            parentPlayerKeys: updatedGrants.parentPlayerKeys,
-            updatedAt: now
-          });
-        }
+      if (updates.length) {
+        const updatedAt = nowProvider();
+        for (const [ref, update] of updates) tx.update(ref, { ...update, updatedAt });
       }
-
-      const removed = privateProfileChanged || legacyPlayerChanged || targetUserChanged;
-      return {
-        ok: true,
-        removed,
-        alreadyRemoved: !removed,
-        teamId,
-        playerId,
-        parentUserId,
-        parentTeamIds: updatedGrants ? updatedGrants.parentTeamIds : [],
-        parentPlayerKeys: updatedGrants ? updatedGrants.parentPlayerKeys : []
-      };
     });
 
-    if (outcome.removed && typeof syncPublicUserProfile === 'function') {
-      try {
-        await syncPublicUserProfile(parentUserId);
-      } catch {
-        // Public profile projection refresh is best-effort after authoritative revocation commits.
-      }
-    }
-
-    return outcome;
+    return { ok: true };
   };
 }
 
-module.exports = {
-  buildUpdatedUserParentGrants,
-  createRemoveParentFromPlayerHandler
-};
+module.exports = { buildUpdatedUserParentGrants, createRemoveParentFromPlayerHandler };

@@ -1650,6 +1650,10 @@
 
             tbody.innerHTML = players.map(p => {
                 const profileParents = parentsByPlayerId.get(p.id) || [];
+                const removableParentIds = new Set(collectRosterParentContacts({ ...p, guardians: [] }, {
+                    includeImported: false,
+                    includeHousehold: false
+                }).map((contact) => contact.userId).filter(Boolean));
                 const delegatedHouseholdContacts = (Array.isArray(p.parents) ? p.parents : []).filter((parent) => (
                     parent?.source === 'household' ||
                     parent?.accessSource === 'household' ||
@@ -1679,7 +1683,7 @@
                                             ${parent.relation ? `<span class="text-gray-400">(${escapeHtml(parent.relation)})</span>` : ''}
                                             ${parent.email ? `<span class="text-gray-400">${escapeHtml(parent.email)}</span>` : ''}
                                             ${parent.phone ? `<span class="text-gray-400">${escapeHtml(parent.phone)}</span>` : ''}
-                                            ${parent.userId ? `<button type="button"
+                                            ${parent.userId && (removableParentIds.has(parent.userId) || parent.source === 'legacy-user-link') ? `<button type="button"
                                                 class="remove-parent-btn text-[10px] text-red-500 hover:text-red-700 ml-1"
                                                 data-player-id="${escapeHtml(p.id)}"
                                                 data-parent-id="${escapeHtml(parent.userId)}">
@@ -1841,18 +1845,28 @@
                 btn.addEventListener('click', () => loadRoster());
             });
 
+            const removalUid = currentUser?.uid;
+            const removalAuthRevision = inviteAuthRevision;
+            const removalTeamId = currentTeamId;
+            const isRemovalAccountCurrent = () => !!removalUid && auth.currentUser?.uid === removalUid &&
+                currentUser?.uid === removalUid && inviteAuthRevision === removalAuthRevision &&
+                currentTeamId === removalTeamId;
             document.querySelectorAll('.remove-parent-btn').forEach(btn => {
                 btn.addEventListener('click', async (e) => {
                     const buttonEl = e.currentTarget;
                     const playerId = buttonEl.dataset.playerId;
                     const parentId = buttonEl.dataset.parentId;
-                    if (!playerId || !parentId) return;
+                    if (!playerId || !parentId || !isRemovalAccountCurrent()) return;
                     if (!confirm('Remove this parent connection from the player?')) return;
                     try {
                         buttonEl.disabled = true;
-                        await removeParentFromPlayer(currentTeamId, playerId, parentId);
-                        await loadRoster();
+                        const result = await removeParentFromPlayer(removalTeamId, playerId, parentId);
+                        if (!result || result.ok !== true) {
+                            throw new Error('Parent connection removal could not be confirmed.');
+                        }
+                        if (isRemovalAccountCurrent()) await loadRoster(isRemovalAccountCurrent);
                     } catch (err) {
+                        if (!isRemovalAccountCurrent()) return;
                         console.error('Error removing parent from player', err);
                         alert('Error removing parent connection: ' + (err?.message || 'Please try again.'));
                         buttonEl.disabled = false;

@@ -45,7 +45,7 @@ export async function deleteLegacyImageUpload() {}
 export async function updatePlayer() {}
 export async function setPlayerPrivateRosterProfileFields() {}
 export async function inviteParent(...args) { return window.inviteFixture.create(...args); }
-export async function removeParentFromPlayer() {}
+export async function removeParentFromPlayer(...args) { return window.inviteFixture.removeParent(...args); }
 export async function getUsersByParentPlayerKey() { return []; }
 export async function getUsersByParentTeamId() { return []; }
 export async function getAllUsers() { return []; }
@@ -428,3 +428,65 @@ for (const changed of [false, true]) {
         }
     });
 }
+
+test('parent removal retains the chip on unconfirmed or failed writes and refreshes only after success', async ({ page, baseURL }) => {
+    await mockEditRosterDependencies(page);
+    const errors = [];
+    page.on('dialog', async (dialog) => {
+        if (dialog.type() === 'alert') errors.push(dialog.message());
+        await dialog.accept();
+    });
+    await page.addInitScript(() => {
+        let removed = false;
+        const fixture = {
+            user: { uid: 'user-1', email: 'coach@example.com', emailVerified: true },
+            calls: [],
+            reads: 0,
+            readPlayers() {
+                this.reads++;
+                return [
+                    {
+                        id: 'player-1',
+                        name: 'Selected player',
+                        guardians: [{ userId: 'guardian-1', name: 'Independent guardian' }],
+                        privateProfileParents: removed ? [] : [{ userId: 'parent-1', name: 'Linked parent' }]
+                    },
+                    {
+                        id: 'player-2',
+                        name: 'Sibling',
+                        privateProfileParents: [{ userId: 'parent-1', name: 'Linked parent' }]
+                    }
+                ];
+            },
+            async removeParent(...args) {
+                this.calls.push(args);
+                if (this.calls.length === 1) return {};
+                if (this.calls.length === 2) throw new Error('Temporary failure');
+                removed = true;
+                return { ok: true };
+            }
+        };
+        window.inviteFixture = fixture;
+    });
+    await page.goto(`${baseURL}/edit-roster.html?teamId=team-1`, { waitUntil: 'domcontentloaded' });
+    const selected = page.locator('#roster-list tr').filter({ hasText: 'Selected player' });
+    const sibling = page.locator('#roster-list tr').filter({ hasText: 'Sibling' });
+    const remove = selected.locator('.remove-parent-btn');
+    await expect(remove).toHaveCount(1);
+    await expect(selected.getByText('Independent guardian')).toBeVisible();
+    for (let i = 1; i <= 2; i++) {
+        await remove.click();
+        await expect.poll(() => errors.length).toBe(i);
+        await expect(remove).toBeEnabled();
+        await expect(selected.getByText('Linked parent')).toBeVisible();
+        expect(await page.evaluate(() => window.inviteFixture.reads)).toBe(1);
+    }
+    await remove.click();
+    await expect(selected.getByText('Linked parent')).toHaveCount(0);
+    await expect(remove).toHaveCount(0);
+    await expect(selected.getByText('Independent guardian')).toBeVisible();
+    await expect(sibling.locator('.remove-parent-btn')).toBeVisible();
+    expect(await page.evaluate(() => window.inviteFixture.calls)).toEqual(
+        Array.from({ length: 3 }, () => ['team-1', 'player-1', 'parent-1'])
+    );
+});

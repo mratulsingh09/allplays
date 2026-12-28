@@ -161,7 +161,6 @@ test('buildUpdatedUserParentGrants table-driven revocation, sibling preservation
 });
 
 test('non-platform team admin atomically revokes private profile parent and user payment/player grants while preserving sibling', async () => {
-  const syncedUids = [];
   const firestore = createTransactionalFakeFirestore({
     'teams/team-1': {
       ownerId: 'owner-1',
@@ -195,10 +194,7 @@ test('non-platform team admin atomically revokes private profile parent and user
   const handler = createRemoveParentFromPlayerHandler({
     firestore,
     HttpsError: FakeHttpsError,
-    nowProvider: () => '2026-12-01T00:00:00.000Z',
-    syncPublicUserProfile: async (uid) => {
-      syncedUids.push(uid);
-    }
+    nowProvider: () => '2026-12-01T00:00:00.000Z'
   });
 
   // Before removal, parent-1 is eligible for both player-1 and sibling player-2 fee checkout
@@ -216,12 +212,7 @@ test('non-platform team admin atomically revokes private profile parent and user
     { auth: { uid: 'admin-uid', token: { email: 'assistant@example.com' } } }
   );
 
-  assert.equal(res.ok, true);
-  assert.equal(res.removed, true);
-  assert.equal(res.alreadyRemoved, false);
-  assert.deepEqual(res.parentTeamIds, ['team-1']);
-  assert.deepEqual(res.parentPlayerKeys, ['team-1::player-2']);
-  assert.deepEqual(syncedUids, ['parent-1']);
+  assert.deepEqual(res, { ok: true });
 
   // Private profile removed parent-1 while keeping parent-2; public player doc untouched
   assert.deepEqual(
@@ -247,9 +238,7 @@ test('non-platform team admin atomically revokes private profile parent and user
     { teamId: 'team-1', playerId: 'player-1', parentUserId: 'parent-1' },
     { auth: { uid: 'admin-uid', token: { email: 'assistant@example.com' } } }
   );
-  assert.equal(second.ok, true);
-  assert.equal(second.removed, false);
-  assert.equal(second.alreadyRemoved, true);
+  assert.deepEqual(second, { ok: true });
   assert.equal(firestore.writeLog.length, writesBefore);
 });
 
@@ -328,4 +317,65 @@ test('transaction commit failure leaves neither player private profile nor user 
   );
   assert.deepEqual(firestore.store.get('users/parent-1').parentPlayerKeys, ['team-1::player-1']);
   assert.deepEqual(firestore.store.get('users/parent-1').parentTeamIds, ['team-1']);
+});
+
+test('removes canonical target grants without normalizing or manufacturing unrelated grants', () => {
+  const user = {
+    parentOf: [
+      { teamId: 'team-1', playerId: 'player-1' },
+      { teamId: 'team-1', playerId: 'player-1', duplicate: true },
+      { teamId: 'other', note: 'incomplete legacy link' },
+      { teamId: 'elsewhere', playerId: 'no-existing-key', metadata: ['keep'] }
+    ],
+    parentPlayerKeys: ['team-1::player-1', 'team-1::player-1', 'team-1::player-2', 'team-1__other'],
+    parentTeamIds: ['detached', 'team-1', 'detached']
+  };
+  assert.deepEqual(buildUpdatedUserParentGrants(user, 'team-1', 'player-1'), {
+    parentOf: user.parentOf.slice(2),
+    parentPlayerKeys: user.parentPlayerKeys.slice(2),
+    parentTeamIds: user.parentTeamIds,
+    changed: true
+  });
+});
+
+test('owner can remove duplicate aliases from a contact-only legacy record, using first populated ID', async () => {
+  const path = 'teams/team-1/players/player-1';
+  const other = { userId: 'different-parent', uid: 'parent-1', email: 'same@example.test' };
+  const contactOnly = { email: 'same@example.test' };
+  const firestore = createTransactionalFakeFirestore({
+    'teams/team-1': { ownerId: 'owner' },
+    [path]: { parents: [
+      { uid: 'parent-1' },
+      { authUid: 'parent-1' },
+      { accountUserId: 'parent-1' },
+      { memberUserId: 'parent-1' },
+      other,
+      contactOnly
+    ] }
+  });
+  const handler = createRemoveParentFromPlayerHandler({ firestore });
+  const input = { teamId: 'team-1', playerId: 'player-1', parentUserId: 'parent-1' };
+  assert.deepEqual(await handler(input, { auth: { uid: 'owner' } }), { ok: true });
+  assert.deepEqual(firestore.store.get(path).parents, [other, contactOnly]);
+  assert.deepEqual(firestore.writeLog.map((write) => write.path), [path]);
+  assert.equal(firestore.store.has('users/parent-1'), false);
+  assert.equal(firestore.store.has(path + '/private/profile'), false);
+});
+
+test('rejects ambiguous IDs and invalid stored arrays without writing', async () => {
+  const path = 'teams/team-1/players/player-1/private/profile';
+  const firestore = createTransactionalFakeFirestore({
+    'teams/team-1': { ownerId: 'owner' },
+    [path]: { parents: [{ userId: 'parent-1' }] },
+    'users/parent-1': { parentPlayerKeys: 'team-1::player-1' }
+  });
+  const handler = createRemoveParentFromPlayerHandler({ firestore });
+  const input = { teamId: 'team-1', playerId: 'player-1', parentUserId: 'parent-1' };
+  const context = { auth: { uid: 'owner' } };
+  await assert.rejects(handler(input, {}), { code: 'unauthenticated' });
+  for (const invalid of [{ teamId: 'team::1' }, { playerId: ':player' }, { parentUserId: 123 }, { playerId: '..' }]) {
+    await assert.rejects(handler({ ...input, ...invalid }, context), { code: 'invalid-argument' });
+  }
+  await assert.rejects(handler(input, context), { code: 'failed-precondition' });
+  assert.deepEqual(firestore.writeLog, []);
 });
