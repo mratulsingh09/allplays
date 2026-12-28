@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from 'vitest';
-import { deleteApp, initializeApp } from '@legacy/vendor/firebase-app.js';
-import { beforeAuthStateChanged, updateCurrentUser } from '@legacy/vendor/firebase-auth.js';
+import { deleteApp, getApps, initializeApp } from '@legacy/vendor/firebase-app.js';
+import { beforeAuthStateChanged, initializeAuth, inMemoryPersistence, signOut, updateCurrentUser } from '@legacy/vendor/firebase-auth.js';
 
 const attestation = vi.hoisted(() => vi.fn());
 vi.mock('./adapters/legacyFirebaseAppCheck', () => ({
@@ -40,7 +40,9 @@ it('exchanges in memory off the default app and publishes only an approved SDK u
     const seen: unknown[] = [];
     const stop = beforeAuthStateChanged(auth, (user: unknown) => { seen.push(user); });
     try {
+      const names: string[] = [];
       await withNativeWebViewUser('demo-custom-token', async (staged) => {
+        names.push(staged.auth.app.name);
         expect(staged.uid).toBe('demo-user');
         expect(auth.currentUser).toBeNull();
         expect(seen).toEqual([]);
@@ -50,6 +52,29 @@ it('exchanges in memory off the default app and publishes only an approved SDK u
       });
       expect(auth.currentUser.uid).toBe('demo-user');
       expect(fetchMock).toHaveBeenCalledTimes(2);
+      const confirmed = auth.currentUser;
+      const denied = new Error('Publication denied');
+      await expect(withNativeWebViewUser('demo-custom-token', async (staged) => {
+        names.push(staged.auth.app.name);
+        throw denied;
+      })).rejects.toBe(denied);
+      expect(auth.currentUser).toBe(confirmed);
+      await signOut(auth);
+      expect(auth.currentUser).toBeNull();
+
+      // Reopen each named app to check the SDK's process-local persistence.
+      expect(new Set(names).size).toBe(2);
+      for (const name of names) {
+        expect(getApps().some((candidate: { name: string }) => candidate.name === name)).toBe(false);
+        const reopened = initializeApp(app.options, name);
+        try {
+          const restored = initializeAuth(reopened, { persistence: inMemoryPersistence });
+          await restored.authStateReady();
+          expect.soft(restored.currentUser === null, name).toBe(true);
+        } finally {
+          await deleteApp(reopened);
+        }
+      }
     } finally {
       stop();
     }

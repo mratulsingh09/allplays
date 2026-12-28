@@ -86,6 +86,7 @@ export async function withNativeWebViewUser<T>(token: string, apply: (user: any)
     name: `allplays-native-auth-exchange-${++nativeExchangeSequence}`,
     automaticDataCollectionEnabled: false
   });
+  let stagingAuth: ReturnType<typeof initializeAuth>;
   try {
     const appCheckToken = await getPrimaryAppCheckToken();
     if (appCheckToken) {
@@ -96,12 +97,18 @@ export async function withNativeWebViewUser<T>(token: string, apply: (user: any)
         isTokenAutoRefreshEnabled: false
       });
     }
-    const stagingAuth = initializeAuth(stagingApp, { persistence: inMemoryPersistence });
+    stagingAuth = initializeAuth(stagingApp, { persistence: inMemoryPersistence });
     stagingAuth.tenantId = auth.tenantId;
     stagingAuth.languageCode = auth.languageCode;
     const credential = await signInWithCustomToken(stagingAuth, token);
     return await apply(credential.user);
   } finally {
+    // Clear only the temporary session before disposing of its app.
+    try {
+      if (stagingAuth) await signOut(stagingAuth);
+    } catch (error) {
+      logger.warn('Unable to sign out staged WebView authentication.', { error });
+    }
     await deleteApp(stagingApp).catch((error) => {
       logger.warn('Unable to dispose of staged WebView authentication.', { error });
     });
