@@ -61,7 +61,8 @@ describe('linked Final SDK writer', () => {
     const bracket = { round: 'Final', sides: [{ seed: 2 }] };
     const edits = [
         ['date', timestamp, timestamp], ['location', 'Field '.repeat(55), 'Field '.repeat(55)],
-        ['arrivalTime', null, null], ['competitionType', 'tournament', 'tournament'],
+        ['arrivalTime', null, null], ['arrivalTime', '', ''],
+        ['arrivalTime', '2026-12-31T23:00:00-05:00', '2026-12-31T23:00:00-05:00'], ['competitionType', 'tournament', 'tournament'],
         ['seasonLabel', '', ''], ['countsTowardSeasonRecord', false, false],
         ['notes', '[SHARED SOURCE NOTES] Memo', '[SHARED SOURCE NOTES] Memo'],
         ['notes', '[SHARED SOURCE NOTES] [SHARED SOURCE NOTES] Memo', '[SHARED SOURCE NOTES] Memo'],
@@ -97,6 +98,20 @@ describe('linked Final SDK writer', () => {
         rows[1].tournament = bracket;
         expect(await saveFinalSchedulePair(await open(), { tournament: null })).toBe('confirmed');
         expect(state.writes).toEqual([[paths[0], { tournament: deletion }], [paths[1], { tournament: null }]]);
+    });
+
+    it.each([
+        { date: null }, { date: '' }, { arrivalTime: 'not a date' }, { arrivalTime: new Date(NaN) }
+    ])('rejects invalid times before any write: %j', async patch => {
+        const { open, saveFinalSchedulePair, rows, state } = setup();
+        rows.forEach(row => { row.date = timestamp; });
+        const before = rows.map(row => ({ ...row }));
+        for (const i of [0, 1]) {
+            await expect(saveFinalSchedulePair(await open(i), { ...patch, location: 'Changed' }))
+                .rejects.toMatchObject(failure);
+        }
+        expect(state.writes).toEqual([]);
+        expect(rows).toEqual(before);
     });
 
     it('rejects invalid date strings and treats the same timestamp as unchanged', async () => {

@@ -99,7 +99,7 @@ import {
     buildSharedScheduleSourceUpdate,
     buildSharedScheduleDetachUpdate,
     createFinalSchedulePairWriter
-} from './shared-schedule-sync.js?v=6';
+} from './shared-schedule-sync.js?v=7';
 import { normalizeTeamNotificationPreferences } from './notification-preferences.js?v=1';
 import { normalizeAdSpaceSponsors, normalizeLocalAttractionSponsors } from './local-attractions.js?v=2';
 import { generateJoinCode, normalizeJoinCode } from './join-code.js?v=3';
@@ -846,7 +846,7 @@ export async function uploadStatSheetPhoto(teamId, gameId, file, options = {}) {
         : downloadURL;
 }
 
-import { resolveZip } from './utils.js?v=443404'; // Import resolveZip
+import { resolveZip } from './utils.js?v=443405'; // Import resolveZip
 
 function normalizePublicTeamSearchValue(value, { uppercase = false } = {}) {
     const normalized = String(value || '').trim();

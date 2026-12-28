@@ -154,25 +154,30 @@ function cloneEdit(value, Timestamp, inArray = false) {
   return value;
 }
 
+function validateScheduleTime(value, optional, Timestamp) {
+  if (optional && (value === null || value === '')) return value;
+  requirePair(value instanceof Date || value instanceof Timestamp || typeof value === 'string');
+  if (typeof value !== 'string') return cloneEdit(value, Timestamp);
+  const date = new Date(value);
+  requirePair(Number.isFinite(date.getTime()));
+  // Game date range queries use Timestamp bounds. Arrival strings remain readable as-is.
+  return optional ? value : Timestamp.fromDate(date);
+}
+
 function projectFinalEdit(patch, [source, mirror], Timestamp, deleteField) {
   requirePair(plainMap(patch));
   const edits = Reflect.ownKeys(patch).map(key => {
     const value = patch[key];
+    if (key === 'date' || key === 'arrivalTime') {
+      return [key, validateScheduleTime(value, key === 'arrivalTime', Timestamp)];
+    }
     const valid = TEXT_FIELDS.has(key) ? typeof value === 'string'
-      : key === 'date' || key === 'arrivalTime' ? value instanceof Date || value instanceof Timestamp || typeof value === 'string'
       : key === 'countsTowardSeasonRecord' ? typeof value === 'boolean'
       : key === 'assignments' ? Array.isArray(value) && Array.from(value).every(plainMap)
       : key === 'tournament' ? plainMap(value)
       : undefined;
     requirePair(valid !== undefined && (value === null || valid));
-    // Schedule range queries use Timestamp bounds, so never persist a date string.
-    const edit = cloneEdit(value, Timestamp);
-    if (key === 'date' && typeof edit === 'string') {
-      const date = new Date(edit);
-      requirePair(Number.isFinite(date.getTime()));
-      return [key, Timestamp.fromDate(date)];
-    }
-    return [key, edit];
+    return [key, cloneEdit(value, Timestamp)];
   }).filter(([key, value]) => {
     if (key === 'tournament' && value === null) {
       // A clear deletes the source key and stores explicit null on the mirror.

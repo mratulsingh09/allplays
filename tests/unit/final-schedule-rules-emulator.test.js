@@ -105,6 +105,19 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('linked Finals under exist
         }
     }, 30_000);
 
+    it.each([{ date: null }, { arrivalTime: 'not a date' }])(
+        'rejects a mixed edit with an invalid time without changing either Final: %j', async patch => {
+            await seed(['owner', 'owner'], 'owner');
+            const { open, save } = session('owner');
+            const date = Timestamp.fromDate(new Date('2027-01-01T04:15:00Z'));
+            expect(await save(await open(0), { date })).toBe('confirmed');
+            const expected = fixtures.map(row => ({ ...row, date }));
+            for (const i of [0, 1]) {
+                await expect(save(await open(i), { ...patch, location: 'Changed' })).rejects.toMatchObject(denied);
+                await readback(expected);
+            }
+        }, 30_000);
+
     it.each([0, 1])('denies partial writes in either direction when only side %i is writable', async owned => {
         const uid = 'one-owner';
         const owners = teams.map((_, i) => i === owned ? uid : 'other');

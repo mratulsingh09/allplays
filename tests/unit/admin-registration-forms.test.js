@@ -42,14 +42,14 @@ const adminAuthMocks = vi.hoisted(() => ({
     })
 }));
 
-vi.mock('../../js/db.js?v=4433229', () => adminDbMocks);
+vi.mock('../../js/db.js?v=4433230', () => adminDbMocks);
 vi.mock('../../js/firebase.js?v=4433197', () => adminFirebaseMocks);
-vi.mock('../../js/utils.js?v=443404', () => ({
+vi.mock('../../js/utils.js?v=443405', () => ({
     renderHeader: vi.fn(),
     renderFooter: vi.fn(),
     escapeHtml: (value) => String(value || '')
 }));
-vi.mock('../../js/auth.js?v=4433233', () => adminAuthMocks);
+vi.mock('../../js/auth.js?v=4433234', () => adminAuthMocks);
 vi.mock('../../js/admin-premium-access-control.js?v=9', () => ({
     createAdminPremiumAccessControl: () => ({ load: vi.fn() })
 }));
