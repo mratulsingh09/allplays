@@ -64,6 +64,11 @@ The live overlay displays completed legacy baseball and softball totals from
 the latest raw game snapshot in the current reset epoch. The display override
 never feeds event reconstruction or replay.
 
+Legacy Live Finish has an opt-in transaction guard in `live-aggregate-persistence.js`.
+Pass the initiating game path, UID, reset epoch and result with its original
+orientation and summary metadata; a matching result is reconciliation, not a
+new commit or proof of write permission. Existing callers do not opt in yet.
+
 The React game hub saves score corrections separately from optional live posts.
 It shares the final and stale checks in `liveScoreEligibility.ts` with the web
 and native publisher, which still checks fresh game data before writing history;
