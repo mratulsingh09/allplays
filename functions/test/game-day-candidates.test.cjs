@@ -133,6 +133,27 @@ test('project only ordinary local rows, deterministic dates and exact scalar fie
   assert.equal(pickBestGameId(items, 'a'), 'a');
 });
 
+test('normalize dates outside the JavaScript Date range before requested-game selection', async () => {
+  const maxDateMs = 8_640_000_000_000_000;
+  const { list } = fixture({ games: [
+    game('below-min', { date: -maxDateMs - 1 }),
+    game('min', { date: -maxDateMs }),
+    game('epoch', { date: 0 }),
+    game('upcoming', { date: '2027-01-01' }),
+    game('max', { date: maxDateMs }),
+    game('above-max', { date: maxDateMs + 1 }),
+  ] });
+  const { items } = await list();
+  const { pickBestGameId } = await import('../../js/game-day-entry.js');
+  const now = new Date('2026-01-01');
+  assert.equal(pickBestGameId(items, 'above-max', now), 'above-max');
+  assert.equal(pickBestGameId(items, 'below-min', now), 'below-min');
+  assert.deepEqual(items.map(({ id, date }) => [id, date]), [
+    ['min', -maxDateMs], ['epoch', 0], ['upcoming', Date.UTC(2027, 0, 1)],
+    ['max', maxDateMs], ['above-max', null], ['below-min', null],
+  ]);
+});
+
 test('bound base RSVP batches, observe fresh confirmations, and reject every required read failure', async () => {
   const games = Array.from({ length: 26 }, (_, i) => game(`g${i}`));
   const { list, state, reads } = fixture({ team: teamWith('scorekeeping', confirmed), games });

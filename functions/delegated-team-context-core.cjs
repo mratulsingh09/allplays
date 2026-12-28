@@ -251,6 +251,7 @@ function createDelegatedTeamContextHandler({ loadTeam, loadUser, loadGame, loadR
 
 const reservedCandidateId = /^(?:\.{1,2}|__[\s\S]*__)$/;
 const sharedCandidateId = /^(?:shared_|shared::|sharedh_)/;
+const maxDateMs = 8_640_000_000_000_000;
 const discardedGameStatuses = ['cancelled', 'canceled', 'deleted'];
 const confirmedResponses = ['going', 'yes', 'confirmed', 'attending'];
 
@@ -272,7 +273,7 @@ function candidateDate(value) {
   } else if (typeof value?.toMillis === 'function') {
     value = value.toMillis();
   }
-  return Number.isFinite(value) ? value : null;
+  return Number.isFinite(value) && Math.abs(value) <= maxDateMs ? value : null;
 }
 
 function projectCandidate({ id, fields }) {
