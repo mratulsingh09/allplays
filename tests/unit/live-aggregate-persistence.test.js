@@ -67,23 +67,26 @@ it('guards zero-player completion and rejects a reset after the last stat write'
 
 const path = 'teams/fixture/games/game';
 const scores = { homeScore: 0, awayScore: 7 };
-class Timestamp {}
+class Timestamp { toMillis() { return 1000; } }
 const history = { ...scores, status: 'completed', liveStatus: 'completed',
     completedBy: 'scorer', completedByName: 'Original scorer', completedAt: new Timestamp() };
 
 function guarded(game = {}, context = {}) {
-    const ref = suffix => ({ path: path + suffix });
+    const db = {};
+    const ref = suffix => ({ path: path + suffix, firestore: db });
     const gameRef = ref(''), statsRef = ref('/aggregatedStats/player'), privateRef = ref('/privatePlayerStats/player');
     const onRead = vi.fn(async () => {});
     const attempt = () => ({
         get: vi.fn(async target => {
             await onRead(target);
-            return { data: () => target === gameRef ? state.game : state.row };
+            const value = target === gameRef ? state.game : state.row;
+            return { data: () => value, exists: () => value !== undefined,
+                metadata: { fromCache: false, hasPendingWrites: false, ...state.metadata } };
         }),
         set: vi.fn(), update: vi.fn(), delete: vi.fn()
     });
     const tx = attempt(), state = { game, uid: 'scorer', activePath: path, row: undefined };
-    const options = { db: {}, gameRef, statsRef, privateRef, expectedEpoch: '', payload: { stats: { pts: 2 } },
+    const options = { db, gameRef, statsRef, privateRef, expectedEpoch: '', payload: { stats: { pts: 2 } },
         runTransaction: vi.fn(async (_, fn) => fn(tx)),
         writes: [{ kind: 'set', ref: ref('/events/play'), data: { points: 2 } }],
         finishContext: { phase: 'details', gamePath: path, uid: 'scorer', getActiveGamePath: () => state.activePath,
@@ -249,4 +252,172 @@ it('keeps a late successful transaction result bound to its original invocation'
     expect(await f.final()).toEqual({ outcome: 'committed' });
     expect(f.tx.update).toHaveBeenCalledTimes(1);
     expect(f.tx.update.mock.calls[0][1].completedBy).toBe('scorer');
+});
+
+const eventIntent = { eventId: 'play', createdBy: 'scorer', actorUid: 'scorer',
+    liveStatsVersion: 1, liveStatsEpoch: '', clientCreatedAt: '2026-01-01T00:00:00.000Z',
+    points: 2, score: [0, 7], video: { offset: 5, lineup: ['p1', 'p2'] } };
+
+function eventFixture(mode = 'finish', game) {
+    const f = guarded(game);
+    const { finishContext, ...options } = f.options;
+    const data = structuredClone(eventIntent), ref = f.ref('/liveEvents/play');
+    const liveEventContext = { ...finishContext, mode };
+    const eventOptions = { ...options, liveEventContext, writes: [{ kind: 'set', ref, data }] };
+    return { ...f, ref, data, eventOptions, liveEventContext,
+        save: overrides => persistLiveEpochWrites({ ...eventOptions, ...overrides }) };
+}
+
+it.each(['finish', 'standalone'])('creates once and acknowledges an exact immutable retry (%s)', async mode => {
+    const f = eventFixture(mode);
+    expect(await f.save()).toEqual({ outcome: 'details-saved' });
+    const clock = f.liveEventContext.serverTimestamp;
+    expect(f.tx.set).toHaveBeenCalledExactlyOnceWith(f.ref, { ...eventIntent, createdAt: clock.mock.results[0].value });
+    f.state.row = { ...eventIntent, createdAt: new Timestamp() };
+    f.state.row.video = { lineup: ['p1', 'p2'], offset: 5 };
+    expect(await f.save()).toEqual({ outcome: 'details-saved' });
+    expect(f.tx.get.mock.calls.flat()).toEqual([f.options.gameRef, f.ref, f.options.gameRef, f.ref]);
+    expect(f.tx.set).toHaveBeenCalledTimes(1);
+    expect(clock).toHaveBeenCalledTimes(1);
+});
+
+it('compares every stored field and requires a resolved positive Timestamp', async () => {
+    const f = eventFixture();
+    const zero = new Timestamp(), invalid = new Timestamp();
+    zero.toMillis = () => 0;
+    invalid.toMillis = () => Infinity;
+    for (const change of [{ eventId: 'other' }, { createdBy: 'other' }, { actorUid: 'other' },
+        { actorUid: undefined }, { liveStatsVersion: '1' }, { liveStatsEpoch: 'r' },
+        { clientCreatedAt: '2026-01-01T00:00:01.000Z' }, { points: '2' }, { score: [7, 0] },
+        { video: { offset: 5 } }, { video: { ...eventIntent.video, extra: true } },
+        { video: { ...eventIntent.video, lineup: ['p2', 'p1'] } },
+        ...[undefined, null, 'server', { toMillis: () => 1000 }, zero, invalid].map(createdAt => ({ createdAt }))]) {
+        f.state.row = { ...eventIntent, createdAt: new Timestamp(), ...change };
+        for (const key of Object.keys(f.state.row)) if (f.state.row[key] === undefined) delete f.state.row[key];
+        expect(await f.save()).toEqual({ outcome: 'refused', cause: 'event-mismatch' });
+    }
+    f.noWrites();
+    expect(f.liveEventContext.serverTimestamp).not.toHaveBeenCalled();
+});
+
+it('rejects malformed opt-ins, physical targets and incomplete intent before reading', async () => {
+    const f = eventFixture(), [write] = f.eventOptions.writes;
+    const { liveEventContext } = f;
+    for (const overrides of [
+        { liveEventContext: undefined }, { finishContext: undefined },
+        { liveEventContext: { ...liveEventContext, phase: 'final' } },
+        { writes: [] }, { writes: [write, write] }, { writes: [{ ...write, kind: 'update' }] },
+        ...['-other/liveEvents/play', '/events/play', '/liveEvents/other', '/liveEvents/play/nested/x']
+            .map(suffix => ({ writes: [{ ...write, ref: { ...write.ref, path: path + suffix } }] })),
+        { writes: [{ ...write, ref: { ...write.ref, firestore: {} } }] },
+        { writes: [{ ...write, ref: { ...write.ref, converter: {} } }] },
+        ...['shared_demo', 'shared::demo'].map(id => {
+            const gamePath = 'teams/fixture/games/' + id;
+            return { gameRef: { ...f.options.gameRef, path: gamePath }, liveEventContext: { ...liveEventContext, gamePath },
+                writes: [{ ...write, ref: { ...write.ref, path: gamePath + '/liveEvents/play' } }] };
+        }),
+        ...[{ createdBy: undefined }, { actorUid: '' }, { liveStatsVersion: undefined }, { liveStatsEpoch: undefined },
+            { clientCreatedAt: '2026-01-01' }, { createdAt: null }, { video: { gap: undefined } },
+            { score: [[1]] }, { score: Array(2) }, { points: NaN }, { video: new Timestamp() }]
+            .map(change => ({ writes: [{ ...write, data: { ...f.data, ...change } }] }))
+    ]) await expect(f.save(overrides)).rejects.toThrow('Invalid immutable Live event');
+    expect(f.options.runTransaction).not.toHaveBeenCalled();
+});
+
+it.each([
+    [history, 'matched'], [{ ...history, status: 'live' }, 'half-matched'],
+    [{ ...history, liveStatus: 'live' }, 'half-matched'], [{ ...history, awayScore: 8 }, 'conflict'],
+    [{ ...history, completedBy: 'other' }, 'replay-scorer-mismatch'],
+    [{ ...history, completedAt: null }, 'invalid-attribution']
+])('uses replay decisions before any child access on terminal games (%j)', async (game, result) => {
+    for (const mode of ['finish', 'standalone']) {
+        const f = eventFixture(mode, game);
+        const expected = { matched: { outcome: 'matched' }, 'half-matched': { outcome: 'half-matched' },
+            conflict: { outcome: 'conflict' } }[result] || { outcome: 'refused', cause: result };
+        for (const replay of [false, true]) expect(await f.save({ liveEventContext: { ...f.liveEventContext, replay } }))
+            .toEqual(mode === 'finish' ? expected : { outcome: 'refused', cause: 'game-completed' });
+        expect(f.tx.get.mock.calls.flat()).toEqual([f.options.gameRef, f.options.gameRef]);
+        f.noWrites();
+        expect(f.liveEventContext.serverTimestamp).not.toHaveBeenCalled();
+    }
+});
+
+it.each([[undefined, 'missing-game'], [{ liveResetAt: 2 }, 'reset-changed'],
+    [{ status: 'cancelled' }, 'unsupported-lifecycle']])('stops on an ineligible game (%j)', async (game, cause) => {
+    const f = eventFixture('standalone');
+    f.state.game = game;
+    expect(await f.save()).toEqual({ outcome: 'refused', cause });
+    expect(f.tx.get).toHaveBeenCalledExactlyOnceWith(f.options.gameRef);
+    f.noWrites();
+});
+
+it.each(['entry', 'game', 'child', 'rerun'])('rechecks the live session at %s', async point => {
+    const f = eventFixture();
+    const retire = () => { f.state.activePath = null; }; // A -> B -> A with generation retired
+    if (point === 'entry') retire();
+    f.onRead.mockImplementation(async target => {
+        if (point === 'game' && target === f.options.gameRef) f.state.uid = null;
+        if (point === 'child' && target === f.ref) f.state.activePath = path + '-other';
+    });
+    let last = f.tx;
+    if (point === 'rerun') f.options.runTransaction.mockImplementation(async (_, callback) => {
+        expect(await callback(f.tx)).toEqual({ outcome: 'details-saved' });
+        retire();
+        return callback(last = f.attempt());
+    });
+    expect(await f.save()).toEqual({ outcome: 'refused', cause: point === 'game' ? 'signed-out' : 'game-changed' });
+    expect(last.get).toHaveBeenCalledTimes({ entry: 0, game: 1, child: 2, rerun: 0 }[point]);
+    f.noWrites(last);
+});
+
+it.each([
+    [{ row: { ...eventIntent, createdAt: new Timestamp() } }, { outcome: 'details-saved' }],
+    [{ row: { ...eventIntent, points: 3, createdAt: new Timestamp() } }, { outcome: 'refused', cause: 'event-mismatch' }],
+    [{ game: { liveResetAt: 2 } }, { outcome: 'refused', cause: 'reset-changed' }],
+    [{ game: history }, { outcome: 'matched' }],
+    [{}, { outcome: 'details-saved' }]
+])('uses captured intent and only returns the last callback decision (%j)', async (change, expected) => {
+    const f = eventFixture(), next = f.attempt(), clock = f.liveEventContext.serverTimestamp;
+    f.onRead.mockImplementation(async () => { f.data.video.offset = 99; });
+    f.options.runTransaction.mockImplementation(async (_, callback) => {
+        expect(await callback(f.tx)).toEqual({ outcome: 'details-saved' });
+        expect(f.tx.set).toHaveBeenCalledExactlyOnceWith(f.ref, { ...eventIntent, createdAt: clock.mock.results[0].value });
+        Object.assign(f.state, change);
+        const result = await callback(next);
+        if (Object.keys(change).length) f.noWrites(next);
+        else expect(next.set).toHaveBeenCalledExactlyOnceWith(f.ref, { ...eventIntent, createdAt: clock.mock.results[1].value });
+        expect(next.get.mock.calls.flat()).toEqual(change.game ? [f.options.gameRef] : [f.options.gameRef, f.ref]);
+        return result;
+    });
+    expect(await f.save()).toEqual(expected);
+});
+
+it('never treats denied, pending, cached or incomplete reads as a miss', async () => {
+    const f = eventFixture(), denied = new Error('permission-denied');
+    f.onRead.mockImplementationOnce(async () => {}).mockRejectedValueOnce(denied);
+    await expect(f.save()).rejects.toBe(denied);
+    for (const metadata of [{ fromCache: true }, { hasPendingWrites: true }, { fromCache: undefined }]) {
+        f.onRead.mockImplementation(async ref => { f.state.metadata = ref === f.ref ? metadata : {}; });
+        await expect(f.save()).rejects.toThrow('Could not verify');
+    }
+    f.tx.get.mockImplementationOnce(async () => ({ exists: () => undefined, metadata: {} }));
+    await expect(f.save()).rejects.toThrow('Could not verify');
+    f.noWrites();
+});
+
+it.each([true, false])('keeps a delayed commit result or rejection isolated from a later save (%s)', async reject => {
+    const f = eventFixture(), fresh = eventFixture(), error = new Error('Interrupted');
+    const delivery = Promise.withResolvers(), staged = Promise.withResolvers();
+    f.options.runTransaction.mockImplementation(async (_, callback) => {
+        const result = await callback(f.tx);
+        staged.resolve();
+        await delivery.promise;
+        return result;
+    });
+    const late = f.save();
+    const check = reject ? expect(late).rejects.toBe(error) : expect(late).resolves.toEqual({ outcome: 'details-saved' });
+    await staged.promise;
+    expect(await fresh.save()).toEqual({ outcome: 'details-saved' });
+    if (reject) delivery.reject(error); else delivery.resolve();
+    await check;
 });
