@@ -134,6 +134,8 @@ The legacy basketball Match Report derives quarter scores from the existing auth
 
 The unused native fees bridge observes the live Capacitor transport rather than cached plugin proxies. If exact transport identity is lost, new bindings wait for restoration and old listener cleanup; this adapter does not interpret events or decide checkout policy.
 
+Legacy team creation publishes a per-owner, same-origin browser revision after the team write. The app fences Home and My Teams cache requests with that revision; the marker contains no team data and does not grant access.
+
 ## 4) Reused Patterns
 
 The dormant linked-Final schedule API in `js/db.js` pins both canonical game records in a server transaction. Its session-bound baseline is single-use for a write attempt; an unconfirmed attempt requires a fresh open, not a fallback or replay.
