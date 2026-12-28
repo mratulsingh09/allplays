@@ -149,6 +149,7 @@
                 "createNativeWebAuthToken",
                 "previewAccountMerge",
                 "processAccountDeletionRequest",
+                "cleanupDeletedAthleteProfilePrivacy",
                 "processPasswordResetEmailRequest",
                 "resendEmailWebhook",
                 "sweepPendingPasswordResetEmailRequests",

@@ -91,6 +91,11 @@ Firebase Auth, Firestore, and scheduled Functions provide event-driven
 background work for notifications, email, cleanup, and synchronization. No
 independent application message queue or worker service was found.
 
+Athlete projection saves check privacy and account deletion barriers even on a
+replayed mutation. Account cleanup binds each athlete page to the current
+request; profile deletion retires receipts before its privacy operation and
+matches exact Firestore creation timestamps, not application dates.
+
 Both fee managers bind each cash payment draft to its displayed due and paid
 totals and latest audit ID. The shared Firestore transaction checks that
 snapshot on every attempt; reconciliation only reads server-confirmed balances.
