@@ -261,8 +261,11 @@ test('T9: unsupported records veto begin, save, and retries without reading othe
   for (const veto of [
     { type: 'practice' }, { liveStatus: 'live' }, { homeScore: undefined }, { homeScore: '42' },
     ...['deleted', 'Canceled', ' canCelled '].flatMap((marker) => [{ status: marker }, { status: 'Final', liveStatus: marker }]),
-    ...['deleted', 'isDeleted', 'isCancelled', 'badgeScoreControl', 'isSharedGame'].map((key) => ({ [key]: true })),
-    { trackingEngine: 'diamond-v2' },
+    ...['deleted', 'isDeleted', 'isCancelled', 'badgeScoreControl', 'isSharedGame', 'isPublicProjection'].map((key) => ({ [key]: true })),
+    { trackingEngine: 'diamond-v2' }, { trackingEngine: ' diamond-v2 ' },
+    { diamondSharedGamePath: 'organizations/org-1/sharedGames/game-1' },
+    { diamondRevision: 7 }, { diamondAiState: {} },
+    { diamondHighlightClipsRevision: 7 }, { diamondHighlightClipsEffectKey: 'effect-1' },
     ...['diamondInstanceId', 'diamondScorebookInstanceId', 'activationId', 'diamondLifecycle', 'diamondSourceTeamId',
       'diamondSourceGameId', 'diamondSourceEventId', 'diamondSourceRevision', 'diamondProjectionMarker',
       'diamondProjectionComplete', 'diamondProjectionHash', 'diamondProjectionRevision', 'diamondProjectionStatus',
@@ -272,14 +275,16 @@ test('T9: unsupported records veto begin, save, and retries without reading othe
     null
   ]) {
     const h = harness();
-    const baseline = { ...h.game, teamScore: null, opponentScore: null, sharedScheduleId: null };
+    const baseline = { ...h.game, teamScore: null, opponentScore: null, sharedScheduleId: null, diamondSharedGamePath: null, isPublicProjection: false,
+      diamondRevision: null };
     h.game = baseline;
     const { revision } = await h.begin();
     const unsupported = veto === null ? null : { ...baseline, ...veto };
     const error = { code: 'failed-precondition', message: 'This game cannot be corrected.' };
     h.game = unsupported;
-    await assert.rejects(h.begin(), error);
-    await assert.rejects(h.save(revision), error);
+    const fixture = JSON.stringify(veto);
+    await assert.rejects(h.begin(), error, `begin: ${fixture}`);
+    await assert.rejects(h.save(revision), error, `save: ${fixture}`);
     h.game = baseline;
     h.retry = () => { h.game = unsupported; };
     await assert.rejects(h.save(revision), error);

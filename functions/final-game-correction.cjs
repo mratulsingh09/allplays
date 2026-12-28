@@ -10,11 +10,13 @@ const SCORES = ['homeScore', 'awayScore'];
 const NON_DIRECT_FIELDS = [
   'sharedScheduleId', 'sharedScheduleSourceTeamId', 'sharedScheduleOpponentTeamId',
   'sharedScheduleOpponentGameId', 'sharedGameId', 'sharedGamePath', '_sharedGamePath',
+  'diamondSharedGamePath',
   'opponentTeamId', 'teamScore', 'opponentScore'
 ];
 const DIAMOND_FIELDS = [
   'diamondScorebookInstanceId', 'diamondInstanceId', 'activationId', 'diamondLifecycle',
-  'diamondStatConfigSnapshotHash', 'diamondPublicTeamStats',
+  'diamondStatConfigSnapshotHash', 'diamondPublicTeamStats', 'diamondRevision', 'diamondAiState',
+  'diamondHighlightClipsRevision', 'diamondHighlightClipsEffectKey',
   'trackingEngineActivatedAt', 'trackingEngineActivatedBy', 'trackingEngineRevision'
 ];
 
@@ -36,9 +38,11 @@ function isScore(value) {
 function isEligible(game) {
   if (!game || (Object.hasOwn(game, 'type') && game.type !== 'game')) return false;
   const { hasFinalMarker, canceled, deleted } = getGameNotificationLifecycle(game);
+  const engine = typeof game.trackingEngine === 'string' ? game.trackingEngine.trim() : '';
   return hasFinalMarker && !canceled && !deleted && SCORES.every((field) => isScore(game[field])) &&
-    game.isSharedGame !== true && !NON_DIRECT_FIELDS.some((field) => game[field] != null) &&
-    game.badgeScoreControl !== true && game.trackingEngine !== 'diamond-v2' &&
+    game.isSharedGame !== true && game.isPublicProjection !== true &&
+    !NON_DIRECT_FIELDS.some((field) => game[field] != null) &&
+    game.badgeScoreControl !== true && engine !== 'diamond-v2' &&
     !DIAMOND_FIELDS.some((field) => game[field] != null) &&
     !Object.keys(game).some((field) => /^(diamondProjection|diamondSource)/.test(field));
 }
