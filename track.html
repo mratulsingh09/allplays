@@ -94,7 +94,7 @@
 <body class="bg-gray-50 text-gray-900">
     <div id="header-container"></div>
 
-    <div id="standard-tracker" class="p-2">
+    <div id="standard-tracker" class="p-2" inert>
         <!-- Game Tracking Header -->
         <div class="bg-blue-600 text-white p-3 rounded-lg mb-3 shadow-md">
             <div class="flex justify-between items-center gap-2 mb-2">
@@ -503,6 +503,8 @@
                 history.pushState({ trackingPage: true }, '', window.location.href);
 
                 attachPeriodButtonListeners();
+                trackerReady = true;
+                updateTrackerInteractivity();
 
             } catch (error) {
                 console.error(error);
@@ -540,6 +542,7 @@
         function attachPeriodButtonListeners() {
             document.querySelectorAll('.period-btn').forEach(btn => {
                 btn.addEventListener('click', () => {
+                    if (isTrackerInputBlocked()) return;
                     gameState.currentPeriod = btn.dataset.period;
                     setPeriodButtonState(gameState.currentPeriod);
                     addLogEntry(`Period changed to ${gameState.currentPeriod}`);
@@ -699,12 +702,12 @@
         }
 
         window.updatePlayerNote = function (playerId, note) {
-            if (trackerBusy) return;
+            if (isTrackerInputBlocked()) return;
             gameState.playerNotes[playerId] = note;
         };
 
         window.logPlayerNote = function (playerId) {
-            if (trackerBusy) return;
+            if (isTrackerInputBlocked()) return;
             const player = players.find(p => p.id === playerId);
             const notes = gameState.playerNotes[playerId];
             if (notes && notes.trim()) {
@@ -713,7 +716,7 @@
         };
 
         window.updateOpponentName = function (oppId, name) {
-            if (trackerBusy) return;
+            if (isTrackerInputBlocked()) return;
             const opp = opponentPlayers.find(o => o.id === oppId);
             if (opp) opp.name = name;
             if (gameState.opponentStats[oppId]) {
@@ -722,13 +725,13 @@
         };
 
         window.updateOpponentNote = function (oppId, note) {
-            if (trackerBusy) return;
+            if (isTrackerInputBlocked()) return;
             const opp = opponentPlayers.find(o => o.id === oppId);
             if (opp) opp.notes = note;
         };
 
         window.logOpponentNote = function (oppId) {
-            if (trackerBusy) return;
+            if (isTrackerInputBlocked()) return;
             const opp = opponentPlayers.find(o => o.id === oppId);
             const notes = opp.notes;
             if (notes && notes.trim()) {
@@ -738,7 +741,7 @@
         };
 
         window.incrementStat = async function (playerId, statKey, value, isOpponent) {
-            if (trackerBusy) return;
+            if (isTrackerInputBlocked()) return;
             // Prevent stat tracking before game starts
             if (!gameState.isRunning && gameState.elapsed === 0) {
                 alert('Please start the game timer before recording stats.');
@@ -797,7 +800,7 @@
         };
 
         window.decrementStat = async function (playerId, statKey, isOpponent) {
-            if (trackerBusy) return;
+            if (isTrackerInputBlocked()) return;
             const statEl = document.getElementById(`stat-${playerId}-${statKey}`);
             const currentVal = parseInt(statEl.textContent);
             if (currentVal === 0) return;
@@ -841,7 +844,7 @@
 
         // Add opponent player
         document.getElementById('addOpponentBtn').addEventListener('click', () => {
-            if (trackerBusy) return;
+            if (isTrackerInputBlocked()) return;
             const newOpp = {
                 id: 'opp' + Date.now(),
                 name: '',
@@ -856,11 +859,20 @@
         });
 
         let trackerBusy = false;
+        let trackerReady = false;
         let trackerNeedsReload = false;
+
+        function isTrackerInputBlocked() {
+            return !trackerReady || trackerBusy;
+        }
+
+        function updateTrackerInteractivity() {
+            document.getElementById('standard-tracker').inert = isTrackerInputBlocked();
+        }
 
         function setTrackerBusy(active) {
             trackerBusy = active;
-            document.getElementById('standard-tracker').inert = active;
+            updateTrackerInteractivity();
         }
 
         async function clearTrackedGame() {
@@ -901,7 +913,7 @@
         }
 
         async function startTimer() {
-            if (trackerBusy || trackerNeedsReload || gameState.isRunning) return;
+            if (isTrackerInputBlocked() || trackerNeedsReload || gameState.isRunning) return;
             setTrackerBusy(true);
             try {
                 const hasLocalActivity = gameState.elapsed > 0 || homeScore > 0 ||
@@ -932,7 +944,7 @@
         }
 
         function stopTimer() {
-            if (!trackerBusy && gameState.isRunning) {
+            if (!isTrackerInputBlocked() && gameState.isRunning) {
                 gameState.isRunning = false;
                 document.getElementById('startBtn').disabled = false;
                 document.getElementById('stopBtn').disabled = true;
@@ -941,7 +953,7 @@
         }
 
         async function resetTimer() {
-            if (trackerBusy || trackerNeedsReload ||
+            if (isTrackerInputBlocked() || trackerNeedsReload ||
                 !confirm('Reset timer and clear all stats? This will also clear saved stats in the database.')) return;
             setTrackerBusy(true);
             try {
@@ -954,7 +966,7 @@
         }
 
         async function cancelGame() {
-            if (trackerBusy || trackerNeedsReload) return;
+            if (isTrackerInputBlocked() || trackerNeedsReload) return;
             const confirmMsg = 'Are you sure you want to cancel this game? All tracked data will be permanently deleted.';
             if (!confirm(confirmMsg)) {
                 return;
@@ -1048,7 +1060,7 @@
         }
 
         window.undoLogEntry = function (index) {
-            if (trackerBusy) return;
+            if (isTrackerInputBlocked()) return;
             const entry = gameState.gameLog[index];
 
             // Only undo stat changes, not notes
@@ -1179,6 +1191,7 @@
 
         // AI Summary Generation
         async function generateAIMatchReport() {
+            if (isTrackerInputBlocked()) return;
             const loadingDiv = document.getElementById('aiSummaryLoading');
             const summaryTextarea = document.getElementById('gameSummary');
             const generateBtn = document.getElementById('generateAISummary');
@@ -1320,7 +1333,7 @@ Write the match report now:`;
         });
 
         finishBtn.addEventListener('click', () => {
-            if (trackerBusy || trackerNeedsReload || finishSubmissionActive) return;
+            if (isTrackerInputBlocked() || trackerNeedsReload || finishSubmissionActive) return;
             document.getElementById('sendEmailCheckbox').checked = false;
             document.getElementById('finalHomeScore').value = homeScore;
             document.getElementById('finalAwayScore').value = awayScore;
@@ -1343,6 +1356,7 @@ Write the match report now:`;
         }
 
         function updateEmailPreview() {
+            if (!trackerReady) return;
             const finalHome = parseInt(document.getElementById('finalHomeScore').value) || 0;
             const finalAway = parseInt(document.getElementById('finalAwayScore').value) || 0;
             const summary = document.getElementById('gameSummary').value;
@@ -1351,13 +1365,13 @@ Write the match report now:`;
         }
 
         cancelBtn.addEventListener('click', () => {
-            if (trackerBusy || finishSubmissionActive) return;
+            if (isTrackerInputBlocked() || finishSubmissionActive) return;
             modal.classList.add('hidden');
         });
 
         finishForm.addEventListener('submit', async (e) => {
             e.preventDefault();
-            if (trackerBusy || trackerNeedsReload || finishSubmissionActive) return;
+            if (isTrackerInputBlocked() || trackerNeedsReload || finishSubmissionActive) return;
             const finalHome = parseInt(document.getElementById('finalHomeScore').value);
             const finalAway = parseInt(document.getElementById('finalAwayScore').value);
             const summary = document.getElementById('gameSummary').value;
@@ -1432,6 +1446,7 @@ Write the match report now:`;
         document.getElementById('stopBtn').addEventListener('click', stopTimer);
         document.getElementById('resetBtn').addEventListener('click', resetTimer);
         document.getElementById('undoLastBtn').addEventListener('click', () => {
+            if (isTrackerInputBlocked()) return;
             if (gameState.gameLog.length > 0) {
                 undoLogEntry(0); // Undo the most recent entry (index 0)
             } else {
@@ -1443,6 +1458,7 @@ Write the match report now:`;
         // Period selector
         document.querySelectorAll('.period-btn').forEach(btn => {
             btn.addEventListener('click', function () {
+                if (isTrackerInputBlocked()) return;
                 const period = this.getAttribute('data-period');
                 gameState.currentPeriod = period;
 

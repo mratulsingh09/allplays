@@ -806,8 +806,8 @@ async function setupFinishDialog({ notificationEmail = 'team@example.test', summ
     const start = source.indexOf('// Finish Game Logic');
     const end = source.indexOf("document.getElementById('startBtn').addEventListener", start);
     const { manualEmail, isFinishing } = await runBodyWithContext(`
-        let trackerBusy = false, trackerNeedsReload = false;
-        ${source.slice(source.indexOf('        function setTrackerBusy('), source.indexOf('        async function clearTrackedGame('))}
+        let trackerBusy = false, trackerNeedsReload = false, trackerReady = true;
+        ${source.slice(source.indexOf('        function isTrackerInputBlocked('), source.indexOf('        async function clearTrackedGame('))}
         let isFinishing = false;
         const finishSummaryDraft = createFinishSummaryDraft(
             document.getElementById('gameSummary'), document.getElementById('update-report-summary'));

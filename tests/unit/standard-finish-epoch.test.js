@@ -380,7 +380,7 @@ function trackerFixture(beta, { existing = true, confirmClear = true, before, op
           slice('let trackerBusy', 'function updateTimer()') +
           slice('window.undoLogEntry =', 'function generateEmailBody(') +
           slice("finishForm.addEventListener('submit'", "document.getElementById('startBtn').addEventListener") +
-          'return { start: startTimer, pause: stopTimer, reset: resetTimer, cancel: cancelGame, edit: window.updateOpponentName, shot: window.incrementStat, undo: window.undoLogEntry, finish: () => finishForm.submit({ preventDefault() {} }) };';
+          'trackerReady = true; return { start: startTimer, pause: stopTimer, reset: resetTimer, cancel: cancelGame, edit: window.updateOpponentName, shot: window.incrementStat, undo: window.undoLogEntry, finish: () => finishForm.submit({ preventDefault() {} }) };';
     const handlers = new Function(...Object.keys(context), `
         let homeScore = 0, awayScore = 0, isFinishing = false, finishSubmissionActive = false;
         const finishForm = document.getElementById('finish-form'), modal = document.getElementById('finish-modal');
