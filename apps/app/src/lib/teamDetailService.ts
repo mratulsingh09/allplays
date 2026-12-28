@@ -2023,7 +2023,18 @@ export async function deleteTeamForApp(teamId: string, user: AuthUser | null) {
   if (team.ownerId !== user.uid) {
     throw new Error('Only the team owner can delete this team.');
   }
-  await deleteTeam(normalizedTeamId);
+  if (isNativeRuntime()) {
+    const { commitNativeFirestoreWrites } = await import('./nativeFirestoreMutation');
+    const now = new Date();
+    await commitNativeFirestoreWrites([
+      {
+        pathSegments: ['teams', normalizedTeamId],
+        data: { active: false, deactivatedAt: now, deactivatedBy: user.uid, updatedAt: now }
+      }
+    ]);
+  } else {
+    await deleteTeam(normalizedTeamId);
+  }
   invalidateTeamDetailBaseSnapshotCache(normalizedTeamId);
   invalidateCachedAppData(getTeamsSummaryBootstrapCacheKey(user.uid));
   invalidateCachedAppData(getParentScheduleSummaryCacheKey(user.uid));

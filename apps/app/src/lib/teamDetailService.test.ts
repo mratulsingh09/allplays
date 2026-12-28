@@ -921,7 +921,51 @@ describe('deleteTeamForApp', () => {
     expect(dbMocks.deleteTeam).toHaveBeenCalledWith('team-1');
   });
 
-  it('refreshes team listings, home and schedule only after a successful delete', async () => {
+  it('soft-deactivates via the native session when the WebView SDK is signed out', async () => {
+    nativeRuntimeState.isNative = true;
+    dbMocks.getTeam.mockRejectedValueOnce(new Error('Missing WebView SDK session'));
+    authServiceMocks.getNativeAuthIdToken.mockResolvedValueOnce('native-token').mockResolvedValueOnce('native-token');
+    const documentName = 'projects/test-project/databases/(default)/documents/teams/team-1';
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        name: documentName,
+        fields: { ownerId: { stringValue: 'owner-1' }, active: { booleanValue: true } }
+      })))
+      .mockResolvedValueOnce(new Response('{}'));
+    const nativeMutation = await vi.importActual<typeof import('./nativeFirestoreMutation')>('./nativeFirestoreMutation');
+    nativeFirestoreMutationMocks.commitNativeFirestoreWrites.mockImplementationOnce(nativeMutation.commitNativeFirestoreWrites);
+
+    try {
+      await deleteTeamForApp('team-1', { uid: 'owner-1' } as any);
+
+      expect(dbMocks.deleteTeam).not.toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      const [url, request] = fetchMock.mock.calls[1];
+      expect(url).toBe('https://firestore.googleapis.com/v1/projects/test-project/databases/(default)/documents:commit');
+      expect(request).toMatchObject({ method: 'POST', headers: { Authorization: 'Bearer native-token' } });
+      expect(JSON.parse(String(request?.body))).toEqual({
+        writes: [{
+          update: {
+            name: documentName,
+            fields: {
+              active: { booleanValue: false },
+              deactivatedAt: { timestampValue: expect.any(String) },
+              deactivatedBy: { stringValue: 'owner-1' },
+              updatedAt: { timestampValue: expect.any(String) }
+            }
+          },
+          updateMask: { fieldPaths: ['active', 'deactivatedAt', 'deactivatedBy', 'updatedAt'] }
+        }]
+      });
+    } finally {
+      fetchMock.mockRestore();
+      nativeFirestoreMutationMocks.commitNativeFirestoreWrites.mockReset();
+    }
+  });
+
+  it.each([false, true])('refreshes team listings, home and schedule only after a successful delete (native: %s)', async (native) => {
+    nativeRuntimeState.isNative = native;
+    const deleteWrite = native ? nativeFirestoreMutationMocks.commitNativeFirestoreWrites : dbMocks.deleteTeam;
     const owner = { uid: 'owner-1' } as any;
     const keys = [
       getTeamsSummaryBootstrapCacheKey(owner.uid),
@@ -930,7 +974,7 @@ describe('deleteTeamForApp', () => {
       `${publicTeamsListingCachePrefix}bears`
     ];
     for (const key of keys) await loadCachedAppData(key, async () => 'Bears', { persist: false });
-    dbMocks.deleteTeam.mockRejectedValueOnce(new Error('Not saved'));
+    deleteWrite.mockRejectedValueOnce(new Error('Not saved'));
     await expect(deleteTeamForApp('team-1', owner)).rejects.toThrow('Not saved');
     for (const key of keys) expect(getCachedAppData(key)).toBe('Bears');
 
@@ -938,10 +982,12 @@ describe('deleteTeamForApp', () => {
     for (const key of keys) expect(getCachedAppData(key)).toBeNull();
   });
 
-  it('rejects a non-owner manager before writing (#5315)', async () => {
+  it.each([false, true])('rejects a non-owner manager before writing (native: %s)', async (native) => {
+    nativeRuntimeState.isNative = native;
     await expect(deleteTeamForApp('team-1', { uid: 'coach-1' } as any)).rejects.toThrow('Only the team owner can delete this team.');
 
     expect(dbMocks.deleteTeam).not.toHaveBeenCalled();
+    expect(nativeFirestoreMutationMocks.commitNativeFirestoreWrites).not.toHaveBeenCalled();
   });
 
   it('rejects a signed-out caller before writing (#5315)', async () => {
