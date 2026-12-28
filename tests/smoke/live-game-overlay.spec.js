@@ -1414,12 +1414,17 @@ test('live event feed exposes bounded full history with explicit team context', 
 
 test('subscription warnings remain isolated until the matching feed recovers', async ({ page, baseURL }) => {
     const pageErrors = collectPageErrors(page);
+    await page.addInitScript(() => { window.__OVERLAY_HOLD_AUTH__ = true; });
     await stubRealOverlayModules(page);
     await stubYouTubeEmbed(page);
 
     await page.goto(`${baseURL}/live-game-overlay.html?teamId=team-1&gameId=game-1`, { waitUntil: 'domcontentloaded' });
     await expect(page.locator('#home-team-name')).toHaveText('Current Academy');
-    await expect.poll(() => page.evaluate(() => typeof window.__OVERLAY_EVENT_ERROR__)).toBe('function');
+    // Initial sign-in replaces the anonymous listeners. Inject failures only
+    // once the signed-in listeners have been installed.
+    await expect.poll(() => page.evaluate(() => typeof window.__OVERLAY_AUTH_CALLBACK__)).toBe('function');
+    await page.evaluate(() => window.__OVERLAY_AUTH_CALLBACK__({ uid: 'viewer-1' }));
+    await expect(page.locator('#chat-input')).toBeEnabled();
     await page.evaluate(() => {
         window.__OVERLAY_EVENT_ERROR__(new Error('events unavailable'));
         window.__OVERLAY_CHAT_ERROR__(new Error('chat unavailable'));
