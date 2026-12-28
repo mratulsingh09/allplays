@@ -849,6 +849,21 @@
             return true;
         }
 
+        // Same-origin freshness signal only; the app still discovers teams from Firestore.
+        function retireCreatorAppCaches(ownerId) {
+            if (!ownerId) return;
+            let storage;
+            try { storage = window.localStorage; } catch { return; }
+            for (const prefix of ['parent-schedule-scope', 'teams-summary-bootstrap', 'app-schedule-summary', 'home-secondary']) {
+                try {
+                    storage.removeItem('allplays:appDataCache:' + encodeURIComponent(prefix + ':' + ownerId));
+                } catch { /* Best effort; the revision still fences stale entries. */ }
+            }
+            try {
+                storage.setItem('allplays:team-create-revision:' + encodeURIComponent(ownerId), crypto.randomUUID());
+            } catch { /* Cache storage never decides whether the save succeeded. */ }
+        }
+
         function updateTeamIdPanel(teamId) {
             const panel = document.getElementById('team-id-panel');
             const teamIdText = document.getElementById('team-id-text');
@@ -2477,6 +2492,7 @@
                 } else {
                     const newTeamId = await createTeam(teamData);
                     currentTeamId = newTeamId;
+                    retireCreatorAppCaches(teamData.ownerId);
                     updateTeamIdPanel(newTeamId);
                     console.log('Created team with ID:', newTeamId);
                     console.log('Team sport:', teamData.sport);

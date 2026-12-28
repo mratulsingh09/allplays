@@ -1,3 +1,4 @@
+import * as liveGameState from '../../js/live-game-state.js';
 import * as liveAggregateStats from '../../js/live-aggregate-stats.js';
 import { getOverlayLiveClockMs } from '../../js/live-game-overlay-model.js';
 import { getTeamScorePair } from '../../js/season-record.js';
@@ -381,6 +382,8 @@ async function bootReplayPage({
     replayEvents = [],
     game: gameOverrides = {},
     replay = true,
+    useLiveState = false,
+    classic,
     team: teamOverrides = {},
     teamContextError = null,
     configsError = null,
@@ -436,6 +439,12 @@ async function bootReplayPage({
     const subscribeLiveChat = vi.fn(() => () => {});
     const subscribeReactions = vi.fn(() => () => {});
     const trackViewerPresence = vi.fn(() => () => {});
+    const subscriptions = {};
+    const captureSubscription = (source) => (_teamId, _gameId, next, error) => {
+        subscriptions[source] = { next, error };
+        return () => {};
+    };
+    const announceEvent = vi.fn(() => false);
     const deps = {
         liveAggregateStats,
         playingTimeVisibility,
@@ -450,7 +459,7 @@ async function bootReplayPage({
                 if (playersError) throw playersError;
                 return [];
             },
-            subscribeLiveEvents: () => () => {},
+            subscribeLiveEvents: captureSubscription('events'),
             subscribeLiveChat,
             postLiveChatMessage: async () => {},
             subscribeReactions,
@@ -463,13 +472,13 @@ async function bootReplayPage({
                 if (configsError) throw configsError;
                 return [];
             },
-            subscribeGame: () => () => {},
+            subscribeGame: captureSubscription('game'),
             updateGame: async () => {},
             uploadGameClip: async () => ({ url: '' }),
             deleteUploadedMediaObjects: async () => undefined
         },
         utils: {
-            getUrlParams: () => ({ teamId: 'T1', gameId: 'G1', replay: String(replay), config }),
+            getUrlParams: () => ({ teamId: 'T1', gameId: 'G1', replay: String(replay), config, classic }),
             escapeHtml: (value) => String(value ?? ''),
             renderHeader() {},
             renderFooter() {},
@@ -508,7 +517,7 @@ async function bootReplayPage({
                 isPaused: () => false,
                 setEnabled: () => false,
                 setPaused: () => false,
-                announceEvent: () => false
+                announceEvent
             })
         },
         liveGameReplay: {
@@ -662,7 +671,7 @@ async function bootReplayPage({
             GoogleAIBackend: {}
         },
         firebaseApp: { getApp: () => ({}) },
-        liveGameState: {
+        liveGameState: useLiveState ? liveGameState : {
             resolveOpponentDisplayName: () => 'Opponent',
             normalizeLiveStatColumns: (columns) => columns || [],
             resolveLiveStatColumns: () => [],
@@ -728,6 +737,9 @@ async function bootReplayPage({
     await moduleInstance.initPromise;
 
     return {
+        subscriptions,
+        announceEvent,
+        element: ensureElement,
         finalScore: ensureElement('final-score'),
         homeScore: ensureElement('home-score'),
         awayScore: ensureElement('away-score'),
@@ -1214,5 +1226,190 @@ describe('live game replay initialization', () => {
         expect(populatedReplayPage.chatInput.disabled).toBe(true);
         expect(emptyReplayPage.chatLockedNotice.classList.contains('hidden')).toBe(false);
         expect(populatedReplayPage.chatLockedNotice.classList.contains('hidden')).toBe(false);
+    });
+});
+
+describe('classic live scoreboard placement', () => {
+    const venue = { scoreOrientation: 'venue' };
+    const teamOrder = { scoreOrientation: 'team-opponent' };
+    const stamp = (ms) => ({ toMillis: () => ms });
+    const hr = {
+        id: 'hr', type: 'stat', playerId: 'batter', statKey: 'hr', value: 1,
+        description: 'Home run', homeScore: 1, awayScore: 0, createdAt: stamp(1000)
+    };
+    const game = {
+        isHome: false, liveStatus: 'live', sport: 'baseball', period: 'Top 1',
+        opponent: 'Host', opponentTeamPhoto: '/host.png', homeScore: 0, awayScore: 0
+    };
+    const open = (fields = {}) => bootReplayPage({
+        replay: false, useLiveState: true, game: { ...game, ...fields },
+        team: { name: 'Visitor', photoUrl: '/visitor.png', sport: 'baseball' }
+    });
+    const deliver = (viewer, fields) => viewer.subscriptions.game.next({ ...game, ...fields });
+    const events = (viewer, ...plays) => viewer.subscriptions.events.next(plays);
+    const cards = (viewer) => viewer.element('plays-feed').children.filter((card) => card.dataset.eventId);
+    function board(viewer, teamFirst, managed, opponent, { hostPhoto = true } = {}) {
+        const visitor = ['Visitor', String(managed), '/visitor.png'];
+        const host = ['Host', String(opponent), hostPhoto ? '/host.png' : null];
+        const expected = teamFirst ? [visitor, host] : [host, visitor];
+        expect(['home', 'away'].map((side) => {
+            const photo = viewer.element(`${side}-team-photo`);
+            return [
+                viewer.element(`${side}-team-name`).textContent,
+                viewer.element(`${side}-score`).textContent,
+                photo.classList.contains('hidden') ? null : photo.src
+            ];
+        })).toEqual(expected);
+        expect([viewer.state.homeScore, viewer.state.awayScore]).toEqual(expected.map((side) => Number(side[1])));
+    }
+
+    it.each([
+        ['inferred venue to team order', {}, false, teamOrder, true],
+        ['team order to explicit venue', teamOrder, true, venue, false],
+        ['unchanged team order', teamOrder, true, teamOrder, true]
+    ])('%s keeps the same scorer in both delivery orders and on fresh load', async (_, start, before, end, after) => {
+        const snapshot = { ...end, homeScore: after ? 1 : 0, awayScore: after ? 0 : 1 };
+        for (const playFirst of [true, false]) {
+            const viewer = await open(start);
+            board(viewer, before, 0, 0);
+            if (playFirst) {
+                events(viewer, hr);
+                board(viewer, before, 1, 0);
+                deliver(viewer, snapshot);
+            } else {
+                deliver(viewer, snapshot);
+                board(viewer, after, 1, 0);
+                expect(cards(viewer)).toHaveLength(0);
+                events(viewer, hr);
+            }
+            board(viewer, after, 1, 0);
+            const [card] = cards(viewer);
+            expect(card.textContent).toContain('Home run');
+            deliver(viewer, snapshot);
+            events(viewer, hr);
+            board(viewer, after, 1, 0);
+            expect(cards(viewer)).toEqual([card]);
+        }
+        const fresh = await open(snapshot);
+        board(fresh, after, 1, 0);
+        events(fresh, hr);
+        board(fresh, after, 1, 0);
+        expect(cards(fresh)).toHaveLength(1);
+    });
+
+    it.each([
+        ['inferred flip', {}, true],
+        ['app venue metadata', { liveStartedAt: stamp(500) }, false],
+        ['home game', { isHome: true }, true],
+        ['shared mirror', { sharedScheduleSourceTeamId: 'source' }, true]
+    ])('uses actual placement for %s and keeps missing photos hidden', async (_, fields, after) => {
+        const viewer = await open({ ...fields, opponentTeamPhoto: null });
+        events(viewer, hr);
+        board(viewer, fields.isHome === true || !!fields.sharedScheduleSourceTeamId, 1, 0, { hostPhoto: false });
+        deliver(viewer, { ...fields, opponentStats: {}, opponentTeamPhoto: null });
+        board(viewer, after, 1, 0, { hostPhoto: false });
+        expect(cards(viewer)).toHaveLength(1);
+    });
+
+    it('leaves Diamond classic fallback on snapshot scores without subscribing to classic plays', async () => {
+        const diamond = { trackingEngine: DIAMOND_ENGINE };
+        const viewer = await bootReplayPage({
+            replay: false, classic: '1', useLiveState: true,
+            game: { ...game, ...diamond, ...venue, homeScore: 2, awayScore: 5 },
+            team: { name: 'Visitor', photoUrl: '/visitor.png', sport: 'baseball' }
+        });
+        board(viewer, false, 5, 2);
+        expect(viewer.subscriptions.events).toBeUndefined();
+        deliver(viewer, { ...diamond, ...teamOrder, homeScore: 6, awayScore: 2 });
+        board(viewer, true, 6, 2);
+        expect(cards(viewer)).toHaveLength(0);
+        expect(viewer.subscriptions.events).toBeUndefined();
+    });
+
+    it('retains the newest partial event totals across stale snapshots, duplicates and listener errors', async () => {
+        const viewer = await open();
+        const scored = { ...hr, homeScore: 5, awayScore: 2 };
+        events(viewer, scored);
+        events(viewer, scored, { id: 'app-live-clock', type: 'clock_sync', awayScore: 7 });
+        board(viewer, false, 7, 2);
+        const [card] = cards(viewer);
+        const stats = viewer.state.stats;
+        const announcements = viewer.announceEvent.mock.calls.length;
+        for (const source of ['events', 'game']) {
+            viewer.subscriptions[source].error({ code: 'unavailable' });
+            board(viewer, false, 7, 2);
+            expect(cards(viewer)).toEqual([card]);
+            expect(viewer.element('connection-banner').classList.contains('hidden')).toBe(false);
+            events(viewer, scored);
+            expect(viewer.element('connection-banner').classList.contains('hidden')).toBe(true);
+        }
+        for (let i = 0; i < 2; i++) {
+            deliver(viewer, { ...teamOrder, homeScore: 5, awayScore: 2 });
+            board(viewer, true, 7, 2);
+            events(viewer, scored);
+        }
+        events(viewer, scored, { id: 'partial', type: 'clock_sync', awayScore: 3 });
+        board(viewer, true, 7, 3);
+        deliver(viewer, venue);
+        board(viewer, false, 7, 3);
+        expect(cards(viewer)).toEqual([card]);
+        expect(viewer.state.stats).toBe(stats);
+        expect(viewer.announceEvent).toHaveBeenCalledTimes(announcements);
+        expect(viewer.homeScore.classList.contains('score-pulse')).toBe(false);
+        expect(viewer.awayScore.classList.contains('score-pulse')).toBe(false);
+    });
+
+    it.each([true, false])('reset and placement change agree (reset event first: %s)', async (eventFirst) => {
+        const viewer = await open();
+        events(viewer, { ...hr, homeScore: 5, awayScore: 2 });
+        const reset = { id: 'reset', type: 'reset', homeScore: 0, awayScore: 0, createdAt: stamp(2000) };
+        if (eventFirst) {
+            events(viewer, hr, reset);
+            board(viewer, false, 0, 0);
+        }
+        deliver(viewer, { ...teamOrder, liveResetAt: stamp(2000) });
+        board(viewer, true, 0, 0);
+        expect(cards(viewer)).toHaveLength(0);
+        expect(viewer.state.stats).toEqual({});
+        events(viewer, hr, reset, { ...hr, id: 'late', createdAt: stamp(1500) }, { ...hr, id: 'new', createdAt: stamp(3000) });
+        board(viewer, true, 1, 0);
+        expect(cards(viewer).map((e) => e.dataset.eventId)).toEqual(['new']);
+    });
+
+    it.each(['scheduled', 'empty window', 'completed'])('preserves the %s branch', async (mode) => {
+        const viewer = await open(teamOrder);
+        events(viewer, hr);
+        if (mode === 'scheduled') {
+            deliver(viewer, { ...venue, liveStatus: 'scheduled' });
+            board(viewer, false, 0, 0);
+            expect(cards(viewer)).toHaveLength(0);
+        } else if (mode === 'empty window') {
+            events(viewer);
+            board(viewer, true, 0, 0);
+            expect(cards(viewer)).toHaveLength(0);
+        } else {
+            deliver(viewer, { ...venue, liveStatus: 'completed', homeScore: 2, awayScore: 5 });
+            board(viewer, false, 5, 2);
+            expect(viewer.finalScore.textContent).toBe('2 - 5');
+            return;
+        }
+        deliver(viewer, venue);
+        events(viewer, { ...hr, id: 'new' });
+        board(viewer, false, 1, 0);
+        expect(cards(viewer)).toHaveLength(1);
+    });
+
+    it.each([
+        ['one missing', { homeScore: 0 }, 0, 2],
+        ['both missing', {}, 5, 2],
+        ['both zero', { homeScore: 0, awayScore: 0 }, 0, 0],
+        ['complete pair', { homeScore: 5, awayScore: 2 }, 5, 2]
+    ])('accepts snapshot scores with no plays: %s', async (_, scores, managed, opponent) => {
+        const viewer = await open({ homeScore: 2, awayScore: 5 });
+        deliver(viewer, { ...teamOrder, ...scores, homeScore: scores.homeScore, awayScore: scores.awayScore });
+        board(viewer, true, managed, opponent);
+        deliver(viewer, { ...teamOrder, homeScore: 0, awayScore: undefined });
+        board(viewer, true, 0, opponent);
+        expect(cards(viewer)).toHaveLength(0);
     });
 });
