@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ChevronRight,
@@ -17,7 +17,28 @@ import { useAsyncOperation } from '../lib/useAsyncOperation';
 import { useRefreshOnResume } from '../lib/useRefreshOnResume';
 import { useShellLayout } from '../lib/useShellLayout';
 import { completeParentCoreWorkflowTimer } from '../lib/parentWorkflowTiming';
-import type { AuthState } from '../lib/types';
+import type { AuthState, AuthUser } from '../lib/types';
+
+function lazyCountReader(load: () => Promise<(id: string, user: AuthUser) => Promise<number | null>>) {
+  let reader: ReturnType<typeof load> | undefined;
+  return async (id: string, user: AuthUser) => {
+    reader ??= load().catch((error) => {
+      reader = undefined;
+      throw error;
+    });
+    return (await reader)(id, user);
+  };
+}
+
+const countReaders = {
+  players: lazyCountReader(() => import('../lib/teamDetailService').then((service) => service.loadTeamRosterCount)),
+  upcoming: lazyCountReader(() => import('../lib/scheduleService').then((service) => service.loadTeamUpcomingCount))
+};
+type CountMetric = keyof typeof countReaders;
+type CardCounts = Partial<Record<CountMetric, number | null>>;
+type CountsByTeam = ReadonlyMap<string, CardCounts>;
+const emptyCounts: CountsByTeam = new Map();
+const countConcurrency = 3;
 
 function emptyHome(): ParentHomeModel {
   return {
@@ -44,6 +65,13 @@ export function Teams({ auth }: { auth: AuthState }) {
   const [teamsLoadError, setTeamsLoadError] = useState<AppServiceError | null>(null);
   const [loadedTeamSummaryUserId, setLoadedTeamSummaryUserId] = useState<string | null>(null);
   const [loadedTeamUserId, setLoadedTeamUserId] = useState<string | null>(null);
+  const [confirmedLoadId, setConfirmedLoadId] = useState<number | null>(null);
+  const [incompleteTeamList, setIncompleteTeamList] = useState(false);
+  const [countLoad, setCountLoad] = useState<{ uid: string; id: number; teams: CountsByTeam }>();
+  const countQueue = useRef<Record<CountMetric, { running: number; pending: (() => Promise<void>)[] }>>({
+    players: { running: 0, pending: [] },
+    upcoming: { running: 0, pending: [] }
+  });
   const activeLoadIdRef = useRef(0);
   const hasStartedInitialTeamLoadRef = useRef(false);
   const {
@@ -56,25 +84,75 @@ export function Teams({ auth }: { auth: AuthState }) {
     loading: teamEnrichmentLoading,
     error: teamEnrichmentError,
     clearError: clearTeamEnrichmentError,
+    invalidate: invalidateTeamEnrichment,
     run: runTeamEnrichmentLoad
   } = useAsyncOperation();
   const selectedTeamId = searchParams.get('selectedTeamId') || '';
   const requestedWorkflow = searchParams.get('workflow') || '';
   const authUserId = auth.user?.uid || null;
+  const counts = countLoad?.uid === authUserId ? countLoad.teams : emptyCounts;
   const hasLoadedTeamSummary = Boolean(authUserId) && authUserId === loadedTeamSummaryUserId;
   const hasLoadedTeamDetails = Boolean(authUserId) && authUserId === loadedTeamUserId;
   const isInitialTeamLoad = Boolean(authUserId) && !hasLoadedTeamSummary && !teamsLoadError;
   const loading = isInitialTeamLoad && (teamSummaryLoading || !hasStartedInitialTeamLoadRef.current);
   const refreshing = !loading && (teamSummaryLoading || teamEnrichmentLoading);
-  const error = teamSummaryError || teamEnrichmentError || '';
+  const error = teamSummaryError || teamEnrichmentError || (
+    incompleteTeamList && hasLoadedTeamDetails ? 'Could not confirm the full team list. Refresh teams to try again.' : ''
+  );
 
-  const loadTeams = async ({ showLoading = false }: { showLoading?: boolean } = {}) => {
+  const loadTeams = async ({ showLoading = false } = {}) => {
     const user = auth.user;
     if (!user) return;
     const loadId = activeLoadIdRef.current + 1;
     activeLoadIdRef.current = loadId;
+    setConfirmedLoadId(null);
+    setIncompleteTeamList(false);
+    invalidateTeamEnrichment();
+    // Share pending discovery within this load, never across refreshes.
+    const countUser = { ...user };
+    const confirmed = new Map<string, object>();
+    const current = () => activeLoadIdRef.current === loadId;
+    for (const lane of Object.values(countQueue.current)) lane.pending = [];
+    setCountLoad({ uid: user.uid, id: loadId, teams: emptyCounts });
+
+    const confirmCounts = (teams: ParentHomeTeam[], replace = false) => {
+      if (replace) {
+        const keptIds = new Set(teams.map((team) => team.teamId));
+        for (const id of confirmed.keys()) if (!keptIds.has(id)) confirmed.delete(id);
+        setCountLoad((previous) => previous?.id === loadId
+          ? { ...previous, teams: new Map([...previous.teams].filter(([id]) => keptIds.has(id))) }
+          : previous);
+      }
+      for (const { teamId } of teams) {
+        if (confirmed.has(teamId)) continue;
+        const token = {};
+        confirmed.set(teamId, token);
+        setCountLoad((previous) => previous?.id === loadId
+          ? { ...previous, teams: new Map(previous.teams).set(teamId, {}) }
+          : previous);
+        for (const metric of ['players', 'upcoming'] as const) {
+          const lane = countQueue.current[metric];
+          lane.pending.push(async () => {
+            const isConfirmed = () => current() && confirmed.get(teamId) === token;
+            if (!isConfirmed()) return;
+            const count = await countReaders[metric](teamId, countUser).catch(() => null);
+            if (!isConfirmed()) return;
+            setCountLoad((previous) => previous?.uid === user.uid && previous.id === loadId
+              ? { ...previous, teams: new Map(previous.teams).set(teamId, { ...previous.teams.get(teamId), [metric]: count }) }
+              : previous);
+          });
+          drainCountLane(lane);
+        }
+      }
+    };
+
     const hasExistingTeams = loadedTeamUserId === user.uid;
     if (showLoading) {
+      // Streamed cards may extend the current viewer's list, never a previous viewer's.
+      if (!hasExistingTeams) {
+        setHome(emptyHome());
+        setLoadedTeamUserId(null);
+      }
       setLoadedTeamSummaryUserId(null);
     }
     clearTeamSummaryError();
@@ -83,8 +161,10 @@ export function Teams({ auth }: { auth: AuthState }) {
 
     let teamSummaryBootstrap: Awaited<ReturnType<typeof loadParentTeamsSummaryBootstrap>> | null = null;
     let hasStreamedTeams = false;
+    let discoveryIncomplete = false;
     const applyTeamSummary = (fastHome: ParentHomeModel, preserveExisting = false) => {
       if (loadId !== activeLoadIdRef.current) return;
+      confirmCounts(fastHome.teams, !preserveExisting);
       hasStreamedTeams = hasStreamedTeams || fastHome.teams.length > 0;
       setHome((current) => preserveExisting ? mergeStreamedTeamSummary(current, fastHome) : fastHome);
       setLoadedTeamSummaryUserId(user.uid);
@@ -92,11 +172,21 @@ export function Teams({ auth }: { auth: AuthState }) {
     };
     const fastHome = await runTeamSummaryLoad(
       async () => {
-        teamSummaryBootstrap = await loadParentTeamsSummaryBootstrap(user, {
-          force: !showLoading,
-          onPartial: (partialHome) => applyTeamSummary(partialHome, true)
+        let streamOpen = true;
+        const bootstrap = await loadParentTeamsSummaryBootstrap(user, {
+          force: true,
+          onPartial: (partialHome) => {
+            if (streamOpen) applyTeamSummary(partialHome, true);
+          }
+        }).finally(() => {
+          streamOpen = false;
         });
-        return teamSummaryBootstrap.home;
+        teamSummaryBootstrap = bootstrap;
+        discoveryIncomplete = Boolean(
+          bootstrap.chatDiscoveryIncomplete || bootstrap.home.isPartial ||
+          bootstrap.scheduleScope.isPartial || bootstrap.scheduleScope.staffTeamsPartial
+        );
+        return bootstrap.home;
       },
       {
         ignoreStale: true,
@@ -120,7 +210,7 @@ export function Teams({ auth }: { auth: AuthState }) {
     const hasFastTeams = fastHome.teams.length > 0;
     await runTeamEnrichmentLoad(
       () => loadParentHomeSummary(user, {
-        force: !showLoading,
+        force: true,
         scheduleScope: teamSummaryBootstrap?.scheduleScope
       }),
       {
@@ -130,7 +220,13 @@ export function Teams({ auth }: { auth: AuthState }) {
         getErrorMessage: (enrichError) => getTeamsLoadErrorMessage(toAppServiceError(enrichError, 'Unable to load teams.'), true),
         onSuccess: (enrichedHome) => {
           if (loadId !== activeLoadIdRef.current) return;
+          confirmCounts(enrichedHome.teams);
           setHome((current) => mergeTeamSummary(current, enrichedHome));
+          if (discoveryIncomplete || enrichedHome.isPartial) {
+            setIncompleteTeamList(true);
+          } else {
+            setConfirmedLoadId(loadId);
+          }
           setLoadedTeamSummaryUserId(user.uid);
           setLoadedTeamUserId(user.uid);
           setTeamsLoadError(null);
@@ -154,14 +250,17 @@ export function Teams({ auth }: { auth: AuthState }) {
       hasStartedInitialTeamLoadRef.current = false;
       return;
     }
+    const queue = countQueue.current;
     hasStartedInitialTeamLoadRef.current = true;
     loadTeams({ showLoading: true });
     return () => {
       activeLoadIdRef.current += 1;
+      for (const lane of Object.values(queue)) lane.pending = [];
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [auth.user?.uid]);
 
+  // Keep the resume throttle, but confirm shortcuts against fresh discovery and enrichment.
   useRefreshOnResume(() => loadTeams(), { enabled: Boolean(auth.user?.uid) });
 
   const showBlockingErrorState = !loading && !hasLoadedTeamSummary && !hasLoadedTeamDetails && Boolean(teamsLoadError);
@@ -170,12 +269,14 @@ export function Teams({ auth }: { auth: AuthState }) {
 
   useEffect(() => {
     // My Teams is a chooser, even when a partial/fast load temporarily contains
-    // only one team. Only explicit workflow links may skip the chooser.
-    if (loading || selectedTeamId || !hasLoadedTeamSummary || !requestedWorkflow) return;
+    // only one team. Only explicit workflow links may skip the chooser, and only
+    // once the completed enrichment load has confirmed the team list.
+    if (loading || selectedTeamId || !hasLoadedTeamDetails || !requestedWorkflow) return;
+    if (confirmedLoadId !== activeLoadIdRef.current) return;
     if (shouldOpenSingleTeamDirectly(home.teams)) {
       navigate(getSingleTeamDestination(home.teams[0].teamId, requestedWorkflow), { replace: true });
     }
-  }, [hasLoadedTeamSummary, home.teams, loading, navigate, requestedWorkflow, selectedTeamId]);
+  }, [confirmedLoadId, hasLoadedTeamDetails, home.teams, loading, navigate, requestedWorkflow, selectedTeamId]);
 
   useEffect(() => {
     if (loading || !hasLoadedTeamSummary) return;
@@ -198,7 +299,9 @@ export function Teams({ auth }: { auth: AuthState }) {
         onRefresh={() => loadTeams()}
       />
 
-      {error ? <Status tone="error" message={error} /> : null}
+      <div role="status" className="empty:absolute">
+        {error ? <Status tone="error" message={error} /> : null}
+      </div>
 
       {loading ? (
         <section className="app-card p-6 text-center">
@@ -211,10 +314,10 @@ export function Teams({ auth }: { auth: AuthState }) {
       ) : home.teams.length ? (
         isDesktopWeb ? (
           <div className="teams-web-workbench">
-            <TeamLauncher teams={home.teams} selectedTeamId={selectedTeamId} requestedWorkflow={requestedWorkflow} variant="rail" />
+            <TeamLauncher counts={counts} pending={loading || refreshing} teams={home.teams} selectedTeamId={selectedTeamId} requestedWorkflow={requestedWorkflow} variant="rail" />
           </div>
         ) : (
-          <TeamLauncher teams={home.teams} selectedTeamId={selectedTeamId} requestedWorkflow={requestedWorkflow} />
+          <TeamLauncher counts={counts} pending={loading || refreshing} teams={home.teams} selectedTeamId={selectedTeamId} requestedWorkflow={requestedWorkflow} />
         )
       ) : (
         <EmptyTeams />
@@ -234,6 +337,17 @@ export function Teams({ auth }: { auth: AuthState }) {
     </div>
     </PullToRefresh>
   );
+}
+
+function drainCountLane(lane: { running: number; pending: (() => Promise<void>)[] }) {
+  while (lane.running < countConcurrency && lane.pending.length) {
+    const run = lane.pending.shift()!;
+    lane.running += 1;
+    void run().finally(() => {
+      lane.running -= 1;
+      drainCountLane(lane);
+    });
+  }
 }
 
 function mergeTeamSummary(current: ParentHomeModel, enriched: ParentHomeModel): ParentHomeModel {
@@ -334,7 +448,7 @@ function TeamsHeader({ loading, refreshing, teams, teamRoles, onRefresh }: {
         ) : (
           <>
             <MetricPill label="Teams" value={String(metrics.teams)} />
-            <MetricPill label="Players" value={String(metrics.players)} />
+            <MetricPill label="Linked players" value={String(metrics.players)} />
             <MetricPill label="Unread" value={String(metrics.unread)} />
             {teamRoles.map((role) => <RoleBadge key={role} role={role} />)}
           </>
@@ -344,10 +458,12 @@ function TeamsHeader({ loading, refreshing, teams, teamRoles, onRefresh }: {
   );
 }
 
-function TeamLauncher({ teams, selectedTeamId, requestedWorkflow = '', variant = 'grid' }: {
+function TeamLauncher({ counts, pending, teams, selectedTeamId, requestedWorkflow = '', variant = 'grid' }: {
   teams: ParentHomeTeam[];
   selectedTeamId: string;
   requestedWorkflow?: string;
+  counts: CountsByTeam;
+  pending: boolean;
   variant?: 'grid' | 'rail';
 }) {
   const [query, setQuery] = useState('');
@@ -361,8 +477,8 @@ function TeamLauncher({ teams, selectedTeamId, requestedWorkflow = '', variant =
           <div className="text-sm font-black text-gray-950">{isRail ? 'Teams' : 'Choose a team'}</div>
           <div className="mt-0.5 text-xs font-semibold text-gray-500">Choose a team to open its page and tools.</div>
         </div>
-        <span className="inline-flex h-7 flex-none items-center rounded-full bg-gray-100 px-2.5 text-[11px] font-black text-gray-700">
-          {teams.length} team{teams.length === 1 ? '' : 's'}
+        <span className="inline-flex h-7 flex-none items-center rounded-full bg-gray-100 px-2.5 text-[11px] font-black text-gray-700" aria-live="polite">
+          {formatLauncherTeamCount(visibleTeams.length, teams.length, query)}
         </span>
       </div>
       <label className="mt-3 block px-1">
@@ -378,6 +494,8 @@ function TeamLauncher({ teams, selectedTeamId, requestedWorkflow = '', variant =
         {visibleTeams.length ? visibleTeams.map((team) => (
           <TeamLauncherRow
             key={team.teamId}
+            counts={counts.get(team.teamId)}
+            pending={pending}
             team={team}
             selected={team.teamId === selectedTeamId}
             requestedWorkflow={requestedWorkflow}
@@ -391,7 +509,14 @@ function TeamLauncher({ teams, selectedTeamId, requestedWorkflow = '', variant =
   );
 }
 
-function TeamLauncherRow({ team, selected, requestedWorkflow = '', compact = false }: { team: ParentHomeTeam; selected: boolean; requestedWorkflow?: string; compact?: boolean }) {
+function TeamLauncherRow({ counts, pending, team, selected, requestedWorkflow = '', compact = false }: { counts?: CardCounts; pending: boolean; team: ParentHomeTeam; selected: boolean; requestedWorkflow?: string; compact?: boolean }) {
+  const descriptionId = useId();
+  const formatCount = (metric: CountMetric, label: string, format: (count: number) => string) => {
+    const count = counts?.[metric];
+    return typeof count === 'number' ? format(count) : count === undefined && (counts || pending)
+      ? `${label} loading…`
+      : `${label} unavailable`;
+  };
   const nextEventSummary = getTeamNextEventSummary(team);
 
   return (
@@ -399,7 +524,7 @@ function TeamLauncherRow({ team, selected, requestedWorkflow = '', compact = fal
       <Link
         to={getSingleTeamDestination(team.teamId, requestedWorkflow)}
         className="group flex min-w-0 flex-1 items-center gap-3 rounded-xl p-1 text-left"
-        aria-describedby={selected ? `selected-team-${team.teamId}` : undefined}
+        aria-describedby={`${selected ? `selected-team-${team.teamId} ` : ''}${descriptionId}-players ${descriptionId}-upcoming`}
         aria-label={`Open ${team.teamName}`}
         title={`Open ${team.teamName}`}
       >
@@ -416,8 +541,8 @@ function TeamLauncherRow({ team, selected, requestedWorkflow = '', compact = fal
           </span>
           <span className="mt-0.5 block truncate text-xs font-semibold text-gray-500">{getTeamLauncherDetail(team)}</span>
           <span className="mt-1 flex min-w-0 flex-wrap gap-1.5">
-            <TeamLauncherChip label={`${team.players.length} player${team.players.length === 1 ? '' : 's'}`} />
-            <TeamLauncherChip label={`${team.upcomingEventCount} upcoming`} />
+            <TeamLauncherChip id={`${descriptionId}-players`} label={formatCount('players', 'Players', (count) => `${count} player${count === 1 ? '' : 's'}`)} />
+            <TeamLauncherChip id={`${descriptionId}-upcoming`} label={formatCount('upcoming', 'Upcoming', (count) => `${count} upcoming`)} />
             {team.unreadCount > 0 ? <TeamLauncherChip tone="primary" label={`${team.unreadCount} unread`} /> : null}
             {team.openActions > 0 ? <TeamLauncherChip tone="amber" label={`${team.openActions} action${team.openActions === 1 ? '' : 's'}`} /> : null}
           </span>
@@ -491,6 +616,14 @@ function getTeamNextEventSummary(team: ParentHomeTeam) {
   if (!event?.date) return '';
   const label = event.title || (event.type === 'practice' ? 'Practice' : event.opponent ? `vs. ${event.opponent}` : 'Next event');
   return `${formatShortEventDate(event.date)} · ${label}`;
+}
+
+export function formatLauncherTeamCount(visibleCount: number, totalCount: number, query: string) {
+  const noun = (count: number) => `team${count === 1 ? '' : 's'}`;
+  if (String(query || '').trim() && visibleCount !== totalCount) {
+    return `${visibleCount} of ${totalCount} ${noun(totalCount)}`;
+  }
+  return `${totalCount} ${noun(totalCount)}`;
 }
 
 function filterTeams(teams: ParentHomeTeam[], query: string) {

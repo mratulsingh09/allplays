@@ -5,6 +5,8 @@ export type SignedInInviteRedemptionOptions = {
     code: string;
     email?: string | null;
     refresh?: () => Promise<unknown>;
+    isCurrent?: () => boolean;
+    shouldClearPending?: () => boolean;
 };
 
 export function normalizeInviteCode(code: string | null | undefined) {
@@ -19,13 +21,13 @@ export function getValidatedInviteCode(code: string | null | undefined) {
     return normalizedCode;
 }
 
-export async function redeemSignedInInvite({ userId, code, email, refresh }: SignedInInviteRedemptionOptions) {
+export async function redeemSignedInInvite({ userId, code, email, refresh, isCurrent = () => true, shouldClearPending = () => true }: SignedInInviteRedemptionOptions) {
     const normalizedCode = getValidatedInviteCode(code);
     const result = await redeemInviteForUser(userId, normalizedCode, email);
-    if (refresh) {
+    if (refresh && isCurrent()) {
         await refresh();
     }
-    clearPendingInvite();
+    if (isCurrent() && shouldClearPending()) clearPendingInvite();
     return {
         code: normalizedCode,
         redirectPath: mapLegacyRedirectToAppRoute(result?.redirectUrl),

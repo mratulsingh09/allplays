@@ -1,0 +1,19 @@
+name: pr-closed
+
+# Does nothing itself. When a pull request closes, this run starts owner-only.yml, which uses
+# its version from master and looks again at every status it has given.
+
+on:
+  pull_request:
+    types:
+      - closed
+
+permissions: {}
+
+jobs:
+  closed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Let owner-only look again
+        run: echo "owner-only.yml starts from this run."

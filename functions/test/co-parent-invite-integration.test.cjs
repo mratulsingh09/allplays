@@ -118,22 +118,28 @@ function docsWithPrefix(docs, prefix) {
     .map(([path, value]) => [path, clone(value)]);
 }
 
-function createHarness() {
+const players = Array.from({ length: 11 }, (_, index) => `player-${index + 1}`);
+const linkedPlayers = { parentPlayerKeys: players.map((id) => `team-1::${id}`) };
+
+function createHarness(limits = { senderMaxInvites: 1, recipientMaxInvites: 10 }) {
+  let nextCode = 0;
+  let now = NOW;
   const store = createFirestore({
-    'users/parent-1': { parentPlayerKeys: ['team-1::player-1'] },
+    'users/parent-1': linkedPlayers,
+    'users/parent-2': linkedPlayers,
+    ...Object.fromEntries(players.map((id) => [`teams/team-1/players/${id}`, {}])),
     'teams/team-1': { name: 'Tigers' },
     'teams/team-1/players/player-1': { name: 'Sam' }
   });
   const callable = createCoParentInviteHandler({
     firestore: store.firestore,
     Timestamp: {
-      now: () => NOW,
+      now: () => now,
       fromMillis: (millis) => ({ millis })
     },
     HttpsError: TestHttpsError,
-    createInviteCode: () => 'COPE1234',
-    senderMaxInvites: 1,
-    recipientMaxInvites: 10
+    createInviteCode: () => nextCode++ === 0 ? 'COPE1234' : `CODE${String(nextCode).padStart(4, '0')}`,
+    ...limits
   });
   const trigger = createInviteEmailOnCreateHandler({
     shouldQueueInviteEmail: shouldQueueInviteEmailOnCreate,
@@ -165,6 +171,7 @@ function createHarness() {
   return {
     ...store,
     callable,
+    setElapsed(ms) { now = { millis: NOW_MILLIS + ms }; },
     context: { auth: { uid: 'parent-1' } },
     async pumpAccessCodeCreateEvents() {
       while (processedCreateEvents < store.accessCodeCreateEvents.length) {
@@ -242,4 +249,99 @@ test('creates one co-parent invite and mail while duplicates reuse and excess re
     docsWithPrefix(harness.docs, 'mail/').some(([, mail]) => mail.to.includes('second@example.com')),
     false
   );
+});
+
+const recipient = 'family@example.test';
+const inviteInput = (index, email = recipient) => ({
+  teamId: 'team-1', playerId: players[index - 1], email
+});
+
+async function expectThrottle(harness, input, retryAfterSeconds, context = harness.context) {
+  const before = clone(harness.docs);
+  await assert.rejects(harness.callable(input, context), {
+    code: 'resource-exhausted', details: { retryAfterSeconds }
+  });
+  await harness.pumpAccessCodeCreateEvents();
+  assert.deepEqual(harness.docs, before);
+}
+
+for (const [label, limits] of [
+  ['omitted config', {}], ['invalid config', { recipientMaxInvites: '0' }]
+]) {
+  test(`four distinct children share a recipient allowance with ${label}`, async () => {
+    const harness = createHarness(limits);
+    const invites = [];
+    for (let index = 1; index <= 4; index++) {
+      const input = inviteInput(index, index % 2 ? ' FAMILY@Example.Test ' : recipient);
+      const invite = await harness.callable(input, harness.context);
+      invites.push(invite);
+      await harness.pumpAccessCodeCreateEvents();
+      assert.equal(invite.created, true);
+      assert.equal(invite.reused, false);
+      const stored = harness.docs.get(`accessCodes/${invite.code}`);
+      const mail = harness.docs.get(`mail/${buildInviteMailDocId(invite.code)}`);
+      assert.equal(stored.playerId, input.playerId);
+      assert.equal(stored.teamId, input.teamId);
+      assert.equal(stored.email, recipient);
+      assert.deepEqual(mail.to, [recipient]);
+      assert.equal(mail.metadata.accessCodeId, invite.code);
+      assert.equal(mail.metadata.playerId, input.playerId);
+      assert.equal(mail.metadata.teamId, input.teamId);
+    }
+    assert.equal(new Set(invites.map(({ code }) => code)).size, 4);
+    assert.equal(docsWithPrefix(harness.docs, 'mail/').length, 4);
+    const counters = () => docsWithPrefix(harness.docs, 'coParentInviteRateLimits/')
+      .map(([, record]) => record.count).sort();
+    assert.deepEqual(counters(), [4, 4]);
+
+    const before = clone(harness.docs);
+    const retry = await harness.callable(inviteInput(1), harness.context);
+    await harness.pumpAccessCodeCreateEvents();
+    assert.deepEqual(retry, { ...invites[0], created: false, reused: true });
+    assert.deepEqual(harness.docs, before);
+    await expectThrottle(harness, inviteInput(5), 86400);
+    await expectThrottle(harness, inviteInput(5), 86400, { auth: { uid: 'parent-2' } });
+
+    await harness.callable(inviteInput(5, 'another@example.test'), harness.context);
+    await harness.pumpAccessCodeCreateEvents();
+    assert.equal(docsWithPrefix(harness.docs, 'mail/').length, 5);
+    assert.deepEqual(counters(), [1, 4, 5]);
+  });
+}
+
+test('configured recipient limit of three still applies until the exact reset', async () => {
+  const harness = createHarness({ recipientMaxInvites: 3, rateLimitWindowMs: 10_000 });
+  for (let index = 1; index <= 3; index++) await harness.callable(inviteInput(index), harness.context);
+  await harness.pumpAccessCodeCreateEvents();
+
+  harness.setElapsed(9999);
+  await expectThrottle(harness, inviteInput(4), 1);
+  harness.setElapsed(10_000);
+  assert.equal((await harness.callable(inviteInput(4), harness.context)).created, true);
+  await harness.pumpAccessCodeCreateEvents();
+  assert.equal(docsWithPrefix(harness.docs, 'mail/').length, 4);
+});
+
+for (const [max, limits] of [[2, { senderMaxInvites: 2 }], [10, {}]]) {
+  test(`sender limit of ${max} rejects an extra invite to a fresh address`, async () => {
+    const harness = createHarness(limits);
+    for (let index = 1; index <= max; index++) {
+      await harness.callable(inviteInput(index, `family-${index}@example.test`), harness.context);
+    }
+    await harness.pumpAccessCodeCreateEvents();
+    assert.equal(docsWithPrefix(harness.docs, 'mail/').length, max);
+    await expectThrottle(harness, inviteInput(max + 1, 'fresh@example.test'), 86400);
+  });
+}
+
+test('removed linkage cannot replay an active invite or queue mail', async () => {
+  const harness = createHarness({});
+  await harness.callable(inviteInput(1), harness.context);
+  await harness.pumpAccessCodeCreateEvents();
+  harness.docs.set('users/parent-1', { parentPlayerKeys: ['other-team::player-1', 'team-1::player-2'] });
+
+  const before = clone(harness.docs);
+  await assert.rejects(harness.callable(inviteInput(1), harness.context), { code: 'permission-denied' });
+  await harness.pumpAccessCodeCreateEvents();
+  assert.deepEqual(harness.docs, before);
 });

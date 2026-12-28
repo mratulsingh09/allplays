@@ -7,6 +7,7 @@ import { createOverlayState, reconcileOverlayLiveEvents, replaceOverlayChat,
     formatOverlayChatMessageHtml } from '../../js/live-game-overlay-model.js';
 import { createOverlayEventHistory, createOverlayFeedController } from '../../js/live-game-overlay-feed.js';
 import * as stateTools from '../../js/live-game-state.js';
+import { filterPlayingTimeStatEntries, isPlayingTimeExcluded } from '../../js/playing-time-visibility.js';
 
 const oldSource = readFileSync(new URL('../../js/live-game.js', import.meta.url), 'utf8');
 const overlaySource = readFileSync(new URL('../../js/live-game-overlay.js', import.meta.url), 'utf8');
@@ -232,6 +233,10 @@ function leaderDom(state) {
     const container = document.querySelector('#leaders');
     const dependencies = {
         document, uiState: { game: state }, elements: { leaderList: container },
+        filterPlayingTimeStatEntries,
+        isPlayingTimeExcluded,
+        setLinkedText: (container, text) => { container.textContent = text; },
+        trackedPlayerHref: () => null,
         createTextElement: (tag, className, text) => {
             const element = document.createElement(tag);
             element.className = className;
@@ -240,7 +245,7 @@ function leaderDom(state) {
         }
     };
     new Function(...Object.keys(dependencies), `
-        ${['getStatSummary', 'renderPlayerRow', 'renderLineupList', 'renderLeaders']
+        ${['shouldExcludePlayingTime', 'getStatSummary', 'renderPlayerRow', 'renderLineupList', 'renderLeaders']
             .map(name => pageFunction(overlaySource, name)).join('\n')}
         renderLeaders();
     `)(...Object.values(dependencies));
@@ -347,4 +352,253 @@ it('preserves badge away-game orientation and clock anchors through retained his
     reconcileOverlayLiveEvents(state, history.replace([start, ...notes, pause], history.revision), stateTools);
     expect(state.stats.leader?.pts || 0).toBe(0);
     expect([state.homeScore, state.awayScore, state.gameClockMs, state.clockRunning]).toEqual([4, 9, 600000, false]);
+});
+
+const managedTeam = { name: 'QA Managed', photoUrl: 'https://allplays.ai/test-assets/managed.png' };
+const legacyGame = {
+    status: 'completed', liveStatus: 'live', sport: 'Baseball', isHome: false,
+    awayTeamName: managedTeam.name, teamName: managedTeam.name, teamPhotoUrl: managedTeam.photoUrl,
+    opponent: 'QA Opponent', opponentTeamPhoto: 'https://allplays.ai/test-assets/opponent.png',
+    scoreOrientation: 'team-opponent', homeScore: 3, awayScore: 1, liveBaseballState: {}
+};
+const baseballPlay = {
+    id: 'baseball-play', type: 'baseball', baseballAction: 'single', scoreOrientation: 'team-opponent',
+    description: 'Fixture single', homeScore: 2, awayScore: 0, createdAt: 1000, gameClockMs: 2000
+};
+
+async function finalOverlay(initial, { initialHistory = [], params = {} } = {}) {
+    const dom = new JSDOM(readFileSync(new URL('../../live-game-overlay.html', import.meta.url), 'utf8'),
+        { url: 'https://fixture.test/live-game-overlay.html', pretendToBeVisual: true });
+    const { window } = dom;
+    window.matchMedia = () => ({ matches: false });
+    window.HTMLMediaElement.prototype.pause = window.HTMLMediaElement.prototype.load = () => {};
+    const callbacks = {};
+    let history = initialHistory;
+    const db = {
+        getGame: async () => initial,
+        getGameDayTeamContext: async () => managedTeam,
+        getPlayers: async () => [],
+        getGameEvents: async () => [],
+        getLiveEvents: async () => history,
+        getLiveChatHistory: async () => [],
+        subscribeGame: (_team, _game, next, error, options) => {
+            Object.assign(callbacks, { game: next, error, options });
+            return () => {};
+        },
+        subscribeLiveEvents: (_team, _game, next) => { callbacks.events = next; return () => {}; },
+        subscribeAggregatedStats: () => () => {},
+        subscribeLiveChat: () => () => {},
+        subscribeReactions: () => () => {}
+    };
+    const modules = {
+        'db.js': db,
+        'utils.js': { shareOrCopy: () => {} },
+        'auth.js': { checkAuth: (next) => next(initial?.isPublicProjection ? null : { uid: 'fixture-coach' }) },
+        'game-replay-playback.js': { observeReplayPlaybackAuth: async () => () => {} },
+        'live-game-overlay-history.js': {
+            getOverlayLiveEventHistory: async () => history,
+            readOverlayLiveEvents: async ids => ids.map(id => ({ id, row: history.find(row => row.id === id) || null }))
+        }
+    };
+    const load = async path => modules[path.slice(2).split('?')[0]] ??
+        import(new URL('../../js/' + path.slice(2).split('?')[0], import.meta.url).href);
+    const imports = [];
+    const { setLinkedText } = await load("./live-game-overlay-links.js");
+    modules["live-game-overlay-links.js"] = { ...await load("./live-game-overlay-links.js"),
+        setLinkedText: (...args) => setLinkedText(...args, window.document) };
+    const source = overlaySource.replace(/^import\s+(\{[^}]+\})\s+from '([^']+)';/gm, (_, names, path) => {
+        imports.push(load(path));
+        return `const ${names} = imports[${imports.length - 1}];`;
+    }).replace(/\bimport\(/g, 'load(').split('\ninit().catch(')[0];
+    const run = new Function('window', 'document', 'imports', 'load', `
+        ${source}
+        return {
+            startRealMode, renderScoreboard, buildAiPrompt, uiState,
+            seek: (ms, tools) => resetReplayToElapsed(ms, tools)
+        };
+    `)(window, window.document, await Promise.all(imports), load);
+    await run.startRealMode({ teamId: 'fixture-team', gameId: 'fixture-game', ...params });
+    await new Promise(setImmediate);
+    const text = id => window.document.getElementById(id).textContent;
+    return {
+        ...run, ...callbacks, text, node: id => window.document.getElementById(id),
+        scores: () => [text('home-score'), text('away-score')],
+        names: () => [text('home-team-name'), text('away-team-name')],
+        async history(rows) {
+            history = rows;
+            await run.uiState.liveFeeds.refresh();
+        },
+        close() {
+            run.uiState.unsubscribers.forEach(fn => fn());
+            window.close();
+        }
+    };
+}
+
+function publicLegacyGame(overrides = {}) {
+    const dbSource = readFileSync(new URL('../../js/db.js', import.meta.url), 'utf8');
+    const map = new Function('mapExactPublicDiamondEnvelope', `
+        ${pageFunction(dbSource, 'mapPublicGameProjection')}
+        return mapPublicGameProjection;
+    `)(() => null);
+    return map({
+        id: 'fixture-game', status: 'completed', sourceStatus: 'completed', liveStatus: 'live',
+        isHome: false, teamScore: 3, opponentScore: 1, sport: 'Baseball',
+        teamName: managedTeam.name, teamPhotoUrl: managedTeam.photoUrl,
+        opponent: legacyGame.opponent, opponentTeamPhoto: legacyGame.opponentTeamPhoto,
+        ...overrides
+    }, 'fixture-team');
+}
+
+describe.each([false, true])('committed overlay final (public projection: %s)', projected => {
+    it.each([false, true])('keeps the displayed final across callback order and a late play (fresh: %s)', async fresh => {
+        const game = projected ? publicLegacyGame() : legacyGame;
+        const final = projected ? ['1', '3'] : ['3', '1'];
+        const historical = projected ? ['0', '2'] : ['2', '0'];
+        const overlay = await finalOverlay(fresh ? game : { ...game, status: 'live', homeScore: 0, awayScore: 0 });
+        try {
+            expect(overlay.options.publicProjection).toBe(projected);
+            expect(overlay.names()).toEqual(projected ? ['QA Opponent', 'QA Managed'] : ['QA Managed', 'QA Opponent']);
+            expect(overlay.scores()).toEqual(fresh ? final : ['0', '0']);
+            overlay.events([baseballPlay]);
+            expect(overlay.scores()).toEqual(fresh ? final : historical);
+            overlay.game(game);
+            expect(overlay.scores()).toEqual(final);
+            expect(overlay.node(projected ? 'away-team-photo' : 'home-team-photo').src).toBe(managedTeam.photoUrl);
+            overlay.events([baseballPlay, baseballPlay]);
+            await overlay.history([{ ...baseballPlay, id: 'earlier', createdAt: 500 }, baseballPlay]);
+            expect(overlay.scores()).toEqual(final);
+            expect(overlay.uiState.game.events.map(row => row.id)).toEqual(['baseball-play', 'earlier']);
+            overlay.renderScoreboard();
+            expect(overlay.scores()).toEqual(final);
+            expect(overlay.uiState.game.events).toHaveLength(2);
+            const { homeScore, awayScore, liveBaseline } = overlay.uiState.game;
+            expect([homeScore, awayScore].map(String)).toEqual(historical);
+            expect([liveBaseline.homeScore, liveBaseline.awayScore].map(String)).toEqual(fresh ? final : ['0', '0']);
+            overlay.error(new Error('fixture transport failure'));
+            expect(overlay.text('connection-message')).toContain('Live score refresh is delayed');
+            expect(overlay.scores()).toEqual(final);
+        } finally {
+            overlay.close();
+        }
+    });
+});
+
+it('shows zero on a home softball final, flashes only the correction, and announces the displayed score', async () => {
+    const game = { ...legacyGame, sport: 'Softball', isHome: true, status: 'final', homeScore: 0, awayScore: 3 };
+    const overlay = await finalOverlay(game);
+    try {
+        expect(overlay.names()).toEqual(['QA Managed', 'QA Opponent']);
+        expect(overlay.scores()).toEqual(['0', '3']);
+        overlay.game({ ...game, awayScore: 4 });
+        overlay.events([baseballPlay]);
+        expect(overlay.scores()).toEqual(['0', '4']);
+        expect(overlay.node('home-score').dataset.flash).not.toBe('true');
+        expect(overlay.node('away-score').dataset.flash).toBe('true');
+        expect(overlay.text('screen-reader-update')).toBe('Fixture single. Score 0 to 4.');
+        expect(overlay.buildAiPrompt('Fixture question')).toContain('Current score: 0 - 4');
+        expect(overlay.uiState.game.latestEvent.homeScore).toBe(2);
+        expect(overlay.uiState.game.latestEvent.gameClockMs).toBe(2000);
+    } finally { overlay.close(); }
+});
+
+it.each([undefined, null, '7', Infinity, NaN])('revokes an incomplete final (%s) with or without score history', async awayScore => {
+    const overlay = await finalOverlay(legacyGame);
+    try {
+        expect(overlay.scores()).toEqual(['3', '1']);
+        overlay.game({ ...legacyGame, homeScore: 4, awayScore });
+        expect(overlay.scores()).toEqual(['4', '0']);
+        await overlay.history([]);
+        expect(overlay.scores()).toEqual(['4', '0']);
+        overlay.events([baseballPlay]);
+        overlay.game(legacyGame);
+        expect(overlay.scores()).toEqual(['3', '1']);
+        overlay.game({ ...legacyGame, awayScore });
+        expect(overlay.scores()).toEqual(['2', '0']);
+    } finally { overlay.close(); }
+});
+
+it('revokes on missing lifecycle, missing legacy evidence, null and reopening, and accepts a new final', async () => {
+    const overlay = await finalOverlay(legacyGame, { initialHistory: [baseballPlay] });
+    try {
+        for (const snapshot of [{ ...legacyGame, status: undefined },
+            { ...legacyGame, liveBaseballState: [] }, null, { ...legacyGame, status: 'live', liveStatus: 'final' }]) {
+            overlay.game(legacyGame);
+            expect(overlay.scores()).toEqual(['3', '1']);
+            overlay.game(snapshot);
+            expect(overlay.scores()).toEqual(['2', '0']);
+        }
+        overlay.events([{ ...baseballPlay, id: 'next', createdAt: 1100, homeScore: 4 }]);
+        expect(overlay.scores()).toEqual(['4', '0']);
+        overlay.game({ ...legacyGame, homeScore: 5 });
+        expect(overlay.scores()).toEqual(['5', '1']);
+    } finally { overlay.close(); }
+});
+
+it('does not infer legacy evidence from projected status, sport, badge, app-live IDs or Diamond', async () => {
+    const game = publicLegacyGame();
+    const overlay = await finalOverlay(publicLegacyGame({ sourceStatus: 'scheduled' }));
+    try {
+        overlay.events([baseballPlay]);
+        expect(overlay.scores()).toEqual(['0', '2']);
+        const nonLegacy = [{ type: 'goal' }, { baseballAction: ' ' }, { source: 'badge-score-controller' },
+            { id: 'app-live-fixture' }, { eventId: 'app-live-fixture' }, { trackingEngine: 'diamond-v2' }];
+        for (const [index, fields] of nonLegacy.entries()) {
+            await overlay.history([{ ...baseballPlay, id: `excluded-${index}`, ...fields }]);
+            overlay.game(game);
+            expect(overlay.scores()).toEqual(['0', '2']);
+        }
+        await overlay.history([baseballPlay]);
+        expect(overlay.scores()).toEqual(['1', '3']);
+        await overlay.history([{ ...baseballPlay, type: 'goal' }]);
+        expect(overlay.scores()).toEqual(['0', '2']);
+        overlay.game({ ...game, trackingEngine: 'diamond-v2' });
+        await overlay.history([baseballPlay]);
+        expect(overlay.scores()).toEqual(['2', '0']);
+    } finally { overlay.close(); }
+});
+
+it.each([true, false])('fences a prior final during reset (marker first: %s)', async markerFirst => {
+    const game = publicLegacyGame({ liveResetAt: 500, liveResetEventId: 'reset-a' });
+    const reset = { id: 'reset-b', type: 'reset', createdAt: 2000, homeScore: 0, awayScore: 0 };
+    const epoch = { liveResetAt: 2100, liveResetEventId: reset.id };
+    const reopened = publicLegacyGame({ ...epoch, sourceStatus: 'live', teamScore: 0, opponentScore: 0 });
+    const nextFinal = publicLegacyGame({ ...epoch, teamScore: 6, opponentScore: 2 });
+    const nextPlay = { ...baseballPlay, id: 'new-play', createdAt: 2200, homeScore: 4 };
+    const overlay = await finalOverlay(game, { initialHistory: [baseballPlay] });
+    try {
+        expect(overlay.scores()).toEqual(['1', '3']);
+        if (markerFirst) overlay.events([reset]);
+        else overlay.game(reopened);
+        expect(overlay.scores()).toEqual(['0', '0']);
+        overlay.game(game);
+        await overlay.history([{ ...baseballPlay, id: 'undated', createdAt: undefined }]);
+        expect(overlay.scores()).toEqual(['0', '0']);
+        await overlay.history([
+            { ...baseballPlay, id: 'undated', createdAt: undefined },
+            { ...nextPlay, id: 'new-nonlegacy-play', type: 'goal' }
+        ]);
+        overlay.game(nextFinal);
+        expect(overlay.scores()).toEqual(['0', '4']);
+        overlay.events([nextPlay]);
+        expect(overlay.scores()).toEqual(['2', '6']);
+        overlay.events([reset, nextPlay, baseballPlay]);
+        expect(overlay.scores()).toEqual(['2', '6']);
+        overlay.game(nextFinal);
+        expect(overlay.scores()).toEqual(['2', '6']);
+    } finally { overlay.close(); }
+});
+
+it('replays the event scores and seeks back rather than replaying the document final', async () => {
+    const start = { ...baseballPlay, id: 'start', homeScore: 0, createdAt: 500, gameClockMs: 0 };
+    const overlay = await finalOverlay(publicLegacyGame(), {
+        initialHistory: [start, baseballPlay], params: { replay: 'true' }
+    });
+    try {
+        expect(overlay.scores()).toEqual(['0', '0']);
+        overlay.seek(2000, stateTools);
+        expect(overlay.scores()).toEqual(['0', '2']);
+        overlay.seek(0, stateTools);
+        expect(overlay.scores()).toEqual(['0', '0']);
+    } finally { overlay.close(); }
 });

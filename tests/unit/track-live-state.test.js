@@ -440,7 +440,7 @@ describe('track live state helpers', () => {
     expect(trackLiveHtml).toContain('const liveEvents = await getLiveEvents(teamId, gameId);');
     expect(trackLiveHtml).toContain('gameState.gameLog = resumedTrackingState.gameLog;');
     expect(trackLiveHtml).toContain('gameState.liveNotes = resumedTrackingState.liveNotes;');
-    expect(trackLiveHtml).toContain('summaryField.value = resumedTrackingState.summaryText;');
+    expect(trackLiveHtml).toContain('finishSummaryDraft.setAutomatic(resumedTrackingState.summaryText);');
   });
 
   it('wires Cancel Game through reset persistence without deleting immutable live events', () => {

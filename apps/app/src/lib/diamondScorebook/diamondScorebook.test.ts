@@ -1048,7 +1048,9 @@ describe('Diamond security boundary regressions', () => {
       outsOnPlay: 0
     };
     const command = game.command('record_plate_appearance', payload);
-    expect(executeDiamondCommand(game.ledger, command, context).result.rejection?.code).toBe('runner-cause-result-mismatch');
+    const rejected = executeDiamondCommand(game.ledger, command, context);
+    expect(rejected.result.rejection?.code).toBe('runner-cause-result-mismatch');
+    expect(rejected.ledger).toBe(game.ledger);
     expect(executeDiamondCommandFromCheckpoint(createDiamondCheckpoint(game.ledger), command, context).result.rejection?.code).toBe(
       'runner-cause-result-mismatch'
     );
@@ -1056,8 +1058,16 @@ describe('Diamond security boundary regressions', () => {
       ...payload,
       runnerAdvances: [{ ...payload.runnerAdvances[0], to: 'second', cause: result === 'single' ? 'batted_ball' : 'hit_by_pitch' }]
     });
-    expect(game.ledger.state.score.away).toBe(0);
-    expect(projectDiamondStats(game.ledger).players['home-1'].raw.pitching.WP).toBe(0);
+    expect(game.ledger.state).toMatchObject({
+      score: { away: 0, home: 0 },
+      inning: { outs: 0 },
+      bases: { first: { runnerId: 'away-2' }, second: { runnerId: 'away-1' }, third: null }
+    });
+    const stats = projectDiamondStats(game.ledger);
+    expect(stats.players['away-2'].raw.batting).toMatchObject(
+      result === 'hit_by_pitch' ? { HBP: 1, H: 0, RBI: 0 } : { HBP: 0, H: 1, '1B': 1, RBI: 0 }
+    );
+    expect(stats.players['home-1'].raw.pitching.WP).toBe(0);
   });
   it.each([
     ['home_run', 'home', 'wild_pitch'],
@@ -3856,6 +3866,84 @@ describe('Diamond rules and canonical contracts', () => {
 });
 
 describe('Diamond command ledger', () => {
+  it.each([
+    ['baseball-nfhs', 'full'],
+    ['fastpitch-nfhs', 'quick']
+  ] as const)('omits blank lineup fields from %s %s event states and checkpoints', (profile, captureMode) => {
+    const game = harness(profile, captureMode);
+    game.submit('activate', { initialScorerUid: SCORER, captureMode });
+    game.submit('set_lineup', {
+      side: 'home',
+      entries: [{ slot: 1, playerId: 'legacy-home', displayName: 'Returning Player', jerseyNumber: '05' }]
+    });
+    const persisted = JSON.parse(JSON.stringify(game.ledger)) as DiamondLedger;
+    expect(replayDiamondLedger(persisted).state).toStrictEqual(persisted.state);
+    game.ledger = persisted;
+
+    for (const side of ['away', 'home'] as const) {
+      const entries = [
+        { slot: 5, playerId: `${side}-zero`, displayName: '', jerseyNumber: '0' },
+        { slot: 1, playerId: `${side}-no-number`, displayName: ' Guest ' },
+        { slot: 3, playerId: `${side}-spaces`, displayName: '   ', jerseyNumber: '   ' },
+        { slot: 2, playerId: `${side}-empty`, displayName: 'Another Guest', jerseyNumber: '' },
+        { slot: 4, playerId: `${side}-numbered`, jerseyNumber: ' 007 ', battingRole: 'regular' as const },
+        { slot: 6, playerId: `${side}-id-only` }
+      ];
+      const original = structuredClone(entries);
+      const saved = game.submit('set_lineup', { side, entries });
+      expect(saved.event?.payload).toStrictEqual({ side, entries: original });
+      const after = saved.event!.after;
+      for (const state of [after, createDiamondCheckpoint(game.ledger).state]) {
+        const order = state.lineups[side].battingOrder;
+        expect(
+          order.map(({ slot, activePlayerId, starterPlayerId, battingRole }) => ({
+            slot,
+            activePlayerId,
+            starterPlayerId,
+            battingRole
+          }))
+        ).toEqual(
+          [...original]
+            .sort((a, b) => a.slot - b.slot)
+            .map(({ slot, playerId }) => ({
+              slot,
+              activePlayerId: playerId,
+              starterPlayerId: playerId,
+              battingRole: 'regular'
+            }))
+        );
+        expect(order.map((entry) => Object.prototype.hasOwnProperty.call(entry, 'jerseyNumber'))).toEqual([
+          false,
+          false,
+          false,
+          true,
+          true,
+          false
+        ]);
+        expect(order.map((entry) => Object.prototype.hasOwnProperty.call(entry, 'displayName'))).toEqual([
+          true,
+          true,
+          false,
+          false,
+          false,
+          false
+        ]);
+        expect(order.map((entry) => entry.jerseyNumber)).toEqual([undefined, undefined, undefined, '007', '0', undefined]);
+        expect(order[0].displayName).toBe('Guest');
+      }
+      const updated = game.submit('set_defensive_alignment', {
+        side,
+        assignments: [{ position: 'P', playerId: `${side}-no-number` }]
+      });
+      expect(updated.event!.before.lineups[side].battingOrder).toStrictEqual(after.lineups[side].battingOrder);
+    }
+    game.submit('start', {});
+    const checkpoint = createDiamondCheckpoint(game.ledger);
+    expect(checkpoint.state.lifecycle).toBe('active');
+    expect(replayDiamondLedger(game.ledger).state).toStrictEqual(checkpoint.state);
+    expect(game.ledger.events.slice(0, persisted.events.length)).toStrictEqual(persisted.events);
+  });
+
   it('accepts a command once, returns the original result for an identical retry, and rejects conflicts/stale writers', () => {
     const game = harness();
     const activate = game.command('activate', { initialScorerUid: SCORER, captureMode: 'full' });
@@ -5201,6 +5289,80 @@ describe('Diamond command ledger', () => {
 });
 
 describe('Diamond reducer and golden stats', () => {
+  it('scores a walk, steal, RBI single, ground double play, and routine third-out strikeout before replay', () => {
+    const game = harness('baseball-nfhs');
+    setBasicLineups(game, { start: false });
+    game.submit('set_lineup', { side: 'away', entries: [1, 2, 3, 4].map((slot) => ({ slot, playerId: `away-${slot}` })) });
+    game.submit('start', {});
+    const emptyBases = { first: null, second: null, third: null };
+
+    game.submit('record_plate_appearance', {
+      ...currentMatchup(game),
+      result: 'walk',
+      batterAdvance: { to: 'first', cause: 'walk' },
+      runnerAdvances: [],
+      outsOnPlay: 0
+    });
+    expect(game.ledger.state.bases.first?.runnerId).toBe('away-1');
+    game.submit('advance_runner', { runnerId: 'away-1', from: 'first', to: 'second', cause: 'stolen_base' });
+    expect(game.ledger.state.bases).toMatchObject({ ...emptyBases, second: { runnerId: 'away-1' } });
+    expect(currentMatchup(game).batterId).toBe('away-2');
+    game.submit('record_plate_appearance', {
+      ...currentMatchup(game),
+      result: 'single',
+      batterAdvance: { to: 'first', cause: 'batted_ball' },
+      runnerAdvances: [{ runnerId: 'away-1', from: 'second', to: 'home', cause: 'batted_ball', countsRun: true, rbi: true }],
+      runsBattedIn: 1,
+      outsOnPlay: 0
+    });
+    expect(game.ledger.state).toMatchObject({
+      score: { away: 1, home: 0 },
+      bases: { ...emptyBases, first: { runnerId: 'away-2' } },
+      inning: { outs: 0 }
+    });
+    game.submit('record_plate_appearance', {
+      ...currentMatchup(game),
+      result: 'double_play',
+      batterAdvance: { to: 'out', cause: 'force_out', outKind: 'batter_runner' },
+      runnerAdvances: [{ runnerId: 'away-2', from: 'first', to: 'out', cause: 'force_out', outKind: 'force' }],
+      fielding: { battedBall: 'ground' },
+      outsOnPlay: 2
+    });
+    expect(game.ledger.state).toMatchObject({ bases: emptyBases, inning: { outs: 2 } });
+    expect(currentMatchup(game).batterId).toBe('away-4');
+    const strikeout = {
+      result: 'strikeout',
+      batterAdvance: { to: 'out', cause: 'other', outKind: 'strikeout' },
+      runnerAdvances: [],
+      outsOnPlay: 1
+    } as const;
+    game.submit('record_plate_appearance', { ...currentMatchup(game), ...strikeout });
+    expect(game.ledger.state.inning).toMatchObject({ number: 1, half: 'top', outs: 3 });
+    const closedHalf = game.ledger;
+    const fourth = game.submit('record_plate_appearance', { ...currentMatchup(game), ...strikeout }, { accept: false });
+    expect(fourth.result.rejection?.code).toBe('half-inning-complete');
+    expect(fourth.ledger).toBe(closedHalf);
+
+    game.submit('advance_half_inning', {});
+    const advanced = game.ledger;
+    const duplicate = game.submit('advance_half_inning', {}, { accept: false });
+    expect(duplicate.result.rejection?.code).toBe('half-inning-not-complete');
+    expect(duplicate.ledger).toBe(advanced);
+    const replay = replayDiamondLedger(advanced);
+    expect(replay.state).toEqual(advanced.state);
+    expect(replay.state).toMatchObject({
+      score: { away: 1, home: 0 },
+      inning: { number: 1, half: 'bottom', outs: 0 },
+      bases: emptyBases
+    });
+    expect(projectDiamondStats({ ...advanced, state: replay.state }).players).toMatchObject({
+      'away-1': { raw: { batting: { PA: 1, BB: 1, R: 1 }, baserunning: { SB: 1 } } },
+      'away-2': { raw: { batting: { PA: 1, H: 1, '1B': 1, RBI: 1 } } },
+      'away-3': { raw: { batting: { PA: 1, GIDP: 1 } } },
+      'away-4': { raw: { batting: { PA: 1, SO: 1 } } }
+    });
+  });
+
   it('replays a multi-inning complex game byte-for-byte and projects traceable traditional stats', () => {
     const { game } = buildGoldenGame();
     expect(game.ledger.state).toMatchObject({

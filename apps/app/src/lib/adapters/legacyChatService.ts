@@ -1,8 +1,9 @@
 /* Auto-generated typed adapter boundary for legacy js/ chat-service imports (#2066).
  * Bindings re-exported as-is so existing js/* test mocks apply via the @legacy alias. */
 import * as legacyDb from '@legacy/db.js';
-import { functions as legacyFunctions, httpsCallable as legacyHttpsCallable } from '@legacy/firebase.js';
+import { db, doc, functions as legacyFunctions, getDoc, httpsCallable as legacyHttpsCallable } from '@legacy/firebase.js';
 import { getApp as legacy_getApp } from '@legacy/vendor/firebase-app.js';
+import { isUserInConversation } from '@legacy/team-chat-conversations.js';
 import { isTeamActive as legacy_isTeamActive } from '@legacy/team-visibility.js';
 
 import { validateChatAttachmentCount as legacyValidateChatAttachmentCount } from '@legacy/team-chat-media.js';
@@ -23,6 +24,12 @@ export const deleteChatMessage = (...args: any[]) => callLegacyDb('deleteChatMes
 export const deleteUploadedChatAttachments = (...args: any[]) => callLegacyDb('deleteUploadedChatAttachments', args);
 export const editChatMessage = (...args: any[]) => callLegacyDb('editChatMessage', args);
 export const getAggregatedStatsForGames = (...args: any[]) => callLegacyDb('getAggregatedStatsForGames', args);
+// An exact participant-scoped read should not depend on unrelated list queries.
+export async function getChatConversationById(teamId: string, conversationId: string, user: { uid: string; email?: string | null }, canModerate: boolean) {
+  const snapshot = await getDoc(doc(db, 'teams', teamId, 'chatConversations', conversationId));
+  const conversation = snapshot.exists() ? { ...snapshot.data(), id: snapshot.id } : null;
+  return conversation && isUserInConversation(conversation, user, { canModerate }) ? conversation : null;
+}
 export const getChatConversations = (...args: any[]) => callLegacyDb('getChatConversations', args);
 export const getChatMessages = (...args: any[]) => callLegacyDb('getChatMessages', args);
 export const getGameEvents = (...args: any[]) => callLegacyDb('getGameEvents', args);

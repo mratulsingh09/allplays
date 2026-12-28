@@ -92,7 +92,8 @@ describe('team chat conversations', () => {
         expect(rules).toContain('canReadCanonicalStaffChatConversationForRepair(teamId, conversationId, resource.data);');
         expect(rules).toContain('allow list: if canListChatConversation(teamId, conversationId, resource.data);');
         expect(rules).toContain('canAccessChatConversation(teamId, conversationId, request.resource.data) &&');
-        expect(rules).toContain("allow read: if canAccessChatConversation(teamId, conversationId, get(/databases/$(database)/documents/teams/$(teamId)/chatConversations/$(conversationId)).data);");
+        expect(rules).toContain('function parentConversationData() {\n            return get(/databases/$(database)/documents/teams/$(teamId)/chatConversations/$(conversationId)).data;');
+        expect(rules).toContain("allow read: if canAccessChatConversation(teamId, conversationId, parentConversationData());");
         expect(db).toContain("where('participantIds', 'array-contains', user.uid)");
         expect(db).toContain("where('participantIds', 'array-contains', `user:${user.uid}`)");
         expect(db).toContain("where('participantIds', 'array-contains', `email:${normalizedEmail}`)");

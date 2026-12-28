@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { test, expect } from '@playwright/test';
 
 const TRACKERS = [
@@ -31,8 +32,16 @@ const LEGACY_ENGINE_TRACKERS = [
     TRACKERS[0]
 ];
 
-function buildDbStub({ scorekeeping, gameStatus = 'scheduled', sport = 'Basketball', trackingEngine = null }) {
+function buildDbStub({ scorekeeping, gameStatus = 'scheduled', sport = 'Basketball', trackingEngine = null,
+    opponent = 'Rockets', homeScore = 0, awayScore = 0, delayHydration = false }) {
+    const config = delayHydration
+        ? { id: 'config-1', columns: ['SHOTS'],
+            statDefinitions: [{ id: 'effort', label: 'Effort', scope: 'player', visibility: 'private' }] }
+        : { id: 'config-1', name: `${sport} standard`, baseType: sport, columns: ['PTS'] };
     return `
+const holdHydration = name => new Promise(resolve => {
+    window.pendingTrackerRead = { name, release: resolve };
+});
 const team = {
     id: 'team-1',
     name: 'Private Comets',
@@ -57,18 +66,23 @@ export async function getTeam() {
 export async function getGame() {
     return {
         id: 'game-1',
-        opponent: 'Rockets',
+        opponent: ${JSON.stringify(opponent)},
+        homeScore: ${homeScore},
+        awayScore: ${awayScore},
         date: '2026-08-10T19:00:00.000Z',
         status: '${gameStatus}',
         liveStatus: '${gameStatus}',
         trackingEngine: ${JSON.stringify(trackingEngine)},
         statTrackerConfigId: 'config-1',
-        opponentStats: {}
+        opponentStats: ${delayHydration ? '{ opp1: { name: "Riley", number: "7", shots: 4 } }' : '{}'}
     };
 }
 export async function getLiveEvents() { return []; }
 export async function getPlayers() { return [{ id: 'player-1', name: 'Avery', number: '4' }]; }
-export async function getConfigs() { return [{ id: 'config-1', name: ${JSON.stringify(`${sport} standard`)}, baseType: ${JSON.stringify(sport)}, columns: ['PTS'] }]; }
+export async function getConfigs() {
+    if (${delayHydration}) await holdHydration('config');
+    return [${JSON.stringify(config)}];
+}
 export async function getMyRsvp() { return { userId: 'helper-1', response: 'going' }; }
 export async function logStatEvent() {}
 export async function updatePlayerStats() {}
@@ -82,7 +96,15 @@ export async function postLiveChatMessage() {}
 export function subscribeLiveChat() { return () => {}; }
 export function collection(_db, path) { return { path }; }
 export function query(ref) { return ref; }
-export async function getDocs() {
+export async function getDocs(ref) {
+    if (${delayHydration}) {
+        const name = ref.path.split('/').at(-1);
+        if (name === 'events') {
+            window.trackerEventReads = (window.trackerEventReads || 0) + 1;
+            return { size: 1 };
+        }
+        await holdHydration(name);
+    }
     return { docs: [], size: 0, empty: true, forEach() {} };
 }
 `;
@@ -170,6 +192,57 @@ async function installScenario(page, scenario) {
     }));
 }
 
+for (const action of ['resetBtn', 'startBtn']) {
+    test(`standard tracker blocks ${action} until hydration finishes`, async ({ page, baseURL }) => {
+        await page.route('https://www.googletagmanager.com/**', route => route.abort());
+        await installScenario(page, { scorekeeping: true, delayHydration: true });
+        await page.route(/\/js\/track-finish\.js(?:\?v=\d+)?$/, route => route.fulfill({
+            contentType: 'application/javascript',
+            body: `
+                export async function resetStandardTrackerData() {
+                    window.trackerResets = (window.trackerResets || 0) + 1;
+                    return { liveResetId: 'cleared', opponentStats: {} };
+                }
+                export async function commitStandardTrackerFinishData() {
+                    throw new Error('Unexpected Finish');
+                }
+            `
+        }));
+        const dialogs = [];
+        page.on('dialog', async dialog => {
+            dialogs.push(dialog.message());
+            await dialog.accept();
+        });
+        await page.goto(`${baseURL}${LEGACY_ENGINE_TRACKERS[0].path}`, { waitUntil: 'domcontentloaded' });
+        const tracker = page.locator('#standard-tracker');
+        for (const stage of ['config', 'aggregatedStats', 'privatePlayerStats']) {
+            await expect.poll(() => page.evaluate(() => window.pendingTrackerRead?.name)).toBe(stage);
+            await expect(page.locator('#game-title')).toHaveText('vs. Rockets');
+            // Programmatic click bypasses inert, exercising the handler guard too.
+            await page.locator(`#${action}`).evaluate(button => button.click());
+            expect(await page.evaluate(() => window.trackerResets || 0)).toBe(0);
+            expect(await page.evaluate(() => window.trackerEventReads || 0)).toBe(0);
+            expect(dialogs).toEqual([]);
+            await expect(tracker).toHaveJSProperty('inert', true);
+            await page.evaluate(() => window.pendingTrackerRead.release());
+        }
+
+        const count = page.locator('#stat-opp1-shots');
+        await expect(count).toHaveText('4');
+        await expect(tracker).toHaveJSProperty('inert', false);
+        await page.locator(`#${action}`).click();
+        await expect(count).toHaveText('0');
+        await expect(tracker).toHaveJSProperty('inert', false);
+        expect(await page.evaluate(() => window.trackerResets)).toBe(1);
+        expect(dialogs).toEqual([action === 'resetBtn'
+            ? expect.stringContaining('Reset timer and clear all stats')
+            : expect.stringContaining('Starting fresh will clear them')]);
+        const name = page.locator('#opponentTableBody').getByPlaceholder('Player name...');
+        await expect(name).toHaveValue('Riley');
+        await expect(name).toBeEditable();
+    });
+}
+
 for (const tracker of TRACKERS) {
     test(`RSVP-confirmed member boots the ${tracker.label} through the bounded grant`, async ({ page, baseURL }) => {
         await installScenario(page, { scorekeeping: true });
@@ -247,4 +320,246 @@ for (const tracker of LEGACY_ENGINE_TRACKERS) {
         expect(pageErrors).toEqual([]);
         await expect(page).toHaveURL(/\/edit-schedule\.html#teamId=team-1$/);
     });
+}
+
+for (const [width, nameKind, opponent] of [
+    [390, '64 unbroken characters', 'W'.repeat(64)],
+    [640, '32 spaced characters', 'Northwest Regional Academy Lions'],
+    [640, '32 unbroken characters', 'W'.repeat(32)],
+    [768, '64 unbroken characters', 'W'.repeat(64)],
+    [1024, '64 unbroken characters', 'W'.repeat(64)],
+    [1280, '100 unbroken characters', 'W'.repeat(100)],
+    [1440, '100 unbroken characters', 'W'.repeat(100)],
+    [1920, 'a short name', 'Rockets']
+]) {
+    test(`standard tracker keeps scores and Finish usable at ${width}px with ${nameKind}`, async ({ page, baseURL }, testInfo) => {
+        await page.route('https://www.googletagmanager.com/**', (route) => route.abort());
+        await page.setViewportSize({ width, height: 800 });
+        const tracker = LEGACY_ENGINE_TRACKERS[0];
+        const title = page.locator(tracker.ready);
+        const home = page.locator('#home-score');
+        const away = page.locator('#away-score');
+        const finish = page.getByRole('button', { name: 'Finish', exact: true });
+        const modal = page.locator('#finish-modal');
+        const cancel = modal.getByRole('button', { name: 'Cancel', exact: true });
+
+        for (const [homeScore, awayScore] of [[0, 0], [101, 100]]) {
+            await installScenario(page, { scorekeeping: true, opponent, homeScore, awayScore });
+            if (homeScore === 0) {
+                await page.goto(`${baseURL}${tracker.path}`, { waitUntil: 'domcontentloaded' });
+            } else {
+                await page.reload({ waitUntil: 'domcontentloaded' });
+            }
+            await expect(title).toHaveText(`vs. ${opponent}`);
+            await expect(home).toHaveText(String(homeScore));
+            await expect(away).toHaveText(String(awayScore));
+
+            const layout = await title.evaluate((element) => {
+                const row = element.parentElement.parentElement;
+                const titleBox = element.getBoundingClientRect();
+                const homeBox = row.querySelector('#home-score').getBoundingClientRect();
+                const awayBox = row.querySelector('#away-score').getBoundingClientRect();
+                return {
+                    titleFits: element.scrollWidth <= element.clientWidth,
+                    titleClearOfScore: titleBox.right < homeBox.left,
+                    scoreOnOneLine: homeBox.top === awayBox.top,
+                    scoreInsideRow: awayBox.right <= row.getBoundingClientRect().right,
+                    noPageOverflow: document.documentElement.scrollWidth === window.innerWidth
+                };
+            });
+            expect(layout).toEqual({
+                titleFits: true,
+                titleClearOfScore: true,
+                scoreOnOneLine: true,
+                scoreInsideRow: true,
+                noPageOverflow: true
+            });
+            await expect(finish).toBeInViewport({ ratio: 1 });
+
+            if ((width === 390 || width === 1024) && homeScore === 101) {
+                await testInfo.attach('scoreboard', {
+                    body: await finish.locator('../..').screenshot(),
+                    contentType: 'image/png'
+                });
+            }
+            for (const activate of [() => finish.click(), () => finish.press('Enter')]) {
+                await activate();
+                await expect(modal.getByRole('heading', { name: 'Finish Game' })).toBeVisible();
+                await expect(modal.locator('#finalHomeScore')).toHaveValue(String(homeScore));
+                await expect(modal.locator('#finalAwayScore')).toHaveValue(String(awayScore));
+                await cancel.click();
+                await expect(modal).toBeHidden();
+            }
+            await page.unroute(/\/js\/db\.js(?:\?v=\d+)?$/);
+        }
+    });
+}
+
+const renderSummary = readFileSync(new URL('../../game.html', import.meta.url), 'utf8')
+    .match(/function renderReportSummary\(summaryDiv, game, team\) \{[\s\S]*?^        \}/m)[0];
+
+for (const [tracker, finish, save, email] of [
+    ['track', '#finish-btn', '#finish-form button[type=submit]', '#sendEmailCheckbox'],
+    ['track-basketball', '#finish-tab', '#finish-save', '#finish-send-email'],
+    ['track-live', '#finish-btn', '#finish-form button[type=submit]', '#sendEmailCheckbox']
+]) {
+    const cases = [[390, 'preserve'], [1280, 'clear'], [390, 'replace'], [1280, 'withdraw'],
+        [1280, 'preserve missing'], [390, 'preserve blank']];
+    if (tracker === 'track-live') cases.push([390, 'retry after follow-up']);
+    for (const [width, action] of cases) {
+        test(`${tracker} can ${action} the report summary at ${width}px`, async ({ page }) => {
+            await page.setViewportSize({ width, height: 800 });
+            await page.route('https://www.googletagmanager.com/**', route => route.abort());
+            // Use a full-access synthetic team, not a delegated Live completion.
+            const initial = { summary: 'Earlier recap', status: 'scheduled' };
+            await page.addInitScript(({ game, action }) => {
+                window.fixtureGame = game;
+                window.finishAttempts = [];
+                window.finishCase = action;
+                window.ALLPLAYS_ENABLE_AI_SUMMARY = true;
+            }, { game: initial, action });
+            await page.route(/\/js\/firebase-ai\.js(?:\?v=\d+)?$/, route => route.fulfill({
+                contentType: 'application/javascript',
+                body: `export class GoogleAIBackend {}
+export const getAI = () => ({});
+export const getGenerativeModel = () => ({
+    generateContent: async () => ({ response: { text: () => '  New recap\\nAnother line  ' } })
+});`
+            }));
+            if (action === 'clear') await page.addInitScript(() => { window.failFinishOnce = true; });
+            await page.route(/\/js\/db\.js(?:\?v=\d+)?$/, route => route.fulfill({
+                contentType: 'application/javascript',
+                body: buildDbStub({ scorekeeping: true, homeScore: 7, awayScore: 4 })
+                    .replace('isDelegatedTeamContext: true', "ownerId: 'helper-1'")
+                    .replace("id: 'game-1',", "id: 'game-1', ...window.fixtureGame,")
+                    .replace('function getDocs(ref) {', `function getDocs(ref) {
+    if (window.finishCase === 'retry after follow-up' &&
+        ref?.path === 'teams/team-1/games' && window.finishAttempts.length === 2) {
+        throw new Error('Fixture follow-up failed');
+    }`)
+            }));
+            await page.route(/\/js\/firebase\.js(?:\?v=\d+)?$/, route => route.fulfill({
+                contentType: 'application/javascript',
+                body: FIREBASE_STUB.replace('async function runTransaction() { throw new Error(\'Unexpected transaction in boot-only fixture\'); }', `
+async function runTransaction(_db, callback) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+        let patch;
+        await callback({
+            get: async () => ({ data: () => window.fixtureGame }),
+            set() {}, delete() {},
+            update(_ref, data) { patch = data; }
+        });
+        if (patch?.status !== 'completed') continue;
+        if (window.failFinishOnce) {
+            window.failFinishOnce = false;
+            throw new Error('Fixture save failed');
+        }
+        window.finishAttempts.push(patch);
+        if (attempt === 0) {
+            if (window.finishCase === 'preserve missing') delete window.fixtureGame.summary;
+            else if (window.finishCase === 'preserve blank') window.fixtureGame.summary = '';
+            else if (window.finishAttempts.length === 1) window.fixtureGame.summary = '  Latest recap\\nSecond line  ';
+        } else {
+            Object.assign(window.fixtureGame, patch);
+            sessionStorage.setItem('finish-evidence', JSON.stringify({
+                game: window.fixtureGame, attempts: window.finishAttempts
+            }));
+        }
+    }
+}`)
+            }));
+            await page.route(/\/game\.html(?:\?|$)/, route => route.fulfill({
+                contentType: 'text/html', body: `<title>Completed fixture</title><div id="summary"></div>
+                    <script>
+                    function escapeHtml(value) {
+                        const node = document.createElement('div');
+                        node.textContent = value;
+                        return node.innerHTML;
+                    }
+                    ${renderSummary}
+                    renderReportSummary(document.getElementById('summary'),
+                        JSON.parse(sessionStorage.getItem('finish-evidence')).game, {});
+                    </script>`
+            }));
+            await page.goto(`/${tracker}.html#teamId=team-1&gameId=game-1`, { waitUntil: 'domcontentloaded' });
+            await expect(page.locator(tracker === 'track-basketball' ? '#game-subtitle' : '#game-title')).toContainText('Rockets');
+            await page.locator(finish).click();
+            const choice = page.getByRole('checkbox', { name: 'Update Match Report summary' });
+            const draft = page.getByRole('textbox', { name: 'Game Summary' });
+            await expect(choice).not.toBeChecked();
+            await expect(draft).toHaveValue('');
+            await expect(choice).toHaveAccessibleDescription('Leave unchecked to keep the latest saved summary. Check with an empty box to clear it.');
+            if (tracker === 'track-live' && action === 'preserve') {
+                await choice.check();
+                await page.locator('#cancel-finish').click();
+                await page.locator('#live-note-input').fill('Draft only');
+                await page.locator('#live-note-add').click();
+                await expect(page.locator('#live-notes-list')).toContainText('Draft only');
+                await page.locator(finish).click();
+                await expect(draft).toHaveValue('Draft only');
+                await expect(choice).not.toBeChecked();
+            }
+            if (action === 'clear') {
+                await choice.focus();
+                await choice.press('Space');
+                await expect(choice).toBeChecked();
+            }
+            if (action === 'replace') {
+                await page.locator(tracker === 'track-basketball' ? '#finish-ai' : '#generateAISummary').click();
+                await expect(draft).toHaveValue('  New recap\nAnother line  ');
+                await expect(choice).toBeChecked();
+            }
+            if (action === 'withdraw' || action === 'retry after follow-up') {
+                await draft.fill('  New recap\nAnother line  ');
+                await expect(choice).toBeChecked();
+                if (action === 'withdraw') {
+                    await choice.uncheck();
+                    await expect(draft).toHaveValue('  New recap\nAnother line  ');
+                }
+            }
+            await page.locator(email).uncheck();
+            if (action === 'clear') {
+                const failure = page.waitForEvent('dialog').then(async dialog => {
+                    expect(dialog.message()).toContain('Fixture save failed');
+                    await dialog.accept();
+                });
+                await page.locator(save).click();
+                await failure;
+                await expect(choice).toBeChecked();
+            }
+            if (action === 'retry after follow-up') {
+                const failure = page.waitForEvent('dialog').then(async dialog => {
+                    expect(dialog.message()).toContain('Fixture follow-up failed');
+                    await dialog.accept();
+                });
+                await page.locator('#finish-form').evaluate(form => {
+                    form.requestSubmit();
+                    form.requestSubmit();
+                });
+                await failure;
+                await expect(choice).not.toBeChecked();
+                await page.evaluate(() => { window.fixtureGame.summary = '  Latest recap\nSecond line  '; });
+            }
+            await page.locator(save).click();
+            await expect(page).toHaveURL(/\/game\.html#teamId=team-1&gameId=game-1/);
+            const { game, attempts } = await page.evaluate(() => JSON.parse(sessionStorage.getItem('finish-evidence')));
+            const expected = action === 'clear' ? '' : action === 'replace' ? '  New recap\nAnother line  ' : undefined;
+            if (action === 'retry after follow-up') {
+                expect(attempts.splice(0, 2).map(patch => patch.summary)).toEqual(Array(2).fill('  New recap\nAnother line  '));
+            }
+            expect(attempts).toHaveLength(2);
+            for (const patch of attempts) {
+                if (expected === undefined) expect(patch).not.toHaveProperty('summary');
+                else expect(patch.summary).toBe(expected);
+                if (tracker !== 'track-live') expect(patch.completedBy).toBe('helper-1');
+            }
+            expect(game).toMatchObject({ status: 'completed', homeScore: 7, awayScore: 4 });
+            if (action === 'preserve missing') expect(game).not.toHaveProperty('summary');
+            else expect(game.summary).toBe(expected ?? (action === 'preserve blank' ? '' : '  Latest recap\nSecond line  '));
+            await page.reload({ waitUntil: 'domcontentloaded' });
+            const summary = page.locator('#summary');
+            if (!game.summary) await expect(summary).toHaveText('No summary available.');
+            else await expect(summary.locator('br')).toHaveCount(1);
+        });
+    }
 }

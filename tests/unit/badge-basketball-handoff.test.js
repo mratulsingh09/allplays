@@ -23,7 +23,7 @@ describe('basketball beta tracker handoff', () => {
             playerStatsByPlayerId: {}, columns: ['PTS'], finalHome: state.home,
             finalAway: state.away, summary: '', opponentStats: {},
             doc: () => ({ path: 'teams/team/games/game' }), collection: () => ({}),
-            expectedEpoch: '',
+            expectedEpoch: '', currentUserUid: 'coach-1', serverTimestamp: () => 'server timestamp',
             runTransaction: async (_db, callback) => {
                 let pending;
                 await callback({ get: async () => ({ data: () => game }),
