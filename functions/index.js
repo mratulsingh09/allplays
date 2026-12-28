@@ -495,6 +495,12 @@ const {
   formatScheduleUpdateDate
 } = require('./schedule-notification-utils.cjs');
 const {
+  detectGameNotificationCategory,
+  normalizeScheduleStatus,
+  toNumericScore,
+  valuesDiffer
+} = require('./game-notification-core.cjs');
+const {
   normalizeOpenOfficiatingSlotClaimInput,
   normalizeOfficiatingAssignmentResponseInput,
   isEligibleOpenOfficiatingSlotParticipant,
@@ -11642,62 +11648,6 @@ exports.syncTeamNotificationTargetsOnDeviceWrite = functions
     return null;
   });
 
-function toNumericScore(value) {
-  const num = Number(value);
-  return Number.isFinite(num) ? num : 0;
-}
-
-function normalizeComparableValue(value) {
-  if (value == null) {
-    return null;
-  }
-
-  if (typeof value?.toMillis === 'function') {
-    const millis = value.toMillis();
-    if (Number.isFinite(millis)) {
-      return { __type: 'timestamp', value: millis };
-    }
-  }
-
-  if (value instanceof Date) {
-    return { __type: 'date', value: value.getTime() };
-  }
-
-  if (Array.isArray(value)) {
-    return value.map((entry) => normalizeComparableValue(entry));
-  }
-
-  if (typeof value === 'object') {
-    return Object.keys(value)
-      .sort()
-      .reduce((normalized, key) => {
-        normalized[key] = normalizeComparableValue(value[key]);
-        return normalized;
-      }, {});
-  }
-
-  return value;
-}
-
-function valuesDiffer(beforeValue, afterValue) {
-  return JSON.stringify(normalizeComparableValue(beforeValue)) !== JSON.stringify(normalizeComparableValue(afterValue));
-}
-
-function detectGameNotificationCategory(beforeGame, afterGame) {
-  const beforeHome = toNumericScore(beforeGame?.homeScore);
-  const beforeAway = toNumericScore(beforeGame?.awayScore);
-  const afterHome = toNumericScore(afterGame?.homeScore);
-  const afterAway = toNumericScore(afterGame?.awayScore);
-  if (beforeHome !== afterHome || beforeAway !== afterAway) {
-    return 'liveScore';
-  }
-
-  const scheduleFields = ['date', 'location', 'status', 'opponent', 'title'];
-  const scheduleChanged = scheduleFields.some((field) => valuesDiffer(beforeGame?.[field] ?? null, afterGame?.[field] ?? null));
-
-  return scheduleChanged ? 'schedule' : null;
-}
-
 function buildStaffFeeNotificationDestination({ teamId, batchId = null, recipientId = null }) {
   const encodedTeamId = encodeURIComponent(teamId);
   const encodedBatchId = batchId ? encodeURIComponent(batchId) : '';
@@ -15048,10 +14998,6 @@ exports.markAllNotificationInboxRead = functions.https.onCall(async (_data, cont
 
   return { status: 'success', updatedCount: unreadSnap.size };
 });
-
-function normalizeScheduleStatus(value) {
-  return String(value || '').trim().toLowerCase();
-}
 
 function truncateNotificationBody(text, maxLength = 120) {
   const normalized = String(text || '').replace(/\s+/g, ' ').trim();
