@@ -123,6 +123,8 @@ it must not become an application-data bypass.
 | Staging scripts | Reproducible static/deploy artifacts | Production credential acquisition | `scripts/stage-pages-bundle.mjs` |
 | Trusted deploy jobs | Artifact verification, OIDC, exact-target deploy | Execution of untrusted PR code | Trusted workflow files |
 
+The disabled Final score correction service checks local eligibility separately from linked score authority. It resolves reciprocal direct game records from stored links, binds the draft to both team and game versions, and commits score fields and existing aliases together without running a separate mirror sync.
+
 The legacy basketball Match Report derives quarter scores from the existing authorized event snapshot; it does not store separate period totals. It omits the table when the snapshot is not current, a required scoring configuration may have changed since the recorded plays, or the quarters cannot independently reconcile with both final scores.
 
 ## 4) Reused Patterns
