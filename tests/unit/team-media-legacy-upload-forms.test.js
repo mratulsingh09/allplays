@@ -38,7 +38,7 @@ vi.mock('../../js/db.js?v=4433226', () => ({
     updateTeamMediaItem: vi.fn()
 }));
 
-vi.mock('../../js/auth.js?v=4433230', () => ({
+vi.mock('../../js/auth.js?v=4433231', () => ({
     checkAuth: mocks.checkAuth
 }));
 

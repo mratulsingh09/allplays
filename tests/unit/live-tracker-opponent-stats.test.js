@@ -498,8 +498,8 @@ describe('live tracker opponent stats harness', () => {
         "import {\n  getTeam,\n  getTeams,\n  getGame,\n  getPlayers,\n  getConfigs,\n  updateGame,\n  collection,\n  getDocs,\n  deleteDoc,\n  query,\n  broadcastLiveEvent,\n  subscribeLiveChat,\n  postLiveChatMessage,\n  setGameLiveStatus\n} from './db.js?v=4433226';"
       )
       .replace('./firebase.js?v=4433197', './firebase.js?v=4433197')
-      .replace('./utils.js?v=443401', './utils.js?v=443401')
-      .replace('./auth.js?v=4433230', './auth.js?v=4433230');
+      .replace('./utils.js?v=443402', './utils.js?v=443402')
+      .replace('./auth.js?v=4433231', './auth.js?v=4433231');
 
     const rewritten = buildModuleSource(source);
 
