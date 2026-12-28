@@ -21,7 +21,7 @@ describe('co-parent invite workflow regression', () => {
         const acceptInviteSource = readFileSync(resolve(process.cwd(), 'accept-invite.html'), 'utf8');
 
         expect(acceptInviteSource).toContain('redeemCoParentInvite');
-        expect(acceptInviteSource).toContain("./js/db.js?v=4433223");
+        expect(acceptInviteSource).toContain("./js/db.js?v=4433225");
         expect(acceptInviteSource).toContain("./js/accept-invite-flow.js?v=443316");
     });
 
@@ -80,12 +80,12 @@ function dashboardDialog() {
         dashboard.indexOf("document.getElementById('send-co-parent-invite-btn')?.addEventListener"));
     const { open, close, send } = new Function(
         'document', 'currentUserId', 'httpsCallable', 'functions', 'buildAppJoinUrl',
-        'window', 'escapeHtml',
+        'window', 'escapeHtml', 'captureDashboardAccount',
         `${source}\nreturn { open: openInviteCoParentModal, close: closeInviteCoParentModal, send: sendCoParentInvite };`
     )(document, 'parent', () => (input) => new Promise((resolve, reject) => {
         pending.push({ input, resolve, reject });
     }), {}, (code, type) => code ? `https://example.test/join?code=${code}&type=${type}` : '',
-    { location: { origin: 'https://example.test' } }, (value) => value.replaceAll('&', '&amp;'));
+    { location: { origin: 'https://example.test' } }, (value) => value.replaceAll('&', '&amp;'), () => () => true);
     return {
         open, close, send, pending,
         title: document.getElementById('invite-co-parent-modal-title'),

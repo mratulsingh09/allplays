@@ -30,6 +30,7 @@ function renderStaffTools() {
   const onStatusMessage = vi.fn();
   render(
     <ScheduleStaffTools
+      open
       auth={auth}
       manageableTeamOptions={[team]}
       selectedTeamId="team-1"
