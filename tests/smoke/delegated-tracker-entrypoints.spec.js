@@ -432,7 +432,7 @@ export const getGenerativeModel = () => ({
                 body: buildDbStub({ scorekeeping: true, homeScore: 7, awayScore: 4 })
                     .replace('isDelegatedTeamContext: true', "ownerId: 'helper-1'")
                     .replace("id: 'game-1',", "id: 'game-1', ...window.fixtureGame,")
-                    .replace('function getDocs() {', `function getDocs(ref) {
+                    .replace('function getDocs(ref) {', `function getDocs(ref) {
     if (window.finishCase === 'retry after follow-up' &&
         ref?.path === 'teams/team-1/games' && window.finishAttempts.length === 2) {
         throw new Error('Fixture follow-up failed');
