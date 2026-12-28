@@ -1,4 +1,4 @@
-import highlightDestinations from '../fixtures/athlete-highlight-destinations.json';
+import highlightDestinations from '../fixtures/athlete-highlight-destinations.json' with { type: 'json' };
 import { test, expect } from '@playwright/test';
 
 function buildUrl(baseURL, path) {
