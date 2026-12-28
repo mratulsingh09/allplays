@@ -155,6 +155,66 @@ describe('browser fees store', () => {
         stop();
     });
 
+    const races = ['snapshot', 'auth', 'import', 'retry', 'retry timer'];
+    it.each(races.flatMap(phase => ['offline', 'hidden'].map(condition => [phase, condition])))(
+        'suspends %s when already %s before the lifecycle event arrives', async (phase, condition) => {
+            const f = fixture(), received = [];
+            let finishImport;
+            if (phase === 'import') {
+                f.load.mockReturnValueOnce(new Promise(resolve => { finishImport = resolve; }));
+            }
+            const stop = f.store.subscribe(() => received.push(f.store.getSnapshot()));
+            await f.flush();
+            const attached = ['snapshot', 'retry', 'retry timer'].includes(phase);
+            const old = attached ? await f.confirmAuth() : undefined;
+            if (phase === 'retry') old.next(snap({ enabled: true }));
+            if (phase === 'retry timer') old.fail();
+            received.length = 0;
+
+            // Change the live property without dispatching its event yet.
+            const offline = condition === 'offline';
+            const target = offline ? f.win : f.win.document;
+            const event = offline ? 'offline' : 'visibilitychange';
+            if (offline) f.win.navigator.onLine = false;
+            else f.win.document.visibilityState = 'hidden';
+
+            if (phase === 'snapshot') old.next(snap({ enabled: true }));
+            if (phase === 'auth') f.authCallbacks[0](null);
+            if (phase === 'import') finishImport(f.firebase);
+            if (phase === 'retry') f.store.retry();
+            if (phase === 'retry timer') vi.advanceTimersByTime(5000);
+            await f.flush();
+            expect(received.every(snapshot => !snapshot.enabled)).toBe(true);
+            expect(f.store.getSnapshot()).toMatchObject({ state: 'checking', enabled: false });
+            expect(f.load).toHaveBeenCalledTimes(1);
+            expect(f.firebase.onAuthStateChanged).toHaveBeenCalledTimes(phase === 'import' ? 0 : 1);
+            expect(f.firebase.onSnapshot).toHaveBeenCalledTimes(attached ? 1 : 0);
+            if (old) expect(old.stop).toHaveBeenCalledTimes(1);
+            expect(vi.getTimerCount()).toBe(0);
+
+            const suspended = f.store.getSnapshot();
+            target.dispatchEvent(new Event(event));
+            f.store.retry();
+            expect(f.store.getSnapshot()).toBe(suspended);
+            expect(f.load).toHaveBeenCalledTimes(1);
+
+            if (offline) f.win.navigator.onLine = true;
+            else f.win.document.visibilityState = 'visible';
+            target.dispatchEvent(new Event(offline ? 'online' : event));
+            const fresh = await f.confirmAuth();
+            expect(f.load).toHaveBeenCalledTimes(2);
+            expect(f.firebase.onSnapshot).toHaveBeenCalledTimes(attached ? 2 : 1);
+            old?.next(snap({ enabled: true }));
+            old?.fail();
+            expect(f.store.getSnapshot()).toMatchObject({ state: 'checking', enabled: false });
+            fresh.next(snap({ enabled: true }));
+            expect(f.store.getSnapshot().enabled).toBe(true);
+            stop();
+            expect(fresh.stop).toHaveBeenCalledTimes(1);
+            expect(vi.getTimerCount()).toBe(0);
+        }
+    );
+
     it('checks the live UID, all visibility conditions and persisted restoration', async () => {
         const f = fixture(), stop = f.store.subscribe(vi.fn());
         const old = await f.confirmAuth();

@@ -26,7 +26,7 @@ export function decodeFeesConfig(snapshot) {
 
 // The transport reports (decoded policy, server confirmation) and registers
 // each cleanup as soon as it has a handle, even if its attempt has retired.
-export function createFeesConfigStore({ watchEligibility, connect }) {
+export function createFeesConfigStore({ watchEligibility, isEligible = () => true, connect }) {
     const subscribers = new Set();
     let snapshot = Object.freeze({ ...off('checking'), revision: 0 });
     let lifetime, attempt, retryTimer, generation = 0;
@@ -62,10 +62,20 @@ export function createFeesConfigStore({ watchEligibility, connect }) {
         else start();
     }
 
+    function eligibleNow() {
+        if (!lifetime?.eligible) return false;
+        if (isEligible()) return true;
+        // Browser properties can change before our lifecycle handler runs.
+        lifetime.eligible = false;
+        reset('checking');
+        return false;
+    }
+
     function start() {
+        if (!eligibleNow()) return;
         const owner = { cleanups: [], deadline: Infinity, timer: undefined };
         attempt = owner;
-        const owns = () => attempt === owner && lifetime?.eligible;
+        const owns = () => attempt === owner && eligibleNow();
         function fail() {
             if (owns()) reset('unavailable', { delayed: true });
         }
@@ -131,35 +141,39 @@ export function createFeesConfigStore({ watchEligibility, connect }) {
 
     return Object.freeze({
         subscribe, getSnapshot: () => snapshot,
-        retry: () => { if (lifetime?.eligible) reset('checking'); }
+        retry: () => { if (eligibleNow()) reset('checking'); }
     });
 }
 
-function watchBrowser(win, change) {
+function browserEligibility(win) {
     let shown = true;
-    const update = (restored = false) => change(
-        shown && win.navigator.onLine === true && win.document.visibilityState === 'visible', restored
-    );
-    const refresh = () => update();
-    const hide = () => { shown = false; update(); };
-    const show = event => {
-        if (shown && !event.persisted) return;
+    const isEligible = () => shown && win?.navigator.onLine === true && win.document.visibilityState === 'visible';
+    function watchEligibility(change) {
+        if (!win) return () => {};
         shown = true;
-        update(event.persisted === true);
-    };
-    const handlers = { online: refresh, offline: refresh, pagehide: hide, pageshow: show };
-    for (const [type, handler] of Object.entries(handlers)) win.addEventListener(type, handler);
-    win.document.addEventListener('visibilitychange', refresh);
-    update();
-    return () => {
-        for (const [type, handler] of Object.entries(handlers)) win.removeEventListener(type, handler);
-        win.document.removeEventListener('visibilitychange', refresh);
-    };
+        const update = (restored = false) => change(isEligible(), restored);
+        const refresh = () => update();
+        const hide = () => { shown = false; update(); };
+        const show = event => {
+            if (shown && !event.persisted) return;
+            shown = true;
+            update(event.persisted === true);
+        };
+        const handlers = { online: refresh, offline: refresh, pagehide: hide, pageshow: show };
+        for (const [type, handler] of Object.entries(handlers)) win.addEventListener(type, handler);
+        win.document.addEventListener('visibilitychange', refresh);
+        update();
+        return () => {
+            for (const [type, handler] of Object.entries(handlers)) win.removeEventListener(type, handler);
+            win.document.removeEventListener('visibilitychange', refresh);
+        };
+    }
+    return { watchEligibility, isEligible };
 }
 
 export function createBrowserFeesConfigStore(win, load = async () => (await import('./firebase.js?v=4433198')).firebaseReadTransport) {
     return createFeesConfigStore({
-        watchEligibility: change => win ? watchBrowser(win, change) : () => {},
+        ...browserEligibility(win),
         async connect(work) {
             const sdk = await load();
             if (!work.live()) return;
