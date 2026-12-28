@@ -290,8 +290,8 @@ describe('live game overlay page', () => {
         expect(source).toContain("params.demo === '1'");
         expect(source).toContain("params.replay === 'true'");
         expect(source).toContain('startDemoReplayMode');
-        expect(source).toContain("return import('./db.js?v=4433227')");
-        expect(source).toContain("import('./live-game-state.js?v=74')");
+        expect(source).toContain("return import('./db.js?v=4433228')");
+        expect(source).toContain("import('./live-game-state.js?v=75')");
         expect(source).toContain('stateTools.applyResetEventState');
         expect(source).toContain('reconcileOverlayLiveEvents');
         expect(source).toContain("from './live-game-overlay-model.js?v=38'");
@@ -308,7 +308,7 @@ describe('live game overlay page', () => {
         expect(source).toContain('database.subscribeReactions');
         expect(source).toContain('getOverlayLiveClockMs');
         expect(source).toContain('syncLiveClockAnchor');
-        expect(source).toContain("import('./auth.js?v=4433231')");
+        expect(source).toContain("import('./auth.js?v=4433232')");
         expect(source).toContain("import('./live-game-chat.js?v=4')");
         expect(currentLiveGameSource).toContain("from './live-game-overlay-model.js?v=38'");
         expect(currentLiveGameSource).toContain("from './live-game-video.js?v=443322'");
@@ -347,7 +347,7 @@ describe('live game overlay page', () => {
         expect(source).not.toContain('trackViewerPresence(');
         expect(source).toContain('sendChatReaction');
         expect(source).toContain("from './game-share-links.js?v=2'");
-        expect(source).toContain("from './utils.js?v=443402'");
+        expect(source).toContain("from './utils.js?v=443403'");
         expect(source).toContain("from './live-game-announcer.js?v=2'");
         expect(source).toContain("import('./team-entitlements.js?v=11')");
         expect(source).toContain('isRecordedReplayTeamPassGateEnabled');

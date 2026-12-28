@@ -83,6 +83,17 @@ describe('linked Final SDK writer', () => {
         }
     });
 
+    it('rejects invalid date strings and treats the same timestamp as unchanged', async () => {
+        const { open, saveFinalSchedulePair, rows, state } = setup();
+        const date = '2026-12-31T23:15:00-05:00';
+        rows[0].date = Timestamp.fromDate(new Date(date));
+        const baseline = await open();
+        await expect(saveFinalSchedulePair(baseline, { date: 'not a date', location: 'Changed' }))
+            .rejects.toMatchObject(failure);
+        expect(await saveFinalSchedulePair(baseline, { date })).toBe('unchanged');
+        expect(state.writes).toEqual([]);
+    });
+
     it('accepts the organization shape from either side but pins the home hint', async () => {
         const { open, saveFinalSchedulePair, rows } = setup();
         rows[0].sharedScheduleSourceTeamId = teams[0];

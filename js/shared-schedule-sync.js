@@ -165,7 +165,14 @@ function projectFinalEdit(patch, source, Timestamp, deleteField) {
       : key === 'tournament' ? plainMap(value)
       : undefined;
     requirePair(valid !== undefined && (value === null || valid));
-    return [key, cloneEdit(value, Timestamp)];
+    // Schedule range queries use Timestamp bounds, so never persist a date string.
+    const edit = cloneEdit(value, Timestamp);
+    if (key === 'date' && typeof edit === 'string') {
+      const date = new Date(edit);
+      requirePair(Number.isFinite(date.getTime()));
+      return [key, Timestamp.fromDate(date)];
+    }
+    return [key, edit];
   }).filter(([key, value]) => !sameField(source, { [key]: value }, key, Timestamp)
     // Null stored on a mirror is still present when clearing it from that side.
     || (key === 'tournament' && value === null && Object.hasOwn(source, key)));

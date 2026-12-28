@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
-import { deleteField, doc, getDoc, runTransaction, setDoc, Timestamp, updateDoc } from 'firebase/firestore';
+import { collection, deleteField, doc, getDoc, getDocs, query, runTransaction, setDoc, Timestamp, updateDoc, where } from 'firebase/firestore';
 import { createFinalSchedulePairWriter } from '../../js/shared-schedule-sync.js';
 
 const teams = ['final-alpha', 'final-beta'];
@@ -48,7 +48,7 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('linked Finals under exist
             currentUser: () => user, gameRef: (team, game) => doc(db, 'teams', team, 'games', game),
             transact: run => runTransaction(db, run), Timestamp, deleteField
         });
-        return { open: i => openFinalSchedulePair(teams[i], games[i]), save: saveFinalSchedulePair };
+        return { db, open: i => openFinalSchedulePair(teams[i], games[i]), save: saveFinalSchedulePair };
     }
 
     async function readback(expected) {
@@ -71,6 +71,22 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('linked Finals under exist
                 if (i === j) delete expected.tournament;
                 return expected;
             }));
+        }
+    }, 30_000);
+
+    it('keeps both Finals discoverable by timestamp range after a string date edit', async () => {
+        await seed(['owner', 'owner'], 'owner');
+        const { db, open, save } = session('owner');
+        const date = '2026-12-31T23:15:00-05:00';
+        const timestamp = Timestamp.fromDate(new Date('2027-01-01T04:15:00Z'));
+        expect(await save(await open(1), { date })).toBe('confirmed');
+        for (let i = 0; i < 2; i++) {
+            const matches = await getDocs(query(collection(db, 'teams', teams[i], 'games'),
+                where('date', '>=', Timestamp.fromMillis(timestamp.toMillis() - 1000)),
+                where('date', '<=', Timestamp.fromMillis(timestamp.toMillis() + 1000))));
+            expect(matches.docs.map(game => [game.id, game.data()])).toEqual([
+                [games[i], { ...fixtures[i], date: timestamp }]
+            ]);
         }
     }, 30_000);
 
