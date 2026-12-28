@@ -38,7 +38,7 @@ describe.each([true, false])('badge handoff with isHome=%s', isHome => {
         const game = { isHome, opponent: 'Bears', opponentTeamPhoto: 'bears.png', homeScore: 3, awayScore: 7 };
         const element = () => ({ textContent: '', classList: { add() {}, remove() {} } });
         const els = { homeTeamName: element(), awayTeamName: element(), homeTeamPhoto: element(), awayTeamPhoto: element() };
-        new Function('state', 'els', 'resolveOpponentDisplayName', 'updateShareButton', 'getTeamScorePair', `${extract(viewer, 'renderGameInfo', 'renderScoreboard')}; renderGameInfo();`)({team, game}, els, g => g.opponent, () => {}, getTeamScorePair);
+        new Function('state', 'els', 'resolveOpponentDisplayName', 'updateShareButton', 'getTeamScorePair', `${extract(viewer, 'isManagedTeamInAwaySlot', 'renderScoreboard')}; renderGameInfo();`)({team, game}, els, g => g.opponent, () => {}, getTeamScorePair);
         expect(els.homeTeamName.textContent).toBe(isHome ? 'Tigers' : 'Bears');
         expect(els.awayTeamPhoto.src).toBe(isHome ? 'bears.png' : 'tigers.png');
         const overlay = createOverlayState({ team, game });
