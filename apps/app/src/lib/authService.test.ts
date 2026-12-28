@@ -2721,3 +2721,100 @@ function installIndexedDbMock() {
     value: indexedDB
   });
 }
+
+describe('packet session lifecycle', () => {
+  const key = 'allplays-native-auth-session';
+  const user = { uid: 'u', getIdToken: vi.fn().mockResolvedValue('sdk') };
+  const store = (data = {}) => localStorage.setItem(key, JSON.stringify({ ...user, provider: 'native-plugin', ...data }));
+  beforeEach(() => {
+    vi.resetModules();
+    authState.currentUser = null;
+    vi.mocked(Capacitor.isNativePlatform).mockReturnValue(true);
+    authObserverMocks.onAuthStateChanged.mockReset().mockReturnValue(vi.fn());
+    nativeAuthenticationMocks.getCurrentUser.mockReset().mockResolvedValue({ user });
+    nativeAuthenticationMocks.getIdToken.mockReset().mockResolvedValue({ token: 'plugin' });
+    nativeAuthenticationMocks.addListener.mockReset().mockResolvedValue({});
+  });
+  afterEach(() => {
+    localStorage.clear();
+    vi.unstubAllGlobals();
+  });
+
+  it('tracks SDK identity once, independent of overlapping observers and failed cleanup', async () => {
+    const a = await import('./authService');
+    expect(() => a.capturePacketSession('u')).toThrow();
+    authState.currentUser = user as never;
+    store({ uid: 'other' });
+    expect(() => a.capturePacketSession('u')).toThrow();
+    localStorage.clear();
+    const session = a.capturePacketSession('u');
+    const observer = authObserverMocks.onAuthStateChanged.mock.calls[0][1];
+    observer(user);
+    const stop = [a.observeFirebaseUser(vi.fn()), a.observeFirebaseUser(vi.fn())];
+    expect(await a.packetToken(session, false, vi.fn())).toBe('sdk');
+    stop.forEach((unsubscribe) => unsubscribe());
+    observer(null);
+    observer(user);
+    expect(() => a.assertPacketSession(session)).toThrow();
+    webAuthRuntimeMocks.signOut.mockRejectedValueOnce(Error());
+    const cleanup = a.signOut();
+    expect(() => a.capturePacketSession('u')).toThrow();
+    await cleanup;
+    expect(() => a.capturePacketSession('u')).toThrow();
+    observer(user);
+    expect(() => a.capturePacketSession('u')).toThrow();
+    observer((authState.currentUser = { ...user } as never));
+    expect(a.capturePacketSession('u').uid).toBe('u');
+  });
+
+  it('pins plugin credentials, not mutable metadata, and checks retirement after listener registration', async () => {
+    const a = await import('./authService');
+    store();
+    let finish!: () => void;
+    nativeAuthenticationMocks.addListener.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    const session = a.capturePacketSession('u');
+    expect(() => a.assertPacketSession(session, true)).toThrow();
+    store({ emailVerified: true });
+    a.assertPacketSession(session);
+    const pending = a.packetToken(session, true, vi.fn());
+    await a.signOut();
+    finish();
+    await expect(pending).rejects.toThrow();
+    expect(nativeAuthenticationMocks.getIdToken).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('uses the plugin and retires on same-account login (dual: %s)', async (dual) => {
+    const a = await import('./authService');
+    if (dual) authState.currentUser = user as never;
+    store();
+    const s = a.capturePacketSession('u');
+    expect(await a.packetToken(s, true, vi.fn())).toBe('plugin');
+    nativeAuthenticationMocks.signInWithApple.mockResolvedValueOnce({ user });
+    let retired = false;
+    nativeAuthenticationMocks.getCurrentUser.mockImplementationOnce(async () => {
+      try { a.assertPacketSession(s); } catch { retired = true; }
+      return { user };
+    });
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(Error()));
+    await a.signInWithAppleAccount().catch(() => undefined);
+    expect(retired).toBe(true);
+    expect(() => a.assertPacketSession(s)).toThrow();
+  });
+
+  it.each(['signout', 'expired', 'mismatch', 'stable'])('guards volatile refresh: %s', async (mode) => {
+    const a = await import('./authService');
+    store({ provider: 'rest', idToken: 'old', refreshToken: 'test', expirationTime: Date.now() + 120000 });
+    const s = a.capturePacketSession('u');
+    let expired = false;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      if (mode === 'signout') await a.signOut();
+      expired = mode === 'expired';
+      return { ok: true, json: async () => ({ user_id: mode === 'mismatch' ? 'v' : 'u', id_token: 'new' }) };
+    }));
+    const result = a.packetToken(s, true, () => { if (expired) throw Error(); });
+    if (mode === 'stable') await expect(result).resolves.toBe('new');
+    else await expect(result).rejects.toThrow();
+    if (mode === 'signout') expect(localStorage.getItem(key)).toBeNull();
+    else expect(await a.getNativeAuthIdToken()).toBe(mode === 'stable' ? 'new' : 'old');
+  });
+});

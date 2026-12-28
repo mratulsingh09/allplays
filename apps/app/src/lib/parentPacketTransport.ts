@@ -1,0 +1,140 @@
+import { assertPacketSession, firebaseAuth, packetToken, type PacketSession } from './authService';
+import { getPrimaryAppCheckHeaders } from './adapters/legacyFirebaseAppCheck';
+import * as db from './adapters/legacyScheduleDb';
+import type { FirestoreValue } from './firestore/types';
+import { decodeFirestoreFields } from './firestore/mappers';
+
+type Target = Readonly<{ teamId: string; sessionId: string; childId: string }>;
+type Payload = { parentUserId: string; childId: string; parentName?: string | null; childName?: string | null };
+type Check = () => void;
+
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function validValue(value: unknown): boolean {
+  if (!record(value) || Object.keys(value).length !== 1) return false;
+  const [[type, v]] = Object.entries(value);
+  switch (type) {
+    case 'mapValue': return record(v) && (v.fields === undefined || validFields(v.fields));
+    case 'arrayValue': return record(v) && (v.values === undefined || (Array.isArray(v.values) && v.values.every(validValue)));
+    case 'nullValue': return v === null || v === 'NULL_VALUE';
+    case 'booleanValue': return typeof v === 'boolean';
+    case 'doubleValue': return typeof v === 'number' || ['NaN', 'Infinity', '-Infinity'].includes(String(v));
+    case 'geoPointValue': return record(v);
+    case 'timestampValue': return typeof v === 'string' && Number.isFinite(Date.parse(v));
+    default: return ['integerValue', 'bytesValue', 'referenceValue', 'stringValue'].includes(type) && typeof v === 'string';
+  }
+}
+
+function validFields(fields: unknown): fields is Record<string, FirestoreValue> {
+  return record(fields) && !Object.hasOwnProperty.call(fields, '__proto__') && Object.values(fields).every(validValue);
+}
+
+function mergeBody(data: Payload) {
+  const now = { timestampValue: new Date().toISOString() };
+  const fields = {
+    parentUserId: { stringValue: data.parentUserId },
+    parentName: { stringValue: data.parentName },
+    childId: { stringValue: data.childId },
+    childName: data.childName ? { stringValue: data.childName } : { nullValue: 'NULL_VALUE' },
+    status: { stringValue: 'completed' }, completedAt: now, updatedAt: now
+  };
+  const mask = new URLSearchParams();
+  for (const key of Object.keys(fields)) mask.append('updateMask.fieldPaths', key);
+  return { query: '?' + mask, body: JSON.stringify({ fields }) };
+}
+
+async function native(s: PacketSession, check: Check, target?: Target, data?: Payload) {
+  const project = firebaseAuth.app?.options?.projectId;
+  if (!project) throw Error('Missing project');
+  const id = target ? s.uid + '__' + target.childId : s.uid;
+  const parts = target ? ['teams', target.teamId, 'practiceSessions', target.sessionId, 'packetCompletions', id] : ['users', id];
+  const base = 'projects/' + encodeURIComponent(project) + '/databases/(default)/documents/';
+  const name = base + parts.join('/');
+  const { query, body } = data ? mergeBody(data) : { query: '', body: undefined };
+  const requestUrl = 'https://firestore.googleapis.com/v1/' + base + parts.map(encodeURIComponent).join('/') + query;
+  const send = async (force: boolean) => {
+    check();
+    const token = await packetToken(s, force, check);
+    check();
+    if (!token) throw Error('Missing packet token');
+    const headers = await getPrimaryAppCheckHeaders({ Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, requestUrl);
+    check();
+    const response = await fetch(requestUrl, { method: data ? 'PATCH' : 'GET', body, headers, redirect: 'error', cache: 'no-store' });
+    check();
+    if (response.redirected || (response.url && response.url !== requestUrl)) throw Error('Invalid packet response');
+    return response;
+  };
+  let response = await send(!!data);
+  check();
+  if (response.status === 401) response = await send(true);
+  check();
+  const doc = await response.json();
+  check();
+  if (!record(doc)) throw Error('Invalid packet response');
+  if (!response.ok) {
+    const e = doc.error;
+    // Match the isolated Firestore document error, never a generic endpoint 404.
+    if (!data && response.status === 404 && record(e) && e.code === 404 && e.status === 'NOT_FOUND' &&
+      e.message === 'Document (' + name + ') not found.' && (e.resourceName === undefined || e.resourceName === name) &&
+      (e.details === undefined || (Array.isArray(e.details) && e.details.every(d =>
+        record(d) && (d.resourceName === undefined || d.resourceName === name))))) return null;
+    throw Error('Packet request failed');
+  }
+  if (response.status !== 200 || 'error' in doc || doc.name !== name || !validFields(doc.fields)) throw Error('Invalid packet document');
+  const f = doc.fields;
+  if (target && (f.parentUserId?.stringValue !== s.uid || f.childId?.stringValue !== target.childId || f.status?.stringValue !== 'completed')) {
+    throw Error('Invalid packet status');
+  }
+  const row = decodeFirestoreFields(f);
+  if (data && (row.parentName !== data.parentName || row.childName !== data.childName || !f.completedAt?.timestampValue || !f.updatedAt?.timestampValue)) {
+    throw Error('Unconfirmed packet write');
+  }
+  return target ? { ...row, id } : row;
+}
+
+function transport(sdk: boolean) {
+  async function run<T>(s: PacketSession, op: (check: Check) => Promise<T>) {
+    let end = Date.now() + 15000;
+    let timer: number | undefined;
+    const check = () => {
+      assertPacketSession(s, sdk);
+      if (Date.now() >= end) throw Error('Packet request timed out');
+    };
+    check();
+    try {
+      const timeout = new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => {
+          end = 0;
+          reject(Error('Packet request timed out'));
+        }, 15000);
+      });
+      return await Promise.race([op(check), timeout]);
+    } finally {
+      window.clearTimeout(timer);
+      check();
+    }
+  }
+  function scope(s: PacketSession, { teamId, sessionId, childId }: Target) {
+    if (![s.uid, teamId, sessionId, childId].every(db.validPacketId)) throw Error('Invalid packet scope');
+    return { teamId, sessionId, childId };
+  }
+  return {
+    profile: (s: PacketSession) => run(s, check => sdk ? db.getConfirmedPacketProfile(s.uid) : native(s, check)),
+    async read(s: PacketSession, target: Target) {
+      const t = scope(s, target);
+      return run(s, check => sdk ? db.getParentPracticePacketCompletion(t.teamId, t.sessionId, s.uid, t.childId) : native(s, check, t));
+    },
+    async write(s: PacketSession, target: Target, payload: Payload) {
+      const t = scope(s, target);
+      if (payload.parentUserId !== s.uid || payload.childId !== t.childId) throw Error('Invalid packet owner');
+      const data = { parentUserId: s.uid, childId: t.childId, parentName: payload.parentName || 'Parent', childName: payload.childName || null };
+      if (typeof data.parentName !== 'string' || (data.childName !== null && typeof data.childName !== 'string')) throw Error('Invalid packet names');
+      await run(s, check => sdk ? db.upsertPracticePacketCompletion(t.teamId, t.sessionId, data) : native(s, check, t, data));
+    }
+  };
+}
+
+export const sdkPackets = transport(true);
+export const nativePackets = transport(false);
