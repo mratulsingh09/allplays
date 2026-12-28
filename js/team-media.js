@@ -1,4 +1,4 @@
-import { checkAuth } from './auth.js?v=4433230';
+import { checkAuth } from './auth.js?v=4433231';
 import {
     getDelegatedTeamContext,
     getTeamMediaFolders,
