@@ -154,6 +154,32 @@ describe('AcceptInvite', () => {
     expect(screen.getByRole('link', { name: 'Back to sign in' })).toHaveAttribute('href', '/auth');
   });
 
+  it('does not redeem or navigate if the email sign-in link finishes after a route change', async () => {
+    const signedOut = { ...auth, user: null };
+    authServiceMocks.isEmailLink.mockReturnValueOnce(true);
+    let complete!: (result: object) => void;
+    authServiceMocks.completeEmailLink.mockImplementationOnce(() => new Promise((resolve) => { complete = resolve; }));
+    window.history.replaceState(null, '', '/app/#/accept-invite?code=ABCDEFGH');
+    render(
+      <HashRouter>
+        <Routes>
+          <Route path="/accept-invite" element={<AcceptInvite auth={signedOut} />} />
+          <Route path="/reset-password" element={<div>Reset route</div>} />
+        </Routes>
+      </HashRouter>
+    );
+    fireEvent.change(await screen.findByPlaceholderText('you@example.com'), { target: { value: 'parent@example.com' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Continue$/ }));
+    expect(await screen.findByText('Completing sign-in link...')).toBeVisible();
+
+    window.location.hash = '#/reset-password';
+    await screen.findByText('Reset route');
+    await act(async () => complete({ user: auth.user }));
+    expect(authServiceMocks.redeemInviteForUser).not.toHaveBeenCalled();
+    expect(authServiceMocks.clearPendingInvite).not.toHaveBeenCalled();
+    expect(screen.getByText('Reset route')).toBeVisible();
+  });
+
   it('shows signed-in invite success before redirecting to the destination route', async () => {
     renderAcceptInvite();
 
@@ -170,7 +196,9 @@ describe('AcceptInvite', () => {
       userId: 'user-1',
       code: 'ABCDEFGH',
       email: 'parent@example.com',
-      refresh: auth.refresh
+      refresh: auth.refresh,
+      isCurrent: expect.any(Function),
+      shouldClearPending: expect.any(Function)
     });
     expect(inviteRedemptionMocks.redeemSignedInInvite).toHaveBeenCalledTimes(1);
   });
