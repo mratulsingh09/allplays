@@ -73,6 +73,11 @@ Pass the initiating game path, UID, reset epoch and result with its original
 orientation and summary metadata; a matching result is reconciliation, not a
 new commit or proof of write permission. Existing callers do not opt in yet.
 
+Basketball can opt in separately with `liveEventContext`: pass one frozen v1
+event without `createdAt` and bind it to the initiating scorer, active game
+session and epoch. An exact match acknowledges the immutable row without a
+write; this helper is not wired into the tracker yet.
+
 The default-off final score correction callables only support direct, unlinked games
 and bind short-lived revisions to both document versions. If a save result is
 uncertain, begin again to read the committed score instead of replaying the save.
@@ -123,9 +128,17 @@ it must not become an application-data bypass.
 | Staging scripts | Reproducible static/deploy artifacts | Production credential acquisition | `scripts/stage-pages-bundle.mjs` |
 | Trusted deploy jobs | Artifact verification, OIDC, exact-target deploy | Execution of untrusted PR code | Trusted workflow files |
 
+The disabled Final score correction service checks local eligibility separately from linked score authority. It resolves reciprocal direct game records from stored links, binds the draft to both team and game versions, and commits score fields and existing aliases together without running a separate mirror sync.
+
 The legacy basketball Match Report derives quarter scores from the existing authorized event snapshot; it does not store separate period totals. It omits the table when the snapshot is not current, a required scoring configuration may have changed since the recorded plays, or the quarters cannot independently reconcile with both final scores.
 
+The unused native fees bridge observes the live Capacitor transport rather than cached plugin proxies. If exact transport identity is lost, new bindings wait for restoration and old listener cleanup; this adapter does not interpret events or decide checkout policy.
+
+Legacy team creation publishes a per-owner, same-origin browser revision after the team write. The app fences Home and My Teams cache requests with that revision; the marker contains no team data and does not grant access.
+
 ## 4) Reused Patterns
+
+The dormant linked-Final schedule API in `js/db.js` pins both canonical game records in a server transaction. Its session-bound baseline is single-use for a write attempt; an unconfirmed attempt requires a fresh open, not a fallback or replay.
 
 | Pattern | Where found | Why it exists |
 | --- | --- | --- |

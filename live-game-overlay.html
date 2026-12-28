@@ -2805,7 +2805,7 @@
     </section>
 
     <section id="score-bug" class="score-bug" aria-label="Scoreboard">
-      <div class="score-team" data-side="home">
+      <div class="score-team" data-side="home" role="group" aria-labelledby="home-team-name home-score">
         <div class="team-identity">
           <img id="home-team-photo" class="team-photo" alt="" hidden>
           <div>
@@ -2820,7 +2820,7 @@
         <time id="game-clock" class="game-clock" datetime="PT0M0S">--:--</time>
         <span id="clock-unavailable" class="visually-hidden" hidden>Clock unavailable</span>
       </div>
-      <div class="score-team" data-side="away">
+      <div class="score-team" data-side="away" role="group" aria-labelledby="away-team-name away-score">
         <span id="away-score" class="team-score">–</span>
         <div class="team-identity">
           <img id="away-team-photo" class="team-photo" alt="" hidden>
@@ -2875,6 +2875,6 @@
   </main>
 
   <span id="screen-reader-update" class="visually-hidden" aria-live="polite"></span>
-    <script type="module" src="js/live-game-overlay.js?v=102"></script>
+    <script type="module" src="js/live-game-overlay.js?v=104"></script>
 </body>
 </html>

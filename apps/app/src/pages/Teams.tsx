@@ -13,6 +13,7 @@ import { toAppServiceError, type AppServiceError } from '../lib/appErrors';
 import { type ParentHomeModel, type ParentHomeTeam } from '../lib/homeLogic';
 import { loadParentHomeSummary, loadParentTeamsSummaryBootstrap } from '../lib/homeService';
 import { PullToRefresh } from '../components/PullToRefresh';
+import { getAppDataCacheInvalidationToken, getTeamCreateRevision, getTeamsSummaryBootstrapCacheKey, subscribeTeamCreateRevision } from '../lib/appDataCache';
 import { useAsyncOperation } from '../lib/useAsyncOperation';
 import { useRefreshOnResume } from '../lib/useRefreshOnResume';
 import { useShellLayout } from '../lib/useShellLayout';
@@ -90,6 +91,9 @@ export function Teams({ auth }: { auth: AuthState }) {
   const selectedTeamId = searchParams.get('selectedTeamId') || '';
   const requestedWorkflow = searchParams.get('workflow') || '';
   const authUserId = auth.user?.uid || null;
+  const currentAuthUserId = useRef(authUserId);
+  currentAuthUserId.current = authUserId;
+  const startedRevision = useRef<string | null>(null);
   const counts = countLoad?.uid === authUserId ? countLoad.teams : emptyCounts;
   const hasLoadedTeamSummary = Boolean(authUserId) && authUserId === loadedTeamSummaryUserId;
   const hasLoadedTeamDetails = Boolean(authUserId) && authUserId === loadedTeamUserId;
@@ -100,7 +104,7 @@ export function Teams({ auth }: { auth: AuthState }) {
     incompleteTeamList && hasLoadedTeamDetails ? 'Could not confirm the full team list. Refresh teams to try again.' : ''
   );
 
-  const loadTeams = async ({ showLoading = false } = {}) => {
+  const loadTeams = async ({ showLoading = false, force = true } = {}) => {
     const user = auth.user;
     if (!user) return;
     const loadId = activeLoadIdRef.current + 1;
@@ -111,7 +115,18 @@ export function Teams({ auth }: { auth: AuthState }) {
     // Share pending discovery within this load, never across refreshes.
     const countUser = { ...user };
     const confirmed = new Map<string, object>();
-    const current = () => activeLoadIdRef.current === loadId;
+    const key = getTeamsSummaryBootstrapCacheKey(user.uid);
+    startedRevision.current = getTeamCreateRevision(user.uid);
+    const token = getAppDataCacheInvalidationToken(key);
+    const active = () => activeLoadIdRef.current === loadId && currentAuthUserId.current === user.uid;
+    const current = () => active() && getAppDataCacheInvalidationToken(key) === token;
+    const restartIfObsolete = () => {
+      if (active() && !current()) {
+        // This also handles bootstrap invalidating itself as staff membership
+        // settles. A normal lookup avoids repeatedly forcing that discovery.
+        void loadTeams({ showLoading, force: false });
+      }
+    };
     for (const lane of Object.values(countQueue.current)) lane.pending = [];
     setCountLoad({ uid: user.uid, id: loadId, teams: emptyCounts });
 
@@ -163,7 +178,7 @@ export function Teams({ auth }: { auth: AuthState }) {
     let hasStreamedTeams = false;
     let discoveryIncomplete = false;
     const applyTeamSummary = (fastHome: ParentHomeModel, preserveExisting = false) => {
-      if (loadId !== activeLoadIdRef.current) return;
+      if (!current()) return;
       confirmCounts(fastHome.teams, !preserveExisting);
       hasStreamedTeams = hasStreamedTeams || fastHome.teams.length > 0;
       setHome((current) => preserveExisting ? mergeStreamedTeamSummary(current, fastHome) : fastHome);
@@ -174,7 +189,7 @@ export function Teams({ auth }: { auth: AuthState }) {
       async () => {
         let streamOpen = true;
         const bootstrap = await loadParentTeamsSummaryBootstrap(user, {
-          force: true,
+          force,
           onPartial: (partialHome) => {
             if (streamOpen) applyTeamSummary(partialHome, true);
           }
@@ -192,9 +207,10 @@ export function Teams({ auth }: { auth: AuthState }) {
         ignoreStale: true,
         rethrow: false,
         getErrorMessage: (loadError) => getTeamsLoadErrorMessage(toAppServiceError(loadError, 'Unable to load teams.'), hasExistingTeams),
+        shouldHandleError: current,
         onSuccess: applyTeamSummary,
         onError: (loadError) => {
-          if (loadId !== activeLoadIdRef.current) return;
+          if (!current()) return;
           const appError = toAppServiceError(loadError, 'Unable to load teams.');
           setTeamsLoadError(appError);
           if (!hasExistingTeams && !hasStreamedTeams) {
@@ -205,21 +221,28 @@ export function Teams({ auth }: { auth: AuthState }) {
         }
       }
     );
-    if (!fastHome || loadId !== activeLoadIdRef.current) return;
+    if (!current()) {
+      restartIfObsolete();
+      return;
+    }
+    if (!fastHome) return;
 
     const hasFastTeams = fastHome.teams.length > 0;
     await runTeamEnrichmentLoad(
-      () => loadParentHomeSummary(user, {
-        force: true,
-        scheduleScope: teamSummaryBootstrap?.scheduleScope
-      }),
+      async () => {
+        if (!current()) return null;
+        return loadParentHomeSummary(user, {
+          force: true,
+          scheduleScope: teamSummaryBootstrap?.scheduleScope
+        });
+      },
       {
         ignoreStale: true,
         rethrow: false,
-        shouldHandleError: () => loadId === activeLoadIdRef.current,
+        shouldHandleError: current,
         getErrorMessage: (enrichError) => getTeamsLoadErrorMessage(toAppServiceError(enrichError, 'Unable to load teams.'), true),
         onSuccess: (enrichedHome) => {
-          if (loadId !== activeLoadIdRef.current) return;
+          if (!enrichedHome || !current()) return;
           confirmCounts(enrichedHome.teams);
           setHome((current) => mergeTeamSummary(current, enrichedHome));
           if (discoveryIncomplete || enrichedHome.isPartial) {
@@ -232,7 +255,7 @@ export function Teams({ auth }: { auth: AuthState }) {
           setTeamsLoadError(null);
         },
         onError: (enrichError) => {
-          if (loadId !== activeLoadIdRef.current) return;
+          if (!current()) return;
           const appError = toAppServiceError(enrichError, 'Unable to load teams.');
           if (!hasExistingTeams && !hasFastTeams) {
             clearTeamEnrichmentError();
@@ -243,6 +266,7 @@ export function Teams({ auth }: { auth: AuthState }) {
         }
       }
     );
+    restartIfObsolete();
   };
 
   useEffect(() => {
@@ -250,10 +274,17 @@ export function Teams({ auth }: { auth: AuthState }) {
       hasStartedInitialTeamLoadRef.current = false;
       return;
     }
+    const uid = auth.user.uid;
+    const unsubscribe = subscribeTeamCreateRevision(uid, (revision) => {
+      if (currentAuthUserId.current === uid && startedRevision.current !== revision) {
+        void loadTeams({ force: false });
+      }
+    });
     const queue = countQueue.current;
     hasStartedInitialTeamLoadRef.current = true;
     loadTeams({ showLoading: true });
     return () => {
+      unsubscribe();
       activeLoadIdRef.current += 1;
       for (const lane of Object.values(queue)) lane.pending = [];
     };

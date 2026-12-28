@@ -50,7 +50,7 @@ describe('dashboard chat unread wiring', () => {
         expect(authSessionCacheJs).not.toMatch(/\buser\.email\s*=(?!=)/);
         expect(html).not.toContain('profile.email');
         expect(html).not.toContain('user.email = profile.email;');
-        expect(html).toContain("import { loadDashboardTeams } from './js/dashboard-team-load.js?v=8';");
+        expect(html).toContain("import { loadDashboardTeams } from './js/dashboard-team-load.js?v=10';");
         expect(html).toContain('includeAllTeams: user.isAdmin === true');
         expect(html).not.toContain('getUserTeamsWithAccess(');
         expect(html).not.toContain('getUserTeamsWithAccess(user.uid, user.email || profile?.email)');

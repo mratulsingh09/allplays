@@ -29,6 +29,7 @@ import {
 import { commitStandardTrackerFinishData, resetStandardTrackerData } from '../../js/track-finish.js';
 
 import { persistLiveAggregateSnapshot, persistLiveEpochWrites } from '../../js/live-aggregate-persistence.js';
+import { buildResumeLogFromLiveEvents } from '../../js/live-tracker-resume.js';
 
 const rules = readFileSync(new URL('../../firestore.rules', import.meta.url), 'utf8');
 
@@ -889,12 +890,20 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('public canonical Firestor
         const options = { db, gameRef, expectedEpoch: '', runTransaction, finishContext };
         const event = (suffix, data = { points: 2 }, replay = false) => persistLiveEpochWrites({ ...options,
             finishContext: { ...finishContext, replay }, writes: [{ kind: 'set', ref: ref(suffix), data }] });
+        const intent = id => ({ eventId: id, type: 'stat', playerId: 'p1', statKey: 'pts', value: 2, homeScore: 0, awayScore: 2,
+            createdBy: uid, actorUid: uid, clientCreatedAt: '2026-01-01T00:00:00.000Z',
+            liveStatsVersion: 1, liveStatsEpoch: '', description: 'Play '.repeat(100),
+            lineup: ['p1', 'p2'], video: { offset: 5 } });
+        const immutable = (id, data = intent(id), run = runTransaction, mode = 'finish') => persistLiveEpochWrites({
+            db: gameRef.firestore, gameRef, expectedEpoch: '', runTransaction: run, liveEventContext: { ...finishContext, mode },
+            writes: [{ kind: 'set', ref: ref(`liveEvents/${id}`), data }]
+        });
         const total = (privatePayload = null, replay = false) => persistLiveAggregateSnapshot({ ...options,
             finishContext: { ...finishContext, replay }, statsRef: ref('aggregatedStats/p1'),
             privateRef: ref('privatePlayerStats/p1'), payload: { stats: { pts: 2 } }, privatePayload });
         const final = (replay = false, run = runTransaction) => persistLiveEpochWrites({ ...options, runTransaction: run,
             finishContext: { ...finishContext, phase: 'final', replay }, writes: [{ kind: 'update', ref: gameRef }] });
-        return { gameRef, ref, event, total, final };
+        return { gameRef, ref, event, total, final, intent, immutable };
     }
 
     it.each(['scorekeeper-1', 'parent-1', 'second-parent', 'owner-1', 'team-admin-1', 'assistant-1'])(
@@ -921,6 +930,26 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('public canonical Firestor
                 expect((await getDocFromServer(owner.ref(suffix))).data()).toEqual({ points: 2, ...meta });
             }
             await assertFails(live.event('liveEvents/new'));
+            const id = 'frozen-play', payload = live.intent(id);
+            const interrupted = new Error('Lost response');
+            await expect(live.immutable(id, payload, async (db, callback) => {
+                await runTransaction(db, callback);
+                throw interrupted;
+            })).rejects.toBe(interrupted);
+            const play = owner.ref(`liveEvents/${id}`);
+            const original = (await getDocFromServer(play)).data();
+            expect(original).toEqual({ ...payload, createdAt: expect.any(Timestamp) });
+            expect(await live.immutable(id, JSON.parse(JSON.stringify(payload)), runTransaction, 'standalone'))
+                .toEqual({ outcome: 'details-saved' });
+            expect(await live.immutable(id, { ...payload, video: { offset: 6 } }))
+                .toEqual({ outcome: 'refused', cause: 'event-mismatch' });
+            expect((await getDocFromServer(play)).data()).toEqual(original);
+            const otherGame = liveFinish(authedDb('owner-1'), 'owner-1', gameId === 'game-1' ? 'game-2' : 'game-1');
+            expect((await getDocFromServer(otherGame.ref(`liveEvents/${id}`))).exists()).toBe(false);
+            const rows = (await getDocsFromServer(query(play.parent, limit(20)))).docs;
+            expect(rows.filter(row => row.id === id)).toHaveLength(1);
+            expect(buildResumeLogFromLiveEvents(rows.map(row => row.data()))).toHaveLength(1);
+
             expect(await live.total({ stats: { hidden: 3 } })).toEqual({ outcome: 'details-saved' });
             expect((await getDocFromServer(owner.ref('aggregatedStats/p1'))).data()).toEqual({ keep: 1, stats: { pts: 2 }, ...meta });
             expect((await getDocFromServer(owner.ref('privatePlayerStats/p1'))).data()).toEqual({ stats: { hidden: 3 }, ...meta });
@@ -987,25 +1016,62 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('public canonical Firestor
         expect((await getDocFromServer(winner.ref('liveEvents/late'))).exists()).toBe(false);
     });
 
+    it('rechecks the game on a real immutable event transaction rerun after a competing Final', async () => {
+        const scorer = liveFinish(authedDb('owner-1'), 'owner-1');
+        const winner = liveFinish(authedDb('scorekeeper-2'), 'scorekeeper-2');
+        const outcomes = [];
+        const race = (db, callback) => runTransaction(db, async tx => {
+            const result = await callback(tx);
+            outcomes.push(result.outcome);
+            if (outcomes.length === 1) expect(await winner.final()).toEqual({ outcome: 'committed' });
+            return result;
+        });
+        expect(await scorer.immutable('late', undefined, race)).toEqual({ outcome: 'refused', cause: 'replay-scorer-mismatch' });
+        expect(outcomes).toEqual(['details-saved', 'refused']);
+        expect((await getDocFromServer(scorer.ref('liveEvents/late'))).exists()).toBe(false);
+        expect((await getDocFromServer(scorer.gameRef)).data()).toMatchObject({ awayScore: 2, completedBy: 'scorekeeper-2' });
+    });
+
+    it('separates immutable retry reads from current create grants and terminal decisions', async () => {
+        const uid = 'scorekeeper-1', scorer = liveFinish(authedDb(uid), uid);
+        const owner = liveFinish(authedDb('owner-1'), 'owner-1');
+        const patch = (path, data) => testEnv.withSecurityRulesDisabled(ctx => updateDoc(doc(ctx.firestore(), path), data));
+        expect(await scorer.immutable('saved')).toEqual({ outcome: 'details-saved' });
+        await patch('teams/public-team', { 'teamPermissions.scorekeeping.memberIds': [] });
+        await assertFails(scorer.immutable('saved')); // canonical game read denied
+        await patch(`users/${uid}`, { parentTeamIds: ['public-team'] });
+        expect(await scorer.immutable('saved')).toEqual({ outcome: 'details-saved' });
+        await assertFails(scorer.immutable('absent')); // readable, but create denied
+        expect((await getDocFromServer(owner.ref('liveEvents/absent'))).exists()).toBe(false);
+        await patch(owner.gameRef.path, { trackingEngine: 'diamond-v2' });
+        await assertSucceeds(getDocFromServer(scorer.gameRef));
+        await assertFails(scorer.immutable('saved')); // child read denied, not absence
+        await patch(owner.gameRef.path, { status: 'completed', liveStatus: 'completed',
+            homeScore: 0, awayScore: 2, completedBy: uid, completedAt: Timestamp.fromMillis(1000) });
+        expect(await scorer.immutable('saved')).toEqual({ outcome: 'matched' });
+    });
+
     it('retains Live detail and Final denial without grants and on Badge and Diamond games', async () => {
         const owner = liveFinish(authedDb('owner-1'), 'owner-1');
         for (const uid of ['parent-1', 'self-player', 'videographer-1', 'newcomer', 'other-coach', 'second-parent', 'anonymous']) {
             const db = uid === 'anonymous' ? testEnv.unauthenticatedContext().firestore() : authedDb(uid);
             const actor = liveFinish(db, uid);
             await assertFails(actor.event('events/denied'));
+            await assertFails(actor.immutable('denied'));
             await assertFails(actor.total({ stats: { hidden: 1 } }));
             await assertFails(actor.final());
         }
         for (const protection of [{ badgeScoreControl: true }, { badgeScoreControl: false, trackingEngine: 'diamond-v2' }]) {
             await testEnv.withSecurityRulesDisabled(ctx => updateDoc(doc(ctx.firestore(), owner.gameRef.path), protection));
             await assertFails(owner.event('events/denied'));
+            await assertFails(owner.immutable('denied'));
             await assertFails(owner.total({ stats: { hidden: 1 } }));
             await assertFails(owner.final());
         }
         await testEnv.withSecurityRulesDisabled(async ctx => {
             const db = ctx.firestore();
             expect((await getDocFromServer(doc(db, owner.gameRef.path))).data().status).toBe('scheduled');
-            for (const suffix of ['events/denied', 'aggregatedStats/p1', 'privatePlayerStats/p1']) {
+            for (const suffix of ['events/denied', 'liveEvents/denied', 'aggregatedStats/p1', 'privatePlayerStats/p1']) {
                 expect((await getDocFromServer(doc(db, owner.ref(suffix).path))).exists()).toBe(false);
             }
         });

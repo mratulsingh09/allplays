@@ -112,6 +112,8 @@ function initializeFirebaseAuth(appInstance) {
     }
 }
 
+const readTransportKey = Symbol.for('allplays.firebaseReadTransport.v1');
+
 function initializeFirebaseDb(appInstance) {
     const globalDbKey = '__allplaysFirebaseDb';
     const existingDb = globalThis?.[globalDbKey];
@@ -119,19 +121,25 @@ function initializeFirebaseDb(appInstance) {
         return existingDb;
     }
 
-    try {
-        const firestore = initializeFirestore(appInstance, {
-            localCache: createFirestoreLocalCache()
+    // The raw module and app bundle can have distinct SDK constructors.
+    // Save the read operations and auth from the copy that owns this instance.
+    function share(firestore) {
+        globalThis[readTransportKey] = Object.freeze({
+            db: firestore, doc, onSnapshot, auth, onAuthStateChanged
         });
         globalThis[globalDbKey] = firestore;
         return firestore;
+    }
+
+    try {
+        return share(initializeFirestore(appInstance, {
+            localCache: createFirestoreLocalCache()
+        }));
     } catch (error) {
         const alreadyInitialized = error?.code === 'failed-precondition'
             && String(error?.message || '').includes('initializeFirestore() has already been called');
         if (alreadyInitialized) {
-            const firestore = getFirestore(appInstance);
-            globalThis[globalDbKey] = firestore;
-            return firestore;
+            return share(getFirestore(appInstance));
         }
         throw error;
     }
@@ -139,6 +147,8 @@ function initializeFirebaseDb(appInstance) {
 
 export const auth = initializeFirebaseAuth(app);
 export const db = initializeFirebaseDb(app);
+const sharedReadTransport = globalThis[readTransportKey];
+export const firebaseReadTransport = sharedReadTransport?.db === db ? sharedReadTransport : undefined;
 export const storage = getStorage(app);
 export const functions = getFunctions(app);
 
