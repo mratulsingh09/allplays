@@ -699,6 +699,190 @@ test('notifyGameUpdated sends liveScore notifications and records once-only audi
     }
 });
 
+const finalGame = {
+    status: 'completed',
+    liveStatus: 'completed',
+    homeScore: 6,
+    awayScore: 2,
+    title: 'Weekend game',
+    opponent: 'Tigers',
+    location: 'Field 1',
+    date: '2026-06-20T23:00:00.000Z',
+    timeZone: 'America/Los_Angeles',
+    updatedBy: 'coach-1'
+};
+
+function loadGameUpdateFixture({ teamId = 'team-1', gameId = 'game-1', ...options } = {}) {
+    const categories = { schedule: true, liveScore: true };
+    const fixture = loadNotificationInternals({
+        teamDoc: { ownerId: 'coach-1', adminEmails: [] },
+        parentUserIds: ['parent-1', 'tokenless-1', 'opted-out-1'],
+        indexedTargets: [
+            { uid: 'coach-1', deviceId: 'actor-device', token: 'actor-token', categories },
+            { uid: 'parent-1', deviceId: 'parent-device', token: 'parent-token', categories },
+            { uid: 'opted-out-1', deviceId: 'opted-out-device', token: 'opted-out-token', categories: { schedule: false, liveScore: false } },
+            { uid: 'unrelated-1', deviceId: 'unrelated-device', token: 'unrelated-token', categories }
+        ],
+        preferenceDocs: { [`users/opted-out-1/notificationPreferences/${teamId}`]: { schedule: false, liveScore: false } },
+        teamId,
+        ...options
+    });
+    const ref = fixture.env.firestoreState.doc(`teams/${teamId}/games/${gameId}`);
+    return {
+        ...fixture,
+        update: (before, after) => fixture.moduleExports.notifyGameUpdated(
+            makeChange(ref, before, after), { params: { teamId, gameId } }
+        )
+    };
+}
+
+function assertQuietGameUpdate(result, env) {
+    assert.equal(result, null);
+    assert.equal(env.messagingCalls.length, 0);
+    assert.equal(env.inboxWrites.length, 0);
+    assert.equal(env.auditWrites.length, 0);
+    assert.equal(env.counts.dedupTransactions, 0);
+    assert.equal(env.counts.teamDocGets, 0);
+}
+
+function assertGameUpdateDelivery(result, env, category, title, body) {
+    assert.equal(result?.successCount, 1);
+    assert.equal(env.messagingCalls.length, 1);
+    const [push] = env.messagingCalls;
+    assert.equal(push.data.category, category);
+    assert.deepEqual(push.tokens, ['parent-token']);
+    const expectedInbox = [['parent-1', category]];
+    if (category === 'schedule') expectedInbox.push(['tokenless-1', category]);
+    assert.deepEqual(env.inboxWrites.map(({ uid, value }) => [uid, value.category]).sort(), expectedInbox);
+    assert.deepEqual(env.auditWrites.map(({ value }) => value.category), [category]);
+    if (title) assert.equal(push.title, title);
+    if (body) assert.equal(push.body, body);
+}
+
+test.each([
+    ['source home score', { status: 'live', liveStatus: ' FiNaL ' }, { homeScore: 0 }],
+    ['reciprocal mirror away score', { status: ' CoMpLeTeD ', liveStatus: undefined, homeScore: 2, awayScore: 6 }, { awayScore: 0 }, 'team-2', 'mirror-1'],
+    ['status beats liveStatus', { status: ' FiNaL ', liveStatus: 'live' }, { awayScore: 0 }],
+    ['missing status', { status: undefined, liveStatus: ' CoMpLeTeD ' }, { homeScore: 7 }],
+    ['canonical pair', {}, { homeScore: 7 }],
+    ['normalization alone', { status: ' FiNaL ', liveStatus: ' CoMpLeTeD ' }, { status: 'completed', liveStatus: 'completed' }],
+    ['normalization and correction', { status: 'live', liveStatus: ' FiNaL ' }, { status: 'completed', liveStatus: 'completed', awayScore: 0 }],
+    ['equivalent snapshot values', {}, {}],
+    ['strict flags only', { isCancelled: 'true', deleted: 1, isDeleted: 'true' }, { homeScore: 7 }]
+])('notifyGameUpdated keeps Final %s quiet', async (_label, previous, changes, teamId, gameId) => {
+    const { env, cleanup, update } = loadGameUpdateFixture({ teamId, gameId });
+    try {
+        const before = { ...finalGame, ...previous };
+        assertQuietGameUpdate(await update(before, { ...before, ...changes }), env);
+    } finally {
+        cleanup();
+    }
+});
+
+test.each([
+    [{ date: '2026-06-21T02:00:00.000Z' }, 'Weekend game moved to Sat, Jun 20, 7:00 PM.'],
+    [{ location: 'Field 2' }, 'Weekend game moved to Field 2.'],
+    [{ opponent: 'Bears' }, 'Schedule updated: Weekend game. Tap to review.'],
+    [{ title: 'New matchup' }, 'Schedule updated: New matchup. Tap to review.'],
+    [{ status: 'scheduled' }, 'A team event was updated. Tap to review the latest details.'],
+    [{ status: ' COMPLETED ' }, 'A team event was updated. Tap to review the latest details.'],
+    [{ date: '2026-06-21T02:00:00.000Z', status: 'completed' }, 'Weekend game moved to Sat, Jun 20, 7:00 PM.', { status: 'Final' }]
+])('notifyGameUpdated sends a Final schedule edit for %j with or without a score correction', async (changes, body, previous) => {
+    for (const scoreChanges of [{}, { homeScore: 7 }]) {
+        const { env, cleanup, update } = loadGameUpdateFixture();
+        try {
+            const before = { ...finalGame, ...previous };
+            const result = await update(before, { ...before, ...changes, ...scoreChanges });
+            assertGameUpdateDelivery(result, env, 'schedule', 'Schedule update', body);
+        } finally {
+            cleanup();
+        }
+    }
+});
+
+test.each([
+    [{}, { status: 'cancelled' }, true],
+    [{}, { status: ' CANCELED ' }, true],
+    [{}, { liveStatus: 'cancelled' }],
+    [{}, { status: 'deleted' }],
+    [{}, { liveStatus: ' DELETED ' }],
+    [{}, { isCancelled: true }],
+    [{}, { deleted: true }],
+    [{}, { isDeleted: true }],
+    [{ isCancelled: true }, { isDeleted: true }],
+    [{}, { status: 'cancelled', liveStatus: 'live' }, true]
+])('notifyGameUpdated prioritizes Final lifecycle changes between %j and %j', async (first, second, statusCancellation) => {
+    for (const reverse of [false, true]) {
+        const { env, cleanup, update } = loadGameUpdateFixture();
+        try {
+            const before = { ...finalGame, ...(reverse ? second : first) };
+            const after = { ...finalGame, ...(reverse ? first : second), homeScore: 7 };
+            const title = !reverse && statusCancellation ? 'Event canceled' : 'Schedule update';
+            const body = title === 'Event canceled' ? 'Weekend game was canceled. Tap to review the latest details.' : null;
+            assertGameUpdateDelivery(await update(before, after), env, 'schedule', title, body);
+        } finally {
+            cleanup();
+        }
+    }
+});
+
+test.each([
+    ['live delta with schedule edit', { status: 'scheduled', liveStatus: 'live' }, { awayScore: 3, location: 'Field 2' }, 'liveScore'],
+    ['missing markers and score', { status: undefined, liveStatus: undefined, awayScore: undefined }, { awayScore: 3 }, 'liveScore'],
+    ['status finish with delta', { status: 'live', liveStatus: 'live' }, { status: 'completed', homeScore: 7 }, 'liveScore'],
+    ['liveStatus finish with delta', { status: 'live', liveStatus: 'live' }, { liveStatus: 'completed', homeScore: 7 }, 'liveScore'],
+    ['status finish without delta', { status: 'live', liveStatus: 'live' }, { status: 'completed' }, 'schedule'],
+    ['liveStatus finish without delta', { status: 'live', liveStatus: 'live' }, { liveStatus: 'completed' }, null],
+    ['liveStatus finish with location change', { status: 'live', liveStatus: 'live' }, { liveStatus: 'completed', location: 'Field 2' }, 'schedule'],
+    ['numeric representation only', { status: 'live', liveStatus: 'live', homeScore: '6' }, { homeScore: 6 }, null],
+    ['unchanged blocker re-encoded', { liveStatus: 'cancelled' }, { liveStatus: ' CANCELED ', homeScore: 7 }, 'liveScore'],
+    ['one of two deletion flags cleared', { deleted: true, isDeleted: true }, { deleted: false, homeScore: 7 }, 'liveScore']
+])('notifyGameUpdated preserves precedence for %s', async (_label, previous, changes, category) => {
+    const { env, cleanup, update } = loadGameUpdateFixture();
+    try {
+        const before = { ...finalGame, ...previous };
+        const result = await update(before, { ...before, ...changes });
+        if (category) assertGameUpdateDelivery(result, env, category);
+        else assertQuietGameUpdate(result, env);
+    } finally {
+        cleanup();
+    }
+});
+
+test('notifyGameUpdated ignores out-of-order and replayed corrections without delivery history or rollout configuration', async () => {
+    const earlier = { ...finalGame, status: 'Final' };
+    const later = { ...finalGame, homeScore: 7 };
+    const latest = { ...later, awayScore: 0 };
+    const current = { ...latest, status: 'scheduled', liveStatus: 'live', location: 'Field 3' };
+    for (const replay of [false, true]) {
+        const { env, cleanup, update } = loadGameUpdateFixture({ gameDocs: { 'game-1': current } });
+        try {
+            const corrections = replay ? [[earlier, later]] : [[later, latest], [earlier, later]];
+            for (const [before, after] of corrections) {
+                assertQuietGameUpdate(await update(before, after), env);
+            }
+            assertGameUpdateDelivery(await update(latest, { ...latest, location: current.location }),
+                env, 'schedule', 'Schedule update', 'Weekend game moved to Field 3.');
+        } finally {
+            cleanup();
+        }
+    }
+});
+
+test('notifyGameUpdated leaves Diamond lifecycle to its outbox but sends an independent Final location change', async () => {
+    const { env, cleanup, update } = loadGameUpdateFixture();
+    try {
+        const before = { ...finalGame, status: 'Final', trackingEngine: 'diamond-v2' };
+        const correction = { ...before, status: 'completed', homeScore: 7 };
+        assertQuietGameUpdate(await update(before, correction), env);
+        assertQuietGameUpdate(await update(before, { ...correction, isCancelled: true }), env);
+        assertGameUpdateDelivery(await update(before, { ...correction, location: 'Field 2' }),
+            env, 'schedule', 'Schedule update', 'Weekend game moved to Field 2.');
+    } finally {
+        cleanup();
+    }
+});
+
 test('notifyGameUpdated suppresses generic liveScore when a matching big-moment live event exists', async () => {
     const { moduleExports, env, cleanup } = loadNotificationInternals({
         teamDoc: { ownerId: 'coach-1', adminEmails: [] },

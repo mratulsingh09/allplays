@@ -104,7 +104,7 @@ async function waitForTeamsRoute(page, readyLocator) {
     }).toPass({ timeout: 45000 });
 }
 
-async function mockHomePlayerModules(page, { switchableSocialTargets = false, failSocialPost = false, unsafeSocialTarget = false, failHomeAfterPreview = false } = {}) {
+async function mockHomePlayerModules(page, { switchableSocialTargets = false, failSocialPost = false, unsafeSocialTarget = false, failHomeAfterPreview = false, avatarUrls = {}, viewerId = 'user-1', friendLifecycle = false, teamScheduleFixture } = {}) {
     await page.route('https://img.example.test/**', async (route) => {
         await route.fulfill({
             status: 200,
@@ -154,7 +154,7 @@ async function mockHomePlayerModules(page, { switchableSocialTargets = false, fa
             body: `
                 export function useAuth() {
                     const user = {
-                        uid: 'user-1',
+                        uid: ${JSON.stringify(viewerId)},
                         email: 'parent@example.com',
                         displayName: 'Pat Parent',
                         photoUrl: '',
@@ -224,6 +224,8 @@ async function mockHomePlayerModules(page, { switchableSocialTargets = false, fa
                 export function rememberPendingInvite(code, type = 'parent') {
                     try { window.localStorage.setItem('pendingInvite', JSON.stringify({ code, type })); } catch {}
                 }
+                export function snapshotPendingInvite() { return null; }
+
                 export function readPendingInvite() { return { code: '', type: 'parent' }; }
                 export function clearPendingInvite() {}
                 export function getRouteForUser(user) { return user ? '/home' : '/auth'; }
@@ -577,6 +579,15 @@ async function mockHomePlayerModules(page, { switchableSocialTargets = false, fa
                 }
 
                 function scheduleEvents() {
+                    const fixture = ${JSON.stringify(teamScheduleFixture?.()) ?? 'null'};
+                    if (fixture) {
+                        return fixture.map((entry) => event({
+                            ...entry,
+                            eventKey: 'team-1::' + entry.id + '::player-1::' + entry.date + '::game',
+                            date: new Date(entry.date),
+                            endDate: new Date(entry.endDate)
+                        }));
+                    }
                     return [
                         event(),
                         event({
@@ -896,6 +907,10 @@ async function mockHomePlayerModules(page, { switchableSocialTargets = false, fa
                 export async function submitParentAccessRequest() {
                     return { id: 'request-new', status: 'pending' };
                 }
+
+                export async function cancelParentAccessRequest(_teamId, requestId) {
+                    return { success: true, requestId };
+                }
             `
         });
     });
@@ -906,6 +921,29 @@ async function mockHomePlayerModules(page, { switchableSocialTargets = false, fa
             contentType: 'application/javascript',
             body: `
                 export async function loadSocialHome() {
+                    if (${friendLifecycle}) {
+                        const viewer = ${JSON.stringify(viewerId)};
+                        const other = viewer === 'user-1' ? 'friend-2' : 'user-1';
+                        const status = await window.__friendFixture('load');
+                        const entry = {
+                            id: 'friend-2__user-1',
+                            userId: other,
+                            name: other === 'friend-2' ? 'Morgan Parent' : 'Pat Parent',
+                            photoUrl: null,
+                            sharedTeamIds: ['team-1'],
+                            sharedTeamNames: ['Bears'],
+                            requesterId: 'user-1',
+                            recipientId: 'friend-2',
+                            status
+                        };
+                        return {
+                            feedItems: [], friends: status === 'accepted' ? [entry] : [],
+                            suggestions: status === 'none' ? [entry] : [],
+                            incomingRequests: status === 'pending' && viewer === 'friend-2' ? [entry] : [],
+                            outgoingRequests: status === 'pending' && viewer === 'user-1' ? [entry] : [],
+                            metrics: { feedItems: 0, friends: Number(status === 'accepted'), incomingRequests: 0, suggestions: 0 }
+                        };
+                    }
                     return {
                         feedItems: [{
                             id: 'post-1',
@@ -957,7 +995,7 @@ async function mockHomePlayerModules(page, { switchableSocialTargets = false, fa
                             userId: 'friend-1',
                             name: 'Jamie Friend',
                             email: 'jamie@example.com',
-                            photoUrl: null,
+                            photoUrl: ${JSON.stringify(avatarUrls.friend || null)},
                             sharedTeamIds: ['team-1'],
                             sharedTeamNames: ['Bears'],
                             status: 'accepted',
@@ -969,7 +1007,7 @@ async function mockHomePlayerModules(page, { switchableSocialTargets = false, fa
                             userId: 'friend-2',
                             name: 'Morgan Parent',
                             email: 'morgan@example.com',
-                            photoUrl: null,
+                            photoUrl: ${JSON.stringify(avatarUrls.suggestion || null)},
                             sharedTeamIds: ['team-1'],
                             sharedTeamNames: ['Bears'],
                             status: 'none',
@@ -1023,13 +1061,35 @@ async function mockHomePlayerModules(page, { switchableSocialTargets = false, fa
                         createdAt: new Date()
                     };
                 }
+                export async function loadFriendProfile(user, userId) {
+                    return {
+                        userId,
+                        name: 'Jamie Friend',
+                        photoUrl: ${JSON.stringify(avatarUrls.profile || null)},
+                        sharedTeamNames: [],
+                        publicTeams: [],
+                        publicChildren: [],
+                        posts: [],
+                        postsError: null,
+                        isSelf: false
+                    };
+                }
                 export async function reactToSocialPost() {}
                 export async function commentOnSocialPost() {}
                 export async function hideSocialPost() {}
                 export async function reportSocialPost() {}
                 export async function searchSocialUsers() { return []; }
-                export async function sendFriendRequest() { return 'friendship-new'; }
-                export async function respondToFriendRequest() {}
+                export async function sendFriendRequest(user, friend) {
+                    if (${friendLifecycle}) {
+                        await window.__friendFixture('send', user.uid, friend.userId);
+                    }
+                    return 'friend-2__user-1';
+                }
+                export async function respondToFriendRequest(id, status) {
+                    if (${friendLifecycle}) {
+                        await window.__friendFixture('respond', id, status);
+                    }
+                }
                 export async function removeFriend() {}
                 export async function blockFriend() {}
                 export async function uploadSocialPostMedia(teamId, file) {
@@ -1392,6 +1452,51 @@ test('home recovers from an online timeout after a partial preview', async ({ pa
     await expect(page.getByRole('button', { name: 'Retry loading Home' })).toHaveCount(0);
     await expect(page.getByText('Needs refresh')).toHaveCount(0);
     expect(pageErrors).toEqual([]);
+});
+
+test('two synthetic teammates send and accept a friend request from Home', async ({ page, context, baseURL }) => {
+    const recipient = await context.newPage();
+    let status = 'none';
+    let rejectNext = true;
+    await page.exposeFunction('__friendFixture', (action, uid, target) => {
+        if (action === 'send') {
+            expect([uid, target]).toEqual(['user-1', 'friend-2']);
+            if (rejectNext) {
+                rejectNext = false;
+                throw new Error('Unable to send friend request right now.');
+            }
+            status = 'pending';
+        }
+        return status;
+    });
+    await recipient.exposeFunction('__friendFixture', (action, id, decision) => {
+        if (action === 'respond') {
+            expect([id, decision, status]).toEqual(['friend-2__user-1', 'accepted', 'pending']);
+            status = decision;
+        }
+        return status;
+    });
+    await mockHomePlayerModules(page, { friendLifecycle: true });
+    await mockHomePlayerModules(recipient, { friendLifecycle: true, viewerId: 'friend-2' });
+    const url = appUrl(baseURL, '/home?section=friends');
+    await page.goto(url);
+    await page.getByRole('button', { name: 'Add friend', exact: true }).click();
+    await expect(page.getByText('Unable to send friend request right now.')).toBeVisible();
+    await expect(page.getByText('Friend request sent.')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Add friend', exact: true }).click();
+    await expect(page.getByText('Friend request sent.')).toBeVisible();
+
+    await recipient.goto(url);
+    await expect(recipient.getByRole('heading', { name: 'Needs response' })).toBeVisible();
+    await expect(recipient.getByText('Pat Parent', { exact: true })).toBeVisible();
+    await recipient.getByRole('button', { name: 'Accept', exact: true }).click();
+    await expect(recipient.getByText('Friend request accepted.')).toBeVisible();
+
+    await page.reload();
+    for (const [viewer, other] of [[page, 'Morgan Parent'], [recipient, 'Pat Parent']]) {
+        await expect(viewer.getByRole('link', { name: `View ${other}'s profile` })).toBeVisible();
+        await expect(viewer.getByRole('button', { name: 'Remove', exact: true })).toBeVisible();
+    }
 });
 
 test('home dashboard drills into player detail with section submenus', async ({ page, baseURL }) => {
@@ -1804,7 +1909,7 @@ test('requested app workflows emit DB-ready view load baseline timers', async ({
                     await expect(testPage.getByText('Loading ALL PLAYS')).toBeHidden({ timeout: 3000 });
                     await expect(testPage.getByText('Loading team')).toHaveCount(0, { timeout: 3000 });
                     await expect(testPage.getByRole('heading', { name: 'Bears' })).toBeVisible({ timeout: 3000 });
-                    await expect(testPage.getByText('Team schedule')).toBeVisible({ timeout: 3000 });
+                    await expect(testPage.getByRole('heading', { name: 'Team schedule preview', exact: true })).toBeVisible({ timeout: 3000 });
                 }).toPass({ timeout: 45000 });
             }
         },
@@ -2095,6 +2200,45 @@ test('social photo quick share discards uploaded media when the post write fails
     }));
 });
 
+test('team schedule preview moves a 0–0 game to recent results only after it is final', async ({ page, baseURL }) => {
+    let liveStatus = 'live';
+    const now = Date.now();
+    const game = (id, opponent, hoursFromNow, scores = {}) => ({
+        id,
+        opponent,
+        date: new Date(now + hoursFromNow * 3600000),
+        endDate: new Date(now + (hoursFromNow + 2) * 3600000),
+        ...scores
+    });
+    const url = appUrl(baseURL, '/teams/team-1?tab=schedule');
+    await page.route('**/*', (route) =>
+        new URL(route.request().url()).origin === new URL(url).origin ? route.fallback() : route.abort()
+    );
+    await mockHomePlayerModules(page, {
+        teamScheduleFixture: () => [
+            game('game-live', 'Owls', -0.5, { liveStatus, homeScore: 0, awayScore: 0 }),
+            game('game-future-1', 'Foxes', 24),
+            game('game-future-2', 'Hawks', 48),
+            game('game-final', 'Wolves', -24, { status: 'completed', homeScore: 42, awayScore: 38 })
+        ]
+    });
+    await page.goto(url);
+
+    const upcoming = page.getByRole('heading', { name: /^Upcoming — showing/ }).locator('..');
+    const recent = page.getByRole('heading', { name: /^Recent results — showing/ }).locator('..');
+    await expect(upcoming.getByRole('heading')).toHaveText('Upcoming — showing 3 of 3');
+    await expect(upcoming.getByText('vs. Owls', { exact: true })).toHaveCount(1);
+    await expect(recent.getByRole('heading')).toHaveText('Recent results — showing 1 of 1');
+    await expect(recent.getByRole('link')).toHaveText([/vs\. Wolves.*42-38/]);
+
+    liveStatus = 'final';
+    await page.reload();
+    await expect(upcoming.getByRole('heading')).toHaveText('Upcoming — showing 2 of 2');
+    await expect(upcoming.getByText('vs. Owls', { exact: true })).toHaveCount(0);
+    await expect(recent.getByRole('heading')).toHaveText('Recent results — showing 2 of 2');
+    await expect(recent.getByRole('link')).toHaveText([/vs\. Owls.*0-0/, /vs\. Wolves.*42-38/]);
+});
+
 test('team page opens from Home data with team tools, player, and chat routes', async ({ page, baseURL }) => {
     await mockHomePlayerModules(page);
     await page.goto(appUrl(baseURL, '/teams/team-1'), { waitUntil: 'domcontentloaded' });
@@ -2241,3 +2385,42 @@ test('mobile team overview features five scores and expands the remaining videos
     await expect(gallery.getByRole('link')).toHaveCount(5);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
+
+
+for (const viewport of [{ width: 390, height: 844 }, { width: 1280, height: 800 }]) {
+    test(`guards account avatar requests at ${viewport.width}px`, async ({ page, baseURL }) => {
+        await page.setViewportSize(viewport);
+        const bad = 'https://unapproved.example/legacy-avatar.png';
+        const good = 'https://allplays.ai/img/avatar-test.png';
+        const unexpected = [];
+        const approved = [];
+        await page.route(bad, async (route) => {
+            unexpected.push(route.request().url());
+            await route.abort();
+        });
+        await page.route(good, async (route) => {
+            approved.push(await route.request().allHeaders());
+            await route.fulfill({
+                contentType: 'image/svg+xml',
+                body: '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"/>'
+            });
+        });
+        await mockHomePlayerModules(page, { avatarUrls: { friend: bad, suggestion: good, profile: bad } });
+        await page.goto(appUrl(baseURL, '/home?section=friends'));
+        const friendAvatar = page.getByRole('link', { name: "View Jamie Friend's profile", exact: true });
+        await waitForHomeRoute(page, friendAvatar);
+        await expect(friendAvatar.getByText('JF')).toBeVisible();
+        await expect(friendAvatar.locator('img')).toHaveCount(0);
+        const suggestion = page.locator(`img[src="${good}"]`);
+        await suggestion.scrollIntoViewIfNeeded();
+        await expect(suggestion).toHaveAttribute('referrerpolicy', 'no-referrer');
+        await expect.poll(() => approved.length).toBeGreaterThan(0);
+        expect(approved[0]).not.toHaveProperty('referer');
+
+        await friendAvatar.click();
+        await expect(page.getByRole('heading', { name: 'Jamie Friend' })).toBeVisible();
+        await expect(page.getByText('JF', { exact: true })).toBeVisible();
+        await expect(page.locator(`img[src="${bad}"]`)).toHaveCount(0);
+        expect(unexpected).toEqual([]);
+    });
+}

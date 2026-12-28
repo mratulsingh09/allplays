@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { commitStandardTrackerFinishData, resetStandardTrackerData } from '../../js/track-finish.js';
+import { createFinishSummaryDraft } from '../../js/track-finish-summary.js';
+import { resolveSummaryRecipient } from '../../js/live-tracker-email.js';
 import { hasPlayerProfileParticipation } from '../../js/player-profile-stats.js';
 
 function createFirestoreHarness({ commitFailuresByBatchIndex = {} } = {}) {
@@ -95,6 +97,7 @@ async function runFinishSave({ eventCount, rosterCount }) {
         teamId: 'team-1',
         gameId: 'game-1',
         currentUserUid: 'coach-1',
+        serverTimestamp: () => 'server timestamp',
         gameLog: buildGameLog(eventCount),
         players: buildRoster(rosterCount),
         playerStatsByPlayerId: {},
@@ -252,6 +255,7 @@ describe('standard tracker finish batch limits', () => {
             teamId: 'team-1',
             gameId: 'game-1',
             currentUserUid: 'coach-1',
+            serverTimestamp: () => 'server timestamp',
             gameLog: [],
             players: [
                 { id: 'p1', name: 'Ava', number: '3' },
@@ -312,6 +316,7 @@ describe('standard tracker finish batch limits', () => {
             teamId: 'team-1',
             gameId: 'game-1',
             currentUserUid: 'coach-1',
+            serverTimestamp: () => 'server timestamp',
             gameLog: [],
             players: [{ id: 'p1', name: 'Ava', number: '3' }],
             playerStatsByPlayerId: { p1: { pts: 8, effort: 4 } },
@@ -354,6 +359,7 @@ describe('standard tracker finish batch limits', () => {
             teamId: 'team-1',
             gameId: 'game-1',
             currentUserUid: 'coach-1',
+            serverTimestamp: () => 'server timestamp',
             gameLog: [],
             players: [{ id: 'p1', name: 'Ava', number: '3' }],
             playerStatsByPlayerId: { p1: { pts: 8 } },
@@ -414,6 +420,7 @@ describe('standard tracker finish batch limits', () => {
             teamId: 'team-1',
             gameId: 'game-1',
             currentUserUid: 'coach-1',
+            serverTimestamp: () => 'server timestamp',
             gameLog: [{ text: 'Ava made a basket', clock: '03:21', period: 'Q4', ts: 99 }],
             players: [
                 { id: 'p1', name: 'Ava', num: '23' },
@@ -481,6 +488,7 @@ describe('standard tracker finish batch limits', () => {
             teamId: 'team-1',
             gameId: 'game-1',
             currentUserUid: 'coach-1',
+            serverTimestamp: () => 'server timestamp',
             gameLog: buildGameLog(499),
             players: buildRoster(905),
             playerStatsByPlayerId: {},
@@ -517,6 +525,7 @@ describe('standard tracker finish batch limits', () => {
             teamId: 'team-1',
             gameId: 'game-1',
             currentUserUid: 'coach-1',
+            serverTimestamp: () => 'server timestamp',
             gameLog: [
                 { text: 'Ava made a basket', clock: '05:11', period: 'Q2', ts: 123 },
                 { text: 'Ava drew a foul', clock: '04:58', period: 'Q2', ts: 124 }
@@ -605,7 +614,7 @@ describe('standard tracker finish batch limits', () => {
         const helperAwaitIndex = source.indexOf('await commitStandardTrackerFinishData({', saveAndCompleteIndex);
         const catchIndex = source.indexOf('} catch (error) {', helperAwaitIndex);
 
-        expect(source).toContain("import { commitStandardTrackerFinishData, resetStandardTrackerData } from './track-finish.js?v=7';");
+        expect(source).toContain("import { commitStandardTrackerFinishData, resetStandardTrackerData } from './track-finish.js?v=9';");
         expect(helperAwaitIndex).toBeGreaterThan(saveAndCompleteIndex);
         expect(source.indexOf('includeTimeMs: true', helperAwaitIndex)).toBeGreaterThan(helperAwaitIndex);
         expect(source.indexOf('const batch = writeBatch(db);', saveAndCompleteIndex)).toBe(-1);
@@ -615,7 +624,7 @@ describe('standard tracker finish batch limits', () => {
     it('wires the production track.html submit path through the tested finish helper before success-only side effects', () => {
         const source = readFileSync(new URL('../../track.html', import.meta.url), 'utf8');
 
-        expect(source).toContain("import { commitStandardTrackerFinishData, resetStandardTrackerData } from './js/track-finish.js?v=7';");
+        expect(source).toContain("import { commitStandardTrackerFinishData, resetStandardTrackerData } from './js/track-finish.js?v=9';");
         expect(source).toContain('await commitStandardTrackerFinishData({');
         expect(source).toContain('gameState.playerParticipationByPlayerId[doc.id]');
 
@@ -642,76 +651,14 @@ describe('standard tracker finish batch limits', () => {
         expect(gameRedirectIndex).toBeLessThan(catchIndex);
     });
 
-    it('keeps the production tracker on-page when the finish commit rejects', async () => {
-        const source = readFileSync(new URL('../../track.html', import.meta.url), 'utf8');
-        const body = extractBlockBody(source, "finishForm.addEventListener('submit', async (e) => {");
-        const finishError = new Error('Firestore rejected finalization');
-        const commitStandardTrackerFinishDataMock = vi.fn().mockRejectedValue(finishError);
-        const alertMock = vi.fn();
-        const setTimeoutMock = vi.fn();
-        const preventDefault = vi.fn();
-        const elements = {
-            finalHomeScore: { value: '21' },
-            finalAwayScore: { value: '18' },
-            gameSummary: { value: 'Tough finish.' },
-            sendEmailCheckbox: { checked: true }
-        };
-        const context = {
-            alert: alertMock,
-            collection: vi.fn(),
-            commitStandardTrackerFinishData: commitStandardTrackerFinishDataMock,
-            console: { error: vi.fn(), log: vi.fn() },
-            currentConfig: { columns: ['PTS'] },
-            currentGame: { opponent: 'Wildcats', status: 'scheduled' },
-            currentGameId: 'game-1',
-            currentTeam: { name: 'Tigers', notificationEmail: 'coach@example.com' },
-            currentTeamId: 'team-1',
-            currentUser: { uid: 'coach-1', email: 'coach@example.com' },
-            db: {},
-            doc: vi.fn(),
-            document: {
-                getElementById: vi.fn((id) => elements[id])
-            },
-            e: { preventDefault },
-            gameState: {
-                gameLog: [{ text: 'Final whistle' }],
-                opponentStats: {},
-                playerParticipationByPlayerId: {},
-                playerStats: {}
-            },
-            generateEmailBody: vi.fn(() => 'Email body'),
-            getGame: vi.fn().mockResolvedValue({ status: 'scheduled' }),
-            isCancelledGame: vi.fn(() => false),
-            isFinishing: false,
-            parseInt,
-            players: [{ id: 'p1', name: 'Ava', number: '3' }],
-            resolveSummaryRecipient: vi.fn(() => 'coach@example.com'),
-            setTimeout: setTimeoutMock,
-            window: { location: { href: 'track.html#teamId=team-1&gameId=game-1' } },
-            runTransaction: vi.fn(),
-            getLiveStatsEpoch: () => '',
-            writeBatch: vi.fn()
-        };
-
-        await runBodyWithContext(body, context);
-
-        expect(preventDefault).toHaveBeenCalledTimes(1);
-        expect(commitStandardTrackerFinishDataMock).toHaveBeenCalled();
-        expect(alertMock).toHaveBeenCalledWith('Error finishing game: Firestore rejected finalization');
-        expect(context.isFinishing).toBe(false);
-        expect(context.window.location.href).toBe('track.html#teamId=team-1&gameId=game-1');
-        expect(setTimeoutMock).not.toHaveBeenCalled();
-        expect(context.generateEmailBody).not.toHaveBeenCalled();
-        expect(context.resolveSummaryRecipient).not.toHaveBeenCalled();
-    });
-
-    it('keeps the beta basketball tracker on-page when the finish commit rejects', async () => {
+    it.each([false, true])('guards a pending Beta finish and retries after failure (email=%s)', async sendEmail => {
         const source = readFileSync(new URL('../../js/track-basketball.js', import.meta.url), 'utf8');
         const body = extractBlockBody(source, 'async function saveAndComplete()');
         const finishError = new Error('Firestore rejected finalization');
         const commitStandardTrackerFinishDataMock = vi.fn().mockRejectedValue(finishError);
         const alertMock = vi.fn();
         const setTimeoutMock = vi.fn();
+        const navigate = vi.fn();
         const context = {
             addLog: vi.fn(),
             alert: alertMock,
@@ -730,11 +677,17 @@ describe('standard tracker finish batch limits', () => {
                 homeFinal: { value: '42' },
                 awayFinal: { value: '39' },
                 notesFinal: { value: 'Closed strong.' },
-                finishSendEmail: { checked: true }
+                finishSendEmail: { checked: sendEmail },
+                finishSave: { disabled: false }
             },
+            finishSummaryDraft: createFinishSummaryDraft(
+                { addEventListener() {} }, { addEventListener() {} }),
             generateEmailBody: vi.fn(() => 'Email body'),
             getGame: vi.fn().mockResolvedValue({ status: 'scheduled' }),
             isCancelledGame: vi.fn(() => false),
+            trackerBusy: false,
+            trackerNeedsReload: false,
+            setTrackerBusy: vi.fn(),
             isFinishing: false,
             parseInt,
             resolveFinalScoreForCompletion: vi.fn(({ requestedHome, requestedAway }) => ({
@@ -754,8 +707,9 @@ describe('standard tracker finish batch limits', () => {
                 scoreLogIsComplete: true,
                 stats: { p1: { pts: 12, ast: 3, time: 90000 } }
             },
-            window: { location: { href: 'track-basketball.html#teamId=team-1&gameId=game-1' } },
+            window: { location: { set href(destination) { navigate(destination); } } },
             runTransaction: vi.fn(),
+            serverTimestamp: vi.fn(),
             getLiveStatsEpoch: () => '',
             writeBatch: vi.fn()
         };
@@ -769,9 +723,281 @@ describe('standard tracker finish batch limits', () => {
         }));
         expect(alertMock).toHaveBeenCalledWith('Error finishing game: Firestore rejected finalization');
         expect(context.isFinishing).toBe(false);
-        expect(context.window.location.href).toBe('track-basketball.html#teamId=team-1&gameId=game-1');
+        expect(navigate).not.toHaveBeenCalled();
+        expect(context.els.finishSave.disabled).toBe(false);
+        expect(context.els.notesFinal.value).toBe('Closed strong.');
         expect(setTimeoutMock).not.toHaveBeenCalled();
         expect(context.generateEmailBody).not.toHaveBeenCalled();
         expect(context.resolveSummaryRecipient).not.toHaveBeenCalled();
+
+        let resolveSave;
+        commitStandardTrackerFinishDataMock.mockReturnValue(new Promise(resolve => { resolveSave = resolve; }));
+        const pending = runBodyWithContext(body, context);
+        const duplicate = runBodyWithContext(body, context);
+        expect(context.els.finishSave.disabled).toBe(true);
+        await duplicate;
+        expect(commitStandardTrackerFinishDataMock).toHaveBeenCalledTimes(2);
+        expect(navigate).not.toHaveBeenCalled();
+        resolveSave();
+        await pending;
+        expect(context.els.finishSave.disabled).toBe(true);
+        if (sendEmail) {
+            expect(navigate).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^mailto:/));
+            expect(setTimeoutMock).toHaveBeenCalledTimes(1);
+            setTimeoutMock.mock.calls[0][0]();
+            expect(navigate).toHaveBeenCalledTimes(2);
+        } else {
+            expect(setTimeoutMock).not.toHaveBeenCalled();
+            expect(navigate).toHaveBeenCalledTimes(1);
+        }
+        expect(navigate).toHaveBeenLastCalledWith(gameDestination);
+    });
+});
+
+const gameDestination = 'game.html#teamId=team-1&gameId=game-1';
+const teamName = 'Synthetic North & South Regional Practice Team';
+const opponentName = 'Synthetic East + West Regional Practice Team';
+
+function expectDraft(url, recipient) {
+    const draft = new URL(url);
+    expect(draft.protocol).toBe('mailto:');
+    expect(draft.pathname).toBe(recipient);
+    expect(draft.searchParams.get('subject')).toBe(`${teamName} vs ${opponentName} - Game Summary`);
+    expect(draft.searchParams.get('body')).toContain(
+        `Opponent: ${opponentName}\nFinal Score: 21 - 18\n`
+    );
+}
+
+async function setupFinishDialog({ notificationEmail = 'team@example.test', summary = 'Synthetic draft' } = {}) {
+    const source = readFileSync(new URL('../../track.html', import.meta.url), 'utf8');
+    const checkbox = source.match(/<input\b[^>]*\bid="sendEmailCheckbox"[^>]*>/)[0];
+    const element = (properties = {}) => ({
+        disabled: false,
+        addEventListener(event, callback) { this[event] = callback; },
+        ...properties
+    });
+    const classes = new Set(['hidden']);
+    const saveButton = element();
+    const cancelButton = element();
+    const elements = {
+        'finish-modal': { classList: { add: classes.add.bind(classes), remove: classes.delete.bind(classes) } },
+        'finish-btn': element(),
+        'cancel-finish': cancelButton,
+        'standard-tracker': element(),
+        'finish-form': element({ querySelector: () => saveButton }),
+        finalHomeScore: element(),
+        finalAwayScore: element(),
+        gameSummary: element({ value: summary, addEventListener(event, callback) {
+            const previous = this[event];
+            this[event] = () => { previous?.(); callback(); };
+        } }),
+        'update-report-summary': element({ checked: false }),
+        sendEmailCheckbox: { checked: /\schecked\b/.test(checkbox) },
+        emailPreview: {}
+    };
+    const commit = vi.fn().mockResolvedValue(undefined);
+    const getGame = vi.fn().mockResolvedValue({ status: 'scheduled' });
+    const navigate = vi.fn();
+    let beforeUnload;
+    let location = 'track.html#teamId=team-1&gameId=game-1';
+    const alert = vi.fn();
+    const setTimeout = vi.fn();
+    const preventDefault = vi.fn();
+    const start = source.indexOf('// Finish Game Logic');
+    const end = source.indexOf("document.getElementById('startBtn').addEventListener", start);
+    const { manualEmail, isFinishing } = await runBodyWithContext(`
+        let trackerBusy = false, trackerNeedsReload = false, trackerReady = true;
+        ${source.slice(source.indexOf('        function isTrackerInputBlocked('), source.indexOf('        async function clearTrackedGame('))}
+        let isFinishing = false;
+        const finishSummaryDraft = createFinishSummaryDraft(
+            document.getElementById('gameSummary'), document.getElementById('update-report-summary'));
+        function generateEmailBody(finalHomeScore, finalAwayScore, summary = '') {
+            ${extractBlockBody(source, 'function generateEmailBody(finalHomeScore, finalAwayScore, summary = \'\')')}
+        }
+        function manualEmail() {
+            ${extractBlockBody(source, 'function emailSummary()')}
+        }
+        ${source.slice(start, end)}
+        window.addEventListener('beforeunload', (event) => {
+            ${extractBlockBody(source, "window.addEventListener('beforeunload', (event) => {")}
+        });
+        return { manualEmail, isFinishing: () => isFinishing };
+    `, {
+        alert,
+        applyAISummaryAvailability: vi.fn(),
+        awayScore: 18,
+        collection: vi.fn(),
+        createFinishSummaryDraft,
+        commitStandardTrackerFinishData: commit,
+        console: { error: vi.fn(), log: vi.fn() },
+        currentConfig: { columns: ['PTS'] },
+        currentGame: { opponent: opponentName, status: 'scheduled' },
+        currentGameId: 'game-1',
+        currentTeam: { name: teamName, notificationEmail },
+        currentTeamId: 'team-1',
+        currentUser: { uid: 'scorer-1', email: 'scorer@example.test' },
+        db: {},
+        doc: vi.fn(),
+        document: { getElementById: (id) => elements[id] },
+        gameState: { startTime: null, elapsed: 0, gameLog: [], opponentStats: {}, playerStats: {} },
+        getGame,
+        getGameTime: () => '00:00',
+        getLiveStatsEpoch: () => '',
+        homeScore: 21,
+        isAISummaryEnabled: () => false,
+        isCancelledGame: ({ status }) => status === 'cancelled',
+        opponentPlayers: [],
+        players: [],
+        resolveSummaryRecipient,
+        runTransaction: vi.fn(),
+        serverTimestamp: vi.fn(),
+        setTimeout,
+        window: {
+            addEventListener: (event, listener) => {
+                if (event === 'beforeunload') beforeUnload = listener;
+            },
+            location: {
+                set href(destination) {
+                    navigate(destination);
+                    const event = { preventDefault: vi.fn() };
+                    beforeUnload(event);
+                    // Simulate choosing Stay whenever the unsaved-activity prompt appears.
+                    if (!event.preventDefault.mock.calls.length) location = destination;
+                }
+            }
+        }
+    });
+    return {
+        alert, cancelButton, commit, elements, getGame, isFinishing, manualEmail, navigate, preventDefault, saveButton, setTimeout,
+        location: () => location,
+        isHidden: () => classes.has('hidden'),
+        open: () => elements['finish-btn'].click(),
+        cancel: () => cancelButton.click(),
+        submit: () => elements['finish-form'].submit({ preventDefault })
+    };
+}
+
+describe('standard tracker Finish Game email opt-in', () => {
+    it('renders an unchecked checkbox with its existing label', () => {
+        const source = readFileSync(new URL('../../track.html', import.meta.url), 'utf8');
+        expect(source.match(/<input\b[^>]*\bid="sendEmailCheckbox"[^>]*>/)[0]).not.toMatch(/\schecked\b/);
+        expect(source).toMatch(/<label for="sendEmailCheckbox"[^>]*>Send game summary\s+email<\/label>/);
+    });
+
+    it.each(['untouched', 'checked then cleared', 'opted in then cancelled'])(
+        'finishes directly with no mail when the checkbox is %s', async (choice) => {
+            const h = await setupFinishDialog();
+            const email = h.elements.sendEmailCheckbox;
+            h.open();
+            if (choice !== 'untouched') email.checked = true;
+            if (choice === 'checked then cleared') email.checked = false;
+            if (choice === 'opted in then cancelled') {
+                h.cancel();
+                expect(h.isHidden()).toBe(true);
+                expect(h.commit).not.toHaveBeenCalled();
+                expect(h.navigate).not.toHaveBeenCalled();
+                h.open();
+            }
+            expect(email.checked).toBe(false);
+            expect(h.elements.gameSummary.value).toBe('Synthetic draft');
+            expect(h.elements.emailPreview.textContent).toContain('Synthetic draft');
+            await h.submit();
+            expect(h.commit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+                finalHome: 21, finalAway: 18, summary: undefined
+            }));
+            expect(h.navigate.mock.calls).toEqual([[gameDestination]]);
+            expect(h.setTimeout).not.toHaveBeenCalled();
+        }
+    );
+
+    it.each(['team@example.test', ''])(
+        'requests one recap after a successful save with recipient preference %j', async (notificationEmail) => {
+            const h = await setupFinishDialog({ notificationEmail, summary: '' });
+            let finishSave;
+            h.commit.mockReturnValueOnce(new Promise((resolve) => { finishSave = resolve; }));
+            h.open();
+            h.elements.sendEmailCheckbox.checked = true;
+            const pending = h.submit();
+            // A scripted or keyboard submit can still reach the handler with Save disabled.
+            const duplicate = h.submit();
+            h.cancel();
+            h.open();
+            expect(h.isHidden()).toBe(false);
+            expect(h.elements.sendEmailCheckbox.checked).toBe(true);
+            expect(h.saveButton.disabled).toBe(true);
+            expect(h.cancelButton.disabled).toBe(true);
+            expect(h.getGame).toHaveBeenCalledTimes(1);
+            await duplicate;
+            expect(h.commit).toHaveBeenCalledTimes(1);
+            expect(h.navigate).not.toHaveBeenCalled();
+            // The choice is captured at submit, not after the awaited save.
+            h.elements.sendEmailCheckbox.checked = false;
+            finishSave();
+            await pending;
+            await h.submit();
+            expect(h.commit).toHaveBeenCalledTimes(1);
+            expect(h.navigate).toHaveBeenCalledTimes(1);
+            expectDraft(h.navigate.mock.calls[0][0], notificationEmail || 'scorer@example.test');
+            expect(h.setTimeout).toHaveBeenCalledExactlyOnceWith(expect.any(Function), 500);
+            h.setTimeout.mock.calls[0][0]();
+            expect(h.navigate.mock.calls.slice(1)).toEqual([[gameDestination]]);
+        }
+    );
+
+    it('can close Finish after choosing Stay at the cancelled-game schedule redirect', async () => {
+        const h = await setupFinishDialog();
+        h.getGame.mockResolvedValue({ status: 'cancelled' });
+        h.open();
+        h.elements.sendEmailCheckbox.checked = true;
+        await h.submit();
+        expect(h.alert).toHaveBeenCalledWith('Cancelled games cannot be completed. Restore or reschedule the game before saving stats.');
+        expect(h.commit).not.toHaveBeenCalled();
+        expect(h.navigate.mock.calls).toEqual([['edit-schedule.html#teamId=team-1']]);
+        expect(h.setTimeout).not.toHaveBeenCalled();
+        expect(h.location()).toBe('track.html#teamId=team-1&gameId=game-1');
+        expect(h.isHidden()).toBe(false);
+        expect(h.saveButton.disabled).toBe(false);
+        expect(h.cancelButton.disabled).toBe(false);
+        h.cancel();
+        expect(h.isHidden()).toBe(true);
+    });
+
+    it.each(['Firestore rejected finalization', 'Offline'])(
+        'leaves the tracker usable after a failed save (%s), with no mail on an untouched retry', async (message) => {
+            const h = await setupFinishDialog();
+            h.commit.mockRejectedValueOnce(new Error(message));
+            h.open();
+            h.elements.sendEmailCheckbox.checked = true;
+            await h.submit();
+            expect(h.preventDefault).toHaveBeenCalledTimes(1);
+            expect(h.alert).toHaveBeenCalledWith('Error finishing game: ' + message);
+            expect(h.isFinishing()).toBe(false);
+            expect(h.isHidden()).toBe(false);
+            expect(h.navigate).not.toHaveBeenCalled();
+            expect(h.setTimeout).not.toHaveBeenCalled();
+            expect(h.saveButton.disabled).toBe(false);
+            expect(h.cancelButton.disabled).toBe(false);
+
+            h.cancel();
+            h.open();
+            expect(h.elements.sendEmailCheckbox.checked).toBe(false);
+            expect(h.elements.gameSummary.value).toBe('Synthetic draft');
+            await h.submit();
+            expect(h.commit).toHaveBeenCalledTimes(2);
+            expect(h.navigate.mock.calls).toEqual([[gameDestination]]);
+        }
+    );
+
+    it('keeps preview edits separate from the manual email action and encodes its draft', async () => {
+        const h = await setupFinishDialog();
+        h.open();
+        h.elements.gameSummary.value = 'Edited preview & notes';
+        h.elements.gameSummary.input();
+        expect(h.elements.emailPreview.textContent).toContain('Edited preview & notes');
+        expect(h.navigate).not.toHaveBeenCalled();
+        h.manualEmail();
+        expect(h.navigate).toHaveBeenCalledTimes(1);
+        expectDraft(h.navigate.mock.calls[0][0], 'team@example.test');
+        expect(h.commit).not.toHaveBeenCalled();
     });
 });

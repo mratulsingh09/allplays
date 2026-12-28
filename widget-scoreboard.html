@@ -6,7 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="robots" content="noindex,nofollow">
     <title>ALL PLAYS Scoreboard Widget</title>
-    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="css/tailwind.generated.css?v=1">
     <script type="module" src="/js/telemetry.js?v=4"></script>
 </head>
 
@@ -33,8 +33,8 @@
     </main>
 
     <script type="module">
-        import { getTeam, getGames } from './js/db.js?v=4433219';
-        import { getUrlParams, formatShortDate, formatTime, escapeHtml } from './js/utils.js?v=443395';
+        import { getTeam, getGames } from './js/db.js?v=4433225';
+        import { getUrlParams, formatShortDate, formatTime, escapeHtml } from './js/utils.js?v=443401';
 
         const REFRESH_MS = 60000;
         const MAX_GAMES = 8;
@@ -129,7 +129,7 @@
                                 <span class="text-[11px] font-bold px-2 py-0.5 rounded-full ${liveClass}">${statusLabel}</span>
                                 <span class="text-xs text-gray-500">${escapeHtml(formatShortDate(game._date))}${formatTime(game._date) ? ` • ${escapeHtml(formatTime(game._date))}` : ''}</span>
                             </div>
-                            <h2 class="font-bold text-gray-900 truncate">vs. ${escapeHtml(game.opponent || 'Opponent TBD')}</h2>
+                            <h2 class="font-bold text-gray-900 truncate">vs. ${escapeHtml(game.opponent || game.opponentTeamName || 'TBD')}</h2>
                             ${game.location ? `<p class="text-xs text-gray-500 truncate mt-1">${escapeHtml(game.location)}</p>` : ''}
                         </div>
                         <div class="flex items-center gap-3 flex-shrink-0">

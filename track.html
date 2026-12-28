@@ -17,31 +17,16 @@
   <meta name="robots" content="noindex,nofollow">
     <link rel="icon" type="image/png" href="img/logo_small.png">
     <title>Track Game - ALL PLAYS</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script>
-        tailwind.config = {
-            theme: {
-                extend: {
-                    colors: {
-                        primary: {
-                            50: '#eef2ff',
-                            100: '#e0e7ff',
-                            500: '#6366f1',
-                            600: '#4f46e5',
-                            700: '#4338ca',
-                            800: '#3730a3',
-                            900: '#312e81'
-                        }
-                    }
-                }
-            }
-        }
-    </script>
+    <link rel="stylesheet" href="css/tailwind.generated.css?v=1">
     <style>
         body {
             font-family: 'Montserrat', 'Roboto', sans-serif;
             background: #f4f4f4;
             font-size: 14px;
+        }
+
+        .scoreboard-title {
+            overflow-wrap: anywhere;
         }
 
         .stat-btn {
@@ -109,15 +94,15 @@
 <body class="bg-gray-50 text-gray-900">
     <div id="header-container"></div>
 
-    <div class="p-2">
+    <div id="standard-tracker" class="p-2" inert>
         <!-- Game Tracking Header -->
         <div class="bg-blue-600 text-white p-3 rounded-lg mb-3 shadow-md">
-            <div class="flex justify-between items-center mb-2">
-                <div>
+            <div class="flex justify-between items-center gap-2 mb-2">
+                <div class="scoreboard-title min-w-0">
                     <h1 class="font-bold text-lg" id="game-title">Loading...</h1>
                     <div class="text-sm opacity-90" id="game-meta"></div>
                 </div>
-                <div class="text-right">
+                <div class="text-right shrink-0 whitespace-nowrap">
                     <div class="text-3xl font-mono font-bold mb-1">
                         <span id="home-score">0</span> - <span id="away-score">0</span>
                     </div>
@@ -226,7 +211,7 @@
                     </div>
                     <div>
                         <div class="flex justify-between items-center mb-2">
-                            <label class="block text-sm font-medium text-gray-700">Game Summary</label>
+                            <label class="block text-sm font-medium text-gray-700" for="gameSummary">Game Summary</label>
                             <button type="button" id="generateAISummary"
                                 class="px-3 py-1 bg-blue-500 text-white text-sm rounded-md hover:bg-blue-600 flex items-center gap-1">
                                 <span>✨</span> Generate AI Summary
@@ -235,6 +220,11 @@
                         <textarea id="gameSummary" rows="4"
                             class="mt-1 block w-full border-gray-300 rounded-md shadow-sm border p-2"
                             placeholder="Key moments, MVP, etc."></textarea>
+                        <label class="flex items-start gap-2 text-sm mt-2">
+                            <input id="update-report-summary" type="checkbox" aria-describedby="report-summary-hint" class="mt-1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2">
+                            <span>Update Match Report summary</span>
+                        </label>
+                        <p id="report-summary-hint" class="text-xs mt-1">Leave unchecked to keep the latest saved summary. Check with an empty box to clear it.</p>
                         <div id="aiSummaryLoading" class="hidden mt-2 text-sm text-blue-600 flex items-center gap-2">
                             <svg class="animate-spin h-4 w-4" xmlns="http://www.w3.org/2000/svg" fill="none"
                                 viewBox="0 0 24 24">
@@ -248,7 +238,7 @@
                         </div>
                     </div>
                     <div class="flex items-center">
-                        <input type="checkbox" id="sendEmailCheckbox" checked
+                        <input type="checkbox" id="sendEmailCheckbox"
                             class="h-4 w-4 text-blue-600 border-gray-300 rounded">
                         <label for="sendEmailCheckbox" class="ml-2 text-sm font-medium text-gray-700">Send game summary
                             email</label>
@@ -274,16 +264,17 @@
     <div id="footer-container"></div>
 
     <script type="module">
+        import { createFinishSummaryDraft } from './js/track-finish-summary.js?v=1';
         import { getTeamScorePair } from './js/season-record.js';
-        import { getGameDayTeamContext, getGame, getPlayers, getConfigs, logStatEvent, updatePlayerStats, updateGame, getMyRsvp, collection, getDocs, deleteDoc, query } from './js/db.js?v=4433219';
+        import { getGameDayTeamContext, getGame, getPlayers, getConfigs, logStatEvent, updatePlayerStats, updateGame, getMyRsvp, collection, getDocs, deleteDoc, query } from './js/db.js?v=4433225';
         import { db } from './js/firebase.js?v=4433197';
-        import { writeBatch, runTransaction, doc, setDoc, addDoc } from './js/firebase.js?v=4433197';
-        import { renderHeader, renderFooter, getUrlParams, escapeHtml } from './js/utils.js?v=443395';
-        import { checkAuth } from './js/auth.js?v=4433224';
+        import { writeBatch, runTransaction, serverTimestamp, doc, setDoc, addDoc } from './js/firebase.js?v=4433197';
+        import { renderHeader, renderFooter, getUrlParams, escapeHtml } from './js/utils.js?v=443401';
+        import { checkAuth } from './js/auth.js?v=4433230';
         import { isAISummaryEnabled, applyAISummaryAvailability } from './js/track-ai-summary.js';
         import { resolveSummaryRecipient } from './js/live-tracker-email.js?v=1';
-        import { hasScorekeepingTeamAccess } from './js/team-access.js?v=44338';
-        import { commitStandardTrackerFinishData, resetStandardTrackerData } from './js/track-finish.js?v=7';
+        import { hasScorekeepingTeamAccess } from './js/team-access.js?v=44339';
+        import { commitStandardTrackerFinishData, resetStandardTrackerData } from './js/track-finish.js?v=9';
         import { getPrivatePlayerStatIds } from './js/stat-leaderboards.js?v=4';
         import { getLiveStatsEpoch, readLiveStatsForWrite } from './js/live-aggregate-stats.js?v=2';
         import { getApp } from './js/vendor/firebase-app.js';
@@ -325,6 +316,9 @@
             currentPeriod: 'Q1'
         };
 
+        const finishSummaryDraft = createFinishSummaryDraft(
+            document.getElementById('gameSummary'), document.getElementById('update-report-summary'));
+
         checkAuth((user) => {
             if (!user) {
                 window.location.href = '/app/#/auth';
@@ -347,6 +341,7 @@
                 window.location.href = 'dashboard.html';
                 return;
             }
+            if (currentTeamId !== teamId || currentGameId !== gameId) finishSummaryDraft.reset();
             currentTeamId = teamId;
             currentGameId = gameId;
 
@@ -508,6 +503,8 @@
                 history.pushState({ trackingPage: true }, '', window.location.href);
 
                 attachPeriodButtonListeners();
+                trackerReady = true;
+                updateTrackerInteractivity();
 
             } catch (error) {
                 console.error(error);
@@ -545,6 +542,7 @@
         function attachPeriodButtonListeners() {
             document.querySelectorAll('.period-btn').forEach(btn => {
                 btn.addEventListener('click', () => {
+                    if (isTrackerInputBlocked()) return;
                     gameState.currentPeriod = btn.dataset.period;
                     setPeriodButtonState(gameState.currentPeriod);
                     addLogEntry(`Period changed to ${gameState.currentPeriod}`);
@@ -662,11 +660,13 @@
                 currentConfig.columns.forEach(col => {
                     const isPoints = col.toUpperCase() === 'PTS' || col.toUpperCase() === 'POINTS';
                     const statKey = col.toLowerCase();
+                    const savedCount = gameState.opponentStats[opp.id]?.[statKey];
+                    const count = Number.isSafeInteger(savedCount) && savedCount >= 0 ? savedCount : 0;
 
                     if (isPoints) {
                         rowHTML += `<td class="stat-cell-wide p-1">
                             <div class="flex flex-col items-center gap-1">
-                                <div class="font-bold text-sm text-red-600" id="stat-${opp.id}-${statKey}">0</div>
+                                <div class="font-bold text-sm text-red-600" id="stat-${opp.id}-${statKey}">${count}</div>
                                 <div class="flex gap-0.5">
                                     <button class="stat-btn bg-red-50 text-red-600 border border-red-300 rounded w-5 h-5 text-xs font-bold hover:bg-red-100"
                                         onclick="incrementStat('${opp.id}', '${statKey}', 1, true)">1</button>
@@ -680,7 +680,7 @@
                     } else {
                         rowHTML += `<td class="stat-cell p-1">
                             <div class="flex flex-col items-center gap-1">
-                                <div class="font-bold text-sm text-red-600" id="stat-${opp.id}-${statKey}">0</div>
+                                <div class="font-bold text-sm text-red-600" id="stat-${opp.id}-${statKey}">${count}</div>
                                 <div class="flex gap-0.5">
                                     <button class="stat-btn bg-orange-50 text-orange-600 border border-orange-300 rounded w-5 h-5 text-xs font-bold hover:bg-orange-100"
                                         onclick="incrementStat('${opp.id}', '${statKey}', 1, true)">+</button>
@@ -702,10 +702,12 @@
         }
 
         window.updatePlayerNote = function (playerId, note) {
+            if (isTrackerInputBlocked()) return;
             gameState.playerNotes[playerId] = note;
         };
 
         window.logPlayerNote = function (playerId) {
+            if (isTrackerInputBlocked()) return;
             const player = players.find(p => p.id === playerId);
             const notes = gameState.playerNotes[playerId];
             if (notes && notes.trim()) {
@@ -714,6 +716,7 @@
         };
 
         window.updateOpponentName = function (oppId, name) {
+            if (isTrackerInputBlocked()) return;
             const opp = opponentPlayers.find(o => o.id === oppId);
             if (opp) opp.name = name;
             if (gameState.opponentStats[oppId]) {
@@ -722,11 +725,13 @@
         };
 
         window.updateOpponentNote = function (oppId, note) {
+            if (isTrackerInputBlocked()) return;
             const opp = opponentPlayers.find(o => o.id === oppId);
             if (opp) opp.notes = note;
         };
 
         window.logOpponentNote = function (oppId) {
+            if (isTrackerInputBlocked()) return;
             const opp = opponentPlayers.find(o => o.id === oppId);
             const notes = opp.notes;
             if (notes && notes.trim()) {
@@ -736,6 +741,7 @@
         };
 
         window.incrementStat = async function (playerId, statKey, value, isOpponent) {
+            if (isTrackerInputBlocked()) return;
             // Prevent stat tracking before game starts
             if (!gameState.isRunning && gameState.elapsed === 0) {
                 alert('Please start the game timer before recording stats.');
@@ -794,6 +800,7 @@
         };
 
         window.decrementStat = async function (playerId, statKey, isOpponent) {
+            if (isTrackerInputBlocked()) return;
             const statEl = document.getElementById(`stat-${playerId}-${statKey}`);
             const currentVal = parseInt(statEl.textContent);
             if (currentVal === 0) return;
@@ -837,6 +844,7 @@
 
         // Add opponent player
         document.getElementById('addOpponentBtn').addEventListener('click', () => {
+            if (isTrackerInputBlocked()) return;
             const newOpp = {
                 id: 'opp' + Date.now(),
                 name: '',
@@ -850,33 +858,75 @@
             renderOpponentTable();
         });
 
-        // Timer functions
+        let trackerBusy = false;
+        let trackerReady = false;
+        let trackerNeedsReload = false;
+
+        function isTrackerInputBlocked() {
+            return !trackerReady || trackerBusy;
+        }
+
+        function updateTrackerInteractivity() {
+            document.getElementById('standard-tracker').inert = isTrackerInputBlocked();
+        }
+
+        function setTrackerBusy(active) {
+            trackerBusy = active;
+            updateTrackerInteractivity();
+        }
+
+        async function clearTrackedGame() {
+            const resetPatch = await resetStandardTrackerData({ db, runTransaction, doc, collection, getDocs,
+                teamId: currentTeamId, gameId: currentGameId, expectedEpoch: getLiveStatsEpoch(currentGame) });
+            Object.assign(currentGame, resetPatch);
+            finishSummaryDraft.reset();
+            gameState.startTime = null;
+            gameState.elapsed = 0;
+            gameState.isRunning = false;
+            gameState.gameLog = [];
+            gameState.playerStats = {};
+            gameState.playerParticipationByPlayerId = {};
+            const zeroCounts = Object.fromEntries(currentConfig.columns.map(col => [col.toLowerCase(), 0]));
+            gameState.opponentStats = Object.fromEntries(opponentPlayers.map(({ id, name }) => [id, {
+                ...zeroCounts, name, number: gameState.opponentStats[id]?.number ?? ''
+            }]));
+            homeScore = 0;
+            awayScore = 0;
+
+            document.getElementById('startBtn').disabled = false;
+            document.getElementById('stopBtn').disabled = true;
+            document.querySelectorAll('[id^="stat-"]').forEach(el => { el.textContent = '0'; });
+
+            updateScoreDisplay();
+            renderGameLog();
+            updateTimer();
+            document.getElementById('finalHomeScore').value = 0;
+            document.getElementById('finalAwayScore').value = 0;
+            document.getElementById('sendEmailCheckbox').checked = false;
+            if (!modal.classList.contains('hidden')) updateEmailPreview();
+        }
+
+        function showResetError(error) {
+            // Cleanup can fail after the new epoch was published. Never retry from this tab.
+            trackerNeedsReload = true;
+            alert('Error resetting game: ' + error.message + ' Reload before trying again.');
+        }
+
         async function startTimer() {
-            if (!gameState.isRunning) {
-                // Only consider clearing DB if we have no local activity yet
-                const hasLocalActivity = gameState.elapsed > 0 ||
-                    homeScore > 0 ||
-                    awayScore > 0 ||
-                    (gameState.gameLog && gameState.gameLog.length > 0);
+            if (isTrackerInputBlocked() || trackerNeedsReload || gameState.isRunning) return;
+            setTrackerBusy(true);
+            try {
+                const hasLocalActivity = gameState.elapsed > 0 || homeScore > 0 ||
+                    awayScore > 0 || gameState.gameLog.length > 0;
 
                 if (!hasLocalActivity) {
                     const eventsSnap = await getDocs(collection(db, `teams/${currentTeamId}/games/${currentGameId}/events`));
-
                     if (eventsSnap.size > 0) {
                         const msg = currentGame?.status === 'completed'
                             ? `This game was previously finished and has ${eventsSnap.size} event(s). Starting will clear that data. Continue?`
                             : `This game already has ${eventsSnap.size} tracked event(s). Starting fresh will clear them. Continue?`;
-
-                        const confirmClear = confirm(msg);
-                        if (!confirmClear) {
-                            return; // User cancelled
-                        }
-
-                        const resetPatch = await resetStandardTrackerData({ db, runTransaction, doc, collection, getDocs,
-                            teamId: currentTeamId, gameId: currentGameId, expectedEpoch: getLiveStatsEpoch(currentGame) });
-                        Object.assign(currentGame, resetPatch);
-
-                        console.log('Cleared existing data. Starting fresh...');
+                        if (!confirm(msg)) return;
+                        await clearTrackedGame();
                     }
                 }
 
@@ -886,11 +936,15 @@
                 document.getElementById('stopBtn').disabled = false;
                 addLogEntry('Game started');
                 addLogEntry(`Period: ${gameState.currentPeriod}`);
+            } catch (error) {
+                showResetError(error);
+            } finally {
+                setTrackerBusy(false);
             }
         }
 
         function stopTimer() {
-            if (gameState.isRunning) {
+            if (!isTrackerInputBlocked() && gameState.isRunning) {
                 gameState.isRunning = false;
                 document.getElementById('startBtn').disabled = false;
                 document.getElementById('stopBtn').disabled = true;
@@ -899,43 +953,26 @@
         }
 
         async function resetTimer() {
-            if (confirm('Reset timer and clear all stats? This will also clear saved stats in the database.')) {
-                try {
-                    const resetPatch = await resetStandardTrackerData({ db, runTransaction, doc, collection, getDocs,
-                        teamId: currentTeamId, gameId: currentGameId, expectedEpoch: getLiveStatsEpoch(currentGame) });
-                    Object.assign(currentGame, resetPatch);
-                } catch (error) {
-                    alert('Error resetting game: ' + error.message);
-                    return;
-                }
-                gameState.startTime = null;
-                gameState.elapsed = 0;
-                gameState.isRunning = false;
-                gameState.gameLog = [];
-                gameState.playerStats = {}; // Clear in-memory player stats
-                gameState.playerParticipationByPlayerId = {};
-                homeScore = 0;
-                awayScore = 0;
-
-                document.getElementById('startBtn').disabled = false;
-                document.getElementById('stopBtn').disabled = true;
-
-                document.querySelectorAll('[id^="stat-"]').forEach(el => {
-                    el.textContent = '0';
-                });
-
-                updateScoreDisplay();
-                renderGameLog();
-                updateTimer();
+            if (isTrackerInputBlocked() || trackerNeedsReload ||
+                !confirm('Reset timer and clear all stats? This will also clear saved stats in the database.')) return;
+            setTrackerBusy(true);
+            try {
+                await clearTrackedGame();
+            } catch (error) {
+                showResetError(error);
+            } finally {
+                setTrackerBusy(false);
             }
         }
 
         async function cancelGame() {
+            if (isTrackerInputBlocked() || trackerNeedsReload) return;
             const confirmMsg = 'Are you sure you want to cancel this game? All tracked data will be permanently deleted.';
             if (!confirm(confirmMsg)) {
                 return;
             }
 
+            setTrackerBusy(true);
             try {
                 // Delete all events
                 const eventsSnap = await getDocs(collection(db, `teams/${currentTeamId}/games/${currentGameId}/events`));
@@ -967,6 +1004,8 @@
             } catch (error) {
                 console.error('Error cancelling game:', error);
                 alert('Error cancelling game: ' + error.message);
+            } finally {
+                setTrackerBusy(false);
             }
         }
 
@@ -1021,6 +1060,7 @@
         }
 
         window.undoLogEntry = function (index) {
+            if (isTrackerInputBlocked()) return;
             const entry = gameState.gameLog[index];
 
             // Only undo stat changes, not notes
@@ -1151,9 +1191,15 @@
 
         // AI Summary Generation
         async function generateAIMatchReport() {
+            if (isTrackerInputBlocked()) return;
             const loadingDiv = document.getElementById('aiSummaryLoading');
             const summaryTextarea = document.getElementById('gameSummary');
             const generateBtn = document.getElementById('generateAISummary');
+            const request = finishSummaryDraft.startAI(() => {
+                loadingDiv.classList.add('hidden');
+                generateBtn.disabled = false;
+                generateBtn.classList.remove('opacity-50');
+            });
 
             try {
                 // Show loading state
@@ -1163,6 +1209,7 @@
 
                 // Lazy-load Firebase AI module
                 const { getAI, getGenerativeModel, GoogleAIBackend } = await import('./js/firebase-ai.js?v=1');
+                if (!request.isCurrent()) return;
 
                 // Collect game data
                 const finalHomeScore = parseInt(document.getElementById('finalHomeScore').value) || homeScore;
@@ -1247,20 +1294,17 @@ Write the match report now:`;
                 const result = await model.generateContent(prompt);
                 const text = result.response.text();
 
-                // Update the summary textarea
-                summaryTextarea.value = text;
+                if (!request.accept(text)) return;
 
                 // Update email preview
                 updateEmailPreview();
 
             } catch (error) {
+                if (!request.isCurrent()) return;
                 console.error('Error generating AI summary:', error);
                 alert('Error generating AI summary. Please check console for details.\n\nError: ' + error.message);
             } finally {
-                // Hide loading state
-                loadingDiv.classList.add('hidden');
-                generateBtn.disabled = false;
-                generateBtn.classList.remove('opacity-50');
+                request.finish();
             }
         }
 
@@ -1269,6 +1313,15 @@ Write the match report now:`;
         const finishBtn = document.getElementById('finish-btn');
         const cancelBtn = document.getElementById('cancel-finish');
         const finishForm = document.getElementById('finish-form');
+        const saveFinishBtn = finishForm.querySelector('button[type="submit"]');
+        let finishSubmissionActive = false;
+
+        function setFinishSubmissionActive(active) {
+            finishSubmissionActive = active;
+            setTrackerBusy(active);
+            saveFinishBtn.disabled = active;
+            cancelBtn.disabled = active;
+        }
         const aiSummaryButton = document.getElementById('generateAISummary');
         const aiSummaryLoading = document.getElementById('aiSummaryLoading');
         const aiSummaryEnabled = isAISummaryEnabled();
@@ -1280,6 +1333,8 @@ Write the match report now:`;
         });
 
         finishBtn.addEventListener('click', () => {
+            if (isTrackerInputBlocked() || trackerNeedsReload || finishSubmissionActive) return;
+            document.getElementById('sendEmailCheckbox').checked = false;
             document.getElementById('finalHomeScore').value = homeScore;
             document.getElementById('finalAwayScore').value = awayScore;
 
@@ -1301,6 +1356,7 @@ Write the match report now:`;
         }
 
         function updateEmailPreview() {
+            if (!trackerReady) return;
             const finalHome = parseInt(document.getElementById('finalHomeScore').value) || 0;
             const finalAway = parseInt(document.getElementById('finalAwayScore').value) || 0;
             const summary = document.getElementById('gameSummary').value;
@@ -1309,20 +1365,26 @@ Write the match report now:`;
         }
 
         cancelBtn.addEventListener('click', () => {
+            if (isTrackerInputBlocked() || finishSubmissionActive) return;
             modal.classList.add('hidden');
         });
 
         finishForm.addEventListener('submit', async (e) => {
             e.preventDefault();
+            if (isTrackerInputBlocked() || trackerNeedsReload || finishSubmissionActive) return;
             const finalHome = parseInt(document.getElementById('finalHomeScore').value);
             const finalAway = parseInt(document.getElementById('finalAwayScore').value);
             const summary = document.getElementById('gameSummary').value;
+            const submittedSummary = finishSummaryDraft.submit();
             const sendEmail = document.getElementById('sendEmailCheckbox').checked;
+            setFinishSubmissionActive(true);
 
             try {
                 const latestGame = await getGame(currentTeamId, currentGameId);
                 if (isCancelledGame(latestGame || currentGame)) {
                     alert('Cancelled games cannot be completed. Restore or reschedule the game before saving stats.');
+                    // The unsaved-activity prompt may keep the scorer here.
+                    setFinishSubmissionActive(false);
                     window.location.href = `edit-schedule.html#teamId=${currentTeamId}`;
                     return;
                 }
@@ -1336,6 +1398,7 @@ Write the match report now:`;
                     teamId: currentTeamId,
                     gameId: currentGameId,
                     currentUserUid: currentUser.uid,
+                    serverTimestamp,
                     gameLog: gameState.gameLog,
                     players,
                     playerStatsByPlayerId: gameState.playerStats,
@@ -1344,10 +1407,11 @@ Write the match report now:`;
                     statTrackerConfig: currentConfig,
                     finalHome,
                     finalAway,
-                    summary,
+                    summary: submittedSummary.summary,
                     opponentStats: gameState.opponentStats
                 });
 
+                finishSummaryDraft.consume(submittedSummary);
                 console.log('Game data saved successfully');
 
                 // Disable beforeunload warning since we're finishing successfully
@@ -1374,6 +1438,7 @@ Write the match report now:`;
             } catch (error) {
                 console.error('Error finishing game:', error);
                 alert('Error finishing game: ' + error.message);
+                if (!isFinishing) setFinishSubmissionActive(false);
             }
         });
 
@@ -1381,6 +1446,7 @@ Write the match report now:`;
         document.getElementById('stopBtn').addEventListener('click', stopTimer);
         document.getElementById('resetBtn').addEventListener('click', resetTimer);
         document.getElementById('undoLastBtn').addEventListener('click', () => {
+            if (isTrackerInputBlocked()) return;
             if (gameState.gameLog.length > 0) {
                 undoLogEntry(0); // Undo the most recent entry (index 0)
             } else {
@@ -1392,6 +1458,7 @@ Write the match report now:`;
         // Period selector
         document.querySelectorAll('.period-btn').forEach(btn => {
             btn.addEventListener('click', function () {
+                if (isTrackerInputBlocked()) return;
                 const period = this.getAttribute('data-period');
                 gameState.currentPeriod = period;
 

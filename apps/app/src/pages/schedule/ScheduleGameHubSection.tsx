@@ -1,4 +1,4 @@
-import { Suspense, createContext, lazy, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { Suspense, createContext, lazy, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ChevronDown, ClipboardCheck, ExternalLink, FileText, Radio, RefreshCw, Share2, Users, Video, type LucideIcon } from 'lucide-react';
 import {
@@ -9,6 +9,7 @@ import {
   updateScheduledGameForApp,
   updateScheduledPracticeForApp,
   revertScheduledPracticeOccurrenceForApp,
+  type DeleteScheduledEventResult,
   type ScheduleGameFormInput,
   type SchedulePracticeFormInput,
   type PracticeRecurrenceFormInput,
@@ -29,6 +30,7 @@ import {
   type ParentPracticePacketChild,
   type ScheduleHomeScoringPlayer,
 } from '../../lib/scheduleService';
+import { getLiveScoreBlockReason, isFinalGame, LiveScorePublishingClosedError } from '../../lib/liveScoreEligibility';
 import type { PlayerGameStatResult, LineupDraftPreviewResult } from '../../lib/scheduleGameDayService';
 import { openPublicUrl, sharePublicUrl } from '../../lib/publicActions';
 import {
@@ -39,6 +41,7 @@ import {
 } from '../../lib/scheduleHub';
 import { useShellLayout } from '../../lib/useShellLayout';
 import { CompactMeta } from '../../components/schedule/CompactMeta';
+import { EventDeleteControl } from '../../components/schedule/EventDeleteControl';
 import { Modal } from '../../components/Modal';
 import { GameReplayEditor, canManageGameReplay } from '../../components/schedule/GameReplayEditor';
 import {
@@ -61,7 +64,7 @@ import {
 import { DEFAULT_TEAM_CONVERSATION_ID } from '../../lib/chatLogic';
 import type { LiveGameChatMessage } from '../../lib/liveGameChatService';
 import type { LiveGameReaction, LiveGameReactionType } from '../../lib/liveGameReactionsService';
-import { loadApprovedMobileVoiceNotes, type PracticeFeedItem } from '../../lib/gameWrapupService';
+import { loadApprovedMobileVoiceNotes, type GameWrapupArtifacts, type PracticeFeedItem } from '../../lib/gameWrapupService';
 import type { PracticeTimelineBlock, PracticeTimelineDrillOption } from '../../lib/practiceTimelineService';
 import type { TrackStatsheetReviewRow } from '../../lib/statsheetImportService';
 import type { AuthState } from '../../lib/types';
@@ -422,7 +425,7 @@ function buildGameFormResetKey(event: ParentScheduleEvent) {
   ].join('\u001f');
 }
 
-function GameScheduleEditPanel({ auth, event, onEventRefresh }: { auth: AuthState; event: ParentScheduleEvent; onEventRefresh?: () => Promise<void> | void }) {
+function GameScheduleEditPanel({ auth, event, onEventRefresh, onDeleted }: { auth: AuthState; event: ParentScheduleEvent; onEventRefresh?: () => Promise<void> | void; onDeleted?: (result: DeleteScheduledEventResult) => void }) {
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState<ScheduleGameFormInput>(() => buildGameFormFromEvent(event));
   const [configs, setConfigs] = useState<ScheduleStatTrackerConfigOption[]>([]);
@@ -498,6 +501,7 @@ function GameScheduleEditPanel({ auth, event, onEventRefresh }: { auth: AuthStat
             : 'Update opponent, timing, location, home/away, and tracker config without touching score data.'}</p>
         </div>
         <button type="button" className="secondary-button" onClick={() => setOpen((current) => !current)}>{open ? 'Hide editor' : 'Edit game'}</button>
+        <EventDeleteControl event={event} auth={auth} onDeleted={onDeleted} />
       </div>
       {canManageGameReplay(event, auth) ? (
         <button type="button" className="secondary-button mt-3" onClick={() => {
@@ -532,7 +536,7 @@ function GameScheduleEditPanel({ auth, event, onEventRefresh }: { auth: AuthStat
   );
 }
 
-function PracticeScheduleEditPanel({ auth, event }: { auth: AuthState; event: ParentScheduleEvent }) {
+function PracticeScheduleEditPanel({ auth, event, onDeleted }: { auth: AuthState; event: ParentScheduleEvent; onDeleted?: (result: DeleteScheduledEventResult) => void }) {
   const [open, setOpen] = useState(false);
   const [scope, setScope] = useState<'occurrence' | 'series'>(event.id.includes('__') ? 'occurrence' : 'series');
   const [form, setForm] = useState<SchedulePracticeFormInput>(() => buildPracticeFormFromEvent(event));
@@ -617,6 +621,7 @@ function PracticeScheduleEditPanel({ auth, event }: { auth: AuthState; event: Pa
           </p>
         </div>
         <button type="button" className="secondary-button" onClick={() => setOpen((current) => !current)}>{open ? 'Hide editor' : 'Edit practice'}</button>
+        <EventDeleteControl event={event} auth={auth} onDeleted={onDeleted} />
       </div>
       {open ? (
         <form className="mt-3 space-y-3" onSubmit={savePractice}>
@@ -1305,7 +1310,7 @@ function DiamondActivationCard({ event, canUpdateScore, diamondScorebookUiEnable
   );
 }
 
-export function ScheduleGameHubSection({ auth, event, childEvents, requestedPanel, onPanelChange, onScoreUpdated, onLiveClockUpdated, onWrapupCompleted, onStatsheetImported, onGameCancelled, onPracticeOccurrenceCancelled, onGamePlanPublished, onReplayVideoUpdated, onEventRefresh }: {
+export function ScheduleGameHubSection({ auth, event, childEvents, requestedPanel, onPanelChange, onScoreUpdated, onLiveClockUpdated, onWrapupCompleted, onStatsheetImported, onGameCancelled, onPracticeOccurrenceCancelled, onGamePlanPublished, onReplayVideoUpdated, onEventRefresh, onEventDeleted }: {
   auth: AuthState;
   event: ParentScheduleEvent;
   childEvents: ParentScheduleEvent[];
@@ -1313,13 +1318,14 @@ export function ScheduleGameHubSection({ auth, event, childEvents, requestedPane
   onPanelChange: (panel: GameHubPanelId | null) => void;
   onScoreUpdated: (homeScore: number, awayScore: number) => void;
   onLiveClockUpdated: (payload: Partial<ParentScheduleEvent> & { period?: string | null }) => void;
-  onWrapupCompleted: (payload: { homeScore: number; awayScore: number; postGameNotes: string; summary: string; practiceFeedItems: PracticeFeedItem[] }) => void;
+  onWrapupCompleted: (payload: { homeScore: number; awayScore: number; postGameNotes: string; summary?: string; practiceFeedItems?: PracticeFeedItem[] }) => void;
   onStatsheetImported: (payload: { homeScore: number; awayScore: number; statSheetPhotoUrl?: string | null }) => void;
   onGameCancelled: () => void;
   onPracticeOccurrenceCancelled: () => void;
   onGamePlanPublished: (gamePlan: Record<string, any>) => void;
   onReplayVideoUpdated: (replayVideo: YouTubeReplayVideo | null, replayState: ReplayArchiveState) => void;
   onEventRefresh: () => Promise<void> | void;
+  onEventDeleted?: (result: DeleteScheduledEventResult) => void;
 }) {
   const { isDesktopWeb } = useShellLayout();
   const [shareStatus, setShareStatus] = useState<string | null>(null);
@@ -1496,10 +1502,10 @@ export function ScheduleGameHubSection({ auth, event, childEvents, requestedPane
       {showNonAdminPracticePacketFirst ? <PracticePacketSection auth={auth} event={event} childEvents={childEvents} /> : null}
       {showAdminPracticeTimeline ? <PracticeTimelineSection key={`${event.teamId}/${event.id}`} auth={auth} event={event} /> : null}
       {!isPractice && event.isTeamAdmin && event.isDbGame && !event.isCancelled ? (
-        <GameScheduleEditPanel key={`${event.teamId}/${event.id}`} auth={auth} event={event} onEventRefresh={onEventRefresh} />
+        <GameScheduleEditPanel key={`${event.teamId}/${event.id}`} auth={auth} event={event} onEventRefresh={onEventRefresh} onDeleted={onEventDeleted} />
       ) : null}
       {!isPractice ? <GameReplayEditor auth={auth} event={event} onReplayVideoUpdated={onReplayVideoUpdated} /> : null}
-      {isPractice && event.isTeamAdmin && event.isDbGame && !event.isCancelled ? <PracticeScheduleEditPanel auth={auth} event={event} /> : null}
+      {isPractice && event.isTeamAdmin && event.isDbGame && !event.isCancelled ? <PracticeScheduleEditPanel auth={auth} event={event} onDeleted={onEventDeleted} /> : null}
       {isPractice && event.isTeamAdmin && event.isDbGame && !event.isCancelled ? <StaffPracticePacketEditor auth={auth} event={event} childEvents={childEvents} /> : null}
       {isPractice && !showNonAdminPracticePacketFirst ? <PracticePacketSection auth={auth} event={event} childEvents={childEvents} /> : null}
       <div className="app-card overflow-hidden p-0">
@@ -1539,7 +1545,7 @@ export function ScheduleGameHubSection({ auth, event, childEvents, requestedPane
           <LiveGameClockTickerProvider event={event}>
             <div className="flex items-center justify-between gap-3">
               <div className="min-w-0">
-                <div className="text-sm font-black text-gray-950">{isPractice ? event.title || 'Practice' : getScheduleTitle(event)}</div>
+                <div className="text-sm font-black text-gray-950">{getScheduleTitle(event)}</div>
                 <div className="mt-1 flex min-w-0 flex-wrap gap-x-2 gap-y-1 text-xs font-semibold text-gray-500">
                   <span>{formatEventDateLabel(event.date)} · {formatEventTimeLabel(event.date)}</span>
                   <span className="min-w-0 truncate">{getScheduleLocationLabel(event, 'Location TBD')}</span>
@@ -2182,7 +2188,7 @@ function GameSummaryReviewPanel({ auth, event, onEventRefresh }: {
   return (
     <div className="mt-3 rounded-2xl border border-sky-200 bg-sky-50/70 p-3" data-testid="game-summary-review">
       <div className="text-xs font-black uppercase tracking-[0.04em] text-sky-700">Game summary review</div>
-      <div className="mt-1 text-sm font-semibold text-gray-950">Generate an editable draft, review it, and save it when it is ready. Saving does not complete the game.</div>
+      <div className="mt-1 text-sm font-semibold text-gray-950">Saving this summary keeps the current game status. Use Post-game wrap-up to mark the game completed.</div>
       <label className="mt-3 block text-xs font-black uppercase tracking-[0.04em] text-gray-500" htmlFor="game-summary-draft">Summary draft</label>
       <textarea
         id="game-summary-draft"
@@ -2233,7 +2239,7 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
   auth: AuthState;
   event: ParentScheduleEvent;
   onScoreUpdated: (homeScore: number, awayScore: number) => void;
-  onWrapupCompleted: (payload: { homeScore: number; awayScore: number; postGameNotes: string; summary: string; practiceFeedItems: PracticeFeedItem[] }) => void;
+  onWrapupCompleted: (payload: { homeScore: number; awayScore: number; postGameNotes: string; summary?: string; practiceFeedItems?: PracticeFeedItem[] }) => void;
 }) {
   const savedHomeScore = Math.max(0, Number(event.homeScore ?? 0));
   const savedAwayScore = Math.max(0, Number(event.awayScore ?? 0));
@@ -2247,6 +2253,7 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
   const [shouldGenerateSummary, setShouldGenerateSummary] = useState(true);
   const [shouldSendEmail, setShouldSendEmail] = useState(false);
   const [saving, setSaving] = useState(false);
+  const completionInFlight = useRef(false);
   const [sharingFinalScore, setSharingFinalScore] = useState(false);
   const [status, setStatus] = useState<{ tone: 'success' | 'warning' | 'error'; message: string } | null>(null);
 
@@ -2258,9 +2265,12 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
     setPostGameNotes(String(event.postGameNotes || ''));
     setPracticeFeedItems(Array.isArray(event.practiceFeedItems) ? event.practiceFeedItems : []);
     setSummary(String(event.summary || ''));
+  }, [event.eventKey, event.homeScore, event.awayScore, event.postGameNotes, event.summary, event.practiceFeedItems, savedHomeScore, savedAwayScore]);
+
+  useEffect(() => {
     setShouldGenerateSummary(true);
     setShouldSendEmail(false);
-  }, [event.eventKey, event.homeScore, event.awayScore, event.postGameNotes, event.summary, event.practiceFeedItems, savedHomeScore, savedAwayScore]);
+  }, [event.teamId, event.id]);
 
   const busy = saving || sharingFinalScore;
 
@@ -2320,13 +2330,13 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
   };
 
   const completeWrapup = async () => {
-    if (!auth.user) return;
+    if (!auth.user || busy || completionInFlight.current) return;
+    completionInFlight.current = true;
     const previousScore = { homeScore: persistedHomeScore, awayScore: persistedAwayScore };
     const trimmedNotes = postGameNotes.trim();
     setSaving(true);
     setStatus(null);
-    let finalSummary = String(event.summary || '');
-    let finalPracticeFeedItems = Array.isArray(event.practiceFeedItems) ? event.practiceFeedItems as PracticeFeedItem[] : [];
+    let generatedArtifacts: GameWrapupArtifacts | undefined;
     let liveBroadcastFailure = false;
 
     try {
@@ -2336,13 +2346,15 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
       setPersistedHomeScore(nextHomeScore);
       setPersistedAwayScore(nextAwayScore);
 
-      if (nextHomeScore !== previousScore.homeScore || nextAwayScore !== previousScore.awayScore) {
+      if ((nextHomeScore !== previousScore.homeScore || nextAwayScore !== previousScore.awayScore) && !getLiveScoreBlockReason(event)) {
         try {
           const { publishLiveScoreUpdateEvent } = await loadScheduleGameDayService();
           await publishLiveScoreUpdateEvent(event.teamId, event.id, { homeScore: nextHomeScore, awayScore: nextAwayScore }, auth.user, previousScore);
         } catch (publishError) {
-          liveBroadcastFailure = true;
-          logger.warn('Wrap-up score saved but live play-by-play posting failed.', { error: publishError });
+          if (!(publishError instanceof LiveScorePublishingClosedError)) {
+            liveBroadcastFailure = true;
+            logger.warn('Wrap-up score saved but live play-by-play posting failed.', { error: publishError });
+          }
         }
       }
 
@@ -2350,16 +2362,12 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
       if (shouldGenerateSummary) {
         try {
           const { generateGameWrapupArtifactsForApp } = await loadGameWrapupServiceModule();
-          const artifacts = await generateGameWrapupArtifactsForApp({
+          generatedArtifacts = await generateGameWrapupArtifactsForApp({
             teamId: event.teamId,
             gameId: event.id,
             score: { home: nextHomeScore, away: nextAwayScore },
             notes: trimmedNotes
           });
-          finalSummary = artifacts.summary;
-          finalPracticeFeedItems = artifacts.practiceFeedItems;
-          setSummary(finalSummary);
-          setPracticeFeedItems(finalPracticeFeedItems);
         } catch (aiError) {
           aiFailure = true;
           logger.warn('Wrap-up AI failed.', { error: aiError });
@@ -2373,17 +2381,21 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
         postGameNotes: trimmedNotes
       });
       const { completeGameWrapupForApp } = await loadScheduleGameDayService();
+      // Only write artifacts generated by this run; the screen may have an older snapshot.
+      const artifactPatch = generatedArtifacts ?? {};
       await completeGameWrapupForApp(event.teamId, event.id, {
         ...completionPayload,
-        summary: finalSummary,
-        practiceFeedItems: finalPracticeFeedItems
+        ...artifactPatch
       }, auth.user);
+      if (generatedArtifacts) {
+        setSummary(generatedArtifacts.summary);
+        setPracticeFeedItems(generatedArtifacts.practiceFeedItems);
+      }
       onWrapupCompleted({
         homeScore: nextHomeScore,
         awayScore: nextAwayScore,
         postGameNotes: trimmedNotes,
-        summary: finalSummary,
-        practiceFeedItems: finalPracticeFeedItems
+        ...artifactPatch
       });
 
       if (shouldSendEmail) {
@@ -2392,7 +2404,7 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
           opponentName: event.opponent || event.title || 'Opponent',
           gameDate: event.date,
           score: { home: nextHomeScore, away: nextAwayScore },
-          summary: finalSummary,
+          summary: generatedArtifacts?.summary,
           postGameNotes: trimmedNotes,
           teamNotificationEmail: event.teamNotificationEmail,
           userEmail: auth.user.email
@@ -2402,28 +2414,28 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
         }
       }
 
+      const practiceCount = generatedArtifacts?.practiceFeedItems.length ?? 0;
       setStatus({
-        tone: aiFailure || liveBroadcastFailure ? 'warning' : 'success',
-        message: aiFailure && liveBroadcastFailure
-          ? 'Wrap-up saved, but the live score post and AI analysis failed. You can retry by running wrap-up again.'
-          : liveBroadcastFailure
-            ? 'Wrap-up saved, but the live score post failed. You can retry by running wrap-up again.'
-            : aiFailure
-              ? 'Wrap-up saved. AI analysis failed, so you can retry by running wrap-up again.'
-          : shouldGenerateSummary
-            ? `Wrap-up saved with ${finalPracticeFeedItems.length} practice focus ${finalPracticeFeedItems.length === 1 ? 'item' : 'items'}.`
-            : shouldSendEmail
-              ? 'Wrap-up saved and email recap opened.'
-              : 'Wrap-up saved without AI summary.'
+        tone: liveBroadcastFailure ? 'warning' : 'success',
+        message: liveBroadcastFailure
+          ? 'Game completed. Wrap-up saved, but the live score post failed.'
+          : aiFailure
+            ? 'Game completed. Wrap-up saved.'
+            : generatedArtifacts
+              ? `Wrap-up saved with ${practiceCount} practice focus ${practiceCount === 1 ? 'item' : 'items'}.`
+              : shouldSendEmail
+                ? 'Wrap-up saved and email recap opened.'
+                : 'Wrap-up saved without AI summary.'
       });
     } catch (error: any) {
       setStatus({ tone: 'error', message: error?.message || 'Unable to complete wrap-up.' });
     } finally {
+      completionInFlight.current = false;
       setSaving(false);
     }
   };
 
-  const isCompleted = String(event.liveStatus || event.status || '').trim().toLowerCase() === 'completed';
+  const isCompleted = isFinalGame(event);
 
   return (
     <div className="mt-3 rounded-2xl border border-violet-200 bg-violet-50/70 p-3">
@@ -2478,7 +2490,7 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
         >
           {sharingFinalScore ? 'Posting to team chat' : 'Share final score to team chat'}
         </button>
-        <span className="text-xs font-semibold text-gray-500">AI failures do not block completion. Uncheck AI summary to skip it, or run wrap-up again to regenerate.</span>
+        <span className="text-xs font-semibold text-gray-500">AI summaries are optional.</span>
       </div>
 
       {status ? <div className="mt-3"><Status tone={status.tone} message={status.message} /></div> : null}
@@ -2796,7 +2808,10 @@ function GameDaySubstitutionPanel({ auth, event }: { auth: AuthState; event: Par
   );
 }
 
+const LINEUP_PICKER_RSVP_ORDER = { going: 0, maybe: 1, not_responded: 2, not_going: 3 };
+
 function GameHubLineupBuilderPanel({ auth, event, onGamePlanSaved }: { auth: AuthState; event: ParentScheduleEvent; onGamePlanSaved: (gamePlan: Record<string, any>) => void }) {
+  const publishNoticeId = useId();
   const eventRef = useRef(event);
   const [gameDayService, setGameDayService] = useState<ScheduleGameDayServiceModule | null>(null);
   const [lineupBuilderModule, setLineupBuilderModule] = useState<GameDayLineupBuilderModule | null>(null);
@@ -2825,7 +2840,14 @@ function GameHubLineupBuilderPanel({ auth, event, onGamePlanSaved }: { auth: Aut
   const editorPlayers = useMemo(() => (
     lineupBuilderModule ? lineupBuilderModule.buildLineupEditorPlayers(preview?.availablePlayers || [], preview?.goingPlayers || []) : []
   ), [lineupBuilderModule, preview?.availablePlayers, preview?.goingPlayers]);
+  const pickerPlayers = useMemo(() => [...editorPlayers].sort((left, right) =>
+    LINEUP_PICKER_RSVP_ORDER[left.rsvpStatus] - LINEUP_PICKER_RSVP_ORDER[right.rsvpStatus]
+  ), [editorPlayers]);
   const playerById = useMemo(() => new Map(editorPlayers.map((player) => [player.id, player])), [editorPlayers]);
+  const staleAssignments = useMemo(() => (
+    lineupBuilderModule ? lineupBuilderModule.findStaleLineupAssignments(formationId, draftLineups, editorPlayers) : []
+  ), [lineupBuilderModule, formationId, draftLineups, editorPlayers]);
+  const staleSlotMap = useMemo(() => new Map(staleAssignments.map((item) => [item.slotKey, item])), [staleAssignments]);
   const hasSavedDraft = gameDayService?.hasLineupDraft(preview?.gamePlan ?? event.gamePlan) || false;
   const hasDraft = Object.keys(draftLineups).length > 0 || (!dirtyRef.current && hasSavedDraft);
   const statusCopy = gameDayService?.getLineupPublishStatus(event.gamePlan) || null;
@@ -3035,7 +3057,7 @@ function GameHubLineupBuilderPanel({ auth, event, onGamePlanSaved }: { auth: Aut
             ))}
           </select>
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex max-w-full flex-wrap items-start gap-2">
           <button
             type="button"
             className="min-h-11 rounded-full border border-gray-200 bg-white px-4 text-sm font-black text-gray-700 shadow-sm disabled:opacity-60"
@@ -3044,14 +3066,20 @@ function GameHubLineupBuilderPanel({ auth, event, onGamePlanSaved }: { auth: Aut
           >
             {aiLoading ? 'Suggesting lineup' : 'AI suggest'}
           </button>
-          <button
-            type="button"
-            className="min-h-11 rounded-full bg-primary-600 px-4 text-sm font-black text-white shadow-sm transition hover:bg-primary-700 disabled:opacity-60"
-            onClick={publishLineup}
-            disabled={!auth.user || !hasDraft || event.isCancelled || publishing || saving}
-          >
-            {publishing ? 'Publishing lineup' : 'Publish lineup'}
-          </button>
+          <div className="flex w-48 max-w-full flex-col items-start gap-1">
+            <button
+              type="button"
+              className="min-h-11 rounded-full bg-primary-600 px-4 text-sm font-black text-white shadow-sm transition hover:bg-primary-700 disabled:opacity-60"
+              aria-describedby={publishNoticeId}
+              onClick={publishLineup}
+              disabled={!auth.user || !hasDraft || event.isCancelled || publishing || saving}
+            >
+              {publishing ? 'Publishing lineup' : 'Publish lineup'}
+            </button>
+            <p id={publishNoticeId} className="text-xs font-semibold text-gray-700">
+              Publishing posts a message to team chat.
+            </p>
+          </div>
         </div>
       </div>
       <div className="mt-3 text-sm font-semibold text-gray-700">{statusCopy}</div>
@@ -3064,8 +3092,16 @@ function GameHubLineupBuilderPanel({ auth, event, onGamePlanSaved }: { auth: Aut
               <div className="text-xs font-semibold text-gray-500">Tap a player, then tap a slot. Drag and drop also works.</div>
             </div>
             <div className="mt-3 flex flex-wrap gap-2">
-              {editorPlayers.map((player) => {
+              {pickerPlayers.map((player) => {
                 const selected = selectedPlayerId === player.id;
+                const rsvpLabel = lineupBuilderModule?.getLineupPlayerRsvpLabel(player.rsvpStatus) || (player.availability === 'going' ? 'Going' : 'No response');
+                const badgeClassName = player.rsvpStatus === 'going'
+                  ? 'bg-emerald-100 text-emerald-700'
+                  : player.rsvpStatus === 'maybe'
+                    ? 'bg-amber-100 text-amber-800'
+                    : player.rsvpStatus === 'not_going'
+                      ? 'bg-rose-100 text-rose-700'
+                      : 'bg-gray-100 text-gray-600';
                 return (
                   <button
                     key={player.id}
@@ -3075,15 +3111,40 @@ function GameHubLineupBuilderPanel({ auth, event, onGamePlanSaved }: { auth: Aut
                     onClick={() => setSelectedPlayerId(selected ? '' : player.id)}
                     className={`rounded-full border px-3 py-2 text-xs font-black ${selected ? 'border-primary-300 bg-primary-50 text-primary-700' : 'border-gray-200 bg-white text-gray-700'}`}
                   >
-                    {player.number ? `#${player.number} ` : ''}{player.name}
-                    <span className={`ml-2 rounded-full px-2 py-0.5 text-[10px] ${player.availability === 'going' ? 'bg-emerald-100 text-emerald-700' : 'bg-gray-100 text-gray-500'}`}>
-                      {player.availability === 'going' ? 'Going' : 'Roster'}
+                    {player.number ? `#${player.number} ` : ''}{player.name}{' '}
+                    <span className={`ml-2 rounded-full px-2 py-0.5 text-[10px] ${badgeClassName}`}>
+                      {rsvpLabel}
                     </span>
                   </button>
                 );
               })}
             </div>
           </div>
+          {staleAssignments.length ? (
+            <div
+              data-testid="lineup-stale-warning"
+              className="mt-3 rounded-2xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950"
+            >
+              <div className="text-xs font-black uppercase tracking-[0.04em] text-amber-800">
+                Lineup availability warning
+              </div>
+              <div role="status" className="mt-1 font-semibold">
+                {staleAssignments.length === 1
+                  ? '1 assigned slot includes a player not marked Going. Replace them or keep the manual override before saving or publishing.'
+                  : `${staleAssignments.length} assigned slots include players not marked Going. Replace them or keep the manual overrides before saving or publishing.`}
+              </div>
+              <details className="mt-2 text-xs font-semibold text-amber-900">
+                <summary className="cursor-pointer">View affected slots</summary>
+                <ul className="mt-2 space-y-1">
+                  {staleAssignments.map((item) => (
+                    <li key={item.slotKey}>
+                      {item.playerNumber ? `#${item.playerNumber} ` : ''}{item.playerName} — {item.period} {item.positionName} ({item.rsvpLabel})
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            </div>
+          ) : null}
           <div className="mt-3 overflow-x-auto rounded-2xl border border-white/80 bg-white p-3">
             <table className="min-w-full border-separate border-spacing-2">
               <thead>
@@ -3099,13 +3160,19 @@ function GameHubLineupBuilderPanel({ auth, event, onGamePlanSaved }: { auth: Aut
                     {lineupPeriods.map((period) => {
                       const slotKey = lineupBuilderModule?.getLineupSlotKey(period, position.id) || `${period}-${position.id}`;
                       const player = playerById.get(draftLineups[slotKey] || '');
+                      const staleItem = staleSlotMap.get(slotKey);
                       return (
                         <td key={slotKey}>
                           <button
                             type="button"
                             aria-label={`${period} ${position.name}`}
                             data-testid={`lineup-slot-${slotKey}`}
-                            className="min-h-20 w-full min-w-28 rounded-2xl border border-gray-200 bg-gray-50 px-3 py-2 text-left shadow-sm"
+                            data-stale-assignment={staleItem ? 'true' : undefined}
+                            className={`min-h-20 w-full min-w-28 rounded-2xl border px-3 py-2 text-left shadow-sm ${
+                              staleItem
+                                ? 'border-amber-300 bg-amber-50/80'
+                                : 'border-gray-200 bg-gray-50'
+                            }`}
                             onClick={() => applySelectedPlayerToSlot(slotKey)}
                             onDoubleClick={() => lineupBuilderModule ? updateDraft(lineupBuilderModule.clearLineupPlayer(draftLineups, slotKey)) : undefined}
                             onDragOver={(dragEvent) => dragEvent.preventDefault()}
@@ -3132,6 +3199,17 @@ function GameHubLineupBuilderPanel({ auth, event, onGamePlanSaved }: { auth: Aut
                                 className="mt-1 rounded-xl bg-white px-2 py-2"
                               >
                                 <div className="text-sm font-black text-gray-950">{player.number ? `#${player.number} ` : ''}{player.name}</div>
+                                {staleItem ? (
+                                  <div className={`mt-1 inline-block rounded-full px-2 py-0.5 text-[10px] font-black ${
+                                    staleItem.rsvpStatus === 'not_going'
+                                      ? 'bg-rose-100 text-rose-700'
+                                      : staleItem.rsvpStatus === 'maybe'
+                                        ? 'bg-amber-100 text-amber-800'
+                                        : 'bg-gray-100 text-gray-600'
+                                  }`}>
+                                    {staleItem.rsvpLabel}
+                                  </div>
+                                ) : null}
                                 <div className="mt-1 text-[11px] font-semibold text-gray-500">Double tap to clear</div>
                               </div>
                             ) : (
@@ -3328,7 +3406,6 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
   const pendingLocalSaveRef = useRef<ScoreSnapshot | null>(null);
   const autosaveTimeoutRef = useRef<number | null>(null);
   const lastAutosaveFailureRef = useRef<ScoreSnapshot | null>(null);
-  const activeSaveModeRef = useRef<'manual' | 'autosave'>('manual');
 
   useEffect(() => {
     const pendingLocalSave = pendingLocalSaveRef.current;
@@ -3379,6 +3456,7 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
     });
   };
 
+  const { date, status: gameStatus, liveStatus } = event;
   const saveScore = useCallback(async (mode: 'manual' | 'autosave' = 'manual', scoreOverride?: ScoreSnapshot) => {
     if (!auth.user) return;
     const nextScore = scoreOverride || { homeScore, awayScore };
@@ -3388,7 +3466,6 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
       autosaveTimeoutRef.current = null;
     }
     setAutosaveScheduled(false);
-    activeSaveModeRef.current = mode;
     const previousScore = { homeScore: savedHomeScore, awayScore: savedAwayScore };
     setSaving(true);
     setStatus(null);
@@ -3399,19 +3476,22 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
       pendingLocalSaveRef.current = { homeScore: nextHomeScore, awayScore: nextAwayScore };
       lastAutosaveFailureRef.current = null;
       onScoreUpdated(nextHomeScore, nextAwayScore);
-      if (nextHomeScore === previousScore.homeScore && nextAwayScore === previousScore.awayScore) {
-        setStatus({ tone: 'success', message: mode === 'autosave' ? 'Score autosaved.' : 'Score saved.' });
-        return;
+      if ((nextHomeScore !== previousScore.homeScore || nextAwayScore !== previousScore.awayScore) && !getLiveScoreBlockReason({ date, status: gameStatus, liveStatus })) {
+        try {
+          const { publishLiveScoreUpdateEvent } = await loadScheduleGameDayService();
+          const published = await publishLiveScoreUpdateEvent(event.teamId, event.id, { homeScore: nextHomeScore, awayScore: nextAwayScore }, auth.user, previousScore);
+          if (published?.committedLifecycle?.liveStatus === 'live') onLiveStatusUpdated();
+          setStatus({ tone: 'success', message: mode === 'autosave' ? 'Score autosaved and posted to live play-by-play.' : 'Score saved and posted to live play-by-play.' });
+          return;
+        } catch (publishError) {
+          if (!(publishError instanceof LiveScorePublishingClosedError)) {
+            logger.warn('Score saved but live play-by-play posting failed.', { error: publishError });
+            setStatus({ tone: 'warning', message: mode === 'autosave' ? 'Score autosaved. Live play-by-play post failed.' : 'Score saved. Live play-by-play post failed.' });
+            return;
+          }
+        }
       }
-      try {
-        const { publishLiveScoreUpdateEvent } = await loadScheduleGameDayService();
-        const published = await publishLiveScoreUpdateEvent(event.teamId, event.id, { homeScore: nextHomeScore, awayScore: nextAwayScore }, auth.user, previousScore);
-        if (published?.committedLifecycle?.liveStatus === 'live') onLiveStatusUpdated();
-        setStatus({ tone: 'success', message: mode === 'autosave' ? 'Score autosaved and posted to live play-by-play.' : 'Score saved and posted to live play-by-play.' });
-      } catch (publishError) {
-        logger.warn('Score saved but live play-by-play posting failed.', { error: publishError });
-        setStatus({ tone: 'warning', message: mode === 'autosave' ? 'Score autosaved. Live play-by-play post failed.' : 'Score saved. Live play-by-play post failed.' });
-      }
+      setStatus({ tone: 'success', message: mode === 'autosave' ? 'Score autosaved.' : 'Score saved.' });
     } catch (error: any) {
       if (mode === 'autosave') {
         lastAutosaveFailureRef.current = nextScore;
@@ -3420,7 +3500,7 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
     } finally {
       setSaving(false);
     }
-  }, [auth.user, awayScore, event.id, event.teamId, homeScore, onLiveStatusUpdated, onScoreUpdated, savedAwayScore, savedHomeScore]);
+  }, [auth.user, awayScore, date, event.id, event.teamId, gameStatus, homeScore, liveStatus, onLiveStatusUpdated, onScoreUpdated, savedAwayScore, savedHomeScore]);
 
   useEffect(() => {
     if (!auth.user || !dirty || saving || playerScoringId) return undefined;
@@ -3446,19 +3526,15 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
   }, [auth.user, awayScore, dirty, homeScore, playerScoringId, saveScore, saving]);
 
   const manualScoreSaveLabel = status?.tone === 'error' && dirty ? 'Retry save' : (saving ? 'Saving score' : 'Save score');
+  const scoreSaveLockNotice = 'Saving score. Taps now won’t count. Tap again when enabled.';
   const helperText = autosaveScheduled
     ? 'Autosaving manual score change…'
-    : (saving && activeSaveModeRef.current === 'autosave')
-      ? 'Saving manual score change…'
-      : 'Save or undo manual score changes before recording player stats.';
-  const stickyStatusMessage = status?.message
-    || (autosaveScheduled
+    : 'Save or undo manual score changes before recording player stats.';
+  const stickyStatusMessage = saving
+    ? scoreSaveLockNotice
+    : status?.message || (autosaveScheduled
       ? 'Autosaving manual score change…'
-      : saving
-        ? (activeSaveModeRef.current === 'autosave' ? 'Saving manual score change…' : 'Saving score…')
-        : dirty
-          ? 'Unsaved score changes.'
-          : 'Score saved.');
+      : dirty ? 'Unsaved score changes.' : 'Score saved.');
 
   const recordPlayerTwo = async (player: ScheduleHomeScoringPlayer) => {
     if (!auth.user || saving || playerScoringId || dirty) return;
@@ -3504,6 +3580,9 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
         <ScoreStepper label="Home" value={homeScore} onDecrease={() => adjust('home', -1)} onIncrease={() => adjust('home', 1)} disabled={saving || Boolean(playerScoringId)} />
         <ScoreStepper label="Away" value={awayScore} onDecrease={() => adjust('away', -1)} onIncrease={() => adjust('away', 1)} disabled={saving || Boolean(playerScoringId)} />
       </div>
+      <div aria-live={showStickyControls ? undefined : 'polite'} className={saving ? 'mt-2 text-xs font-bold text-gray-700' : undefined}>
+        {saving ? scoreSaveLockNotice : null}
+      </div>
       {hasBasketballGameTools ? <div className="mt-3 rounded-xl border border-gray-200 bg-white p-3">
         <div className="flex items-center justify-between gap-2">
           <div>
@@ -3533,7 +3612,7 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
             })}
           </div>
         ) : !loadingHomePlayers ? <div className="mt-2 text-xs font-semibold text-gray-500">No active team roster players found.</div> : null}
-        {dirty ? <div className="mt-2 text-xs font-semibold text-amber-700">{helperText}</div> : null}
+        {dirty && !saving ? <div className="mt-2 text-xs font-semibold text-amber-700">{helperText}</div> : null}
       </div> : null}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
@@ -3571,7 +3650,7 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
             <ScoreStepper compact label="Away" controlLabel="Sticky away" value={awayScore} onDecrease={() => adjust('away', -1)} onIncrease={() => adjust('away', 1)} disabled={saving || Boolean(playerScoringId)} />
           </div>
           <div className="mt-2 flex min-h-11 items-center justify-between gap-2 px-1">
-            <span className={`min-w-0 text-xs font-bold ${status?.tone === 'error' ? 'text-rose-700' : status?.tone === 'warning' || dirty ? 'text-amber-700' : 'text-emerald-700'}`} aria-live="polite">
+            <span className={`min-w-0 text-xs font-bold ${saving ? 'text-gray-700' : status?.tone === 'error' ? 'text-rose-700' : status?.tone === 'warning' || dirty ? 'text-amber-700' : 'text-emerald-700'}`} aria-live="polite">
               {stickyStatusMessage}
             </span>
             <button

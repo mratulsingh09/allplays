@@ -17,27 +17,7 @@
   <meta name="robots" content="noindex,nofollow">
     <link rel="icon" type="image/png" href="img/logo_small.png">
     <title>Live Track Game - ALL PLAYS</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script>
-        tailwind.config = {
-            theme: {
-                extend: {
-                    colors: {
-                        ink: '#0b132b',
-                        slate: '#1c2541',
-                        teal: '#5bc0be',
-                        coral: '#ff6b6b',
-                        gold: '#ffd93d',
-                        sand: '#f7f5ed'
-                    },
-                    fontFamily: {
-                        display: ['"Space Grotesk"', 'ui-sans-serif'],
-                        body: ['"Inter Tight"', 'ui-sans-serif']
-                    }
-                }
-            }
-        }
-    </script>
+    <link rel="stylesheet" href="css/tailwind.generated.css?v=1">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter+Tight:wght@400;500;600&display=swap" rel="stylesheet">
@@ -623,7 +603,7 @@
                     </div>
                     <div>
                         <div class="flex justify-between items-center mb-2">
-                            <label class="block text-sm font-medium text-sand/90">Game Summary</label>
+                            <label class="block text-sm font-medium text-sand/90" for="gameSummary">Game Summary</label>
                             <button type="button" id="generateAISummary"
                                 class="px-3 py-1 bg-teal text-ink text-sm rounded-md hover:bg-teal/80 flex items-center gap-1 font-semibold">
                                 <span>✨</span> Generate AI Summary
@@ -632,6 +612,11 @@
                         <textarea id="gameSummary" rows="4"
                             class="mt-1 block w-full rounded-md shadow-sm border p-2"
                             placeholder="Key moments, MVP, etc."></textarea>
+                        <label class="flex items-start gap-2 text-sm mt-2">
+                            <input id="update-report-summary" type="checkbox" aria-describedby="report-summary-hint" class="mt-1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2">
+                            <span>Update Match Report summary</span>
+                        </label>
+                        <p id="report-summary-hint" class="text-xs mt-1">Leave unchecked to keep the latest saved summary. Check with an empty box to clear it.</p>
                         <div id="aiSummaryLoading" class="hidden mt-2 text-sm text-teal flex items-center gap-2">
                             <svg class="animate-spin h-4 w-4" xmlns="http://www.w3.org/2000/svg" fill="none"
                                 viewBox="0 0 24 24">
@@ -671,15 +656,16 @@
     <div id="footer-container"></div>
 
     <script type="module">
+        import { createFinishSummaryDraft } from './js/track-finish-summary.js?v=1';
         import { splitPlayerStatsByVisibility, getPrivatePlayerStatIds } from './js/stat-leaderboards.js?v=4';
-        import { persistLiveAggregateSnapshot, persistLiveEpochWrites, clearResetPrivateStats } from './js/live-aggregate-persistence.js?v=4';
+        import { persistLiveAggregateSnapshot, persistLiveEpochWrites, clearResetPrivateStats } from './js/live-aggregate-persistence.js?v=6';
         import { getLiveStatsEpoch, readLiveStatsForWrite } from './js/live-aggregate-stats.js?v=2';
         import { getTeamScorePair } from './js/season-record.js';
-        import { getGameDayTeamContext, getGame, getPlayers, getConfigs, logStatEvent, updatePlayerStats, updateGame, collection, getDocs, deleteDoc, query, broadcastLiveEvent, setGameLiveStatus, subscribeLiveChat, postLiveChatMessage, getLiveEvents } from './js/db.js?v=4433219';
+        import { getGameDayTeamContext, getGame, getPlayers, getConfigs, logStatEvent, updatePlayerStats, updateGame, collection, getDocs, deleteDoc, query, broadcastLiveEvent, setGameLiveStatus, subscribeLiveChat, postLiveChatMessage, getLiveEvents } from './js/db.js?v=4433225';
         import { db } from './js/firebase.js?v=4433197';
         import { writeBatch, doc, setDoc, addDoc, onSnapshot, runTransaction } from './js/firebase.js?v=4433197';
-        import { renderHeader, renderFooter, getUrlParams, escapeHtml } from './js/utils.js?v=443395';
-        import { resolveOpponentDisplayName, resolveLiveStatConfig, resolveLiveStatColumns, resolveGoalSportTrackerProfile } from './js/live-game-state.js?v=67';
+        import { renderHeader, renderFooter, getUrlParams, escapeHtml } from './js/utils.js?v=443401';
+        import { resolveOpponentDisplayName, resolveLiveStatConfig, resolveLiveStatColumns, resolveGoalSportTrackerProfile } from './js/live-game-state.js?v=73';
         import { createFieldState, setPlayerFieldStatus, startFieldClock, pauseFieldClock, getPlayerFieldElapsedMs, getLiveLineup } from './js/live-tracker-field-status.js?v=1';
         import { persistThenPublishLiveLineup } from './js/live-tracker-lineup-publish.js?v=1';
         import { summarizePersistedTrackingState, buildTrackLiveResetUpdate, resolveTrackLiveClockResume, buildTrackLiveResumeState, runTrackLiveResetPersistence } from './js/track-live-state.js?v=5';
@@ -690,7 +676,7 @@
         import { applyVolleyballServeOutcome, createVolleyballUndoState, restoreVolleyballUndoState, isVolleyballSport } from './js/live-scorekeeping-volleyball.js?v=2';
 
         import { applyBaseballScorekeepingAction, createBaseballLiveState, getBaseballPeriodLabel, getBaseballSituationSummary, isBaseballScorekeepingSport, parseBaseballPeriodLabel } from './js/live-scorekeeping-baseball.js?v=1';
-        import { checkAuth } from './js/auth.js?v=4433224';
+        import { checkAuth } from './js/auth.js?v=4433230';
         import { getApp } from './js/vendor/firebase-app.js';
         import { isVoiceRecognitionSupported, normalizeGameNoteText, appendGameSummaryLine, removeGameSummaryLine, buildGameNoteLogText, buildGoalSportNoteText } from './js/live-tracker-notes.js?v=3';
         import { collectTournamentAdvancementPatches } from './js/tournament-brackets.js?v=1';
@@ -784,6 +770,9 @@
             chevron: document.getElementById('chat-chevron')
         };
 
+        const finishSummaryDraft = createFinishSummaryDraft(
+            document.getElementById('gameSummary'), document.getElementById('update-report-summary'));
+
         checkAuth((user) => {
             if (!user) {
                 window.location.href = '/app/#/auth';
@@ -839,6 +828,7 @@
                 window.location.href = 'dashboard.html';
                 return;
             }
+            if (currentTeamId !== teamId || currentGameId !== gameId) finishSummaryDraft.reset();
             currentTeamId = teamId;
             currentGameId = gameId;
 
@@ -1010,7 +1000,7 @@
 
                 const summaryField = document.getElementById('gameSummary');
                 if (summaryField && resumedTrackingState.summaryText) {
-                    summaryField.value = resumedTrackingState.summaryText;
+                    finishSummaryDraft.setAutomatic(resumedTrackingState.summaryText);
                 }
 
                 // Also load existing scores from aggregated stats
@@ -2101,7 +2091,7 @@
 
             const summaryField = document.getElementById('gameSummary');
             if (summaryField) {
-                summaryField.value = appendGameSummaryLine(summaryField.value, clean);
+                finishSummaryDraft.setAutomatic(appendGameSummaryLine(summaryField.value, clean));
             }
 
             const entry = {
@@ -2135,7 +2125,7 @@
 
             const summaryField = document.getElementById('gameSummary');
             if (summaryField && clean) {
-                summaryField.value = removeGameSummaryLine(summaryField.value, clean);
+                finishSummaryDraft.setAutomatic(removeGameSummaryLine(summaryField.value, clean));
             }
         }
 
@@ -2517,6 +2507,7 @@
 
         async function resetTimer() {
             if (confirm('Reset timer and clear all stats? This will also clear saved stats in the database.')) {
+                finishSummaryDraft.reset();
                 clearLiveSyncTimeouts();
                 pauseFieldClock(gameState.playerFieldStatus, Date.now());
                 gameState.startTime = null;
@@ -2803,6 +2794,18 @@
             const entry = gameState.gameLog[index];
             const undoData = entry?.undoData;
 
+            // Restored baseball log rows have no undo data and must not be removed locally.
+            if (undoData?.type === 'baseball' || (gameState.isBaseballScorekeeping && !undoData)) {
+                if (index !== 0) {
+                    alert('Undo plays from newest to oldest to keep the score, outs and bases accurate.');
+                    return;
+                }
+                if (!undoData?.previousState) {
+                    alert('This entry cannot be undone because its prior state is missing.');
+                    return;
+                }
+            }
+
             if (undoData && undoData.type === 'stat') {
                 const { playerId, statKey, value, isOpponent } = undoData;
                 const statEl = document.getElementById(`stat-${playerId}-${statKey}`);
@@ -2885,7 +2888,7 @@
                     description: `Undo volleyball: ${entry.text}`,
                     createdBy: currentUser?.uid || null
                 }).catch(console.warn);
-            } else if (undoData && undoData.type === 'baseball' && undoData.previousState) {
+            } else if (undoData?.type === 'baseball') {
                 gameState.baseballState = createBaseballLiveState(undoData.previousState);
                 homeScore = gameState.baseballState.homeScore;
                 awayScore = gameState.baseballState.awayScore;
@@ -3216,6 +3219,11 @@
             const loadingDiv = document.getElementById('aiSummaryLoading');
             const summaryTextarea = document.getElementById('gameSummary');
             const generateBtn = document.getElementById('generateAISummary');
+            const request = finishSummaryDraft.startAI(() => {
+                loadingDiv.classList.add('hidden');
+                generateBtn.disabled = false;
+                generateBtn.classList.remove('opacity-50');
+            });
 
             try {
                 // Show loading state
@@ -3225,6 +3233,7 @@
 
                 // Lazy-load Firebase AI module
                 const { getAI, getGenerativeModel, GoogleAIBackend } = await import('./js/firebase-ai.js?v=1');
+                if (!request.isCurrent()) return;
 
                 // Collect game data
                 const finalHomeScore = parseInt(document.getElementById('finalHomeScore').value) || homeScore;
@@ -3309,20 +3318,17 @@ Write the match report now:`, excludePlayingTime);
                 const result = await model.generateContent(prompt);
                 const text = result.response.text();
 
-                // Update the summary textarea
-                summaryTextarea.value = text;
+                if (!request.accept(text)) return;
 
                 // Update email preview
                 updateEmailPreview();
 
             } catch (error) {
+                if (!request.isCurrent()) return;
                 console.error('Error generating AI summary:', error);
                 alert('Error generating AI summary. Please check console for details.\n\nError: ' + error.message);
             } finally {
-                // Hide loading state
-                loadingDiv.classList.add('hidden');
-                generateBtn.disabled = false;
-                generateBtn.classList.remove('opacity-50');
+                request.finish();
             }
         }
 
@@ -3331,6 +3337,8 @@ Write the match report now:`, excludePlayingTime);
         const finishBtn = document.getElementById('finish-btn');
         const cancelBtn = document.getElementById('cancel-finish');
         const finishForm = document.getElementById('finish-form');
+        const finishSaveButton = finishForm.querySelector('button[type="submit"]');
+        let finishSubmissionActive = false;
 
         finishBtn.addEventListener('click', () => {
             document.getElementById('finalHomeScore').value = homeScore;
@@ -3360,15 +3368,22 @@ Write the match report now:`, excludePlayingTime);
         }
 
         cancelBtn.addEventListener('click', () => {
+            if (finishSubmissionActive) return;
             modal.classList.add('hidden');
         });
 
         finishForm.addEventListener('submit', async (e) => {
-            const finishStatsEpoch = getLiveStatsEpoch(currentGame);
             e.preventDefault();
+            if (finishSubmissionActive) return;
+            finishSubmissionActive = true;
+            finishSaveButton.disabled = true;
+            const finishStatsEpoch = getLiveStatsEpoch(currentGame);
+            const teamId = currentTeamId;
+            const gameId = currentGameId;
             const finalHome = parseInt(document.getElementById('finalHomeScore').value);
             const finalAway = parseInt(document.getElementById('finalAwayScore').value);
             const summary = document.getElementById('gameSummary').value;
+            const submittedSummary = finishSummaryDraft.submit();
             const sendEmail = document.getElementById('sendEmailCheckbox').checked;
 
             try {
@@ -3381,7 +3396,7 @@ Write the match report now:`, excludePlayingTime);
                     if (batchWriteCount === 0) return;
                     if (!force && batchWriteCount < maxBatchWrites) return;
                     await persistLiveEpochWrites({ db, runTransaction, expectedEpoch: finishStatsEpoch,
-                        gameRef: doc(db, `teams/${currentTeamId}/games/${currentGameId}`), writes: epochWrites });
+                        gameRef: doc(db, `teams/${teamId}/games/${gameId}`), writes: epochWrites });
                     epochWrites = [];
                     batch = writeBatch(db);
                     batchWriteCount = 0;
@@ -3391,7 +3406,7 @@ Write the match report now:`, excludePlayingTime);
                 for (const [eventIndex, entry] of gameState.gameLog.entries()) {
                     await commitBatchIfNeeded();
                     const eventId = `finish-log-${String(eventIndex + 1).padStart(6, '0')}`;
-                    const eventRef = doc(db, `teams/${currentTeamId}/games/${currentGameId}/events`, eventId);
+                    const eventRef = doc(db, `teams/${teamId}/games/${gameId}/events`, eventId);
                     epochWrites.push({ kind: 'set', ref: eventRef, data: {
                         text: entry.text,
                         gameTime: entry.time,
@@ -3431,7 +3446,8 @@ Write the match report now:`, excludePlayingTime);
                             playerId,
                             gameState.isRunning ? Date.now() : null
                         );
-                        const statsRef = doc(db, `teams/${currentTeamId}/games/${currentGameId}/aggregatedStats`, playerId);
+                        if (teamId !== currentTeamId || gameId !== currentGameId) throw new Error('Tracking game changed.');
+                        const statsRef = doc(db, `teams/${teamId}/games/${gameId}/aggregatedStats`, playerId);
                         await persistPlayerStatsForEpoch(statsRef, {
                             playerName: player.name,
                             playerNumber: player.number,
@@ -3446,13 +3462,13 @@ Write the match report now:`, excludePlayingTime);
                 await commitBatchIfNeeded(true);
 
                 // 3. Update game document with final data after detail writes finish
-                const gameRef = doc(db, `teams/${currentTeamId}/games`, currentGameId);
+                const gameRef = doc(db, `teams/${teamId}/games`, gameId);
                 batch = writeBatch(db);
                 const finalUpdate = {
                     homeScore: finalHome,
                     awayScore: finalAway,
                     scoreOrientation: 'team-opponent',
-                    summary: summary,
+                    ...(submittedSummary.summary !== undefined ? { summary: submittedSummary.summary } : {}),
                     status: 'completed',
                     opponentStats: gameState.opponentStats,
                     ...(gameState.isBaseballScorekeeping ? { liveBaseballState: gameState.baseballState } : {}),
@@ -3460,9 +3476,10 @@ Write the match report now:`, excludePlayingTime);
                 };
                 await persistLiveEpochWrites({ db, runTransaction, gameRef, expectedEpoch: finishStatsEpoch,
                     writes: [{ kind: 'update', ref: gameRef, data: finalUpdate }] });
+                finishSummaryDraft.consume(submittedSummary);
                 console.log('Game data saved successfully');
 
-                const allGamesSnap = await getDocs(query(collection(db, `teams/${currentTeamId}/games`)));
+                const allGamesSnap = await getDocs(query(collection(db, `teams/${teamId}/games`)));
                 const allGames = allGamesSnap.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }));
                 const advancementPatches = collectTournamentAdvancementPatches(allGames);
                 if (advancementPatches.length) {
@@ -3470,7 +3487,7 @@ Write the match report now:`, excludePlayingTime);
                     for (let i = 0; i < advancementPatches.length; i += maxAdvancementBatchOperations) {
                         const advancementBatch = writeBatch(db);
                         advancementPatches.slice(i, i + maxAdvancementBatchOperations).forEach(({ gameId, tournament }) => {
-                            const patchRef = doc(db, `teams/${currentTeamId}/games`, gameId);
+                            const patchRef = doc(db, `teams/${teamId}/games`, gameId);
                             const existingGame = allGames.find((game) => game.id === gameId);
                             advancementBatch.update(patchRef, {
                                 tournament: {
@@ -3484,7 +3501,8 @@ Write the match report now:`, excludePlayingTime);
                 }
 
                 // Mark live stream as completed
-                await setGameLiveStatus(currentTeamId, currentGameId, 'completed').catch(console.warn);
+                await setGameLiveStatus(teamId, gameId, 'completed').catch(console.warn);
+                if (teamId !== currentTeamId || gameId !== currentGameId) return;
                 liveState.isLive = false;
                 liveState.lastClockSyncAt = 0;
 
@@ -3501,14 +3519,19 @@ Write the match report now:`, excludePlayingTime);
 
                     // Small delay to allow mailto to open before redirecting
                     setTimeout(() => {
-                        window.location.href = `game.html#teamId=${currentTeamId}&gameId=${currentGameId}`;
+                        window.location.href = `game.html#teamId=${teamId}&gameId=${gameId}`;
                     }, 500);
                 } else {
-                    window.location.href = `game.html#teamId=${currentTeamId}&gameId=${currentGameId}`;
+                    window.location.href = `game.html#teamId=${teamId}&gameId=${gameId}`;
                 }
             } catch (error) {
                 console.error('Error finishing game:', error);
                 alert('Error finishing game: ' + error.message);
+            } finally {
+                if (!isFinishing) {
+                    finishSubmissionActive = false;
+                    finishSaveButton.disabled = false;
+                }
             }
         });
 

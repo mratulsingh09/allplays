@@ -260,6 +260,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    # The same tests as one job after another, side by side. The gate below needs every suite to succeed.
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [diamond, unit, rules]
 
     steps:
       - name: Checkout
@@ -287,12 +292,20 @@ jobs:
         run: npm ci --prefix apps/app
 
       - name: Run Diamond scorebook acceptance gate
+        if: matrix.suite == 'diamond'
         run: npm run test:diamond:ci
 
+      # These two are `npm run test:unit:ci`, in two suites.
       - name: Run unit tests
-        run: npm run test:unit:ci
+        if: matrix.suite == 'unit'
+        run: npm run test:unit -- --reporter=dot
+
+      - name: Run Firestore and Storage rules tests
+        if: matrix.suite == 'rules'
+        run: npm run test:storage-rules:ci
 
       - name: Run authentication email functions coverage
+        if: matrix.suite == 'unit'
         run: npm run test:functions:auth-email
 
   regression-guards:
@@ -561,13 +574,10 @@ jobs:
             echo "- Validated PR head SHA: \`$VALIDATED_HEAD_SHA\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # Only builds the handoff, side by side with the tests. The deploy job waits for both.
   prepare-deploy:
-    needs: [validation-source, production-validation-gate, validate-production-smoke-config]
-    if: >-
-      always() &&
-      needs.production-validation-gate.result == 'success' &&
-      needs.validation-source.outputs.change_impact != 'spec-only' &&
-      needs.validate-production-smoke-config.result == 'success'
+    needs: validation-source
+    if: needs.validation-source.outputs.change_impact != 'spec-only'
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -579,6 +589,7 @@ jobs:
       firestore_baseline_sha: ${{ steps.firestore_config.outputs.firestore_baseline_sha }}
       firestore_baseline_mode: ${{ steps.firestore_config.outputs.firestore_baseline_mode }}
       firestore_changed: ${{ steps.firestore_config.outputs.changed }}
+      functions_unchanged: ${{ steps.functions_state.outputs.unchanged }}
       head_sha: ${{ steps.handoff_identity.outputs.head_sha }}
       registration_checkout_backfill_needed: ${{ steps.firestore_config.outputs.registration_checkout_backfill_needed }}
       storage_changed: ${{ steps.firestore_config.outputs.storage_changed }}
@@ -953,6 +964,38 @@ jobs:
             fi
           fi
 
+      - name: Prove that production already runs this server code
+        id: functions_state
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Every commit that may have reached production since the last complete
+          # deployment must hold the same server code as this one: a failed deploy
+          # can have updated some functions. Anything unknown counts as changed.
+          unchanged=false
+          runs="$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/workflows/deploy-prod.yml/runs" \
+            -f branch=master -F per_page=30)" || runs='{}'
+          commits="$(jq -r --arg current "$GITHUB_RUN_ID" '
+            [.workflow_runs[]? | select((.id | tostring) != $current)]
+            | (map(.conclusion == "success") | index(true)) as $last
+            | if $last == null then empty else .[0:$last + 1][].head_sha end
+          ' <<< "$runs")" || commits=""
+          if [[ -n "$commits" ]]; then
+            unchanged=true
+            while IFS= read -r commit; do
+              if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]] \
+                || ! git cat-file -e "${commit}^{commit}" 2>/dev/null \
+                || ! git diff --quiet "$commit" "$GITHUB_SHA" -- functions/ _migration/ scripts/ firebase.json package.json package-lock.json .github/workflows/deploy-prod.yml; then
+                unchanged=false
+                break
+              fi
+            done <<< "$commits"
+          fi
+          echo "unchanged=$unchanged" >> "$GITHUB_OUTPUT"
+          echo "Server code unchanged in production: $unchanged"
+
       - name: Stage exact Firestore baseline variants
         env:
           FIRESTORE_BASELINE_MODE: ${{ steps.firestore_config.outputs.firestore_baseline_mode }}
@@ -1137,8 +1180,12 @@ jobs:
           retention-days: 30
 
   deploy:
-    needs: prepare-deploy
-    if: "!cancelled() && needs.prepare-deploy.result == 'success'"
+    needs: [prepare-deploy, production-validation-gate, validate-production-smoke-config]
+    if: >-
+      !cancelled() &&
+      needs.production-validation-gate.result == 'success' &&
+      needs.validate-production-smoke-config.result == 'success' &&
+      needs.prepare-deploy.result == 'success'
     runs-on: ubuntu-latest
     outputs:
       application_verified: ${{ steps.firebase_application.outputs.application_verified }}
@@ -1283,6 +1330,8 @@ jobs:
           cleanup_credentials: true
 
       - name: Deploy legacy owner Auth lifecycle compatibility
+        # The order only matters when server code or rules change. The full deploy below still covers this function.
+        if: needs.prepare-deploy.outputs.functions_unchanged != 'true' || needs.prepare-deploy.outputs.firestore_changed != 'false'
         timeout-minutes: 4
         run: |
           set -euo pipefail
@@ -1423,6 +1472,7 @@ jobs:
           CERTIFICATE_DEFAULTS_NATIVE_CALLABLE_READY: ${{ vars.CERTIFICATE_DEFAULTS_NATIVE_CALLABLE_READY }}
           CERTIFICATE_DEFAULTS_LOCKDOWN_NEEDED: ${{ needs.prepare-deploy.outputs.certificate_defaults_lockdown_needed }}
           FIRESTORE_CONFIG_CHANGED: ${{ needs.prepare-deploy.outputs.firestore_changed }}
+          FUNCTIONS_UNCHANGED: ${{ needs.prepare-deploy.outputs.functions_unchanged }}
           GH_TOKEN: ${{ github.token }}
           GOOGLE_OAUTH_ACCESS_TOKEN: ${{ steps.google_auth_production.outputs.access_token }}
           REGISTRATION_CHECKOUT_BACKFILL_NEEDED: ${{ needs.prepare-deploy.outputs.registration_checkout_backfill_needed }}
@@ -2169,18 +2219,21 @@ jobs:
           # superset consumer before the V2 backfill revokes stale bindings, then
           # run that backfill before any current or future writer can emit a new
           # certificate-signature tombstone schema.
-          retry_firebase_deploy \
-            "$retry_enabled_inventory_producer_target" \
-            "certificate-signature-inventory-producer" \
-            3 \
-            15 \
-            true
-          retry_firebase_deploy \
-            "$retry_enabled_cleanup_compatibility_target" \
-            "certificate-signature-cleanup-compatibility" \
-            3 \
-            15 \
-            true
+          # Without a change to server code or rules, production already runs both.
+          if [[ "$FUNCTIONS_UNCHANGED" != "true" || "$FIRESTORE_CONFIG_CHANGED" != "false" ]]; then
+            retry_firebase_deploy \
+              "$retry_enabled_inventory_producer_target" \
+              "certificate-signature-inventory-producer" \
+              3 \
+              15 \
+              true
+            retry_firebase_deploy \
+              "$retry_enabled_cleanup_compatibility_target" \
+              "certificate-signature-cleanup-compatibility" \
+              3 \
+              15 \
+              true
+          fi
           node "$FIREBASE_PRODUCTION_BUNDLE/_migration/backfill-certificate-legacy-signature-inventory.mjs" --apply
           if [[ "$FIRESTORE_CONFIG_CHANGED" == "true" ]]; then
             # Most authorization changes publish before their callers. Certificate

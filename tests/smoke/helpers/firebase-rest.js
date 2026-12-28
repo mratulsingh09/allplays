@@ -4,13 +4,13 @@ const firebaseStorageOrigin = 'https://firebasestorage.googleapis.com';
 export const FIREBASE_REST_REQUEST_TIMEOUT_MS = 30_000;
 const FIREBASE_REST_RETRY_ATTEMPTS = 2;
 
-async function fetchFirebase(input, init = {}, { retrySafe = false } = {}) {
+async function fetchFirebase(input, init = {}, { retrySafe = false, fetchImpl = fetch } = {}) {
     const attempts = retrySafe ? FIREBASE_REST_RETRY_ATTEMPTS : 1;
     let lastError;
 
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
         try {
-            const response = await fetch(input, {
+            const response = await fetchImpl(input, {
                 ...init,
                 signal: AbortSignal.timeout(FIREBASE_REST_REQUEST_TIMEOUT_MS)
             });
@@ -186,12 +186,12 @@ async function runFirestoreStringFieldQuery(
     return payload.map((entry) => entry.document).filter(Boolean);
 }
 
-export async function findFirestoreDocumentsByStringFields(session, collectionPath, fields) {
+export async function findFirestoreDocumentsByStringFields(session, collectionPath, fields, { matchAllOnServer = false, fetchImpl = fetch } = {}) {
     const entries = Object.entries(fields);
     if (!entries.length) throw new Error('Firestore smoke query requires at least one field');
     const { parentPath, structuredQuery } = buildStructuredQuery(
         collectionPath,
-        Object.fromEntries([entries[0]])
+        matchAllOnServer ? fields : Object.fromEntries([entries[0]])
     );
     const parentSuffix = parentPath ? `/${encodeDocumentPath(parentPath)}` : '';
     const url = `${firestoreApiOrigin}/v1/projects/${encodeURIComponent(session.projectId)}/databases/(default)/documents${parentSuffix}:runQuery`;
@@ -202,7 +202,7 @@ export async function findFirestoreDocumentsByStringFields(session, collectionPa
             'content-type': 'application/json'
         },
         body: JSON.stringify({ structuredQuery })
-    }, { retrySafe: true });
+    }, { retrySafe: true, fetchImpl });
     const payload = await readJson(response, 'Firestore smoke filtered query');
     return payload
         .map((entry) => entry.document)

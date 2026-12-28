@@ -1,3 +1,4 @@
+import { countUpcomingTeamScheduleEvents } from './teamUpcomingCount';
 import { readParentTeam, verifiedParentDocument } from './adapters/parentAccessDb';
 import { liveStatsMetadata, readLiveStats, liveStatsMatchEpoch, privatePlayerStatIds } from './adapters/legacyLiveAggregateStats';
 import { CapacitorHttp } from '@capacitor/core';
@@ -12,6 +13,7 @@ import {
   getPracticeSession,
   getPracticeSessionByEvent,
   getPracticeSessions,
+  getCurrentPracticeSessions,
   getPublicTeamCalendarEvents,
   getPlayers,
   getMyRsvps,
@@ -38,6 +40,9 @@ import {
   submitRsvpForPlayer,
   broadcastLiveEvent,
   getLiveEvents,
+  deleteGame,
+  deleteEvent,
+  deleteSeries,
   updateGame,
   updatePracticeAttendance,
   updatePracticeSession,
@@ -91,7 +96,7 @@ import {
   isTeamActive
 } from './adapters/legacyScheduleHelpers';
 import { buildAvailabilityNoteRows, canViewAvailabilityNotes, formatAvailabilityCutoff, isAvailabilityLocked, normalizeAvailabilityPreferences } from './adapters/legacyAvailability';
-import { projectSharedGameForTeam } from './adapters/legacySharedGames';
+import { mergeGamesForTeam, projectSharedGameForTeam } from './adapters/legacySharedGames';
 import { buildTrackerEventDocument } from './statTrackingEvent';
 import {
   enrichTournamentScheduleStandings,
@@ -147,11 +152,17 @@ import {
   type StaffRsvpReminderPreview,
   type ScheduleRsvpSummary,
   type ScheduleRideOffer,
-  type ScheduleRideSummary
+  type ScheduleRideSummary,
+  getScheduledEventDeleteKind,
+  isScheduleDocumentId,
+  isTeamScheduleGameId,
+  parseRecurringPracticeOccurrenceId,
 } from './scheduleLogic';
-import type { AutoFilledLineupPlayer, GamePlanPublishPayloadInput } from './gameDayLineupPublish';
+import { getLiveScoreBlockReason, LiveScorePublishingClosedError } from './liveScoreEligibility';
+export { parseRecurringPracticeOccurrenceId } from './scheduleLogic';
+import type { AutoFilledLineupPlayer, GamePlanPublishPayloadInput, LineupPlayerRsvpStatus } from './gameDayLineupPublish';
 import { DEFAULT_TEAM_CONVERSATION_ID } from './chatLogic';
-import { getCachedAppData, getParentHomeSecondaryCacheKey, getParentScheduleSummaryCacheKey, invalidateCachedAppData, loadCachedAppData } from './appDataCache';
+import { getAppDataCacheInvalidationToken, getCachedAppData, getParentHomeSecondaryCacheKey, getParentScheduleScopeCacheKey, getParentScheduleSummaryCacheKey, getTeamsSummaryBootstrapCacheKey, invalidateCachedAppData, loadCachedAppData } from './appDataCache';
 import { toAppServiceError } from './appErrors';
 import { createLogger } from './logger';
 import { getNativeRestDedupKey, loadDedupedNativeRestRequest, shouldDedupNativeRestRequest } from './nativeRestDedup';
@@ -485,11 +496,21 @@ export type ParentScheduleScope = {
   isPartial?: boolean;
 };
 
+export type ParentScheduleScopeLoadOptions = {
+  force?: boolean;
+  /** Request-scoped native loaders shared with chat to avoid duplicate profile/access reads. */
+  nativeProfileLoader?: () => Promise<Record<string, unknown>>;
+  nativeStaffTeamsLoader?: () => Promise<{ teams: any[]; isPartial: boolean }>;
+};
+
 export type ParentScheduleLoadOptions = {
   hydrateDetails?: boolean;
   expandStaffPlayers?: boolean;
+  force?: boolean;
   /** Restrict access resolution and event loading to one explicitly requested team. */
   targetTeamId?: string;
+  /** Chooser totals cannot use cache-only or incomplete event sources. */
+  requireCurrentSources?: boolean;
   /** Internal game scope used to verify a delegated all-confirmed grant. */
   delegatedGameId?: string;
   /** Load the team's full game history instead of the default recent window (#2034). */
@@ -501,6 +522,7 @@ export type ParentScheduleLoadOptions = {
   nativeStaffTeamsLoader?: () => Promise<{ teams: any[]; isPartial: boolean }>;
   /** Home-only opt-in: preview parent children before staff discovery completes. */
   previewParentChildren?: boolean;
+  forceStaffDiscovery?: boolean;
   /** Stream the resolved player/team shell and completed team schedules while the full load continues. */
   onPartial?: (result: ParentScheduleLoadResult) => void;
 };
@@ -770,6 +792,11 @@ export type CancelScheduledGameResult = {
   notificationError: string | null;
 };
 
+export type DeleteScheduledEventResult = {
+  deleted: true;
+  scope: 'game' | 'practice' | 'practice-series' | 'practice-occurrence';
+};
+
 export type CancelPracticeOccurrenceResult = {
   cancelled: true;
   masterId: string;
@@ -791,50 +818,49 @@ export type LineupDraftPreviewResult = {
   gamePlan: Record<string, any> | null;
 };
 
-function getGoingPlayerIdsFromRsvps(players: any[], rsvps: any[]) {
+function buildLineupPlayersWithRsvpStatus(players: any[], rsvps: any[]): {
+  availablePlayers: AutoFilledLineupPlayer[];
+  goingPlayers: AutoFilledLineupPlayer[];
+} {
+  const activePlayers = (Array.isArray(players) ? players : []).filter(isActiveRosterPlayer);
   const playerIdsByParentUserId = new Map<string, string[]>();
-  (Array.isArray(players) ? players : [])
-    .filter(isActiveRosterPlayer)
-    .forEach((player) => {
-      const playerId = compactString(player?.id);
-      if (!playerId) return;
-      getPlayerParentUserIds(player).forEach((userId) => {
-        playerIdsByParentUserId.set(userId, [...(playerIdsByParentUserId.get(userId) || []), playerId]);
-      });
+  activePlayers.forEach((player) => {
+    const playerId = compactString(player?.id);
+    if (!playerId) return;
+    getPlayerParentUserIds(player).forEach((userId) => {
+      playerIdsByParentUserId.set(userId, [...(playerIdsByParentUserId.get(userId) || []), playerId]);
     });
+  });
 
   const breakdown = buildGameDayRsvpBreakdown({
-    players,
+    players: activePlayers,
     rsvps,
     fallbackByUser: playerIdsByParentUserId
   });
-  return new Set<string>((breakdown.grouped.going || [])
-    .map((row) => compactString(row?.playerId))
-    .filter(Boolean));
-}
 
-function getGoingLineupPlayers(players: any[], rsvps: any[]): AutoFilledLineupPlayer[] {
-  const goingPlayerIds = getGoingPlayerIdsFromRsvps(players, rsvps);
-  if (!goingPlayerIds.size) return [];
-  return (Array.isArray(players) ? players : [])
-    .filter(isActiveRosterPlayer)
-    .map((player: any) => ({
-      id: compactString(player?.id),
-      name: normalizePlayerName(player),
-      number: normalizePlayerNumber(player) || null
-    }))
-    .filter((player) => player.id && goingPlayerIds.has(player.id));
-}
+  const statusByPlayerId = new Map<string, LineupPlayerRsvpStatus>();
+  const statuses: LineupPlayerRsvpStatus[] = ['not_responded', 'not_going', 'maybe', 'going'];
+  for (const status of statuses) {
+    for (const row of breakdown.grouped[status] || []) {
+      const playerId = compactString(row?.playerId);
+      if (playerId) statusByPlayerId.set(playerId, status);
+    }
+  }
 
-function getAvailableLineupPlayers(players: any[]): AutoFilledLineupPlayer[] {
-  return (Array.isArray(players) ? players : [])
-    .filter(isActiveRosterPlayer)
-    .map((player: any) => ({
-      id: compactString(player?.id),
-      name: normalizePlayerName(player),
-      number: normalizePlayerNumber(player) || null
-    }))
+  const availablePlayers: AutoFilledLineupPlayer[] = activePlayers
+    .map((player: any) => {
+      const id = compactString(player?.id);
+      return {
+        id,
+        name: normalizePlayerName(player),
+        number: normalizePlayerNumber(player) || null,
+        rsvpStatus: statusByPlayerId.get(id) || 'not_responded'
+      };
+    })
     .filter((player) => player.id);
+
+  const goingPlayers = availablePlayers.filter((player) => player.rsvpStatus === 'going');
+  return { availablePlayers, goingPlayers };
 }
 
 function hasLineupAssignments(gamePlan: Record<string, any> | null | undefined) {
@@ -933,7 +959,8 @@ export async function loadAutoFilledLineupDraftPreviewForApp(event: ParentSchedu
     loadPlayers(event.teamId),
     loadRsvps(event.teamId, event.id)
   ]);
-  return buildLineupDraftPreview(lineupModule, formationId, getAvailableLineupPlayers(players), getGoingLineupPlayers(players, rsvps), event.gamePlan || {});
+  const { availablePlayers, goingPlayers } = buildLineupPlayersWithRsvpStatus(players, rsvps);
+  return buildLineupDraftPreview(lineupModule, formationId, availablePlayers, goingPlayers, event.gamePlan || {});
 }
 
 export async function saveScheduledGameLineupDraftForApp(
@@ -948,8 +975,7 @@ export async function saveScheduledGameLineupDraftForApp(
     loadPlayers(event.teamId),
     loadRsvps(event.teamId, event.id)
   ]);
-  const availablePlayers = getAvailableLineupPlayers(players);
-  const goingPlayers = getGoingLineupPlayers(players, rsvps);
+  const { availablePlayers, goingPlayers } = buildLineupPlayersWithRsvpStatus(players, rsvps);
   const hasLineupOverride = Boolean(options && Object.prototype.hasOwnProperty.call(options, 'lineups'));
   const overrideLineups = hasLineupOverride && options?.lineups && typeof options.lineups === 'object'
     ? normalizeLineupAssignments(options.lineups)
@@ -1322,11 +1348,8 @@ async function nativeQueryPracticeSessionDocuments(teamId: string, range: Schedu
     : [];
 }
 
-async function nativeQuerySharedTournamentScheduleDocuments(
-  teamId: string,
-  groups: TournamentScheduleGroupQuery[]
-): Promise<ScheduleEventFirestoreRecord[]> {
-  // Full-history tournament reads intentionally use the team-only
+async function nativeQuerySharedScheduleDocuments(teamId: string): Promise<FirestoreDocument[]> {
+  // Full-history reads intentionally use the team-only
   // collection-group indexes. Adding orderBy(date) would silently exclude
   // legacy shared games where the date field is absent.
   const membershipQueries = [
@@ -1351,24 +1374,33 @@ async function nativeQuerySharedTournamentScheduleDocuments(
     })
   )));
 
-  const gamesById = new Map<string, ScheduleEventFirestoreRecord>();
-  payloads.forEach((payload) => {
-    (Array.isArray(payload) ? payload : []).forEach((entry) => {
+  const gamesByPath = new Map<string, FirestoreDocument>();
+  for (const payload of payloads) {
+    if (!Array.isArray(payload)) throw new Error('Invalid shared schedule query response.');
+    for (const entry of payload) {
+      if (!entry?.document && typeof entry?.readTime === 'string') continue;
       const document = entry?.document as NativeFirestoreDocument | undefined;
       const decoded = mapFirestoreDocument(document);
-      const documentPath = compactString(document?.name).split('/documents/')[1] || '';
-      const projected = decoded
-        ? projectSharedGameForTeam({ ...decoded, _sharedGamePath: documentPath }, teamId)
-        : null;
-      const game = projected
-        ? mapScheduleEventRecord({ ...projected, isPublicProjection: false }, compactString(projected.id))
-        : null;
-      if (!game || !groups.some((group) => matchesTournamentScheduleGroup(game, group))) return;
-      const gameId = compactString(game.id || game.gameId);
-      if (gameId && !gamesById.has(gameId)) gamesById.set(gameId, game);
-    });
+      const documentPath = compactString(document?.name).split('/documents/')[1];
+      if (!decoded || !documentPath) throw new Error('Invalid shared schedule document.');
+      gamesByPath.set(documentPath, { ...decoded, _sharedGamePath: documentPath });
+    }
+  }
+  return [...gamesByPath.values()];
+}
+
+async function nativeQuerySharedTournamentScheduleDocuments(
+  teamId: string,
+  groups: TournamentScheduleGroupQuery[]
+): Promise<ScheduleEventFirestoreRecord[]> {
+  const games = await nativeQuerySharedScheduleDocuments(teamId);
+  return games.flatMap((record) => {
+    const projected = projectSharedGameForTeam(record, teamId);
+    const game = projected
+      ? mapScheduleEventRecord({ ...projected, isPublicProjection: false }, compactString(projected.id))
+      : null;
+    return game && groups.some((group) => matchesTournamentScheduleGroup(game, group)) ? [game] : [];
   });
-  return Array.from(gamesById.values());
 }
 
 async function nativeQueryTournamentScheduleGroupDocuments(
@@ -1800,14 +1832,6 @@ function normalizeRsvpDisplayName(value: unknown) {
   return displayName && !displayName.includes('@') ? displayName : null;
 }
 
-export function parseRecurringPracticeOccurrenceId(eventId: string) {
-  const normalizedEventId = compactString(eventId);
-  if (!normalizedEventId || !normalizedEventId.includes('__')) return null;
-  const [masterId, instanceDate] = normalizedEventId.split(/__(.+)/).filter(Boolean);
-  if (!masterId || !instanceDate || !/^\d{4}-\d{2}-\d{2}$/.test(instanceDate)) return null;
-  return { masterId, instanceDate };
-}
-
 async function mapWithConcurrency<T, R>(
   items: T[],
   concurrency: number,
@@ -1930,6 +1954,25 @@ type StaffTeamsLoadResult = {
   httpAttempted?: boolean;
 };
 
+// Share only pending work for the same auth snapshot. A cache clear (including
+// team creation) or a replacement user must start a new request, even for the
+// same uid. Never keep a settled result as evidence of access.
+function sharePendingStaffLoad(loader: (user: AuthUser) => Promise<StaffTeamsLoadResult>) {
+  const pending = new WeakMap<AuthUser, { token: string; promise: Promise<StaffTeamsLoadResult> }>();
+  return (user: AuthUser, force: boolean) => {
+    const token = getStaffDiscoveryToken(user);
+    const current = pending.get(user);
+    if (!force && current?.token === token) return current.promise;
+    const promise = loader(user).finally(() => {
+      if (pending.get(user)?.promise === promise) pending.delete(user);
+    });
+    pending.set(user, { token, promise });
+    return promise;
+  };
+}
+
+const verifyStaffTeams = sharePendingStaffLoad(() => loadStaffTeamsFromRestWithRetry(isNativeRuntime() ? 1 : 2));
+
 async function loadStaffTeamsFromRest(): Promise<StaffTeamsLoadResult> {
   const result = await loadManagedTeamsFromNativeCallable({ timeoutMs: staffTeamDiscoveryTimeoutMs });
   return {
@@ -1962,7 +2005,7 @@ async function loadStaffTeamsFromRestWithRetry(maxAttempts: number): Promise<Sta
   throw lastError;
 }
 
-async function loadStaffTeams(user: AuthUser): Promise<StaffTeamsLoadResult> {
+async function loadStaffTeams(user: AuthUser, profile?: Promise<Record<string, unknown> | null>): Promise<StaffTeamsLoadResult> {
   const coachTeamIds = Array.isArray(user.coachOf) ? user.coachOf.map(compactString).filter(Boolean) : [];
   const timers = getTimerScope();
   let httpHedgeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1975,22 +2018,35 @@ async function loadStaffTeams(user: AuthUser): Promise<StaffTeamsLoadResult> {
     if (httpHedgeTimer !== undefined) timers.clearTimeout(httpHedgeTimer);
     httpHedgeTimer = undefined;
   };
-  if (!isNativeRuntime()) {
-    // Start the equivalent authenticated HTTP transport while a cold SDK
-    // callable is still inside its timeout. If the SDK succeeds quickly the
-    // normal exact-result verification below remains unchanged; if it stalls,
-    // fallback latency overlaps instead of serializing two long waits.
+  // Only a complete authenticated response covering all known coach links
+  // can finish discovery early. Otherwise preserve the SDK/HTTP union below.
+  const earlyHttp = new Promise<StaffTeamsLoadResult>((resolve) => {
+    if (isNativeRuntime()) return;
     httpHedgeTimer = timers.setTimeout(() => {
       httpHedgeTimer = undefined;
-      void startHttpHedge().catch(() => {});
+      void startHttpHedge().then(async (result) => {
+        if (result.isPartial || !result.teams.length) return;
+        const profileLinks = (await profile)?.coachOf;
+        const required = Array.isArray(profileLinks)
+          ? [...coachTeamIds, ...profileLinks.map(compactString).filter(Boolean)]
+          : coachTeamIds;
+        const ids = new Set(result.teams.map((team) => team.id));
+        if (required.every((id) => ids.has(id))) resolve(result);
+      }).catch(() => { /* SDK can still succeed. */ });
     }, staffTeamHttpHedgeDelayMs);
-  }
+  });
   try {
-    const staffTeamResult = await withTimeout(Promise.resolve(getStaffTeams({
+    const sdk = Promise.resolve(getStaffTeams({
       userId: user.uid,
       email: user.email,
       coachTeamIds
-    })), 'staff teams', staffTeamDiscoveryTimeoutMs);
+    }));
+    const first = await withTimeout(Promise.race([
+      sdk.then((result) => ({ sdk: result })),
+      earlyHttp.then((result) => ({ http: result }))
+    ]), 'staff teams', staffTeamDiscoveryTimeoutMs);
+    if ('http' in first) return first.http;
+    const staffTeamResult = first.sdk;
     const teamsById = new Map<string, any>();
     staffTeamResult.teams.filter(Boolean).forEach((team: any) => {
       if (team?.id && isTeamActive(team)) teamsById.set(team.id, team);
@@ -2332,8 +2388,8 @@ function buildScheduleImportPracticePayload(row: ScheduleImportNormalizedRow, us
     arrivalTime: row.arrivalTime ? parseScheduleImportDate(row.arrivalTime, 'Arrival time') : null,
     notes: compactString(row.notes),
     status: 'scheduled',
-    homeScore: 0,
-    awayScore: 0,
+    homeScore: null,
+    awayScore: null,
     statTrackerConfigId: null,
     createdBy: user.uid,
     ...(importBatch ? { importBatch } : {})
@@ -2808,8 +2864,8 @@ function buildScheduledPracticePayload(input: SchedulePracticeFormInput, user: A
     notes: compactString(input.notes),
     scheduleNotifications: input.scheduleNotifications || {},
     status: 'scheduled',
-    homeScore: 0,
-    awayScore: 0,
+    homeScore: null,
+    awayScore: null,
     statTrackerConfigId: null,
     createdBy: user.uid
   };
@@ -3188,8 +3244,8 @@ export async function enableRsvpForImportedCalendarEvent(event: ParentScheduleEv
     notes: compactString(event.notes),
     assignments: [],
     status: 'scheduled',
-    homeScore: 0,
-    awayScore: 0,
+    homeScore: event.type === 'game' ? 0 : null,
+    awayScore: event.type === 'game' ? 0 : null,
     competitionType: event.type === 'game' ? (compactString(event.competitionType) || 'league') : null,
     countsTowardSeasonRecord: event.type === 'game' ? (event.countsTowardSeasonRecord ?? true) : null,
     statTrackerConfigId: null,
@@ -3614,7 +3670,10 @@ export async function loadParentScheduleChildren(user: AuthUser | null, options:
   throw incompleteParentScheduleAccess();
 }
 
-export async function loadParentScheduleScope(user: AuthUser | null): Promise<ParentScheduleScope> {
+export async function loadParentScheduleScope(
+  user: AuthUser | null,
+  options: ParentScheduleScopeLoadOptions = {}
+): Promise<ParentScheduleScope> {
   if (!user?.uid) {
     return {
       profile: {},
@@ -3622,22 +3681,174 @@ export async function loadParentScheduleScope(user: AuthUser | null): Promise<Pa
       staffTeams: []
     };
   }
-  return loadParentScheduleScopeAttempt(user, true);
+  return loadParentScheduleScopeAttempt(user, options, true);
 }
 
-async function loadParentScheduleScopeAttempt(user: AuthUser, retry: boolean): Promise<ParentScheduleScope> {
-  const [profile, initialStaffTeamResult] = await Promise.all([
-    loadProfileDocument(user.uid, { verifyParentAccess: true }).catch(() => null),
-    loadStaffTeams(user).catch(() => {
-      return { teams: [], isPartial: true, verifiedByHttp: false, httpAttempted: true };
-    })
-  ]);
+async function loadParentScheduleScopeAttempt(
+  user: AuthUser,
+  options: ParentScheduleScopeLoadOptions,
+  retry: boolean
+): Promise<ParentScheduleScope> {
+  const scopeCacheKey = getParentScheduleScopeCacheKey(user.uid);
+  const scopeToken = getAppDataCacheInvalidationToken(scopeCacheKey);
+  // Retry a failed request-scoped native profile loader with a fresh verified read.
+  const profilePromise = (retry && options.nativeProfileLoader
+    ? options.nativeProfileLoader()
+    : loadProfileDocument(user.uid, { verifyParentAccess: true })).catch(() => null);
+  const staffPromise = loadSharedVerifiedStaffTeams(user, profilePromise, options, options.force === true || !retry);
+  const profile = await profilePromise;
   // A rejected read cannot establish that this is a legacy profile with
   // no scope fields. That fallback could restore a revoked sign-in link.
   if (!profile) {
-    if (retry) return loadParentScheduleScopeAttempt(user, false);
+    await staffPromise;
+    if (retry) return loadParentScheduleScopeAttempt(user, options, false);
     throw incompleteParentScheduleAccess();
   }
+  const [childResult, staffTeamResult] = await Promise.all([
+    resolveParentScheduleChildren(user, profile as Record<string, unknown>),
+    staffPromise
+  ]);
+  if (retry && childResult.isPartial && !childResult.children.length) {
+    return loadParentScheduleScopeAttempt(user, options, false);
+  }
+  if (!staffTeamResult.isPartial && !childResult.isPartial) {
+    invalidateTeamsBootstrapIfParentLinksChanged(user, childResult.children, scopeToken);
+  }
+  return {
+    profile: profile as Record<string, unknown>,
+    children: childResult.children,
+    isPartial: staffTeamResult.isPartial || childResult.isPartial,
+    staffTeamsPartial: staffTeamResult.isPartial,
+    staffTeams: staffTeamResult.teams
+      .map((team: any) => {
+        const teamId = compactString(team?.id);
+        return teamId ? { teamId, teamName: compactString(team?.name) || teamId } : null;
+      })
+      .filter(Boolean) as ParentScheduleStaffTeam[]
+  };
+}
+
+const verifiedStaffTtlMs = 5 * 60 * 1000;
+const verifiedStaffDiscovery = new WeakMap<AuthUser, {
+  token: string;
+  pending?: Promise<StaffTeamsLoadResult>;
+  cached?: { result: StaffTeamsLoadResult; expiresAt: number; coachLinks: string };
+}>();
+
+function getStaffDiscoveryToken(user: AuthUser) {
+  return [
+    getAppDataCacheInvalidationToken(getParentScheduleScopeCacheKey(user.uid)),
+    getAppDataCacheInvalidationToken(getTeamsSummaryBootstrapCacheKey(user.uid))
+  ].join('/');
+}
+
+function getCurrentStaffDiscovery(user: AuthUser, token: string) {
+  const entry = verifiedStaffDiscovery.get(user);
+  return entry?.token === token ? entry : undefined;
+}
+
+function staffProfileCoachLinks(profile: Record<string, unknown>) {
+  return JSON.stringify(Array.isArray(profile.coachOf)
+    ? [...new Set(profile.coachOf.map(compactString).filter(Boolean))].sort()
+    : []);
+}
+
+function staffMembershipKey(ids: unknown[]) {
+  return JSON.stringify([...new Set(ids.map(compactString).filter(Boolean))].sort());
+}
+
+function parentLinkMembershipKey(children: ParentScheduleChild[]) {
+  return JSON.stringify([...new Set(children.map(({ teamId, playerId }) => JSON.stringify([teamId, playerId])))].sort());
+}
+
+function invalidateTeamsBootstrapIfParentLinksChanged(
+  user: AuthUser,
+  children: ParentScheduleChild[],
+  scopeToken: string
+) {
+  if (getAppDataCacheInvalidationToken(getParentScheduleScopeCacheKey(user.uid)) !== scopeToken) return;
+  const bootstrap = getCachedAppData<{ scheduleScope: ParentScheduleScope }>(getTeamsSummaryBootstrapCacheKey(user.uid));
+  if (bootstrap && parentLinkMembershipKey(bootstrap.scheduleScope.children) !== parentLinkMembershipKey(children)) {
+    invalidateTeamsSummaryBootstrap(user);
+  }
+}
+
+function invalidateTeamsSummaryBootstrap(user: AuthUser) {
+  // My Teams passes its bootstrap scope into the shared Home/Schedule summary
+  // loader. Retire the old scope without discarding verified staff discovery.
+  const entry = getCurrentStaffDiscovery(user, getStaffDiscoveryToken(user));
+  invalidateCachedAppData(getTeamsSummaryBootstrapCacheKey(user.uid));
+  if (entry) entry.token = getStaffDiscoveryToken(user);
+}
+
+function loadSharedVerifiedStaffTeams(
+  user: AuthUser,
+  profilePromise: Promise<Record<string, unknown> | null>,
+  options: ParentScheduleScopeLoadOptions,
+  force: boolean
+): Promise<StaffTeamsLoadResult> {
+  // Share only staff discovery within this auth snapshot. Parent links and
+  // player access are verified live, even when staff discovery is warm.
+  const token = getStaffDiscoveryToken(user);
+  const current = getCurrentStaffDiscovery(user, token);
+  if (!force && current?.pending) return current.pending;
+  if (!force && current?.cached && current.cached.expiresAt > Date.now()) {
+    const { result, coachLinks } = current.cached;
+    return profilePromise.then((profile) => {
+      if (getStaffDiscoveryToken(user) !== token || (profile && staffProfileCoachLinks(profile) !== coachLinks)) {
+        const latest = getCurrentStaffDiscovery(user, getStaffDiscoveryToken(user));
+        if (latest?.pending) return latest.pending;
+        return loadSharedVerifiedStaffTeams(user, profilePromise, options, true);
+      }
+      return result;
+    });
+  }
+  const entry = { token, cached: current?.cached, pending: undefined as Promise<StaffTeamsLoadResult> | undefined };
+  const initialStaff = (async () => {
+    if (options.nativeStaffTeamsLoader) {
+      try {
+        const result = await options.nativeStaffTeamsLoader();
+        return {
+          teams: result.teams.filter((team: any) => team?.id && isTeamActive(team)),
+          isPartial: result.isPartial, verifiedByHttp: true, httpAttempted: true
+        };
+      } catch {
+        // Fall back to normal staff discovery if the native request fails.
+      }
+    }
+    return loadStaffTeams(user, profilePromise);
+  })();
+  const pending = Promise.all([profilePromise, initialStaff])
+    .then(async ([profile, initial]) => {
+      const result = profile ? await resolveScopeStaffTeams(user, profile, initial, force) : initial;
+      if (profile && !result.isPartial && result.verifiedByHttp === true
+        && verifiedStaffDiscovery.get(user) === entry && getStaffDiscoveryToken(user) === token) {
+        const bootstrapKey = getTeamsSummaryBootstrapCacheKey(user.uid);
+        const bootstrap = getCachedAppData<{ scheduleScope: ParentScheduleScope }>(bootstrapKey);
+        const membership = staffMembershipKey(result.teams.map((team) => team.id));
+        const previousMembership = entry.cached && staffMembershipKey(entry.cached.result.teams.map((team) => team.id));
+        const bootstrapMembership = bootstrap ? staffMembershipKey(bootstrap.scheduleScope.staffTeams?.map((team) => team.teamId) ?? []) : undefined;
+        if ((previousMembership !== undefined && previousMembership !== membership)
+          || (bootstrapMembership !== undefined && bootstrapMembership !== membership)) {
+          invalidateTeamsSummaryBootstrap(user);
+        }
+        entry.cached = { result, expiresAt: Date.now() + verifiedStaffTtlMs, coachLinks: staffProfileCoachLinks(profile) };
+      }
+      return result;
+    })
+    .catch(() => ({ teams: [], isPartial: true, verifiedByHttp: false, httpAttempted: true }))
+    .finally(() => { entry.pending = undefined; });
+  entry.pending = pending;
+  verifiedStaffDiscovery.set(user, entry);
+  return pending;
+}
+
+async function resolveScopeStaffTeams(
+  user: AuthUser,
+  profile: Record<string, unknown>,
+  initialStaffTeamResult: StaffTeamsLoadResult,
+  force: boolean
+) {
   let staffTeamResult = initialStaffTeamResult;
   const declaredCoachTeamIds = [
     ...(Array.isArray(user.coachOf) ? user.coachOf : []),
@@ -3687,7 +3898,7 @@ async function loadParentScheduleScopeAttempt(user: AuthUser, retry: boolean): P
       // browser request even when the SDK returns a nonempty (but incomplete)
       // result. Give the authoritative projection one bounded retry before
       // allowing a partial chooser to render.
-      const restResult = await loadStaffTeamsFromRestWithRetry(nativeRuntime ? 1 : 2);
+      const restResult = await verifyStaffTeams(user, force);
       const teamsById = new Map<string, any>();
       [...staffTeamResult.teams, ...restResult.teams].forEach((team: any) => {
         const teamId = compactString(team?.id);
@@ -3703,24 +3914,7 @@ async function loadParentScheduleScopeAttempt(user: AuthUser, retry: boolean): P
       staffTeamResult = { ...staffTeamResult, isPartial: true };
     }
   }
-  let isPartial = staffTeamResult.isPartial;
-  const childResult = await resolveParentScheduleChildren(user, profile as Record<string, unknown>);
-  if (retry && childResult.isPartial && !childResult.children.length) {
-    return loadParentScheduleScopeAttempt(user, false);
-  }
-  if (childResult.isPartial) isPartial = true;
-  return {
-    profile: profile as Record<string, unknown>,
-    children: childResult.children,
-    isPartial,
-    staffTeamsPartial: staffTeamResult.isPartial,
-    staffTeams: staffTeamResult.teams
-      .map((team: any) => {
-        const teamId = compactString(team?.id);
-        return teamId ? { teamId, teamName: compactString(team?.name) || teamId } : null;
-      })
-      .filter(Boolean) as ParentScheduleStaffTeam[]
-  };
+  return staffTeamResult;
 }
 
 function hasRecordedAttendance(attendance: any) {
@@ -3830,8 +4024,8 @@ async function loadRawTeam(teamId: string, verifyParentAccess = false) {
   );
 }
 
-async function loadTeam(teamId: string) {
-  const team = await loadRawTeam(teamId);
+async function loadTeam(teamId: string, requireCurrent = false) {
+  const team = await loadRawTeam(teamId, requireCurrent);
   return team && isTeamActive(team as Record<string, any>) ? team : null;
 }
 
@@ -3891,6 +4085,22 @@ async function loadGames(teamId: string, range: ScheduleGamesQuery = {}): Promis
   );
 }
 
+async function loadCurrentGames(teamId: string) {
+  return readWithNativeFallback(
+    `current games ${teamId}`,
+    async () => mapScheduleEventRecords(await getGames(teamId, { requireCompleteSharedGames: true })),
+    async () => {
+      // The ordinary REST fallback only lists team games. The count needs
+      // all pages plus both shared-game queries, and must merge legacy mirrors.
+      const [teamGames, sharedGames] = await Promise.all([
+        nativeListCollection(`teams/${encodeURIComponent(teamId)}/games`),
+        nativeQuerySharedScheduleDocuments(teamId)
+      ]);
+      return mapScheduleEventRecords(mergeGamesForTeam(teamGames, sharedGames, teamId));
+    }
+  );
+}
+
 async function loadGameById(teamId: string, gameId: string, sharedGamePath = ''): Promise<ScheduleEventFirestoreRecord | null> {
   const normalizedSharedGamePath = normalizeSharedGameDocumentPath(sharedGamePath);
   if (sharedGamePath && !normalizedSharedGamePath) {
@@ -3925,10 +4135,10 @@ async function loadGameById(teamId: string, gameId: string, sharedGamePath = '')
   );
 }
 
-async function loadPracticeSessions(teamId: string, range: ScheduleDateRange = {}) {
+async function loadPracticeSessions(teamId: string, range: ScheduleDateRange = {}, requireCurrent = false) {
   return readWithNativeFallback(
     `practice sessions ${teamId}`,
-    () => Promise.resolve(getPracticeSessions(teamId, range)),
+    () => requireCurrent ? getCurrentPracticeSessions(teamId) : Promise.resolve(getPracticeSessions(teamId, range)),
     async () => {
       const docs = (range.startDate || range.endDate)
         ? await nativeQueryPracticeSessionDocuments(teamId, range)
@@ -4262,6 +4472,16 @@ function getScheduleSourceLabel(game: any) {
   return 'ALL PLAYS schedule';
 }
 
+function expandSchedulePracticeOccurrences(game: ScheduleEventFirestoreRecord) {
+  // The shared expander copies the master, then sets end only when it can calculate one.
+  return expandRecurrence({
+    ...game,
+    end: undefined,
+    endTime: game.recurrenceEndTime,
+    endDayOffset: game.endDayOffset ?? undefined
+  });
+}
+
 function createScheduleEvent(input: {
   teamId: string;
   teamName: string;
@@ -4392,8 +4612,8 @@ function createScheduleEvent(input: {
     liveClockRunning: typeof input.liveClockRunning === 'boolean' ? input.liveClockRunning : null,
     liveClockPeriod: input.liveClockPeriod || null,
     liveClockUpdatedAt: normalizeScheduleDate(input.liveClockUpdatedAt),
-    homeScore: toNullableScore(input.homeScore),
-    awayScore: toNullableScore(input.awayScore),
+    homeScore: input.type === 'game' ? toNullableScore(input.homeScore) : null,
+    awayScore: input.type === 'game' ? toNullableScore(input.awayScore) : null,
     postGameNotes: input.postGameNotes || null,
     summary: input.summary || null,
     videoUrl: input.videoUrl || null,
@@ -4465,7 +4685,7 @@ async function buildTeamSchedule(
   teamId: string,
   teamChildren: ParentScheduleChild[],
   user: AuthUser,
-  options: { includePastGames?: boolean; range?: ScheduleDateRange; onSourcePartial?: () => void } = {}
+  options: { includePastGames?: boolean; range?: ScheduleDateRange; onSourcePartial?: () => void; requireCurrentSources?: boolean } = {}
 ) {
   const events: ParentScheduleEvent[] = [];
   // Default schedule views only need upcoming + recent games; window the games
@@ -4474,7 +4694,8 @@ async function buildTeamSchedule(
   const gamesRange: ScheduleDateRange = options.range || (options.includePastGames
     ? {}
     : { startDate: new Date(Date.now() - defaultScheduleHistoryWindowMs) });
-  const teamPromise = loadTeam(teamId);
+  const requireCurrent = options.requireCurrentSources === true;
+  const teamPromise = loadTeam(teamId, requireCurrent);
   const calendarLoadPromise: Promise<{
     calendarUrls: string[];
     calendarResults: Array<Awaited<ReturnType<typeof fetchAndParseCalendar>>>;
@@ -4486,7 +4707,9 @@ async function buildTeamSchedule(
     if (calendarUrls.length > 0) {
       const calendarResults = await Promise.all(calendarUrls.map(async (calendarUrl: string) => {
         try {
-          return await withCalendarImportSlot(() => fetchAndParseCalendar(calendarUrl));
+          return await withCalendarImportSlot(() => requireCurrent
+            ? fetchAndParseCalendar(calendarUrl, { forceRefresh: true })
+            : fetchAndParseCalendar(calendarUrl));
         } catch (error) {
           logScheduleWarning('Unable to load team calendar.', 'team-calendar-load', error, { teamId, calendarUrl });
           options.onSourcePartial?.();
@@ -4518,10 +4741,15 @@ async function buildTeamSchedule(
   void calendarLoadPromise.catch(() => {});
   const [team, dbGames, practiceSessions] = await Promise.all([
     teamPromise,
-    loadGames(teamId, gamesRange),
-    loadPracticeSessions(teamId, gamesRange)
+    requireCurrent
+      ? loadCurrentGames(teamId)
+      : loadGames(teamId, gamesRange),
+    loadPracticeSessions(teamId, gamesRange, requireCurrent)
   ]);
-  if (!team) return events;
+  if (!team) {
+    if (requireCurrent) throw new Error('The requested team is unavailable.');
+    return events;
+  }
   const loadedScheduleGames = dbGames || [];
   let scheduleGames = loadedScheduleGames;
   if ((gamesRange.startDate || gamesRange.endDate) && hasTournamentScheduleGames(loadedScheduleGames)) {
@@ -4560,7 +4788,7 @@ async function buildTeamSchedule(
     const isCancelled = isTerminalScheduleRecord(game);
 
     if (isPractice && game.isSeriesMaster && game.recurrence) {
-      for (const occurrence of expandRecurrence(game)) {
+      for (const occurrence of expandSchedulePracticeOccurrences(game)) {
         const date = normalizeScheduleDate(occurrence.date) || (occurrence.date ? new Date(occurrence.date) : null);
         if (!date) continue;
         const id = `${occurrence.masterId}__${occurrence.instanceDate}`;
@@ -4575,7 +4803,7 @@ async function buildTeamSchedule(
             id,
             type: 'practice',
             date,
-            endDate: occurrence.endDate || occurrence.end || game.endDate || game.end || null,
+            endDate: occurrence.end || occurrence.endDate || game.endDate || game.end || null,
             location: occurrence.location || 'TBD',
             locationDetail: compactString(occurrence.locationDetail) || game.locationDetail || null,
             opponent: 'TBD',
@@ -4645,7 +4873,7 @@ async function buildTeamSchedule(
           endDate: game.endDate || game.end || game.endTime || null,
           location: game.location || 'TBD',
           locationDetail: game.locationDetail || null,
-          opponent: game.opponent || 'TBD',
+          opponent: game.opponent || (type === 'game' && game.opponentTeamName) || 'TBD',
           opponentTeamId: game.opponentTeamId || null,
           opponentTeamName: game.opponentTeamName || game.awayTeamName || null,
           opponentTeamPhoto: game.opponentTeamPhoto || null,
@@ -4880,7 +5108,7 @@ async function buildTargetedTeamScheduleEvent(
   if (isPractice && game.isSeriesMaster && game.recurrence) {
     const occurrenceDateKey = occurrenceMatch?.[2] || null;
     if (!occurrenceDateKey) return [];
-    const occurrence = expandRecurrence(game).find((candidate) => (
+    const occurrence = expandSchedulePracticeOccurrences(game).find((candidate) => (
       compactString(candidate?.instanceDate) === occurrenceDateKey ||
       compactString(`${candidate?.masterId || normalizedId}__${candidate?.instanceDate || ''}`) === eventId
     ));
@@ -4897,7 +5125,7 @@ async function buildTargetedTeamScheduleEvent(
       id: eventId,
       type: 'practice',
       date: occurrenceDate,
-      endDate: occurrence.endDate || occurrence.end || game.endDate || game.end || null,
+      endDate: occurrence.end || occurrence.endDate || game.endDate || game.end || null,
       location: occurrence.location || 'TBD',
       locationDetail: compactString(occurrence.locationDetail) || game.locationDetail || null,
       opponent: 'TBD',
@@ -4966,7 +5194,7 @@ async function buildTargetedTeamScheduleEvent(
     endDate: game.endDate || game.end || game.endTime || null,
     location: game.location || 'TBD',
     locationDetail: game.locationDetail || null,
-    opponent: game.opponent || 'TBD',
+    opponent: game.opponent || (type === 'game' && game.opponentTeamName) || 'TBD',
     opponentTeamId: game.opponentTeamId || null,
     opponentTeamName: game.opponentTeamName || game.awayTeamName || null,
     opponentTeamPhoto: game.opponentTeamPhoto || null,
@@ -4987,6 +5215,11 @@ async function buildTargetedTeamScheduleEvent(
     liveClockUpdatedAt: game.liveClockUpdatedAt || null,
     homeScore: game.homeScore ?? null,
     awayScore: game.awayScore ?? null,
+    ...(isPractice ? {} : {
+      postGameNotes: game.postGameNotes || null,
+      summary: game.summary || null,
+      practiceFeedItems: Array.isArray(game.practiceFeedItems) ? game.practiceFeedItems : []
+    }),
     videoUrl: game.videoUrl || null,
     replayVideo: game.replayVideo || null,
     rawReplayState: game.rawReplayState,
@@ -5303,6 +5536,68 @@ export async function hydrateParentScheduleDetails(schedule: ParentScheduleLoadR
   return schedule;
 }
 
+// Team card counts can share an in-flight lookup, but must not use settled
+// staff access from navigation. Invalidation also discards pending work.
+const currentScheduleStaffLoads = new WeakMap<AuthUser, { token: string; promise: Promise<StaffTeamsLoadResult> }>();
+
+function loadCurrentScheduleStaffTeams(user: AuthUser, profile: Record<string, unknown>) {
+  const token = getStaffDiscoveryToken(user);
+  const pending = currentScheduleStaffLoads.get(user);
+  if (pending?.token === token) return pending.promise;
+  const promise = loadStaffTeams(user, Promise.resolve(profile))
+    .catch(() => ({ teams: [], isPartial: true }))
+    .finally(() => {
+      if (currentScheduleStaffLoads.get(user)?.promise === promise) currentScheduleStaffLoads.delete(user);
+    });
+  currentScheduleStaffLoads.set(user, { token, promise });
+  return promise;
+}
+
+async function loadScheduleStaffTeams(
+  user: AuthUser,
+  profile: Record<string, unknown>,
+  options: ParentScheduleLoadOptions
+) {
+  let staffTeamResult: StaffTeamsLoadResult;
+  if (options.parentScope?.staffTeams) {
+    staffTeamResult = { teams: options.parentScope.staffTeams, isPartial: options.parentScope.isPartial === true };
+  } else if (options.requireCurrentSources) {
+    staffTeamResult = await loadCurrentScheduleStaffTeams(user, profile);
+  } else if (options.previewParentChildren || (!options.targetTeamId && !options.delegatedGameId
+    && getCurrentStaffDiscovery(user, getStaffDiscoveryToken(user))?.cached)) {
+    staffTeamResult = await loadSharedVerifiedStaffTeams(
+      user, Promise.resolve(profile), options, options.forceStaffDiscovery === true || options.force === true
+    );
+  } else if (options.nativeStaffTeamsLoader) {
+    try {
+      const sharedResult = await options.nativeStaffTeamsLoader();
+      staffTeamResult = {
+        teams: sharedResult.teams.filter((team: any) => team?.id && isTeamActive(team)),
+        isPartial: sharedResult.isPartial,
+        verifiedByHttp: true,
+        httpAttempted: true
+      };
+      if (staffTeamResult.isPartial) {
+        const retryResult = await loadStaffTeams(user, Promise.resolve(profile));
+        const teamsById = new Map<string, any>();
+        [...staffTeamResult.teams, ...retryResult.teams].forEach((team: any) => {
+          const teamId = compactString(team?.id || team?.teamId);
+          if (teamId) teamsById.set(teamId, team);
+        });
+        staffTeamResult = {
+          ...retryResult,
+          teams: [...teamsById.values()]
+        };
+      }
+    } catch {
+      staffTeamResult = await loadStaffTeams(user, Promise.resolve(profile)).catch(() => ({ teams: [], isPartial: true }));
+    }
+  } else {
+    staffTeamResult = await loadStaffTeams(user, Promise.resolve(profile)).catch(() => ({ teams: [], isPartial: true }));
+  }
+  return staffTeamResult;
+}
+
 async function buildParentScheduleTeamChildren(
   user: AuthUser,
   profile: Record<string, unknown>,
@@ -5312,6 +5607,7 @@ async function buildParentScheduleTeamChildren(
   const expandStaffPlayers = options.expandStaffPlayers !== false;
   const targetTeamId = compactString(options.targetTeamId);
   const delegatedGameId = compactString(options.delegatedGameId);
+  const staffPromise = loadScheduleStaffTeams(user, profile, options);
   const childResult: ParentScheduleChildrenResult = options.parentScope?.children
     ? {
         children: options.parentScope.children.filter((child) => !targetTeamId || child.teamId === targetTeamId),
@@ -5329,36 +5625,7 @@ async function buildParentScheduleTeamChildren(
     byTeam.get(child.teamId)?.push(child);
   });
 
-  let staffTeamResult: StaffTeamsLoadResult;
-  if (options.parentScope?.staffTeams) {
-    staffTeamResult = { teams: options.parentScope.staffTeams, isPartial: options.parentScope.isPartial === true };
-  } else if (options.nativeStaffTeamsLoader) {
-    try {
-      const sharedResult = await options.nativeStaffTeamsLoader();
-      staffTeamResult = {
-        teams: sharedResult.teams.filter((team: any) => team?.id && isTeamActive(team)),
-        isPartial: sharedResult.isPartial,
-        verifiedByHttp: true,
-        httpAttempted: true
-      };
-      if (staffTeamResult.isPartial) {
-        const retryResult = await loadStaffTeams(user);
-        const teamsById = new Map<string, any>();
-        [...staffTeamResult.teams, ...retryResult.teams].forEach((team: any) => {
-          const teamId = compactString(team?.id || team?.teamId);
-          if (teamId) teamsById.set(teamId, team);
-        });
-        staffTeamResult = {
-          ...retryResult,
-          teams: [...teamsById.values()]
-        };
-      }
-    } catch {
-      staffTeamResult = await loadStaffTeams(user).catch(() => ({ teams: [], isPartial: true }));
-    }
-  } else {
-    staffTeamResult = await loadStaffTeams(user).catch(() => ({ teams: [], isPartial: true }));
-  }
+  const staffTeamResult = await staffPromise;
   const staffTeams = staffTeamResult.teams.filter((team: any) => (
     !targetTeamId || compactString(team?.id || team?.teamId) === targetTeamId
   ));
@@ -5443,9 +5710,10 @@ async function buildParentScheduleTeamChildren(
     staffTeams,
     delegatedTeamContexts,
     targetAccessVerified,
-    isParentScopePartial: targetTeamId && targetAccessVerified
-      ? false
-      : childResult.isPartial || staffTeamResult.isPartial
+    staffTeamsPartial: staffTeamResult.isPartial,
+    isParentScopePartial: options.requireCurrentSources
+      ? childResult.isPartial
+      : !(targetTeamId && targetAccessVerified) && (childResult.isPartial || staffTeamResult.isPartial)
   };
 }
 
@@ -5709,6 +5977,21 @@ export async function resolveParentGameRoute(user: AuthUser | null, gameId: stri
   }
 }
 
+export async function loadTeamUpcomingCount(teamId: string, user: AuthUser): Promise<number | null> {
+  const options = {
+    targetTeamId: teamId,
+    hydrateDetails: false,
+    expandStaffPlayers: false,
+    includePastGames: true,
+    requireCurrentSources: true
+  };
+  return withTimeout((async () => {
+    let result = await loadParentSchedule(user, options);
+    if (result.isPartial === true) result = await loadParentSchedule(user, options);
+    return result.isPartial === false ? countUpcomingTeamScheduleEvents(result.events, teamId) : null;
+  })(), 'Team card schedule', 15000);
+}
+
 export async function loadParentSchedule(user: AuthUser | null, options: ParentScheduleLoadOptions = {}): Promise<ParentScheduleLoadResult> {
   if (!user?.uid) {
     return { children: [], events: [], staffTeams: [] };
@@ -5724,16 +6007,23 @@ export async function loadParentSchedule(user: AuthUser | null, options: ParentS
   const scheduleRangeByTeam = options.scheduleRangeByTeam || null;
 
   try {
-    const canReuseParentScope = Boolean(options.parentScope && options.parentScope.isPartial !== true);
+    const scopeToken = getAppDataCacheInvalidationToken(getParentScheduleScopeCacheKey(user.uid));
+    const explicitParentScope = options.parentScope
+      && options.parentScope.isPartial !== true
+      && options.parentScope.staffTeamsPartial !== true
+      ? options.parentScope
+      : undefined;
+    const reusableParentScope = explicitParentScope;
+    const canReuseParentScope = Boolean(reusableParentScope);
     const profile = canReuseParentScope
-      ? options.parentScope!.profile
+      ? reusableParentScope!.profile
       : options.nativeProfileLoader
         ? await options.nativeProfileLoader()
         : await loadProfileDocument(user.uid, { verifyParentAccess: true });
-    const { children, byTeam, staffTeams, isParentScopePartial, targetAccessVerified } = await buildParentScheduleTeamChildren(user, profile as Record<string, unknown>, {
+    const { children, byTeam, staffTeams, isParentScopePartial, staffTeamsPartial, targetAccessVerified } = await buildParentScheduleTeamChildren(user, profile as Record<string, unknown>, {
       ...options,
       expandStaffPlayers,
-      parentScope: canReuseParentScope ? options.parentScope : undefined
+      parentScope: reusableParentScope
     }, options.previewParentChildren && options.onPartial ? (verifiedChildren) => {
       try {
         options.onPartial?.({ children: verifiedChildren, events: [], staffTeams: [], isPartial: true });
@@ -5741,6 +6031,10 @@ export async function loadParentSchedule(user: AuthUser | null, options: ParentS
         logScheduleWarning('Parent schedule partial callback failed.', 'parent-schedule-partial-callback', error);
       }
     } : undefined);
+    // Only a complete live account-wide read can supersede the cached My Teams scope.
+    if (!canReuseParentScope && !compactString(options.targetTeamId) && !isParentScopePartial && !staffTeamsPartial) {
+      invalidateTeamsBootstrapIfParentLinksChanged(user, children, scopeToken);
+    }
     if (options.targetTeamId && !targetAccessVerified) {
       throw new Error('The requested team schedule could not be verified. Retry before showing events.');
     }
@@ -5791,6 +6085,7 @@ export async function loadParentSchedule(user: AuthUser | null, options: ParentS
         let sourcePartial = false;
         const teamEvents = await buildTeamSchedule(teamId, teamChildren, user, {
           includePastGames,
+          requireCurrentSources: options.requireCurrentSources,
           range: scheduleRangeByTeam?.[teamId],
           onSourcePartial: () => {
             sourcePartial = true;
@@ -6559,27 +6854,13 @@ function getLiveEventClockMs(game: Record<string, any> | null | undefined) {
   return resolveLiveGameClockSnapshot(game).effectiveClockMs;
 }
 
-function isFinalLiveTrackingStatus(value: unknown) {
-  const normalized = String(value || '').trim().toLowerCase();
-  return normalized === 'completed' || normalized === 'final';
-}
-
-// Games are only ever live for a few hours; reject live publishing once a game's
-// scheduled date is well past so a stray late score update can't flip a stale game
-// to liveStatus: 'live' and leave it stuck there (#2022). Finalizing still happens
-// through Game Wrapup (completeGameWrapupForApp writes liveStatus: 'completed').
-const liveTrackingMaxStalenessMs = 3 * 24 * 60 * 60 * 1000;
-
 function assertGameAllowsLivePublishing(game: Record<string, any> | null | undefined) {
-  if (isFinalLiveTrackingStatus(game?.status) || isFinalLiveTrackingStatus(game?.liveStatus)) {
-    throw new Error('Live play-by-play is unavailable after the game is final.');
-  }
-  if (game?.date) {
-    const scheduledDate = toEventDate(game.date);
-    if (!Number.isNaN(scheduledDate.getTime()) && Date.now() - scheduledDate.getTime() > liveTrackingMaxStalenessMs) {
-      throw new Error('Live play-by-play is unavailable for past games. Use Game Wrapup to set the final score.');
-    }
-  }
+  const reason = getLiveScoreBlockReason({
+    status: game?.status,
+    liveStatus: game?.liveStatus,
+    date: game?.date ? toEventDate(game.date) : undefined
+  });
+  if (reason) throw new LiveScorePublishingClosedError(reason);
 }
 
 function buildLiveTrackingGamePatch(game: Record<string, any> | null | undefined, _user: AuthUser, now: Date) {
@@ -6788,7 +7069,7 @@ export async function publishLiveScoreUpdateEvent(teamId: string, gameId: string
         committedLifecycle: { liveStatus: 'live' as const }
       };
     } catch (error) {
-      if (!isNativeRuntime()) throw error;
+      if (error instanceof LiveScorePublishingClosedError || !isNativeRuntime()) throw error;
       logScheduleWarning('Queueing native live score event publish.', 'live-score-publish-queue', error, { fallback: 'queue', teamId, gameId });
       if (!isNativeOfflineError(error)) throw error;
       const queuedOperation: PendingLivePublishOperation = {
@@ -7963,6 +8244,106 @@ export async function cancelPracticeOccurrenceForApp(event: ParentScheduleEvent,
     masterId: occurrence.masterId,
     instanceDate: occurrence.instanceDate
   };
+}
+
+function requireEventDeleteAccess(event: ParentScheduleEvent, user: AuthUser) {
+  if (!user?.uid) throw new Error('Sign in before deleting a scheduled event.');
+  if (!event?.isTeamAdmin) throw new Error('Team owner or admin access is required to delete this event.');
+  const kind = getScheduledEventDeleteKind(event, user);
+  if (!kind) throw new Error('This scheduled event cannot be deleted.');
+  return kind;
+}
+
+function deleteEventDocumentPath(teamId: string, eventId: string) {
+  return `teams/${encodeURIComponent(teamId)}/games/${encodeURIComponent(eventId)}`;
+}
+
+async function readPracticeDeleteTarget(teamId: string, id: string, isSeries: boolean) {
+  const record = isNativeRuntime()
+    ? await nativeGetDocument(deleteEventDocumentPath(teamId, id))
+    : await getGame(teamId, id);
+  if (!record || record.type !== 'practice' || (record.isSeriesMaster === true) !== isSeries
+    || (isSeries && !record.recurrence) || record.sourceMetadata
+    || record.source === 'calendar' || record.source === 'registration') {
+    throw new Error(isSeries ? 'Practice series master not found.' : 'Only a one-off scheduled practice can be deleted here.');
+  }
+}
+
+export async function deleteScheduledGameForApp(event: ParentScheduleEvent, user: AuthUser): Promise<DeleteScheduledEventResult> {
+  if (requireEventDeleteAccess(event, user) !== 'game') throw new Error('A scheduled game is required.');
+  const { teamId, id } = event;
+  let counterpart: { teamId: string; id: string } | null = null;
+  if (isNativeRuntime()) {
+    // Pick one write transport. Retrying a timed-out SDK delete over REST can
+    // replay a write whose outcome is unknown, or replay a permission denial.
+    const sourcePath = deleteEventDocumentPath(teamId, id);
+    const source = await nativeGetDocument(sourcePath);
+    if (!source) throw new Error('Scheduled game not found.');
+    await nativeDeleteDocument(sourcePath);
+    const { sharedScheduleId, sharedScheduleOpponentTeamId, sharedScheduleOpponentGameId } = source;
+    if (isScheduleDocumentId(sharedScheduleId)
+      && isScheduleDocumentId(sharedScheduleOpponentTeamId) && isTeamScheduleGameId(sharedScheduleOpponentGameId)
+      && sharedScheduleOpponentTeamId !== teamId) {
+      counterpart = { teamId: sharedScheduleOpponentTeamId, id: sharedScheduleOpponentGameId };
+      try {
+        await nativeDeleteDocumentIfExists(deleteEventDocumentPath(counterpart.teamId, counterpart.id));
+      } catch (error) {
+        logScheduleWarning('Unable to remove the linked game after deleting the source.', 'game-delete-counterpart', error);
+      }
+    }
+  } else {
+    await deleteGame(teamId, id);
+    if (event.sharedScheduleOpponentTeamId && event.sharedScheduleOpponentGameId) {
+      counterpart = { teamId: event.sharedScheduleOpponentTeamId, id: event.sharedScheduleOpponentGameId };
+    }
+  }
+  if (counterpart) invalidateParentScheduleCaches(user, counterpart);
+  invalidateParentScheduleCaches(user, event);
+  return { deleted: true, scope: 'game' };
+}
+
+export async function deleteScheduledPracticeForApp(event: ParentScheduleEvent, user: AuthUser): Promise<DeleteScheduledEventResult> {
+  if (requireEventDeleteAccess(event, user) !== 'practice') {
+    throw new Error('A recurring practice occurrence cannot be deleted as a one-off practice.');
+  }
+  await readPracticeDeleteTarget(event.teamId, event.id, false);
+  if (isNativeRuntime()) await nativeDeleteDocument(deleteEventDocumentPath(event.teamId, event.id));
+  else await deleteEvent(event.teamId, event.id);
+  invalidateParentScheduleCaches(user, event);
+  return { deleted: true, scope: 'practice' };
+}
+
+export async function deleteScheduledPracticeSeriesForApp(event: ParentScheduleEvent, user: AuthUser): Promise<DeleteScheduledEventResult> {
+  if (requireEventDeleteAccess(event, user) !== 'series') throw new Error('A recurring practice occurrence is required.');
+  const { masterId } = parseRecurringPracticeOccurrenceId(event.id)!;
+  await readPracticeDeleteTarget(event.teamId, masterId, true);
+  if (isNativeRuntime()) await nativeDeleteDocument(deleteEventDocumentPath(event.teamId, masterId));
+  else await deleteSeries(event.teamId, masterId);
+  invalidateParentScheduleCaches(user, event);
+  return { deleted: true, scope: 'practice-series' };
+}
+
+export async function removeScheduledPracticeDateForApp(event: ParentScheduleEvent, user: AuthUser): Promise<DeleteScheduledEventResult> {
+  if (requireEventDeleteAccess(event, user) !== 'series' || event.isCancelled) {
+    throw new Error('An active recurring practice occurrence is required.');
+  }
+  const { masterId, instanceDate } = parseRecurringPracticeOccurrenceId(event.id)!;
+  await readPracticeDeleteTarget(event.teamId, masterId, true);
+  if (isNativeRuntime()) {
+    // Use the same atomic array union as the legacy adapter so another date
+    // excluded concurrently is not lost.
+    await nativeCommitWrites([{
+      transform: {
+        document: getFirestoreDocumentName(`teams/${event.teamId}/games/${masterId}`),
+        fieldTransforms: [{ fieldPath: 'exDates', appendMissingElements: { values: [{ stringValue: instanceDate }] } }]
+      },
+      currentDocument: { exists: true }
+    }]);
+  } else {
+    await cancelOccurrence(event.teamId, masterId, instanceDate);
+  }
+  invalidateParentScheduleCaches(user, event);
+  return { deleted: true, scope: 'practice-occurrence' };
 }
 
 async function nativeClaimAssignment(event: ParentScheduleEvent, user: AuthUser, role: string, name: string) {

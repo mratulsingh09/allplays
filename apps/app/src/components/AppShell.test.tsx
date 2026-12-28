@@ -737,6 +737,52 @@ describe('AppShell', () => {
     expect(updateAppIconBadgeMock).not.toHaveBeenCalled();
   });
 
+  it('shows a loading identity instead of Public visitor while auth is still bootstrapping', async () => {
+    const { rerender } = render(
+      <MemoryRouter initialEntries={['/home']}>
+        <Routes>
+          <Route path="/home" element={<AppShell auth={{ ...auth, loading: true }}><div>Home</div></AppShell>} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText('Loading…')).toBeTruthy();
+    expect(screen.queryByText('Public visitor')).toBeNull();
+
+    rerender(
+      <MemoryRouter initialEntries={['/home']}>
+        <Routes>
+          <Route path="/home" element={<AppShell auth={{ ...auth, loading: false, user: null }}><div>Home</div></AppShell>} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText('Public visitor')).toBeTruthy();
+    expect(screen.queryByText('Loading…')).toBeNull();
+  });
+
+  it.each([true, false])('waits for auth before showing visitor actions (desktop: %s)', (isDesktopWeb) => {
+    useShellLayoutMock.mockReturnValue({ isDesktopWeb });
+    const shell = (loading: boolean) => (
+      <MemoryRouter initialEntries={['/home']}>
+        <AppShell auth={{ ...auth, loading, roles: [], isParent: false }}>
+          <div>Home</div>
+        </AppShell>
+      </MemoryRouter>
+    );
+    const { rerender } = render(shell(true));
+
+    if (isDesktopWeb) expect(screen.getByText('Loading…')).toBeTruthy();
+    expect(screen.queryByText('Public visitor')).toBeNull();
+    expect(screen.queryAllByText(/^sign in$/i)).toHaveLength(0);
+    expect(screen.queryByText('Create account')).toBeNull();
+
+    rerender(shell(false));
+    expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy();
+    expect(screen.getByRole('link', { name: /Sign In/i })).toBeTruthy();
+    if (isDesktopWeb) expect(screen.getByText('Public visitor')).toBeTruthy();
+  });
+
   it('clears the native app badge after sign-out', async () => {
     const { rerender } = render(
       <MemoryRouter initialEntries={['/home']}>

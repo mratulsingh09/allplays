@@ -528,6 +528,10 @@
       background: var(--signal);
     }
 
+    .event-card[data-tone="neutral-score"]::before {
+      display: none;
+    }
+
     .event-card[data-new="true"] {
       animation: event-arrive 420ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
     }
@@ -1125,6 +1129,10 @@
 
     .hero-event[data-tone^="away"] .hero-event-label {
       color: var(--away);
+    }
+
+    .hero-event[data-tone="neutral-score"] .hero-event-label {
+      color: var(--muted);
     }
 
     .hero-event-copy {
@@ -2797,11 +2805,11 @@
     </section>
 
     <section id="score-bug" class="score-bug" aria-label="Scoreboard">
-      <div class="score-team" data-side="home">
+      <div class="score-team" data-side="home" role="group" aria-labelledby="home-team-name home-score">
         <div class="team-identity">
           <img id="home-team-photo" class="team-photo" alt="" hidden>
           <div>
-            <div id="home-team-name" class="team-name">Home</div>
+            <div id="home-team-name" class="team-name">–</div>
             <span class="team-side">Home</span>
           </div>
         </div>
@@ -2810,8 +2818,9 @@
       <div class="clock-block">
         <span id="period" class="period-label">–</span>
         <time id="game-clock" class="game-clock" datetime="PT0M0S">--:--</time>
+        <span id="clock-unavailable" class="visually-hidden" hidden>Clock unavailable</span>
       </div>
-      <div class="score-team" data-side="away">
+      <div class="score-team" data-side="away" role="group" aria-labelledby="away-team-name away-score">
         <span id="away-score" class="team-score">–</span>
         <div class="team-identity">
           <img id="away-team-photo" class="team-photo" alt="" hidden>
@@ -2866,6 +2875,6 @@
   </main>
 
   <span id="screen-reader-update" class="visually-hidden" aria-live="polite"></span>
-    <script type="module" src="js/live-game-overlay.js?v=93"></script>
+    <script type="module" src="js/live-game-overlay.js?v=103"></script>
 </body>
 </html>

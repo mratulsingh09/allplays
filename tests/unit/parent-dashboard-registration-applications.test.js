@@ -197,21 +197,18 @@ function buildRegistrationApplicationsPageLoader(listParentRegistrationApplicati
     const end = html.indexOf('\n        function renderRegistrationApplications', start);
     const functionSource = html.slice(start, end);
     return new Function('listParentRegistrationApplicationsPage', `
-        let registrationUser = { uid: 'parent-1' };
-        let registrationApplications = [];
-        let registrationNextCursor = null;
-        let registrationRetryCursor = null;
-        let registrationRetryAvailable = false;
-        let registrationErrors = [];
-        let registrationLoadInFlight = false;
+        const registration = {
+            user: { uid: 'parent-1' }, active: () => true, applications: [], errors: [],
+            nextCursor: null, retryCursor: null, retryAvailable: false, inFlight: false
+        };
         const mergeRegistrationApplications = (existing, incoming) => [...existing, ...incoming];
         const renderRegistrationApplications = () => {};
         ${functionSource}
         return {
-            loadRegistrationApplicationsPage,
+            loadRegistrationApplicationsPage: (cursor) => loadRegistrationApplicationsPage(registration, cursor),
             getRetryState: () => ({
-                available: registrationRetryAvailable,
-                cursor: registrationRetryCursor
+                available: registration.retryAvailable,
+                cursor: registration.retryCursor
             })
         };
     `)(listParentRegistrationApplicationsPage);
@@ -224,9 +221,6 @@ describe('parent dashboard registration application statuses', () => {
         const initStart = html.indexOf('async function init()');
         const initEnd = html.indexOf('\n        function getParentDashboardStateMessage', initStart);
         const initSource = html.slice(initStart, initEnd);
-        const loaderStart = html.indexOf('async function loadInitialRegistrationApplications');
-        const loaderEnd = html.indexOf('\n        function renderRegistrationApplications', loaderStart);
-        const loaderSource = html.slice(loaderStart, loaderEnd);
         const dashboardStart = db.indexOf('export async function getParentDashboardData');
         const dashboardEnd = db.indexOf('\nexport async function updatePlayerProfile', dashboardStart);
         const dashboardSource = db.slice(dashboardStart, dashboardEnd);
@@ -234,16 +228,15 @@ describe('parent dashboard registration application statuses', () => {
         expect(html).toContain('id="registration-applications-list"');
         expect(html).toContain('listParentRegistrationApplicationsPage,');
         expect(initSource).toContain('renderPlayers(data.children, data.dashboardState || null);');
-        expect(initSource).toContain('void loadInitialRegistrationApplications(user);');
-        expect(initSource).not.toContain('await loadInitialRegistrationApplications(user)');
-        expect(initSource.match(/loadInitialRegistrationApplications\(user\)/g)).toHaveLength(1);
-        expect(loaderSource).toContain('await loadRegistrationApplicationsPage(null);');
+        expect(initSource).toContain('void loadRegistrationApplicationsPage(registration, null);');
+        expect(initSource).not.toContain('await loadRegistrationApplicationsPage');
+        expect(initSource.match(/loadRegistrationApplicationsPage\(registration, null\)/g)).toHaveLength(1);
         expect(dashboardSource).not.toContain('listParentRegistrationApplicationsForProfile');
         expect(dashboardSource).not.toContain('registrationApplications');
         expect(html).toContain('registration-applications-list');
         expect(html).toContain('offer-extended');
         expect(html).toContain('Status is read-only and controlled by the team admin.');
-        expect(html).toContain("from './js/db.js?v=4433219';");
+        expect(html).toContain("from './js/db.js?v=4433225';");
     });
 
     it('shows a registration-specific error without replacing successful applications', () => {
@@ -253,10 +246,10 @@ describe('parent dashboard registration application statuses', () => {
         const loaderSource = html.slice(loaderStart, loaderEnd);
 
         expect(() => new Function(loaderSource)).not.toThrow();
-        expect(loaderSource).toContain('listParentRegistrationApplicationsPage(registrationUser, { cursor })');
-        expect(loaderSource).toContain('registrationApplications = mergeRegistrationApplications(');
-        expect(loaderSource).toContain('registrationRetryAvailable = true;');
-        expect(loaderSource).toContain('registrationRetryCursor = cursor;');
+        expect(loaderSource).toContain('listParentRegistrationApplicationsPage(registration.user, { cursor })');
+        expect(loaderSource).toContain('registration.applications = mergeRegistrationApplications(');
+        expect(loaderSource).toContain('registration.retryAvailable = true;');
+        expect(loaderSource).toContain('registration.retryCursor = cursor;');
         expect(html).toContain('Registration applications could not be loaded. Retry this registration page.');
         expect(html).toContain("const errorHtml = errors.length > 0");
         expect(html).toContain('id="registration-retry-btn"');
@@ -292,7 +285,7 @@ describe('parent dashboard registration application statuses', () => {
         expect(mergeSource).toContain('new Map()');
         expect(mergeSource).toContain('getRegistrationApplicationSubmittedAt(b)');
         expect(html).toContain('id="registration-load-more-btn"');
-        expect(html).toContain('void loadRegistrationApplicationsPage(registrationNextCursor);');
+        expect(html).toContain('void loadRegistrationApplicationsPage(registration, registration.nextCursor);');
     });
 
     it('merges appended applications newest-first and replaces duplicate identities', () => {

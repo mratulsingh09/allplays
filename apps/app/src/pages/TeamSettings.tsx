@@ -11,6 +11,7 @@ import type { AuthState } from '../lib/types';
 
 type TeamSettingsDraft = {
   name: string;
+  description: string;
   sport: string;
   zip: string;
   isPublic: boolean;
@@ -21,9 +22,10 @@ type TeamSettingsDraft = {
 
 const emptyDraft: TeamSettingsDraft = {
   name: '',
+  description: '',
   sport: '',
   zip: '',
-  isPublic: true,
+  isPublic: false,
   photoUrl: '',
   leagueUrl: '',
   streamUrl: ''
@@ -33,6 +35,7 @@ export function isTeamSettingsDraftDirty(current: TeamSettingsDraft, loaded: Tea
   if (!loaded) return false;
   return photoFile !== null
     || current.name !== loaded.name
+    || current.description !== loaded.description
     || current.sport !== loaded.sport
     || current.zip !== loaded.zip
     || current.isPublic !== loaded.isPublic
@@ -49,6 +52,7 @@ export function TeamSettings({ auth }: { auth: AuthState }) {
   const photoPreviewUrlRef = useRef('');
   const activeLoadIdRef = useRef(0);
   const { loading, error, run: runPrimaryLoad } = useAsyncOperation();
+  const savePendingRef = useRef(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
   const [nameError, setNameError] = useState('');
@@ -89,9 +93,10 @@ export function TeamSettings({ auth }: { auth: AuthState }) {
           setTeamName(model.team.name || 'Team');
           const loadedDraft = {
             name: model.team.name || '',
+            description: model.team.description ?? '',
             sport: model.team.sport === 'Sport not set' ? '' : model.team.sport,
             zip: model.team.zip || '',
-            isPublic: model.team.isPublic !== false,
+            isPublic: model.team.isExplicitlyPublic === true,
             photoUrl: model.team.photoUrl || '',
             leagueUrl: model.team.leagueUrl || '',
             streamUrl: model.team.streamUrl || ''
@@ -158,6 +163,7 @@ export function TeamSettings({ auth }: { auth: AuthState }) {
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (savePendingRef.current || !loadedSnapshot || !canManageTeam) return;
     const trimmedName = form.name.trim();
     setNameError('');
     setLeagueUrlError('');
@@ -181,13 +187,15 @@ export function TeamSettings({ auth }: { auth: AuthState }) {
       return;
     }
 
+    savePendingRef.current = true;
     setSaving(true);
     try {
       await updateTeamSettingsForApp(teamId, auth.user, {
         name: trimmedName,
         sport: form.sport,
         zip: form.zip,
-        isPublic: form.isPublic,
+        ...(form.description !== loadedSnapshot.description ? { description: form.description } : {}),
+        ...(form.isPublic !== loadedSnapshot.isPublic ? { isPublic: form.isPublic } : {}),
         leagueUrl: rawLeagueUrl,
         streamUrl: rawStreamUrl,
         photoFile
@@ -205,6 +213,7 @@ export function TeamSettings({ auth }: { auth: AuthState }) {
         setSaveError(message);
       }
     } finally {
+      savePendingRef.current = false;
       setSaving(false);
     }
   }
@@ -260,7 +269,7 @@ export function TeamSettings({ auth }: { auth: AuthState }) {
       <section className={`app-card p-4 sm:p-5 ${isDirty && !isDesktopWeb ? 'mobile-team-settings-save-offset' : ''}`}>
         <div>
           <h1 className="text-2xl font-black text-gray-950">Edit team</h1>
-          <p className="mt-2 text-sm font-semibold text-gray-600">Update the basics for {teamName} without leaving the app.</p>
+          <p className="mt-2 break-words text-sm font-semibold text-gray-600">Update the basics for {teamName} without leaving the app.</p>
         </div>
 
         <form className="mt-5 space-y-4" onSubmit={(event) => void handleSubmit(event)}>
@@ -291,6 +300,23 @@ export function TeamSettings({ auth }: { auth: AuthState }) {
             />
             {nameError ? <span className="mt-1 block text-xs font-semibold text-rose-700">{nameError}</span> : null}
           </label>
+
+          <div>
+            <label htmlFor="team-public-description" className="block text-sm font-black text-gray-950">
+              Public description
+            </label>
+            <textarea
+              id="team-public-description"
+              aria-describedby="team-public-description-hint"
+              rows={3}
+              value={form.description}
+              onChange={(event) => setForm((current) => ({ ...current, description: event.target.value }))}
+              className="mt-1 w-full rounded-xl border border-gray-200 bg-white px-3 py-3 text-sm font-semibold text-gray-950 shadow-sm outline-none focus:border-primary-500"
+            />
+            <p id="team-public-description-hint" className="text-xs font-semibold text-gray-500">
+              On public teams, anyone can read this. Leave out private player details.
+            </p>
+          </div>
 
           <label className="block">
             <span className="text-sm font-black text-gray-950">Sport</span>
@@ -364,11 +390,11 @@ export function TeamSettings({ auth }: { auth: AuthState }) {
             />
             <span>
               <span className="block text-sm font-black text-gray-950">Public team</span>
-              <span className="mt-1 block text-xs font-semibold leading-5 text-gray-500">If unchecked, the team is hidden from Browse Teams but still works by direct link.</span>
+              <span className="mt-1 block text-xs font-semibold leading-5 text-gray-500">When checked, anyone can open the public team page.</span>
             </span>
           </label>
 
-          {saveError ? <div className="rounded-2xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm font-semibold text-rose-700">{saveError}</div> : null}
+          {saveError ? <div role="alert" className="rounded-2xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm font-semibold text-rose-700">{saveError}</div> : null}
 
           {isDesktopWeb || !isDirty ? (
             <button type="submit" className="primary-button w-full justify-center" disabled={saving || deleting} aria-disabled={saving || deleting}>

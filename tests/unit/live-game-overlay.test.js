@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
+import { createOverlayState, getOverlayLineup } from '../../js/live-game-overlay-model.js';
 import { completeAuthNavigation } from '../../apps/app/src/lib/authNextRoute.ts';
 
 const html = readFileSync(new URL('../../live-game-overlay.html', import.meta.url), 'utf8');
@@ -15,6 +16,10 @@ const trackerSource = readFileSync(new URL('../../track-live.html', import.meta.
 const legacyTrackerSource = readFileSync(new URL('../../js/live-tracker.js', import.meta.url), 'utf8');
 const appTrackerSource = readFileSync(new URL('../../apps/app/src/lib/scheduleService.ts', import.meta.url), 'utf8');
 
+it('uses a neutral home team name in the initial overlay markup', () => {
+    expect(html).toMatch(/id="home-team-name"[^>]*>–<\/div>/);
+});
+
 function extractFunction(sourceText, name) {
     const start = sourceText.indexOf(`function ${name}(`);
     const signatureEnd = sourceText.indexOf('\n', start);
@@ -29,6 +34,51 @@ function extractFunction(sourceText, name) {
 
     throw new Error(`Unable to extract ${name}`);
 }
+
+describe('live overlay lineup empty states', () => {
+    const unavailable = 'Lineup information is unavailable.';
+    const noOnField = 'No on-field lineup has been posted yet.';
+    const noBench = 'No bench lineup has been posted yet.';
+    const emptyLineup = { onCourt: [], bench: [] };
+
+    function render(game, optionalPlayersStatus, mode = {}) {
+        const uiState = { game: createOverlayState({ game }), optionalPlayersStatus, ...mode };
+        const lists = {};
+        new Function('uiState', 'elements', 'getOverlayLineup', 'renderLineupList', 'shouldExcludePlayingTime', `
+            ${extractFunction(source, 'renderLineup')}
+            renderLineup();
+        `)(uiState, { onFieldList: 'onCourt', benchList: 'bench' }, getOverlayLineup,
+            (group, rows, emptyText) => { lists[group] = rows.length ? rows.map(row => row.name) : emptyText; },
+            () => false);
+        return lists;
+    }
+
+    it.each(['pending', 'failed'])('does not confirm absence when roster status is %s', status => {
+        expect(render({ liveLineup: emptyLineup }, status)).toEqual({ onCourt: unavailable, bench: unavailable });
+    });
+
+    it('does not confirm absence from a public projection even if both arrays are present', () => {
+        expect(render({ isPublicProjection: true, liveLineup: emptyLineup }, 'ready'))
+            .toEqual({ onCourt: unavailable, bench: unavailable });
+    });
+
+    it('does not treat missing data or a non-array value as empty', () => {
+        expect(render({}, 'ready')).toEqual({ onCourt: unavailable, bench: unavailable });
+        expect(render({ liveLineup: { onCourt: [], bench: null } }, 'ready'))
+            .toEqual({ onCourt: noOnField, bench: unavailable });
+        expect(render({ liveLineup: { bench: [] } }, 'ready')).toEqual({ onCourt: unavailable, bench: noBench });
+    });
+
+    it('confirms explicit emptiness independently and leaves lineup rows in place', () => {
+        expect(render({ liveLineup: emptyLineup }, 'ready')).toEqual({ onCourt: noOnField, bench: noBench });
+        expect(render({ liveLineup: { onCourt: ['fixture-1'], bench: [] } }, 'ready'))
+            .toEqual({ onCourt: ['Player 1'], bench: noBench });
+    });
+
+    it.each(['isDemo', 'isReplay'])('keeps existing empty text in %s mode', mode => {
+        expect(render({}, 'pending', { [mode]: true })).toEqual({ onCourt: noOnField, bench: noBench });
+    });
+});
 
 function processLiveEventSnapshots(snapshots) {
     const processNewEventsSource = extractFunction(currentLiveGameSource, 'processNewEvents');
@@ -208,7 +258,7 @@ describe('live game overlay page', () => {
         expect(html).toContain('id="away-team-photo"');
         expect(html).toContain('data-score-hidden="false"');
         expect(html).toMatch(/\.panel-tab\s*\{[^}]*min-width:\s*44px;/);
-        expect(html).toContain('js/live-game-overlay.js?v=93');
+        expect(html).toContain('js/live-game-overlay.js?v=103');
     });
 
     it('does not present placeholder score or waiting copy as the loaded game state', () => {
@@ -240,12 +290,12 @@ describe('live game overlay page', () => {
         expect(source).toContain("params.demo === '1'");
         expect(source).toContain("params.replay === 'true'");
         expect(source).toContain('startDemoReplayMode');
-        expect(source).toContain("return import('./db.js?v=4433219')");
-        expect(source).toContain("import('./live-game-state.js?v=67')");
+        expect(source).toContain("return import('./db.js?v=4433225')");
+        expect(source).toContain("import('./live-game-state.js?v=73')");
         expect(source).toContain('stateTools.applyResetEventState');
         expect(source).toContain('reconcileOverlayLiveEvents');
-        expect(source).toContain("from './live-game-overlay-model.js?v=34'");
-        expect(source).toContain("import('./live-game-video.js?v=443321')");
+        expect(source).toContain("from './live-game-overlay-model.js?v=39'");
+        expect(source).toContain("import('./live-game-video.js?v=443322')");
         expect(source).not.toContain('loadPublicGameResetIdentity');
         expect(source).toContain('resolvePublicProjectionVideoOptions');
         expect(source).toContain('getSafeOverlayProviderUrl(publicUrl)');
@@ -258,10 +308,10 @@ describe('live game overlay page', () => {
         expect(source).toContain('database.subscribeReactions');
         expect(source).toContain('getOverlayLiveClockMs');
         expect(source).toContain('syncLiveClockAnchor');
-        expect(source).toContain("import('./auth.js?v=4433224')");
+        expect(source).toContain("import('./auth.js?v=4433230')");
         expect(source).toContain("import('./live-game-chat.js?v=4')");
-        expect(currentLiveGameSource).toContain("from './live-game-overlay-model.js?v=34'");
-        expect(currentLiveGameSource).toContain("from './live-game-video.js?v=443321'");
+        expect(currentLiveGameSource).toContain("from './live-game-overlay-model.js?v=39'");
+        expect(currentLiveGameSource).toContain("from './live-game-video.js?v=443322'");
         expect(currentLiveGameSource).toContain("from './live-game-chat.js?v=4'");
         expect(modelSource).toContain("from './game-replay-video.js?v=3'");
         expect(videoSource).toContain("from './game-replay-video.js?v=3'");
@@ -297,7 +347,7 @@ describe('live game overlay page', () => {
         expect(source).not.toContain('trackViewerPresence(');
         expect(source).toContain('sendChatReaction');
         expect(source).toContain("from './game-share-links.js?v=2'");
-        expect(source).toContain("from './utils.js?v=443395'");
+        expect(source).toContain("from './utils.js?v=443401'");
         expect(source).toContain("from './live-game-announcer.js?v=2'");
         expect(source).toContain("import('./team-entitlements.js?v=11')");
         expect(source).toContain('isRecordedReplayTeamPassGateEnabled');

@@ -38,6 +38,7 @@ const opportunityServiceMocks = vi.hoisted(() => ({
 const uxTimingMocks = vi.hoisted(() => ({
   recordFirstMeaningfulRender: vi.fn(),
   startScreenMountTimer: vi.fn(() => ({ end: vi.fn() })),
+  startWarmResumeTimer: vi.fn(() => ({ end: vi.fn() })),
   startUxTimer: vi.fn(() => ({ end: vi.fn(), cancel: vi.fn() }))
 }));
 
@@ -1025,6 +1026,20 @@ describe('Home', () => {
     expect(screen.getByText('Needs refresh')).toBeTruthy();
   });
 
+  it('shows Feed while unrelated Home details are still pending', async () => {
+    homeServiceMocks.loadParentHomeWithSecondaryData.mockReturnValueOnce(new Promise(() => {}));
+    socialServiceMocks.loadSocialHome.mockResolvedValueOnce({
+      ...baseSocial,
+      feedItems: [baseFeedItem],
+      metrics: { ...baseSocial.metrics, feedItems: 1 }
+    });
+
+    renderHome(signedInAuth, '/home?section=feed');
+
+    expect(await screen.findByText('Pat Player highlight')).toBeTruthy();
+    expect(socialServiceMocks.loadSocialHome).toHaveBeenCalledTimes(1);
+  });
+
   it('renders a successful social load on Feed when Home details fail', async () => {
     homeServiceMocks.loadParentHomeWithSecondaryData.mockRejectedValueOnce(new Error('fees unavailable'));
     socialServiceMocks.loadSocialHome.mockResolvedValueOnce({
@@ -1589,7 +1604,7 @@ describe('Home', () => {
 
     expect(await screen.findByText('2 open assignments')).toBeTruthy();
     expect(socialServiceMocks.loadSocialHome).toHaveBeenCalledWith(signedInAuth.user, largeHome);
-    expect(uxTimingMocks.recordFirstMeaningfulRender).toHaveBeenCalledWith('home');
+    await waitFor(() => expect(uxTimingMocks.recordFirstMeaningfulRender).toHaveBeenCalledWith('home'));
 
     resolveSocial(baseSocial);
 
@@ -2103,7 +2118,11 @@ describe('Home', () => {
       expect(socialServiceMocks.loadSocialHome).toHaveBeenCalledTimes(1);
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Accept' }));
+    const accept = screen.getByRole('button', { name: 'Accept' });
+    expect(accept.closest('[data-friends-viewer]')?.getAttribute('data-friends-viewer')).toBe('parent-1');
+    expect(accept.closest('[data-friend-user]')?.getAttribute('data-friend-user')).toBe('friend-1');
+    expect(accept.closest('[data-friend-key]')?.getAttribute('data-friend-key')).toBe('friendship-1');
+    fireEvent.click(accept);
 
     await waitFor(() => {
       expect(socialServiceMocks.respondToFriendRequest).toHaveBeenCalledWith('friendship-1', 'accepted');
@@ -2175,5 +2194,53 @@ describe('Home', () => {
 
     expect(screen.getByRole('heading', { name: 'Your day' })).toBeTruthy();
     expect(screen.getByText('Practice packet ready')).toBeTruthy();
+  });
+
+  it('revalidates from cache on foreground resume and forces on explicit Refresh Home', async () => {
+    renderHome(signedInAuth);
+
+    await waitFor(() => {
+      expect(homeServiceMocks.loadParentHomeSummaryBootstrap).toHaveBeenCalledTimes(1);
+    });
+    expect(homeServiceMocks.loadParentHomeSummaryBootstrap).toHaveBeenLastCalledWith(
+      signedInAuth.user,
+      expect.objectContaining({ force: false })
+    );
+
+    const resumeAt = Date.now() + (6 * 60 * 1000);
+    const dateNow = vi.spyOn(Date, 'now').mockReturnValue(resumeAt);
+    try {
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+    } finally {
+      dateNow.mockRestore();
+    }
+
+    await waitFor(() => {
+      expect(homeServiceMocks.loadParentHomeSummaryBootstrap).toHaveBeenCalledTimes(2);
+    });
+    expect(homeServiceMocks.loadParentHomeSummaryBootstrap).toHaveBeenLastCalledWith(
+      signedInAuth.user,
+      expect.objectContaining({ force: false })
+    );
+    expect(homeServiceMocks.loadParentHomeWithSecondaryData).toHaveBeenLastCalledWith(
+      signedInAuth.user,
+      expect.objectContaining({ force: false })
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Refresh Home' }));
+
+    await waitFor(() => {
+      expect(homeServiceMocks.loadParentHomeSummaryBootstrap).toHaveBeenCalledTimes(3);
+    });
+    expect(homeServiceMocks.loadParentHomeSummaryBootstrap).toHaveBeenLastCalledWith(
+      signedInAuth.user,
+      expect.objectContaining({ force: true })
+    );
+    expect(homeServiceMocks.loadParentHomeWithSecondaryData).toHaveBeenLastCalledWith(
+      signedInAuth.user,
+      expect.objectContaining({ force: true })
+    );
   });
 });

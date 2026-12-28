@@ -22,28 +22,9 @@
     <link rel="modulepreload" href="./js/firebase.js?v=4433197">
     <link rel="modulepreload" href="./js/vendor/firebase-auth.js">
     <link rel="modulepreload" href="./js/vendor/firebase-firestore.js">
-    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="css/tailwind.generated.css?v=1">
     <link rel="stylesheet" href="css/styles.css">
     <link rel="stylesheet" href="css/team-banner.css?v=1">
-    <script>
-        tailwind.config = {
-            theme: {
-                extend: {
-                    colors: {
-                        primary: {
-                            50: '#eef2ff',
-                            100: '#e0e7ff',
-                            500: '#6366f1',
-                            600: '#4f46e5',
-                            700: '#4338ca',
-                            800: '#3730a3',
-                            900: '#312e81'
-                        }
-                    }
-                }
-            }
-        }
-    </script>
   <script type="module" src="/js/telemetry.js?v=4"></script>
 </head>
 
@@ -165,6 +146,7 @@
                                     <button id="schedule-filter-availability" class="px-2.5 py-1 text-xs font-semibold rounded-full border border-gray-200 bg-white text-gray-600 hover:bg-gray-100">Availability</button>
                                     <button id="schedule-filter-recent-results" class="px-2.5 py-1 text-xs font-semibold rounded-full border border-gray-200 bg-white text-gray-600 hover:bg-gray-100">Recent Results</button>
                                     <button id="schedule-filter-past-events" class="px-2.5 py-1 text-xs font-semibold rounded-full border border-gray-200 bg-white text-gray-600 hover:bg-gray-100">Past Events</button>
+                                    <button type="button" id="schedule-filter-cancelled" class="px-2.5 py-1 text-xs font-semibold rounded-full border border-gray-200 bg-white text-gray-600 hover:bg-gray-100">Cancelled</button>
                                 </div>
                             </div>
                             <div id="schedule-calendar-nav" class="hidden px-6 py-3 border-b border-gray-100 bg-white flex items-center justify-center gap-4">
@@ -361,27 +343,27 @@
 
     <script type="module">
         import { boundedMap } from './js/bounded-map.js?v=1';
-        import * as teamDatabase from './js/db.js?v=4433219';
+        import * as teamDatabase from './js/db.js?v=4433225';
         const { getTeam, getPlayers, getGames, getPublicTeamCalendarEvents, getConfigs, getTrackedCalendarEventUids, getUnreadChatCounts, getUserProfile, getAllUsers, saveTeamAvailabilityPreferences, grantScorekeeperAccess, revokeScorekeeperAccess, grantStreamScoreAccess, revokeStreamScoreAccess, getRsvps, getMyRsvps, getRsvpSummaries, submitRsvp, getMyRsvp, getLocalAttractionSponsors, getAdSpaceSponsors, postChatMessage, getPublicTrackingItems, getPlayerTrackingStatuses } = teamDatabase;
         import { normalizeExternalWebsiteUrl, selectRotatingSponsor } from './js/local-attractions.js?v=2';
-        import { renderHeader, renderFooter, getUrlParams, formatDate, formatShortDate, formatTime, fetchAndParseCalendar, extractOpponent, isPracticeEvent, isTrackedCalendarEvent, expandRecurrence, escapeHtml, shareOrCopy } from './js/utils.js?v=443395';
+        import { renderHeader, renderFooter, getUrlParams, formatDate, formatShortDate, formatTime, fetchAndParseCalendar, extractOpponent, isPracticeEvent, isTrackedCalendarEvent, expandRecurrence, escapeHtml, shareOrCopy } from './js/utils.js?v=443401';
         import { buildGameReportShareUrl, buildGameWatchShareUrl } from './js/game-share-links.js?v=2';
         import { fetchLeagueStandings } from './js/league-standings.js?v=1';
         import { computeNativeStandings } from './js/native-standings.js?v=1';
         import { computeTournamentPoolStandings } from './js/tournament-standings.js?v=4';
         import { aggregateSeasonStatsByPlayerId, buildPlayerLeaderboardSnapshot, selectAnalyticsConfig } from './js/stat-leaderboards.js?v=4';
         import { calculateSeasonRecord, listSeasonLabels } from './js/season-record.js';
-        import { checkAuth } from './js/auth.js?v=4433224';
+        import { checkAuth } from './js/auth.js?v=4433230';
         import { collection, getDocs, orderBy, query, where } from "./js/firebase.js?v=4433197";
         import { db, functions, httpsCallable } from './js/firebase.js?v=4433197';
-        import { renderTeamAdminBanner, getTeamAccessInfo } from './js/team-admin-banner.js?v=443370';
+        import { renderTeamAdminBanner, getTeamAccessInfo } from './js/team-admin-banner.js?v=443376';
         import { getVisibleRosterFieldValues } from './js/roster-field-privacy.js';
         import { buildAvailabilityNoteRows, formatAvailabilityCutoff, isAvailabilityLocked, normalizeAvailabilityPreferences } from './js/availability-preferences.js?v=1';
         import { buildAvailabilityReminderRecipients, buildRsvpReminderMessage } from './js/schedule-notifications.js?v=7';
         import { readTeamPremiumEntitlement, renderPremiumGateState } from './js/premium-entitlements.js?v=10';
-        import { renderTeamPassCard } from './js/team-pass.js?v=44350';
+        import { renderTeamPassCard } from './js/team-pass.js?v=44351';
         import { getVisiblePlayerTrackingSummary } from './js/player-tracking-summary.js?v=1';
-        import { renderTeamStaffPermissionsSection } from './js/team-staff-permissions.js?v=443368';
+        import { renderTeamStaffPermissionsSection } from './js/team-staff-permissions.js?v=443374';
         import { getDefaultSchedulePrintOptions, printSchedule, promptSchedulePrintOptions } from './js/schedule-print.js?v=2';
         import { getGameReplayLifecycle } from './js/game-replay-video.js?v=3';
         import { hasReplayVideoEvidence } from './js/schedule-watch-cta.js?v=4';
@@ -389,7 +371,7 @@
         import { buildDiamondReportPlayers, loadCompleteDiamondManagerStats } from './js/diamond-manager-stats.js?v=5';
         import { buildDiamondStatsCsv, downloadDiamondStatsCsv, getDiamondStatsExportFilename } from './js/diamond-stat-export.js?v=7';
         import { isPlayingTimeExcluded } from './js/playing-time-visibility.js?v=1';
-        import { renderAvatarMarkup, renderTeamPerformanceGraphs } from './js/public-page-ux.js?v=5';
+        import { renderAvatarMarkup, renderTeamPerformanceGraphs } from './js/public-page-ux.js?v=13';
         import { prependTeamBanner } from './js/team-banner.js?v=1';
 
         renderFooter(document.getElementById('footer-container'));
@@ -495,7 +477,8 @@
                 'schedule-filter-upcoming-practices',
                 'schedule-filter-availability',
                 'schedule-filter-recent-results',
-                'schedule-filter-past-events'
+                'schedule-filter-past-events',
+                'schedule-filter-cancelled'
             ].forEach((id) => {
                 const control = document.getElementById(id);
                 if (control) control.disabled = !enabled;
@@ -2048,14 +2031,46 @@
             }
         }
 
+        let hasLoadedTeamAuth = false;
+        let lastTeamAuthFingerprint = '';
+
+        function getTeamAuthFingerprint(user) {
+            if (!user) return 'null';
+            const sortStrings = (values) => (Array.isArray(values)
+                ? [...new Set(values.filter((v) => typeof v === 'string'))].sort()
+                : []);
+            const sortLinks = (links) => (Array.isArray(links)
+                ? links.map((entry) => `${entry?.teamId || ''}::${entry?.playerId || ''}`).sort()
+                : []);
+            return JSON.stringify({
+                uid: user.uid || '',
+                email: user.email || null,
+                isAdmin: user.isAdmin === true,
+                parentOf: sortLinks(user.parentOf),
+                parentTeamIds: sortStrings(user.parentTeamIds),
+                parentPlayerKeys: sortStrings(user.parentPlayerKeys),
+                coachOf: sortStrings(user.coachOf),
+                teamMediaUploadTeamIds: sortStrings(user.teamMediaUploadTeamIds),
+                mediaUploadTeamIds: sortStrings(user.mediaUploadTeamIds),
+                playerKeys: sortStrings(user.playerKeys),
+                playerOf: sortLinks(user.playerOf)
+            });
+        }
+
         checkAuth((user) => {
             // Allow viewing without login - user can be null
+            const nextTeamAuthFingerprint = getTeamAuthFingerprint(user);
+            if (hasLoadedTeamAuth && nextTeamAuthFingerprint === lastTeamAuthFingerprint) {
+                return;
+            }
+            hasLoadedTeamAuth = true;
+            lastTeamAuthFingerprint = nextTeamAuthFingerprint;
             const generation = ++teamLoadGeneration;
             resetTeamAuthBoundState();
             currentUser = user;
             renderHeader(document.getElementById('header-container'), user);
             loadTeam({ generation, expectedUid: user?.uid || '' });
-        });
+        }, { useSessionCache: true });
 
         async function loadTeam({ generation = teamLoadGeneration, expectedUid = currentUser?.uid || '' } = {}) {
             const isCurrentLoad = () => generation === teamLoadGeneration && (currentUser?.uid || '') === expectedUid;
@@ -2063,6 +2078,20 @@
             if (!teamId) {
                 window.location.href = 'index.html';
                 return;
+            }
+
+            const teamHeader = document.getElementById('team-header');
+            let headerRendered = false;
+            teamHeader.innerHTML = '<p role="status" class="text-gray-600">Loading team…</p>';
+
+            function renderTeamUnavailable() {
+                const recoveryLink = expectedUid
+                    ? '<a href="dashboard.html" class="text-primary-700 underline">Back to Dashboard</a>'
+                    : '<a href="teams.html" class="text-primary-700 underline">Browse Teams</a>';
+                teamHeader.innerHTML = `
+                    <p role="alert" class="mb-2 font-semibold text-gray-900">This team is unavailable.</p>
+                    ${recoveryLink}
+                `;
             }
 
             try {
@@ -2073,6 +2102,10 @@
                     getGames(teamId, { preferPublicProjection })
                 ]);
                 if (!isCurrentLoad()) return;
+                if (!team) {
+                    renderTeamUnavailable();
+                    return;
+                }
                 const completedGames = dbGames.filter(g => g.status === 'completed');
                 const initialConfigLoadPromise = (completedGames.some(isDiamondV2Game)
                     ? loadRawDiamondStatConfigs(teamId).then(({ configs }) => ({ configs, error: null }))
@@ -2429,31 +2462,29 @@
                 });
                 latestGameId = sortedGames[0]?.id || null;
 
-                if (!team) {
-                    document.querySelector('main').innerHTML = '<div class="text-center py-12 text-red-500">Team not found</div>';
-                    return;
-                }
-
                 currentTeam = team;
 
                 // Render team navigation banner if user has access
                 if (currentUser) {
-                    // Enrich user profile if needed
-                    try {
-                        const profile = await getUserProfile(currentUser.uid);
-                        if (!isCurrentLoad()) return;
-                        if (profile) {
-                            if (profile.isAdmin) currentUser.isAdmin = true;
-                            if (profile.parentOf) currentUser.parentOf = profile.parentOf;
-                            if (profile.playerKeys) currentUser.playerKeys = profile.playerKeys;
-                            if (profile.playerOf) currentUser.playerOf = profile.playerOf;
-                            if (profile.coachOf) currentUser.coachOf = profile.coachOf;
-                            if (profile.teamMediaUploadTeamIds) currentUser.teamMediaUploadTeamIds = profile.teamMediaUploadTeamIds;
-                            if (profile.mediaUploadTeamIds) currentUser.mediaUploadTeamIds = profile.mediaUploadTeamIds;
+                    // Reuse the profile already hydrated by checkAuth() instead of
+                    // issuing a redundant users/{uid} read on every team page load.
+                    if (currentUser._authProfileHydrated !== true) {
+                        try {
+                            const profile = await getUserProfile(currentUser.uid);
+                            if (!isCurrentLoad()) return;
+                            if (profile) {
+                                if (profile.isAdmin) currentUser.isAdmin = true;
+                                if (profile.parentOf) currentUser.parentOf = profile.parentOf;
+                                if (profile.playerKeys) currentUser.playerKeys = profile.playerKeys;
+                                if (profile.playerOf) currentUser.playerOf = profile.playerOf;
+                                if (profile.coachOf) currentUser.coachOf = profile.coachOf;
+                                if (profile.teamMediaUploadTeamIds) currentUser.teamMediaUploadTeamIds = profile.teamMediaUploadTeamIds;
+                                if (profile.mediaUploadTeamIds) currentUser.mediaUploadTeamIds = profile.mediaUploadTeamIds;
+                            }
+                        } catch (e) {
+                            if (!isCurrentLoad()) return;
+                            console.error('Error loading user profile for banner:', e);
                         }
-                    } catch (e) {
-                        if (!isCurrentLoad()) return;
-                        console.error('Error loading user profile for banner:', e);
                     }
 
                     const accessInfo = getTeamAccessInfo(currentUser, { ...team, id: teamId });
@@ -2489,16 +2520,6 @@
 
                 const pendingAdminInvites = canManageTeamAvailability() ? await loadPendingAdminInvites(teamId) : [];
                 if (!isCurrentLoad()) return;
-                renderScorekeeperGrantControls(team, players);
-                renderAvailabilitySettings(team);
-                renderStaffPermissionsSection(team, pendingAdminInvites);
-                renderTeamPassCard(document.getElementById('team-pass-container'), {
-                    user: currentUser,
-                    team: { ...team, id: teamId }
-                });
-                renderScoreboardWidgetTools();
-                setTeamPageControlsEnabled(true, { canSync: currentTeamAccessInfo.hasAccess === true });
-
                 const seasonLabels = listSeasonLabels(dbGames);
                 if (!seasonLabels.length) {
                     seasonLabels.push(String(new Date().getFullYear()));
@@ -2509,12 +2530,8 @@
                 }
                 const seasonMeta = getSeasonRecordMeta(dbGames, seasonFilterLabel);
 
-                // Update Breadcrumb
-                const breadcrumbNameEl = document.getElementById('team-breadcrumb-name');
-                if (breadcrumbNameEl) breadcrumbNameEl.textContent = team.name || 'Team';
-
                 // Render Header inside Hero Banner
-                document.getElementById('team-header').innerHTML = `
+                teamHeader.innerHTML = `
                     <div class="flex flex-col md:flex-row items-start md:items-center gap-5 md:gap-6">
                         ${team.photoUrl
                         ? `<img decoding="async" src="${escapeHtml(team.photoUrl)}" alt="${escapeHtml(team.name)}" class="ap-team-logo w-20 h-20 md:w-28 md:h-28 rounded-2xl object-cover ring-4 ring-white shadow-lg flex-shrink-0">`
@@ -2556,7 +2573,22 @@
                         </div>
                     </div>
                 `;
-                prependTeamBanner(document.getElementById('team-header'), team);
+                headerRendered = true;
+                setTeamPageControlsEnabled(true, { canSync: currentTeamAccessInfo.hasAccess === true });
+                prependTeamBanner(teamHeader, team);
+
+                // Update Breadcrumb
+                const breadcrumbNameEl = document.getElementById('team-breadcrumb-name');
+                if (breadcrumbNameEl) breadcrumbNameEl.textContent = team.name || 'Team';
+
+                renderScorekeeperGrantControls(team, players);
+                renderAvailabilitySettings(team);
+                renderStaffPermissionsSection(team, pendingAdminInvites);
+                renderTeamPassCard(document.getElementById('team-pass-container'), {
+                    user: currentUser,
+                    team: { ...team, id: teamId }
+                });
+                renderScoreboardWidgetTools();
 
                 // Render Roster immediately using already-loaded players
                 const rosterBody = document.getElementById('roster-list');
@@ -2637,7 +2669,7 @@
                 updatePublicGamesFeedButton(team, dbGames);
 
                 const initialDbSchedulePreview = dbGames
-                    .filter((game) => game && !game.isCancelled && !game.deleted && !game.isDeleted && game.date)
+                    .filter((game) => game && !isDbScheduleCancelled(game) && !game.deleted && !game.isDeleted && game.date)
                     .map((game) => ({
                         type: 'db',
                         status: String(game.status || '').trim().toLowerCase(),
@@ -2756,7 +2788,7 @@
                         if (!isCurrentLoad() || !body.isConnected) return;
                         try {
                             const [{ teamScorePreviews }, { renderVideoCards }, { inferSeasonLabelFromGame }] = await Promise.all([
-                                import('./js/player-replay.js?v=6'), import('./js/video-gallery.js?v=2'),
+                                import('./js/player-replay.js?v=17'), import('./js/video-gallery.js?v=13'),
                                 import('./js/season-record.js')
                             ]);
                             await ensureInitialConfigLoaded();
@@ -2897,6 +2929,15 @@
                         return 'T';
                     });
 
+                    // Match the scoring units used by app Insights.
+                    const scoringSport = String(team.sport || '').trim().toLowerCase();
+                    let scoringUnit = 'Point';
+                    if (['soccer', 'hockey', 'lacrosse', 'field hockey', 'water polo'].includes(scoringSport)) {
+                        scoringUnit = 'Goal';
+                    } else if (['baseball', 'softball', 'cricket'].includes(scoringSport)) {
+                        scoringUnit = 'Run';
+                    }
+
                     // Calculate scoring stats
                     let totalGoalsFor = 0;
                     let totalGoalsAgainst = 0;
@@ -2960,7 +3001,7 @@
                                 <div class="space-y-4">
                                     <div>
                                         <div class="flex justify-between items-center mb-2">
-                                            <span class="text-sm font-semibold text-gray-700">Goals Per Game</span>
+                                            <span class="text-sm font-semibold text-gray-700">${scoringUnit}s Per Game</span>
                                             <span class="text-lg font-bold text-green-600">${avgGoalsFor}</span>
                                         </div>
                                         <div class="w-full bg-gray-200 rounded-full h-3">
@@ -2970,7 +3011,7 @@
                                     </div>
                                     <div>
                                         <div class="flex justify-between items-center mb-2">
-                                            <span class="text-sm font-semibold text-gray-700">Goals Conceded</span>
+                                            <span class="text-sm font-semibold text-gray-700">${scoringUnit}s Conceded</span>
                                             <span class="text-lg font-bold text-red-600">${avgGoalsAgainst}</span>
                                         </div>
                                         <div class="w-full bg-gray-200 rounded-full h-3">
@@ -2980,7 +3021,7 @@
                                     </div>
                                     <div class="pt-4 border-t border-gray-200">
                                         <div class="flex justify-between items-center">
-                                            <span class="text-sm font-semibold text-gray-700">Goal Differential</span>
+                                            <span class="text-sm font-semibold text-gray-700">${scoringUnit} Differential</span>
                                             <span class="text-xl font-bold ${goalDifferential >= 0 ? 'text-green-600' : 'text-red-600'}">
                                                 ${goalDifferential >= 0 ? '+' : ''}${goalDifferential}
                                             </span>
@@ -3058,6 +3099,7 @@
             } catch (error) {
                 if (!isCurrentLoad()) return;
                 console.error(error);
+                if (!headerRendered) renderTeamUnavailable();
                 if (error?.code === 'allplays/diamond-stat-config-unavailable') renderDiamondConfigRetryState();
             }
         }
@@ -3159,6 +3201,16 @@
                 isTeamMember: !!currentTeamAccessInfo.hasAccess,
                 isLinkedParent
             };
+        }
+
+        function isDbScheduleCancelled(game) {
+            const isCancelledStatus = (value) => {
+                const status = String(value || '').trim().toLowerCase();
+                return status === 'cancelled' || status === 'canceled';
+            };
+            return game.isCancelled === true
+                || isCancelledStatus(game.status)
+                || isCancelledStatus(game.liveStatus);
         }
 
         async function getAllEvents(team, dbGames) {
@@ -3291,13 +3343,9 @@
                 const isPractice = game.type === 'practice';
                 const status = String(game.status || '').trim().toLowerCase();
                 const liveStatus = String(game.liveStatus || '').trim().toLowerCase();
-                const isCancelled = game.isCancelled === true
+                const isCancelled = isDbScheduleCancelled(game)
                     || game.deleted === true
-                    || game.isDeleted === true
-                    || status === 'cancelled'
-                    || status === 'canceled'
-                    || liveStatus === 'cancelled'
-                    || liveStatus === 'canceled';
+                    || game.isDeleted === true;
                 let availabilityNotes = [];
                 let myRsvp = null;
                 if (canSeeTeamNotes) {
@@ -3417,8 +3465,12 @@
                 return filtered.sort((a, b) => a.date - b.date);
             }
             if (scheduleViewFilter === 'past-events') {
-                filtered = events.filter((event) => event.date < cutoff || event.isCancelled);
+                filtered = events.filter((event) => event.date < cutoff);
                 return filtered.sort((a, b) => b.date - a.date);
+            }
+
+            if (scheduleViewFilter === 'cancelled') {
+                return events.filter((event) => event.isCancelled).sort((a, b) => b.date - a.date);
             }
 
             return events.sort((a, b) => a.date - b.date);
@@ -3473,7 +3525,7 @@
                         <svg class="w-16 h-16 text-gray-300 mx-auto mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"></path>
                         </svg>
-                        <p class="text-gray-500">No ${filterLabel} right now.</p>
+                        <p class="text-gray-500">${scheduleViewFilter === 'cancelled' ? 'No cancelled events.' : `No ${filterLabel} right now.`}</p>
                     </div>
                 `;
                 return;
@@ -3670,11 +3722,12 @@
 
         function setScheduleFilter(next) {
             scheduleViewFilter = next || 'recent-and-upcoming';
-            const ids = ['recent-and-upcoming', 'recent-results', 'upcoming-games', 'upcoming-practices', 'all-upcoming', 'availability', 'past-events'];
+            const ids = ['recent-and-upcoming', 'recent-results', 'upcoming-games', 'upcoming-practices', 'all-upcoming', 'availability', 'past-events', 'cancelled'];
             ids.forEach((id) => {
                 const btn = document.getElementById(`schedule-filter-${id}`);
                 if (!btn) return;
                 const active = id === scheduleViewFilter;
+                btn.setAttribute('aria-pressed', String(active));
                 btn.className = `px-3 py-1 text-xs font-semibold rounded-full border transition ${active ? 'border-primary-600 bg-primary-600 text-white shadow-sm' : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-100'}`;
             });
             renderScheduleFromControls();
@@ -4180,7 +4233,7 @@
             if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) return;
             openScheduleDayModal(year, month, day);
         });
-        ['recent-and-upcoming', 'recent-results', 'upcoming-games', 'upcoming-practices', 'all-upcoming', 'availability', 'past-events'].forEach((id) => {
+        ['recent-and-upcoming', 'recent-results', 'upcoming-games', 'upcoming-practices', 'all-upcoming', 'availability', 'past-events', 'cancelled'].forEach((id) => {
             document.getElementById(`schedule-filter-${id}`)?.addEventListener('click', () => setScheduleFilter(id));
         });
 

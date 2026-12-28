@@ -537,6 +537,23 @@ describe('TeamDetail', () => {
     });
   });
 
+  it.each(['scheduled', 'completed'])('excludes past %s practices with legacy 0-0 scores from results (#5317)', (status) => {
+    const practice = createParentScheduleEvent({
+      id: 'practice-1', title: 'Practice', type: 'practice', date: new Date(Date.now() - 86400000)
+    });
+    const legacy = { ...practice, status, homeScore: 0, awayScore: 0 };
+    expect(buildTeamSchedulePreviewEvents([legacy], [], 'team-1')).toHaveLength(0);
+  });
+
+  it('gives a bare-titled practice a dated title in the team preview (#5317)', () => {
+    const practice = createParentScheduleEvent({
+      id: 'practice-1', title: 'Practice', type: 'practice', date: new Date(Date.now() + 86400000)
+    });
+    const preview = buildTeamSchedulePreviewEvents([practice], [], 'team-1');
+    expect(preview).toHaveLength(1);
+    expect(preview[0].title).toMatch(/^Practice · /);
+  });
+
   it('labels a schedule row with its tracker config even when the team model has not seen the game yet (#5367)', () => {
     const newGame = {
       eventKey: 'team-1:game-new',
@@ -711,7 +728,7 @@ describe('TeamDetail', () => {
 
     const teamTabs = within(screen.getByRole('navigation', { name: 'Team detail sections' }));
     fireEvent.click(teamTabs.getByRole('button', { name: 'Schedule' }));
-    expect(await screen.findByText('Team schedule')).toBeTruthy();
+    expect(await screen.findByRole('heading', { name: 'Team schedule preview' })).toBeTruthy();
     expect(moreTabLoaderMocks.loadMoreTab).not.toHaveBeenCalled();
     expect(moreTabRenderMocks.render).not.toHaveBeenCalled();
 
@@ -1089,6 +1106,87 @@ describe('TeamDetail', () => {
     expect(screen.getByRole('link', { name: /Next event/i })).toHaveTextContent('Earlier recovered game');
   });
 
+  it.each([
+    [13, 8],
+    [3, 3]
+  ])('labels preview groups for %i unique upcoming events', async (upcomingCount, shown) => {
+    const day = 86400000;
+    const now = Date.now();
+    const upcoming = Array.from({ length: upcomingCount }, (_, index) =>
+      createParentScheduleEvent({ id: 'weekly-series', title: `Upcoming fixture ${index + 1}`, date: new Date(now + (index + 1) * day) })
+    );
+    const finals = Array.from({ length: 8 }, (_, index) => ({
+      ...createParentScheduleEvent({
+        id: `final-${index + 1}`,
+        title: `Final fixture ${index + 1}`,
+        date: new Date(now - (index + 1) * day)
+      }),
+      status: 'completed',
+      homeScore: 57,
+      awayScore: 31
+    }));
+    const events = [
+      ...upcoming,
+      ...finals,
+      { ...upcoming[0], childId: 'another-player' },
+      { ...upcoming[0], teamId: 'other-team', title: 'Other team fixture' }
+    ];
+    scheduleServiceMocks.loadParentSchedule.mockResolvedValue(createScheduleLoadResult(events.reverse(), false));
+
+    render(
+      <MemoryRouter initialEntries={['/teams/team-1?tab=schedule']}>
+        <Routes>
+          <Route path="/teams/:teamId" element={<TeamDetail auth={auth} />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByRole('heading', { name: `Upcoming — showing ${shown} of ${upcomingCount}` })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Recent results — showing 3 of 8' })).toBeTruthy();
+    expect(screen.getAllByText(/^Upcoming fixture \d+$/).map((row) => row.textContent)).toEqual(
+      Array.from({ length: shown }, (_, index) => `Upcoming fixture ${index + 1}`)
+    );
+    expect(screen.getAllByText(/^Final fixture \d+$/).map((row) => row.textContent)).toEqual(
+      ['Final fixture 1', 'Final fixture 2', 'Final fixture 3']
+    );
+    expect(screen.queryByText('Other team fixture')).toBeNull();
+    expect(screen.getByRole('link', { name: 'View full team schedule' })).toHaveAttribute('href', '/schedule?teamId=team-1');
+  });
+
+  it('keeps a live scored game out of recent results even beyond the upcoming display cap', async () => {
+    const now = Date.now();
+    const earlierEvents = Array.from({ length: 8 }, (_, index) =>
+      createParentScheduleEvent({ id: `earlier-${index}`, title: `Earlier fixture ${index}`, date: new Date(now - 3600000) })
+    );
+    const live = {
+      ...createParentScheduleEvent({ id: 'live', title: 'Live fixture', date: new Date(now - 1800000) }),
+      liveStatus: 'live',
+      homeScore: 12,
+      awayScore: 9
+    };
+    const olderScoredGame = {
+      ...createParentScheduleEvent({ id: 'older', title: 'Older fixture', date: new Date(now - 86400000) }),
+      homeScore: 42,
+      awayScore: 38
+    };
+    scheduleServiceMocks.loadParentSchedule.mockResolvedValue(
+      createScheduleLoadResult([...earlierEvents, live, olderScoredGame], false)
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/teams/team-1?tab=schedule']}>
+        <Routes>
+          <Route path="/teams/:teamId" element={<TeamDetail auth={auth} />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByRole('heading', { name: 'Upcoming — showing 8 of 9' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Recent results — showing 1 of 1' })).toBeTruthy();
+    expect(screen.getByText('Older fixture')).toBeTruthy();
+    expect(screen.queryByText('Live fixture')).toBeNull();
+  });
+
   it('lets a complete empty schedule replace a stale bootstrap event', async () => {
     const staleEvent = createTeamDetailEvent({
       id: 'game-stale',
@@ -1112,6 +1210,7 @@ describe('TeamDetail', () => {
     );
 
     expect(await screen.findByText('No team events found.')).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: /^(Upcoming|Recent results)/ })).toBeNull();
     expect(scheduleServiceMocks.loadParentSchedule).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('link', { name: /0\s+Upcoming/ })).toBeTruthy();
     expect(screen.queryByText('Stale bootstrap game')).toBeNull();
@@ -1584,18 +1683,12 @@ describe('TeamDetail', () => {
       recentResults: [],
       statTrackerConfigs: []
     });
-    scheduleServiceMocks.loadParentSchedule.mockResolvedValue(
-      createScheduleLoadResult(
-        [
-          createParentScheduleEvent({
-            id: 'game-next',
-            title: 'Bears vs Tigers',
-            date: new Date(Date.now() + 24 * 60 * 60 * 1000)
-          })
-        ],
-        true
-      )
-    );
+    const event = createParentScheduleEvent({
+      id: 'game-next',
+      title: 'Bears vs Tigers',
+      date: new Date(Date.now() + 24 * 60 * 60 * 1000)
+    });
+    scheduleServiceMocks.loadParentSchedule.mockResolvedValue(createScheduleLoadResult([event], true));
 
     render(
       <MemoryRouter initialEntries={['/teams/team-1?tab=schedule']}>
@@ -1609,7 +1702,8 @@ describe('TeamDetail', () => {
     expect(screen.getByText('Some schedule sources could not be loaded, so this list may be incomplete.')).toBeTruthy();
     expect(screen.queryByText('Team schedule unavailable')).toBeNull();
     expect(screen.queryByText('No team events found.')).toBeNull();
-    expect(screen.getByRole('button', { name: 'Retry schedule' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: /^Upcoming$/ })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: /showing .* of/ })).toBeNull();
     expect(scheduleServiceMocks.loadParentSchedule).toHaveBeenCalledTimes(2);
     expect(scheduleServiceMocks.loadParentSchedule).toHaveBeenCalledWith(auth.user, {
       hydrateDetails: false,
@@ -1617,6 +1711,11 @@ describe('TeamDetail', () => {
       targetTeamId: 'team-1',
       includePastGames: true
     });
+
+    scheduleServiceMocks.loadParentSchedule.mockResolvedValue(createScheduleLoadResult([event], false));
+    fireEvent.click(screen.getByRole('button', { name: 'Retry schedule' }));
+    expect(await screen.findByRole('heading', { name: 'Upcoming — showing 1 of 1' })).toBeTruthy();
+    expect(screen.queryByText(/Some schedule sources could not be loaded/)).toBeNull();
   });
 
   it('renders before the overview arrives and keeps the complete schedule authoritative (#5533)', async () => {
@@ -1666,7 +1765,15 @@ describe('TeamDetail', () => {
 
     expect(await screen.findByText('Bears vs Tigers')).toBeTruthy();
     expect(screen.getByText('Loading the complete team schedule…')).toBeTruthy();
+    expect(screen.getByRole('heading', { name: /^Upcoming$/ })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: /showing .* of/ })).toBeNull();
     expect(screen.queryByText('No team events found.')).toBeNull();
+
+    scheduleLoad.reject(new Error('Schedule load failed'));
+    expect(await screen.findByText('Team schedule unavailable')).toBeTruthy();
+    expect(screen.getByRole('heading', { name: /^Upcoming$/ })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: /showing .* of/ })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Retry schedule' })).toBeTruthy();
   });
 
   it('retries a retryable RSVP reminder preview failure from the shared error state', async () => {
@@ -2530,7 +2637,9 @@ describe('TeamDetail', () => {
         inactivePlayers: [managedModel.inactivePlayers[0], { ...managedModel.players[0], active: false }]
       })
       .mockResolvedValueOnce(managedModel);
-    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValueOnce(true).mockReturnValueOnce(true);
+    // #5312: the confirm step must be the in-app dialog, never a native
+    // window.confirm() (which can be auto-dismissed and swallow the click).
+    const confirmSpy = vi.spyOn(window, 'confirm');
 
     render(
       <MemoryRouter initialEntries={['/teams/team-1']}>
@@ -2545,9 +2654,15 @@ describe('TeamDetail', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Deactivate' }));
 
-    expect(confirmSpy).toHaveBeenCalledWith(
-      'Deactivate Pat Star?\n\nLinked parents may lose access to this team, including history, until the player is reactivated or parent scope is repaired.'
-    );
+    const deactivateDialog = await screen.findByRole('dialog', { name: 'Deactivate Pat Star?' });
+    expect(
+      within(deactivateDialog).getByText(
+        'Linked parents may lose access to this team, including history, until the player is reactivated or parent scope is repaired.'
+      )
+    ).toBeTruthy();
+    fireEvent.click(within(deactivateDialog).getByRole('button', { name: 'Deactivate' }));
+
+    expect(confirmSpy).not.toHaveBeenCalled();
     await waitFor(() => expect(teamDetailServiceMocks.deactivateRosterPlayerForApp).toHaveBeenCalledWith('team-1', 'player-1'));
     expect(await screen.findByText('Pat Star deactivated.')).toBeTruthy();
     expect(await screen.findByText('Inactive roster')).toBeTruthy();
@@ -2555,9 +2670,41 @@ describe('TeamDetail', () => {
     const reactivateButtons = await screen.findAllByRole('button', { name: 'Reactivate' });
     fireEvent.click(reactivateButtons[0]);
 
-    expect(confirmSpy).toHaveBeenCalledWith('Reactivate Sam Bench?');
+    const reactivateDialog = await screen.findByRole('dialog', { name: 'Reactivate Sam Bench?' });
+    fireEvent.click(within(reactivateDialog).getByRole('button', { name: 'Reactivate' }));
+
+    expect(confirmSpy).not.toHaveBeenCalled();
     await waitFor(() => expect(teamDetailServiceMocks.reactivateRosterPlayerForApp).toHaveBeenCalledWith('team-1', 'player-2'));
     expect(await screen.findByText('Sam Bench reactivated.')).toBeTruthy();
+  });
+
+  it('cancels a roster deactivate from the in-app dialog without writing (#5312)', async () => {
+    const managedModel = {
+      ...model,
+      canManageTeam: true
+    };
+    teamDetailServiceMocks.loadParentTeamDetail.mockResolvedValueOnce(managedModel);
+    const confirmSpy = vi.spyOn(window, 'confirm');
+
+    render(
+      <MemoryRouter initialEntries={['/teams/team-1']}>
+        <Routes>
+          <Route path="/teams/:teamId" element={<TeamDetail auth={auth} />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByRole('heading', { name: 'Bears' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /roster/i }));
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Deactivate' }));
+
+    const dialog = await screen.findByRole('dialog', { name: 'Deactivate Pat Star?' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(teamDetailServiceMocks.deactivateRosterPlayerForApp).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 
   it('shows the native add-player form only for team managers', async () => {
@@ -2652,6 +2799,58 @@ describe('TeamDetail', () => {
     await waitFor(() => expect(teamDetailServiceMocks.loadParentTeamDetail).toHaveBeenCalledTimes(2));
     const status = await screen.findByText('Alex New added to roster.');
     expect(status.closest('[role="status"]')?.getAttribute('aria-live')).toBe('polite');
+    expect(screen.getByRole('link', { name: '2 Roster' })).toBeInTheDocument();
+    expect(screen.getAllByTestId('roster-player-row').some((row) => within(row).queryByText(/Alex New/))).toBe(true);
+  });
+
+  it('keeps the confirmed player and header count when an older roster refresh finishes late', async () => {
+    const managedModel = { ...model, canManageTeam: true };
+    const olderRefresh = createDeferred<typeof managedModel>();
+    const deactivatedModel = {
+      ...managedModel,
+      players: [],
+      inactivePlayers: [...managedModel.inactivePlayers, { ...managedModel.players[0], active: false }]
+    };
+    teamDetailServiceMocks.loadParentTeamDetail
+      .mockResolvedValueOnce(managedModel)
+      .mockReturnValueOnce(olderRefresh.promise)
+      .mockResolvedValueOnce({
+        ...deactivatedModel,
+        players: [{ ...managedModel.players[0], id: 'player-new', name: 'New Player', isLinked: false }]
+      });
+
+    render(
+      <MemoryRouter initialEntries={['/teams/team-1?tab=roster']}>
+        <Routes>
+          <Route path="/teams/:teamId" element={<TeamDetail auth={auth} />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Deactivate' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Deactivate Pat Star?' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Deactivate' }));
+    await waitFor(() => expect(teamDetailServiceMocks.loadParentTeamDetail).toHaveBeenCalledTimes(2));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add player' }));
+    fireEvent.change(screen.getByPlaceholderText('Player name'), { target: { value: 'New Player' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save player' }));
+
+    function expectConfirmedRoster() {
+      const activeRows = screen.getAllByTestId('roster-player-row');
+      expect(activeRows).toHaveLength(1);
+      expect(activeRows[0]).toHaveTextContent('New Player');
+      expect(activeRows[0]).not.toHaveTextContent('Pat Star');
+      expect(screen.getByRole('link', { name: '1 Roster' })).toBeInTheDocument();
+    }
+
+    expect(await screen.findByText('New Player added to roster.')).toBeInTheDocument();
+    expectConfirmedRoster();
+
+    await act(async () => olderRefresh.resolve(deactivatedModel));
+
+    expect(screen.getByText('Pat Star deactivated.')).toBeInTheDocument();
+    expectConfirmedRoster();
   });
 
   it('warns before adding a player whose jersey number is already on the active roster (#5365)', async () => {
@@ -2906,7 +3105,6 @@ describe('TeamDetail', () => {
         }
       ])
       .mockResolvedValueOnce([]);
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
 
     render(
       <MemoryRouter initialEntries={['/teams/team-1?tab=roster']}>
@@ -2954,6 +3152,8 @@ describe('TeamDetail', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'Archive' }));
+    const archiveDialog = await screen.findByRole('dialog', { name: 'Archive Waiver?' });
+    fireEvent.click(within(archiveDialog).getByRole('button', { name: 'Archive' }));
     await waitFor(() => expect(teamDetailServiceMocks.archiveTeamTrackingItemForApp).toHaveBeenCalledWith('team-1', auth.user, 'item-1'));
   });
 

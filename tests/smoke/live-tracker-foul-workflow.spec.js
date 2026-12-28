@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { AUTH_SESSION_CACHE_KEY, buildAuthSessionSnapshot } from '../../js/auth-session-cache.js';
 
 const STORE_KEY = '__liveTrackerSmokeStore';
 const LOCAL_STATE_KEY = 'liveTrackerState:team-1:game-1';
@@ -50,6 +51,100 @@ function createScenario(overrides = {}) {
         gameStatusUpdates: [],
         ...overrides
     };
+}
+
+const TRACKER_PATH = '/live-tracker.html#teamId=team-1&gameId=game-1';
+const STAFF_UID = 'fixture-staff';
+const PARENT_UID = 'fixture-parent';
+
+function createGateScenario({ uid = STAFF_UID, started = true, grant = 'staff' } = {}) {
+    const scenario = createScenario();
+    scenario.players = [{ id: 'p1', name: 'Home Starter', number: '3' }];
+    scenario.game.liveLineup.bench = [];
+    scenario.game.opponentStats = { opp1: { name: 'Away Starter', number: '8', pts: 0, fouls: 0, reb: 0 } };
+    scenario.scoringGate = { uid, grant, contextCalls: [], playerReads: [], writeCalls: [] };
+    if (started) {
+        Object.assign(scenario.game, {
+            liveStatus: 'live', liveClockPeriod: 'Q1', liveClockMs: 2000, liveClockRunning: false
+        });
+        scenario.liveEvents = {
+            start: { type: 'clock_start', period: 'Q1', gameClockMs: 0, createdAt: 1000 },
+            pause: { type: 'clock_pause', period: 'Q1', gameClockMs: 2000, createdAt: 3000 }
+        };
+    }
+    return scenario;
+}
+
+async function seedGateScenario(page, scenario) {
+    await page.addInitScript(({ storeKey, scenario }) => {
+        if (location.pathname !== '/live-tracker.html' || localStorage.getItem(storeKey) !== null) return;
+        localStorage.setItem(storeKey, JSON.stringify(scenario));
+    }, { storeKey: STORE_KEY, scenario });
+}
+
+async function observeScoringControls(page) {
+    await page.addInitScript(() => {
+        if (location.pathname !== '/live-tracker.html') return;
+        const key = 'scoring-gate:rendered-panels';
+        const seen = new Set();
+        sessionStorage.setItem(key, '[]');
+        const record = (records) => {
+            // The data attributes identify each side even if the added card is
+            // detached by the time the observer runs.
+            const selector = 'button[data-stat]';
+            for (const { target, addedNodes } of records) {
+                for (const node of addedNodes) {
+                    if (!(node instanceof Element)) continue;
+                    const buttons = node.matches(selector) ? [node] : node.querySelectorAll(selector);
+                    for (const button of buttons) {
+                        if (button.hasAttribute('data-player') || target.closest?.('#live-players')) seen.add('home');
+                        if (button.hasAttribute('data-opp') || target.closest?.('#opp-cards-mobile')) seen.add('away');
+                    }
+                }
+            }
+            sessionStorage.setItem(key, JSON.stringify([...seen].sort()));
+        };
+        const observer = new MutationObserver(record);
+        observer.observe(document, { childList: true, subtree: true });
+        window.addEventListener('pagehide', () => record(observer.takeRecords()), { once: true });
+    });
+}
+
+function readObservedPanels(page) {
+    return page.evaluate(() => JSON.parse(sessionStorage.getItem('scoring-gate:rendered-panels')));
+}
+
+async function observeQueuedWrites(page) {
+    await page.addInitScript(queueKey => {
+        if (location.pathname !== '/live-tracker.html') return;
+        sessionStorage.setItem('scoring-gate:queued-write', 'false');
+        const setItem = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (key, value) {
+            if (this === localStorage && key === queueKey && JSON.parse(value).length > 0) {
+                sessionStorage.setItem('scoring-gate:queued-write', 'true');
+            }
+            return setItem.call(this, key, value);
+        };
+    }, PENDING_QUEUE_KEY);
+}
+
+// Shared by both mocked persistence modules; record attempts before any
+// change, including methods that do not actually persist in the mocks.
+const writeRecorder = `
+        function recordWrite(method) {
+            const store = loadStore();
+            if (!store.scoringGate) return;
+            store.scoringGate.writeCalls.push(method);
+            saveStore(store);
+        }
+`;
+
+function scoringButtons(page, side) {
+    const panel = side === 'home' ? '#live-players' : '#opp-cards-mobile';
+    const player = side === 'home' ? '[data-player="p1"]' : '[data-opp="opp1"]';
+    return ['pts', 'fouls', 'reb'].map((stat, i) =>
+        page.locator(`${panel} button${player}[data-stat="${stat}"][data-delta="${i === 0 ? 2 : 1}"]`)
+    );
 }
 
 async function installModuleMocks(page) {
@@ -113,6 +208,8 @@ async function installModuleMocks(page) {
             localStorage.setItem(STORE_KEY, JSON.stringify(store));
         }
 
+        ${writeRecorder}
+
         function clone(value) {
             return JSON.parse(JSON.stringify(value));
         }
@@ -159,8 +256,36 @@ async function installModuleMocks(page) {
             return null;
         }
 
-        export async function getGameDayTeamContext() {
-            return clone(loadStore().team);
+        export function getUserProfile() {
+            window.__delayedProfile = new Promise((resolve) => { window.__finishProfile = resolve; });
+            return window.__delayedProfile;
+        }
+        export async function getUserTeams() { return [{ id: 'team-1' }]; }
+        export async function listMyParentMembershipRequests() { return []; }
+        export async function normalizeParentScopeLinks() { return { parentTeamIds: [], parentPlayerKeys: [] }; }
+        export async function updateUserProfile() {}
+        function unused() { throw new Error('Unexpected database call'); }
+        export { unused as validateAccessCode, unused as markAccessCodeAsUsed, unused as redeemParentInvite,
+            unused as redeemHouseholdInvite, unused as redeemCoParentInvite, unused as redeemFriendInvite,
+            unused as rollbackParentInviteRedemption };
+
+        export async function getGameDayTeamContext(teamId, gameId, options) {
+            window.__trackerStarts = (window.__trackerStarts || 0) + 1;
+            const store = loadStore();
+            const gate = store.scoringGate;
+            if (!gate) return clone(store.team);
+            const uid = window.__smokeAuthUid;
+            gate.contextCalls.push({ uid, teamId, gameId, options });
+            saveStore(store);
+            if (teamId !== store.team.id || gameId !== store.game.id) return null;
+
+            const { delegatedAccess, ...team } = store.team;
+            if (uid === ${JSON.stringify(STAFF_UID)} && gate.grant === 'staff') {
+                return { ...team, delegatedAccess };
+            }
+            if (uid !== ${JSON.stringify(PARENT_UID)}) return null;
+            if (gate.grant === 'absent') return { ...team, isPublic: true };
+            return { ...team, delegatedAccess: { scorekeeping: false } };
         }
 
         export async function getTeams() {
@@ -171,8 +296,16 @@ async function installModuleMocks(page) {
             return clone(loadStore().game);
         }
 
-        export async function getPlayers() {
-            return clone(loadStore().players || []);
+        export async function getPlayers(teamId) {
+            const store = loadStore();
+            if (store.scoringGate) {
+                store.scoringGate.playerReads.push(teamId);
+                saveStore(store);
+                if (store.scoringGate.grant === 'rejected') {
+                    throw Object.assign(new Error('Fixture player read denied'), { code: 'permission-denied' });
+                }
+            }
+            return clone(store.players || []);
         }
 
         export async function getConfigs() {
@@ -204,6 +337,7 @@ async function installModuleMocks(page) {
         }
 
         export async function deleteDoc(ref) {
+            recordWrite('deleteDoc');
             const store = loadStore();
             const parts = String(ref.path || '').split('/');
             const collectionName = parts[parts.length - 2];
@@ -218,12 +352,14 @@ async function installModuleMocks(page) {
         }
 
         export async function updateGame(_teamId, _gameId, patch) {
+            recordWrite('updateGame');
             const store = loadStore();
             store.game = { ...(store.game || {}), ...clone(patch) };
             saveStore(store);
         }
 
         export async function broadcastLiveEvent(_teamId, _gameId, event) {
+            recordWrite('broadcastLiveEvent');
             if (navigator.onLine === false) {
                 throw new Error('Smoke mock offline');
             }
@@ -244,10 +380,12 @@ async function installModuleMocks(page) {
         }
 
         export async function postLiveChatMessage() {
+            recordWrite('postLiveChatMessage');
             return null;
         }
 
         export async function setGameLiveStatus(_teamId, _gameId, status) {
+            recordWrite('setGameLiveStatus');
             const store = loadStore();
             store.game = { ...(store.game || {}), liveStatus: status };
             store.gameStatusUpdates = store.gameStatusUpdates || [];
@@ -267,17 +405,33 @@ async function installModuleMocks(page) {
             localStorage.setItem(STORE_KEY, JSON.stringify(store));
         }
 
+        ${writeRecorder}
+
         function clone(value) {
             return JSON.parse(JSON.stringify(value));
         }
 
         export const db = {};
+        export const auth = {};
+        export const functions = {};
+        export function onAuthStateChanged(_auth, handler) {
+            const uid = loadStore().scoringGate?.uid || 'coach-1';
+            window.__smokeAuthUid = uid;
+            void handler({ uid, email: 'coach@example.com' });
+            return () => {};
+        }
+        function unused() { throw new Error('Unexpected Firebase call'); }
+        export { unused as signInWithEmailAndPassword, unused as createUserWithEmailAndPassword, unused as signOut,
+            unused as GoogleAuthProvider, unused as signInWithPopup, unused as signInWithRedirect,
+            unused as getRedirectResult, unused as isSignInWithEmailLink, unused as signInWithEmailLink,
+            unused as updatePassword, unused as httpsCallable };
 
         export function doc(_db, ...segments) {
             return { path: segments.filter((segment) => segment != null && segment !== '').join('/') };
         }
 
         export async function setDoc(ref, data, options = {}) {
+            recordWrite('setDoc');
             const store = loadStore();
             if (String(ref.path || '').includes('/aggregatedStats/')) {
                 const playerId = String(ref.path || '').split('/').pop();
@@ -290,6 +444,7 @@ async function installModuleMocks(page) {
         }
 
         export async function runTransaction(_db, callback) {
+            recordWrite('runTransaction');
             if (navigator.onLine === false) {
                 const error = new Error('Smoke mock offline');
                 error.code = 'unavailable';
@@ -338,10 +493,12 @@ async function installModuleMocks(page) {
         }
 
         export async function addDoc() {
+            recordWrite('addDoc');
             return { id: 'doc-' + Date.now() };
         }
 
         export function writeBatch() {
+            recordWrite('writeBatch');
             const operations = [];
             return {
                 set(ref, data) {
@@ -399,7 +556,10 @@ async function installModuleMocks(page) {
 
     const authModule = `
         export function checkAuth(callback) {
-            callback({ uid: 'coach-1', email: 'coach@example.com' });
+            const store = JSON.parse(localStorage.getItem(${JSON.stringify(STORE_KEY)}) || '{}');
+            const uid = store.scoringGate?.uid || 'coach-1';
+            window.__smokeAuthUid = uid;
+            callback({ uid, email: 'coach@example.com' });
         }
     `;
 
@@ -454,7 +614,7 @@ async function seedScenario(page, baseURL, scenario) {
 }
 
 async function loadTracker(page, baseURL) {
-    await page.goto(buildUrl(baseURL, '/live-tracker.html#teamId=team-1&gameId=game-1'), {
+    await page.goto(buildUrl(baseURL, TRACKER_PATH), {
         waitUntil: 'domcontentloaded'
     });
     await expect(page.locator('#score-line')).toContainText('0 — 0');
@@ -482,41 +642,192 @@ async function setConfirmResponses(page, responses) {
     }, { storeKey: STORE_KEY, responses });
 }
 
-test.beforeEach(async ({ page }) => {
+test.beforeEach(async ({ page, baseURL }) => {
+    const origin = new URL(baseURL).origin;
+    await page.route(url => url.origin !== origin, route => route.abort());
     await installModuleMocks(page);
 });
 
-test('unlocks basketball scoring at first clock start and keeps it unlocked through a quarter break', async ({ page, baseURL }) => {
-    await seedScenario(page, baseURL, createScenario());
-    await loadTracker(page, baseURL);
-
-    const homePoints = page.locator('#live-players button[data-stat="pts"][data-delta="2"]');
-    const homeFoul = page.locator('#live-players button[data-stat="fouls"]');
-    const awayPoints = page.locator('#opp-cards-mobile button[data-stat="pts"][data-delta="2"]').first();
-    const awayFoul = page.locator('#opp-cards-mobile button[data-stat="fouls"]').first();
-
-    for (const button of [homePoints, homeFoul, awayPoints, awayFoul]) {
-        await expect(button).toBeDisabled();
-        await button.dispatchEvent('click');
-    }
-    await expect(page.locator('#scoring-locked-hint')).toBeVisible();
+test('a warm session and delayed role change initialize the live tracker once', async ({ page, baseURL }) => {
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    await page.addInitScript(({ key, snapshot, storeKey, scenario }) => {
+        window.tailwind ??= {};
+        sessionStorage.setItem(key, JSON.stringify(snapshot));
+        localStorage.setItem(storeKey, JSON.stringify(scenario));
+    }, {
+        key: AUTH_SESSION_CACHE_KEY,
+        snapshot: buildAuthSessionSnapshot({
+            uid: 'coach-1', profile: { roles: ['coach'], coachOf: ['team-1'] }, coachOf: ['team-1']
+        }),
+        storeKey: STORE_KEY,
+        scenario: createScenario()
+    });
+    // Exercise the real checkAuth callback and the production tracker entry point.
+    await page.unroute(/\/js\/auth\.js\?v=\d+$/);
+    await page.route(/\/js\/auth-profile-rest\.js\?v=\d+$/, (route) => route.fulfill({
+        contentType: 'application/javascript',
+        body: 'export function loadAuthProfileViaRest() { return window.__delayedProfile; }'
+    }));
+    await page.goto(buildUrl(baseURL, TRACKER_PATH), {
+        waitUntil: 'domcontentloaded'
+    });
+    expect(errors).toEqual([]);
+    await page.waitForFunction(() => typeof window.__finishProfile === 'function');
+    const prematureStarts = await page.evaluate(() => window.__trackerStarts || 0);
+    await page.evaluate(() => window.__finishProfile({
+        roles: ['coach', 'parent'], coachOf: ['team-1'], parentOf: [{ teamId: 'team-2', playerId: 'p2' }]
+    }));
     await expect(page.locator('#score-line')).toHaveText('0 — 0');
-    await expect(page.locator('#log-mobile')).not.toContainText(/PTS|FOULS/);
-
+    expect(prematureStarts).toBe(0);
     await page.locator('#start-stop').click();
-    await expect(page.locator('#scoring-locked-hint')).toBeHidden();
-    await expect(homePoints).toBeEnabled();
-    await expect(homeFoul).toBeEnabled();
-    await page.locator('#start-stop').click();
-    await page.locator('[data-period="Q2"]').click();
-    await expect(page.locator('#start-stop')).toHaveText('Start');
-
-    await homePoints.click();
-    await page.locator('#opponents-tab').click();
-    await expect(awayFoul).toBeEnabled();
-    await awayPoints.click();
-    await expect(page.locator('#score-line')).toHaveText('2 — 2');
+    await page.locator('#live-players button[data-stat="pts"][data-delta="2"]').click();
+    await expect(page.locator('#score-line')).toHaveText('2 — 0');
+    expect(await page.evaluate(() => window.__trackerStarts)).toBe(1);
+    expect(errors).toEqual([]);
 });
+
+test.describe('basketball scoring gates on a phone', () => {
+    test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+
+    test('keeps both tabs disabled before tip-off and scoring enabled at a quarter break', async ({ page, baseURL }) => {
+        await seedGateScenario(page, createGateScenario({ started: false }));
+        await loadTracker(page, baseURL);
+        const opponentsTab = page.locator('#opponents-tab');
+        const home = scoringButtons(page, 'home');
+        const away = scoringButtons(page, 'away');
+
+        for (const buttons of [home, away]) {
+            if (buttons === away) await opponentsTab.click();
+            for (const button of buttons) {
+                await expect(button).toBeVisible();
+                await expect(button).toBeDisabled();
+                await button.dispatchEvent('click');
+            }
+        }
+        await page.locator('#live-tab').click();
+        await expect(page.locator('#scoring-locked-hint')).toBeVisible();
+        await expect(page.locator('#score-line')).toHaveText('0 — 0');
+        await expect(page.locator('#log-mobile')).not.toContainText(/PTS|FOULS|REB/);
+        const { game, liveEvents } = await readStore(page);
+        expect(game).toMatchObject({ homeScore: 0, awayScore: 0 });
+        expect(Object.values(liveEvents).filter(event => event.type === 'stat')).toEqual([]);
+
+        await page.locator('#start-stop').click();
+        await expect(page.locator('#scoring-locked-hint')).toBeHidden();
+        await page.locator('#start-stop').click();
+        await page.locator('[data-period="Q2"]').click();
+        await expect(page.locator('#start-stop')).toHaveText('Start');
+
+        for (const buttons of [home, away]) {
+            if (buttons === away) await opponentsTab.click();
+            for (const button of buttons) await expect(button).toBeEnabled();
+            await buttons[0].click();
+        }
+        await expect(page.locator('#score-line')).toHaveText('2 — 2');
+    });
+
+    test('staff can score, foul and rebound on both tabs of a paused game', async ({ page, baseURL }) => {
+        const errors = [];
+        page.on('pageerror', error => errors.push(error.message));
+        await seedGateScenario(page, createGateScenario());
+        await observeScoringControls(page);
+        await loadTracker(page, baseURL);
+        await expect(page.locator('#clock-mobile')).toHaveText('00:02');
+        await expect(page.locator('#start-stop')).toHaveText('Start');
+        expect((await readStore(page)).scoringGate.contextCalls).toEqual([expectedContextCall(STAFF_UID)]);
+
+        const expectedEvents = [];
+        for (const side of ['home', 'away']) {
+            const isOpponent = side === 'away';
+            if (isOpponent) await page.locator('#opponents-tab').click();
+            for (const button of scoringButtons(page, side)) {
+                await expect(button).toBeVisible();
+                await expect(button).toBeEnabled();
+                await button.click();
+            }
+            await expect(page.locator('#score-line')).toHaveText(isOpponent ? '2 — 2' : '2 — 0');
+            for (const [statKey, value] of [['pts', 2], ['fouls', 1], ['reb', 1]]) {
+                const prefix = isOpponent ? 'Opp Away Starter' : '#3';
+                const description = `${prefix} ${statKey.toUpperCase()} +${value}`;
+                await expect(page.locator('#log-mobile')).toContainText(description);
+                expectedEvents.push({ playerId: isOpponent ? 'opp1' : 'p1', statKey, value, isOpponent, description });
+            }
+        }
+        await expect(page.locator('#start-stop')).toHaveText('Start');
+        await expect(page.locator('#clock-mobile')).toHaveText('00:02');
+        expect(await readObservedPanels(page)).toEqual(['away', 'home']);
+
+        const totals = { pts: 2, fouls: 1, reb: 1 };
+        await expect.poll(async () => {
+            const { game, aggregatedStats, liveEvents } = await readStore(page);
+            return {
+                homeScore: game.homeScore, awayScore: game.awayScore,
+                home: aggregatedStats.p1?.stats,
+                away: game.opponentStats.opp1,
+                events: Object.values(liveEvents).filter(event => event.type === 'stat')
+                    .map(({ playerId, statKey, value, isOpponent, description }) =>
+                        ({ playerId, statKey, value, isOpponent, description }))
+            };
+        }).toMatchObject({ homeScore: 2, awayScore: 2, home: totals, away: totals, events: expectedEvents });
+        expect(errors).toEqual([]);
+    });
+});
+
+function expectedContextCall(uid) {
+    return { uid, teamId: 'team-1', gameId: 'game-1', options: { includeInactive: true } };
+}
+
+for (const { label, grant, width } of [
+    { label: 'explicit false grant on phone', grant: 'denied', width: 390 },
+    { label: 'explicit false grant on desktop', grant: 'denied', width: 1280 },
+    { label: 'public team with no grant', grant: 'absent', width: 390 },
+    { label: 'rejected player read', grant: 'rejected', width: 390 }
+]) {
+    test(`parent cannot score a paused basketball game: ${label}`, async ({ page, baseURL }) => {
+        await page.setViewportSize({ width, height: 844 });
+        const scenario = createGateScenario({ uid: PARENT_UID, grant });
+        await seedGateScenario(page, scenario);
+        await observeScoringControls(page);
+        await observeQueuedWrites(page);
+
+        const errors = [];
+        page.on('pageerror', error => errors.push(error.message));
+        await page.route(/\/(team|edit-schedule|dashboard)\.html(?:\?|$)/, route =>
+            route.fulfill({ contentType: 'text/html', body: '<h1>Tracker exit</h1>' })
+        );
+        const exits = [];
+        page.on('framenavigated', frame => {
+            if (frame === page.mainFrame() && new URL(frame.url()).pathname !== '/live-tracker.html') {
+                exits.push(frame.url());
+            }
+        });
+
+        const rejected = grant === 'rejected';
+        const destination = new URL(`/${rejected ? 'edit-schedule' : 'team'}.html#teamId=team-1`, baseURL).href;
+        await page.goto(buildUrl(baseURL, TRACKER_PATH), { waitUntil: 'commit' });
+        await expect(page.getByRole('heading', { name: 'Tracker exit' })).toBeVisible();
+        await expect(page).toHaveURL(destination);
+        expect(exits).toEqual([destination]);
+
+        const store = await readStore(page);
+        expect(store.alerts).toEqual([
+            rejected ? 'Error loading game data.' : 'You do not have scorekeeping access for this game.'
+        ]);
+        expect(store.scoringGate.contextCalls).toEqual([expectedContextCall(PARENT_UID)]);
+        expect(store.scoringGate.playerReads).toEqual(['team-1']);
+        expect(await readObservedPanels(page)).toEqual([]);
+        expect(store.scoringGate.writeCalls).toEqual([]);
+        expect(store.batchOps ?? []).toEqual([]);
+        expect(store.gameStatusUpdates).toEqual([]);
+        expect(await page.evaluate(() => sessionStorage.getItem('scoring-gate:queued-write'))).toBe('false');
+        expect(await readPendingQueue(page)).toEqual([]);
+        expect(store.game).toEqual(scenario.game);
+        expect(store.aggregatedStats).toEqual(scenario.aggregatedStats);
+        expect(store.liveEvents).toEqual(scenario.liveEvents);
+        expect(errors).toEqual([]);
+    });
+}
 
 test('restores an older started basketball game paused at zero even without local state', async ({ page, baseURL }) => {
     const scenario = createScenario();

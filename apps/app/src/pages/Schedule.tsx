@@ -1,6 +1,7 @@
 import { ResourcePacketQueue } from '../components/schedule/ResourcePacketQueue';
+import { EventDeleteControl } from '../components/schedule/EventDeleteControl';
 import { resourcePacketsAvailable } from '../lib/resourcePacketsService';
-import { useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import { AlertCircle, CalendarDays, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ClipboardCheck, Copy, Download, Filter, ListChecks, MapPin, MessageCircle, RefreshCw, Sparkles } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Modal } from '../components/Modal';
@@ -15,6 +16,7 @@ import {
   submitParentScheduleRsvp,
   submitParentScheduleRsvpForChildren,
   type ParentScheduleChild,
+  type ParentScheduleLoadResult,
   type ParentScheduleStaffTeam
 } from '../lib/scheduleService';
 import { getCachedAppData, getParentScheduleSummaryCacheKey, loadCachedAppData } from '../lib/appDataCache';
@@ -39,6 +41,7 @@ import {
   getCalendarScheduleEntries,
   getEventOpenAssignmentCount,
   getGenericEventDetailPath,
+  getScheduledEventDeleteKind,
   getManageableScheduleTeamOptions,
   getParentScheduleTeamOptions,
   getScheduleEventDetailPath,
@@ -591,7 +594,7 @@ export function Schedule({ auth }: { auth: AuthState }) {
     }
   }, [isDesktopWeb, searchParams]);
 
-  const refreshSchedule = async (force = false) => {
+  const refreshSchedule = async (force = false, { forceStaffDiscovery = force } = {}) => {
     if (!auth.user) return null;
     rsvpHydrationScopeVersionRef.current += 1;
     lastRsvpHydrationScopeRef.current = '';
@@ -621,13 +624,14 @@ export function Schedule({ auth }: { auth: AuthState }) {
     let refreshedStaffTeams: ParentScheduleStaffTeam[] | null = null;
     let partialScopeChildren: ParentScheduleChild[] = [];
     let partialScopeStaffTeams: ParentScheduleStaffTeam[] = [];
-    const parentScopePromise = loadParentScheduleScope(auth.user).catch(() => null);
+    // Event freshness is independent of the verified staff discovery TTL.
+    const parentScopePromise = loadParentScheduleScope(auth.user, { force: forceStaffDiscovery }).catch(() => null);
     void parentScopePromise
       .then((parentScope) => {
         if (!parentScope) return;
         if (activeUserIdRef.current !== requestedUserId) return;
         if (scheduleRefreshVersionRef.current !== refreshVersion) return;
-        if (parentScope.isPartial === true) {
+        if (parentScope.isPartial === true || parentScope.staffTeamsPartial === true) {
           partialScopeChildren = parentScope.children ?? [];
           partialScopeStaffTeams = parentScope.staffTeams ?? [];
           const mergedScope = mergePartialScheduleScope(
@@ -679,6 +683,21 @@ export function Schedule({ auth }: { auth: AuthState }) {
         }
       });
 
+    const reconcileScope = (result: ParentScheduleLoadResult) => refreshedStaffTeams === null
+      ? mergePartialScheduleScope(
+          result.children,
+          result.events,
+          result.staffTeams ?? [],
+          partialScopeChildren,
+          partialScopeStaffTeams
+        )
+      : {
+          ...result,
+          children: refreshedChildren!,
+          events: applyAuthoritativeScheduleScope(result.events, refreshedChildren!, refreshedStaffTeams),
+          staffTeams: refreshedStaffTeams
+        };
+
     return runScheduleRead(
       () => loadCachedAppData(
           cacheKey,
@@ -687,7 +706,8 @@ export function Schedule({ auth }: { auth: AuthState }) {
             return loadParentSchedule(auth.user, {
               hydrateDetails: false,
               expandStaffPlayers: false,
-              ...(parentScope && parentScope.isPartial !== true ? { parentScope } : {}),
+              force: forceStaffDiscovery,
+              ...(parentScope && parentScope.isPartial !== true && parentScope.staffTeamsPartial !== true ? { parentScope } : {}),
               onPartial: (partialResult) => {
                 if (activeUserIdRef.current !== requestedUserId) return;
                 if (scheduleRefreshVersionRef.current !== refreshVersion) return;
@@ -715,20 +735,7 @@ export function Schedule({ auth }: { auth: AuthState }) {
             initialLoadTimer?.cancel({ reason: 'superseded' });
             return;
           }
-          const authoritativeResult = refreshedStaffTeams === null
-            ? mergePartialScheduleScope(
-                result.children,
-                result.events,
-                result.staffTeams ?? [],
-                partialScopeChildren,
-                partialScopeStaffTeams
-              )
-            : {
-                ...result,
-                children: refreshedChildren!,
-                events: applyAuthoritativeScheduleScope(result.events, refreshedChildren!, refreshedStaffTeams),
-                staffTeams: refreshedStaffTeams
-              };
+          const authoritativeResult = reconcileScope(result);
           hasLoadedScheduleRef.current = true;
           setLoadedScheduleUserId(auth.user?.uid || null);
           setScheduleLoadError(null);
@@ -794,7 +801,12 @@ export function Schedule({ auth }: { auth: AuthState }) {
           const mappedError = toAppServiceError(loadError, 'Unable to load schedule.');
           setScheduleLoadError(mappedError);
           if (!hasExistingSchedule) {
-            applyScheduleResult({ children: [], events: [] });
+            // Read at failure time so an expired or invalidated snapshot cannot be restored.
+            const fallback = mappedError.type === 'network'
+              ? getCachedAppData<ParentScheduleLoadResult>(cacheKey)
+              : null;
+            hasLoadedScheduleRef.current = Boolean(fallback);
+            applyScheduleResult(fallback ? reconcileScope(fallback) : { children: [], events: [] });
           }
           setLoadedScheduleUserId(auth.user?.uid || null);
           setRsvpHydrationPending(false);
@@ -829,7 +841,7 @@ export function Schedule({ auth }: { auth: AuthState }) {
       return;
     }
     hasStartedInitialScheduleLoadRef.current = true;
-    void refreshSchedule();
+    void refreshSchedule(true, { forceStaffDiscovery: false });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [auth.user?.uid]);
 
@@ -856,7 +868,7 @@ export function Schedule({ auth }: { auth: AuthState }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filter, hasLoadedSchedule]);
 
-  useRefreshOnResume(() => refreshSchedule(true), { enabled: Boolean(auth.user?.uid) });
+  useRefreshOnResume(() => refreshSchedule(true, { forceStaffDiscovery: false }), { enabled: Boolean(auth.user?.uid), staleAfterMs: 0 });
 
   useEffect(() => {
     if (!hasStartedInitialScheduleLoadRef.current || scheduleReadLoading || isInitialScheduleLoad) {
@@ -1147,13 +1159,22 @@ export function Schedule({ auth }: { auth: AuthState }) {
     rsvpNeeded: visibleEvents.filter((event) => isScheduleAvailabilityNeeded(event, scheduleScope)).length,
     packetsReady: packetWindow.readyCount
   }), [packetWindow.readyCount, scheduleScope, visibleEvents, windowedListEntries.gameCount, windowedListEntries.practiceCount, windowedListEntries.totalCount]);
+  const rsvpCountDisplay = rsvpHydrationPending
+    ? '…'
+    : visibleEvents.some((event) => (
+        showsScheduleRsvp(event, scheduleScope)
+        && event.isLinkedParentChild === true
+        && getScheduleEventRsvpCapability(event) === 'editable'
+        && event.myRsvpNoteHydrated !== true
+      )) ? 'Partial' : String(counts.rsvpNeeded);
+  const rsvpCountDescriptionId = useId();
   const webInsights = useMemo(() => ({
     nextEvent: windowedListEntries.nextEvent,
-    rsvpNeeded: counts.rsvpNeeded,
+    rsvpNeeded: rsvpCountDisplay,
     packetsReady: counts.packetsReady,
     openAssignments: windowedListEntries.openAssignments,
     rideRequests: windowedListEntries.rideRequests
-  }), [counts.packetsReady, counts.rsvpNeeded, windowedListEntries.nextEvent, windowedListEntries.openAssignments, windowedListEntries.rideRequests]);
+  }), [counts.packetsReady, rsvpCountDisplay, windowedListEntries.nextEvent, windowedListEntries.openAssignments, windowedListEntries.rideRequests]);
   const manageableTeamOptions = useMemo(() => (
     getManageableScheduleTeamOptions(teamOptions, events, staffTeams)
   ), [events, staffTeams, teamOptions]);
@@ -1301,7 +1322,7 @@ export function Schedule({ auth }: { auth: AuthState }) {
           <div className="min-w-0">
             <h1 className="text-lg font-black leading-tight text-gray-950">Schedule</h1>
             <div className="mt-0.5 text-xs font-bold text-gray-500">
-              {formatCount(counts.total, 'event')} · {rsvpHydrationPending ? '…' : counts.rsvpNeeded} RSVP needed in this view · {counts.packetsReady} packets
+              {formatCount(counts.total, 'event')} · {renderScheduleCount(rsvpCountDisplay)} RSVP needed in this view · {counts.packetsReady} packets
             </div>
           </div>
           <div className="flex flex-none gap-1.5">
@@ -1333,7 +1354,7 @@ export function Schedule({ auth }: { auth: AuthState }) {
               <Metric label="Events" value={String(counts.total)} onClick={() => { setFilter('upcoming-all'); setView('list'); }} active={filter === 'upcoming-all' && view !== 'packets'} />
               <Metric label="Games" value={String(counts.games)} onClick={() => { setFilter('upcoming-games'); setView('list'); }} active={filter === 'upcoming-games' && view !== 'packets'} />
               <Metric label="Practices" value={String(counts.practices)} onClick={() => { setFilter('upcoming-practices'); setView('list'); }} active={filter === 'upcoming-practices' && view !== 'packets'} />
-              <Metric label="RSVP · this view" mobileLabel="RSVP" value={rsvpHydrationPending ? '…' : String(counts.rsvpNeeded)} onClick={() => { setFilter('availability'); setView('list'); }} active={filter === 'availability' && view !== 'packets'} />
+              <Metric label="RSVP · this view" mobileLabel="RSVP" value={renderScheduleCount(rsvpCountDisplay, rsvpCountDescriptionId)} valueDescriptionId={rsvpCountDisplay === 'Partial' ? rsvpCountDescriptionId : undefined} onClick={() => { setFilter('availability'); setView('list'); }} active={filter === 'availability' && view !== 'packets'} />
               <Metric label="Packets" value={String(counts.packetsReady)} onClick={() => setView('packets')} active={view === 'packets'} />
             </div>
 
@@ -1565,6 +1586,8 @@ export function Schedule({ auth }: { auth: AuthState }) {
               loadingMore={filter === 'past-all' && loadingPastHistory}
               preferGameHubForStaff={!isDesktopWeb}
               onShowMore={handleShowMore}
+              auth={auth}
+              onDeleted={() => void refreshSchedule(true)}
             />
           )}
 
@@ -1581,6 +1604,7 @@ export function Schedule({ auth }: { auth: AuthState }) {
             >
               {staffToolsRequested ? (
                 <DeferredScheduleStaffTools
+                  open={desktopStaffToolsOpen}
                   auth={auth}
                   manageableTeamOptions={manageableTeamOptions}
                   selectedTeamId={selectedTeamId}
@@ -1606,6 +1630,7 @@ export function Schedule({ auth }: { auth: AuthState }) {
             >
               {staffToolsRequested ? (
                 <DeferredScheduleStaffTools
+                  open={mobileStaffToolsOpen}
                   auth={auth}
                   manageableTeamOptions={manageableTeamOptions}
                   selectedTeamId={selectedTeamId}
@@ -1636,6 +1661,7 @@ type DeferredScheduleStaffToolsProps = {
   manageableTeamOptions: ParentScheduleTeamOption[];
   selectedTeamId: string;
   initialSection?: string;
+  open: boolean;
   onRefresh: () => Promise<unknown>;
   onStatusMessage: (message: string | null) => void;
   onClearError: () => void;
@@ -1905,7 +1931,12 @@ function BulkRsvpModal({ events, onClose, onSubmit }: {
   );
 }
 
-function Metric({ label, mobileLabel, value, onClick, active = false }: { label: string; mobileLabel?: string; value: string; onClick?: () => void; active?: boolean }) {
+function renderScheduleCount(value: string | number, descriptionId?: string) {
+  if (value !== 'Partial') return value;
+  return <><span aria-hidden="true">Partial</span><span className="sr-only" id={descriptionId}>RSVP count incomplete</span></>;
+}
+
+function Metric({ label, mobileLabel, value, valueDescriptionId, onClick, active = false }: { label: string; mobileLabel?: string; value: ReactNode; valueDescriptionId?: string; onClick?: () => void; active?: boolean }) {
   const body = (
     <>
       <div className="text-base font-black leading-none text-gray-950 sm:text-xl sm:leading-normal">{value}</div>
@@ -1923,7 +1954,7 @@ function Metric({ label, mobileLabel, value, onClick, active = false }: { label:
     active ? 'border-primary-200 bg-primary-50' : 'border-gray-200 bg-gray-50 hover:border-primary-200 hover:bg-primary-50/40'
   }`;
   return onClick ? (
-    <button type="button" className={className} onClick={onClick} aria-pressed={active} aria-label={`Show ${label.toLowerCase()}`}>
+    <button type="button" className={className} onClick={onClick} aria-pressed={active} aria-label={`Show ${label.toLowerCase()}`} aria-describedby={valueDescriptionId}>
       {body}
     </button>
   ) : (
@@ -1958,7 +1989,7 @@ function getScheduleLoadErrorMessage(error: AppServiceError, hasExistingSchedule
 
 type ScheduleWebInsights = {
   nextEvent: ParentScheduleEvent | null;
-  rsvpNeeded: number;
+  rsvpNeeded: string;
   packetsReady: number;
   openAssignments: number;
   rideRequests: number;
@@ -1980,7 +2011,7 @@ function ScheduleNextUpCard({ event, preferGameHubForStaff, scope }: { event: Pa
   const tournamentInfo = getScheduleTournamentInfo(event);
 
   return (
-    <Link to={getGenericEventDetailPath(event, preferGameHubForStaff)} className="schedule-next-card block rounded-xl border border-primary-100 bg-primary-50 p-4 transition hover:border-primary-200 hover:bg-primary-100">
+    <Link to={getGenericEventDetailPath(event, preferGameHubForStaff)} state={{ scheduleScope: scope }} className="schedule-next-card block rounded-xl border border-primary-100 bg-primary-50 p-4 transition hover:border-primary-200 hover:bg-primary-100">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="app-label text-primary-700">Next up</div>
@@ -2172,11 +2203,11 @@ function ScheduleFilterButton({ option, active, onClick, fullWidth = false }: {
   );
 }
 
-function ScheduleInsightMini({ label, value }: { label: string; value: number }) {
-  const active = value > 0;
+function ScheduleInsightMini({ label, value }: { label: string; value: number | string }) {
+  const active = Number(value) > 0;
   return (
     <div className={`rounded-xl border p-3 ${active ? 'border-amber-200 bg-amber-50' : 'border-gray-200 bg-gray-50'}`}>
-      <div className={`text-lg font-black leading-none ${active ? 'text-amber-900' : 'text-gray-950'}`}>{value}</div>
+      <div className={`text-lg font-black leading-none ${active ? 'text-amber-900' : 'text-gray-950'}`}>{renderScheduleCount(value)}</div>
       <div className={`mt-1 text-[10px] font-extrabold uppercase tracking-[0.04em] ${active ? 'text-amber-700' : 'text-gray-500'}`}>{label}</div>
     </div>
   );
@@ -2213,7 +2244,7 @@ function ScheduleActionQueue({ events, scope, compact = false, hideWhenEmpty = f
       </div>
       <div className={`${compact ? 'mt-2 max-h-56 overflow-y-auto overscroll-contain' : 'mt-3'} space-y-2`}>
         {actionEvents.length ? actionEvents.map(({ event, action }) => (
-          <Link key={event.eventKey} to={getGenericEventDetailPath(event, preferGameHubForStaff)} className={`block rounded-xl border border-gray-200 bg-white transition hover:border-primary-200 hover:bg-primary-50 ${compact ? 'min-h-11 p-2.5' : 'p-3'}`}>
+          <Link key={event.eventKey} to={getGenericEventDetailPath(event, preferGameHubForStaff)} state={{ scheduleScope: scope }} className={`block rounded-xl border border-gray-200 bg-white transition hover:border-primary-200 hover:bg-primary-50 ${compact ? 'min-h-11 p-2.5' : 'p-3'}`}>
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
                 <div className="truncate text-sm font-black text-gray-950">{action}</div>
@@ -2250,7 +2281,7 @@ function ScheduleProgressLoading() {
   );
 }
 
-function ScheduleList({ events, totalCount, visibleCount, pageSize, canShowMore, loadingMore, preferGameHubForStaff, onShowMore, scope }: {
+function ScheduleList({ events, totalCount, visibleCount, pageSize, canShowMore, loadingMore, preferGameHubForStaff, onShowMore, scope, auth, onDeleted }: {
   events: CalendarScheduleEntry[];
   totalCount: number;
   visibleCount: number;
@@ -2260,6 +2291,8 @@ function ScheduleList({ events, totalCount, visibleCount, pageSize, canShowMore,
   preferGameHubForStaff: boolean;
   onShowMore: () => void;
   scope: ScheduleScope;
+  auth?: AuthState;
+  onDeleted?: () => void;
 }) {
   if (!totalCount) {
     return (
@@ -2278,7 +2311,7 @@ function ScheduleList({ events, totalCount, visibleCount, pageSize, canShowMore,
     <div className="space-y-3">
       <div className="schedule-list overflow-hidden rounded-xl border border-gray-200 bg-white shadow-app sm:space-y-3 sm:overflow-visible sm:border-0 sm:bg-transparent sm:shadow-none">
         {renderedEvents.map((event) => (
-          <ScheduleEventCard scope={scope} key={event.eventKey} event={event} preferGameHubForStaff={preferGameHubForStaff} />
+          <ScheduleEventCard scope={scope} key={event.eventKey} event={event} preferGameHubForStaff={preferGameHubForStaff} auth={auth} onDeleted={onDeleted} />
         ))}
       </div>
       {canShowMore ? (
@@ -2330,7 +2363,7 @@ function CompactScheduleList({ events, totalCount, visibleCount, pageSize, canSh
             const rsvpBadge = getScheduleRsvpBadge(event, scope);
             const tournamentInfo = getScheduleTournamentInfo(event);
             return (
-              <Link key={event.eventKey} to={getGenericEventDetailPath(event, preferGameHubForStaff)} className="compact-schedule-row grid grid-cols-[82px_minmax(0,1fr)_auto] gap-3 px-3 py-2.5 transition hover:bg-primary-50">
+              <Link key={event.eventKey} to={getGenericEventDetailPath(event, preferGameHubForStaff)} state={{ scheduleScope: scope }} className="compact-schedule-row grid grid-cols-[82px_minmax(0,1fr)_auto] gap-3 px-3 py-2.5 transition hover:bg-primary-50">
                 <div className="text-xs font-black text-gray-700">
                   <div>{formatEventDateLabel(event.date)}</div>
                   <div className="mt-0.5 text-gray-500">{formatEventTimeLabel(event.date)}</div>
@@ -2434,10 +2467,12 @@ function PracticePacketsPanel({ rows, totalCount, readyCount, visibleCount, page
   );
 }
 
-function ScheduleEventCard({ event, preferGameHubForStaff, scope }: {
+function ScheduleEventCard({ event, preferGameHubForStaff, scope, auth, onDeleted }: {
   event: ParentScheduleEvent | CalendarScheduleEntry;
   preferGameHubForStaff: boolean;
   scope: ScheduleScope;
+  auth?: AuthState;
+  onDeleted?: () => void;
 }) {
   const rsvpBadge = getScheduleRsvpBadge(event, scope);
   const eventTitle = getScheduleTitle(event);
@@ -2458,7 +2493,7 @@ function ScheduleEventCard({ event, preferGameHubForStaff, scope }: {
   return (
     <>
       <div className={`schedule-event-row-mobile border-b border-gray-100 last:border-b-0 sm:hidden ${event.isCancelled ? 'opacity-65' : ''}`}>
-        <Link to={detailPath} className="schedule-event-row-detail block px-3 py-2 transition hover:bg-gray-50">
+        <Link to={detailPath} state={{ scheduleScope: scope }} className="schedule-event-row-detail block px-3 py-2 transition hover:bg-gray-50">
           <div className="flex items-center gap-2.5">
             <div className="flex h-12 w-11 flex-none flex-col items-center justify-center rounded-lg bg-gray-50 ring-1 ring-gray-100">
               <div className="text-[10px] font-black uppercase leading-none tracking-[0.04em] text-gray-500">{event.date.toLocaleDateString('en-US', { month: 'short' })}</div>
@@ -2508,6 +2543,11 @@ function ScheduleEventCard({ event, preferGameHubForStaff, scope }: {
             <MapPin className="h-4 w-4" aria-hidden="true" />
             Directions
           </button>
+        ) : null}
+        {auth && getScheduledEventDeleteKind(event, auth.user) ? (
+          <div className="border-t border-gray-100 px-3 py-2">
+            <EventDeleteControl event={event} auth={auth} onDeleted={onDeleted} buttonClassName="flex min-h-9 w-full items-center justify-center gap-1.5 rounded-full border border-rose-200 px-3 text-xs font-black text-rose-700 transition hover:bg-rose-50" />
+          </div>
         ) : null}
       </div>
 
@@ -2567,10 +2607,11 @@ function ScheduleEventCard({ event, preferGameHubForStaff, scope }: {
             ) : null}
 
             <div className="schedule-card-actions mt-3 flex items-center justify-between gap-3">
-              <Link to={detailPath} className="secondary-button min-h-9 px-3 py-2 text-xs">
+              <Link to={detailPath} state={{ scheduleScope: scope }} className="secondary-button min-h-9 px-3 py-2 text-xs">
                 {event.type === 'practice' ? 'Event details' : 'Game details'}
                 <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
               </Link>
+              {auth ? <EventDeleteControl event={event} auth={auth} onDeleted={onDeleted} buttonClassName="secondary-button min-h-9 px-3 py-2 text-xs !border-rose-200 !text-rose-700 hover:!bg-rose-50" /> : null}
               <div className="hidden text-xs font-bold text-gray-400 xl:block">
                 {formatEventDateLabel(event.date)}
               </div>
@@ -2870,7 +2911,7 @@ function CalendarEventPickerRow({ entry, preferGameHubForStaff, scope }: { entry
   const tournamentInfo = getScheduleTournamentInfo(entry);
 
   return (
-    <Link to={getGenericEventDetailPath(entry, preferGameHubForStaff)} className="block rounded-2xl border border-gray-200 bg-white p-3 shadow-sm transition hover:border-primary-200 hover:bg-primary-50" onClick={(event) => event.stopPropagation()}>
+    <Link to={getGenericEventDetailPath(entry, preferGameHubForStaff)} state={{ scheduleScope: scope }} className="block rounded-2xl border border-gray-200 bg-white p-3 shadow-sm transition hover:border-primary-200 hover:bg-primary-50" onClick={(event) => event.stopPropagation()}>
       <div className="flex items-start gap-3">
         <div className="flex h-12 w-16 flex-none flex-col items-center justify-center rounded-xl bg-gray-50 ring-1 ring-gray-100">
           <div className="text-sm font-black leading-none text-gray-950">{formatEventTimeLabel(entry.date)}</div>

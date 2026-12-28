@@ -116,6 +116,7 @@ export async function commitStandardTrackerFinishData({
     teamId,
     gameId,
     currentUserUid,
+    serverTimestamp,
     gameLog = [],
     players = [],
     playerStatsByPlayerId = {},
@@ -124,7 +125,7 @@ export async function commitStandardTrackerFinishData({
     statTrackerConfig = {},
     finalHome,
     finalAway,
-    summary = '',
+    summary,
     opponentStats = {},
     maxPrimaryBatchWrites = STANDARD_TRACKER_MAX_PRIMARY_BATCH_WRITES,
     maxEventBatchWrites = STANDARD_TRACKER_MAX_EVENT_BATCH_WRITES,
@@ -133,6 +134,9 @@ export async function commitStandardTrackerFinishData({
 } = {}) {
     if (typeof expectedEpoch !== 'string' || typeof runTransaction !== 'function') {
         throw new Error('Missing player totals reset epoch or transaction support.');
+    }
+    if (typeof currentUserUid !== 'string' || !currentUserUid.trim() || typeof serverTimestamp !== 'function') {
+        throw new Error('Missing scorer or server timestamp for completion attribution.');
     }
     const gameRef = doc(db, `teams/${teamId}/games`, gameId);
     // Stage each bounded chunk, then validate its epoch and every existing stat
@@ -154,8 +158,15 @@ export async function commitStandardTrackerFinishData({
                     rows.forEach(row => readLiveStatsForWrite(row.data() || {}, game));
                     for (const write of writes) {
                         if (write.kind === 'delete') transaction.delete(write.ref);
-                        else if (write.kind === 'update') transaction.update(write.ref, write.data);
-                        else {
+                        else if (write.kind === 'update') {
+                            // This is the final game update. Recompute attribution for every
+                            // transaction attempt without modifying the staged patch.
+                            const firstCompletion = ['scheduled', 'live'].includes(game.status ?? 'scheduled')
+                                && game.liveStatus !== 'completed';
+                            transaction.update(write.ref, firstCompletion
+                                ? { ...write.data, completedBy: currentUserUid, completedAt: serverTimestamp() }
+                                : write.data);
+                        } else {
                             const isEpochBound = /\/(events|aggregatedStats|privatePlayerStats)\//.test(write.ref.path);
                             transaction.set(write.ref, isEpochBound ? { ...write.data, ...liveStatsMetadata(game) } : write.data);
                         }
@@ -259,7 +270,7 @@ export async function commitStandardTrackerFinishData({
         homeScore: finalHome,
         awayScore: finalAway,
         scoreOrientation: 'team-opponent',
-        summary,
+        ...(typeof summary === 'string' ? { summary } : {}),
         status: 'completed',
         opponentStats
     });

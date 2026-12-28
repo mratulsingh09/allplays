@@ -46,8 +46,10 @@ test('executes one validated parent workflow contract', async ({ browser }, test
 
     try {
         runtime = await createParentCoverageRuntime(browser, contract, appBaseUrl);
-        for (const step of contract.steps) {
-            currentAction = step.action;
+        for (const [index, step] of contract.steps.entries()) {
+            currentAction = contract.workflowId === 'P21' && step.action === 'expectVisible'
+                ? `expectVisible/step-${index + 1}`
+                : step.action;
             await runtime.executeStep(step);
         }
         const runtimeIssues = runtime.runtimeIssues();

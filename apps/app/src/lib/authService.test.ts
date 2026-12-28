@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { act, renderHook } from '@testing-library/react';
+import { useAuth } from './useAuth';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const authState = vi.hoisted(() => ({
@@ -14,6 +16,8 @@ const authState = vi.hoisted(() => ({
 
 const legacyAuthMocks = vi.hoisted(() => ({
   getUserProfile: vi.fn(),
+  readUserProfile: vi.fn(),
+  readMyParentMembershipRequests: vi.fn(),
   listMyParentMembershipRequests: vi.fn(),
   updateUserProfile: vi.fn(),
   getUserTeams: vi.fn(),
@@ -54,7 +58,12 @@ const profileRestMocks = vi.hoisted(() => ({
 }));
 
 const appDataCacheMocks = vi.hoisted(() => ({
-  clearAppDataCache: vi.fn()
+  clearAppDataCache: vi.fn(),
+  invalidateCachedAppData: vi.fn(),
+  getParentHomeSecondaryCacheKey: (userId: string) => `home-secondary:${userId}`,
+  getParentScheduleScopeCacheKey: (userId: string) => `parent-schedule-scope:${userId}`,
+  getParentScheduleSummaryCacheKey: (userId: string) => `app-schedule-summary:${userId}`,
+  getTeamsSummaryBootstrapCacheKey: (userId: string) => `teams-summary-bootstrap:${userId}`
 }));
 
 const authObserverMocks = vi.hoisted(() => ({
@@ -117,6 +126,11 @@ vi.mock('./firebaseAuthRuntime', () => ({
   verifyPasswordResetCode: vi.fn()
 }));
 
+vi.mock('./adapters/authLinkReads', () => ({
+  readUserProfile: legacyAuthMocks.readUserProfile,
+  readMyParentMembershipRequests: legacyAuthMocks.readMyParentMembershipRequests
+}));
+
 vi.mock('./adapters/legacyAuth', () => ({
   loadLegacyAdminInvite: vi.fn(async () => legacyAdminInviteMocks),
   loadLegacyAuthEmail: vi.fn(async () => legacyAuthEmailMocks),
@@ -127,7 +141,12 @@ vi.mock('./adapters/legacyAuth', () => ({
 }));
 
 vi.mock('./appDataCache', () => ({
-  clearAppDataCache: appDataCacheMocks.clearAppDataCache
+  clearAppDataCache: appDataCacheMocks.clearAppDataCache,
+  invalidateCachedAppData: appDataCacheMocks.invalidateCachedAppData,
+  getParentHomeSecondaryCacheKey: appDataCacheMocks.getParentHomeSecondaryCacheKey,
+  getParentScheduleScopeCacheKey: appDataCacheMocks.getParentScheduleScopeCacheKey,
+  getParentScheduleSummaryCacheKey: appDataCacheMocks.getParentScheduleSummaryCacheKey,
+  getTeamsSummaryBootstrapCacheKey: appDataCacheMocks.getTeamsSummaryBootstrapCacheKey
 }));
 
 vi.mock('./adapters/legacyAuthProfileRest', () => profileRestMocks);
@@ -142,9 +161,11 @@ vi.mock('./logger', () => ({
   })
 }));
 
+import { loadLegacyAuthEmail } from './adapters/legacyAuth';
 import { signInWithPopup, signInWithRedirect } from './firebaseAuthRuntime';
 import { Capacitor } from '@capacitor/core';
 import {
+  clearPendingInvite,
   classifyAuthConnectivity,
   describeAuthError,
   ensureNativeWebViewAuthSession,
@@ -156,12 +177,14 @@ import {
   observeFirebaseUser,
   reloadCurrentUser,
   readPendingInvite,
+  rememberPendingInvite,
   redeemInviteForUser,
   revokeCurrentAppleAuthorizationForDeletion,
   resendVerificationEmail,
   sendResetEmail,
   signInWithEmail,
   signInWithAppleAccount,
+  reauthenticateCurrentUserForDeletion,
   signInWithGoogleAccount,
   mapLegacyRedirectToAppRoute,
   signOut,
@@ -680,6 +703,7 @@ describe('auth email validation', () => {
 
 describe('resendVerificationEmail', () => {
   beforeEach(() => {
+    window.localStorage.clear();
     vi.clearAllMocks();
     authState.currentUser = null;
   });
@@ -690,7 +714,7 @@ describe('resendVerificationEmail', () => {
 
   it('queues the verification email through the Resend-backed callable', async () => {
     const reload = vi.fn().mockResolvedValue(undefined);
-    authState.currentUser = { reload, email: 'coach@allplays.ai' } as any;
+    authState.currentUser = { uid: 'coach', reload, email: 'coach@allplays.ai' } as any;
     legacyAuthEmailMocks.queueCurrentUserVerificationEmail.mockResolvedValue({ queued: true });
 
     await resendVerificationEmail();
@@ -699,13 +723,110 @@ describe('resendVerificationEmail', () => {
     expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).toHaveBeenCalledWith();
   });
 
+  it('carries only the signed-in account’s pending invite and preserves safe destinations (#5200)', async () => {
+    authState.currentUser = { uid: 'parent', reload: vi.fn() } as any;
+    rememberPendingInvite('ABCDEFGH', 'parent_invite', 'parent');
+    const queue = legacyAuthEmailMocks.queueCurrentUserVerificationEmail;
+
+    await resendVerificationEmail();
+    expect(queue).toHaveBeenLastCalledWith('', '/accept-invite?code=ABCDEFGH&type=parent');
+    await resendVerificationEmail('/schedule?teamId=team-1');
+    expect(queue).toHaveBeenLastCalledWith('', '/accept-invite?code=ABCDEFGH&type=parent&next=%2Fschedule%3FteamId%3Dteam-1');
+
+    authState.currentUser = { uid: 'other', reload: vi.fn() } as any;
+    expect(readPendingInvite('other').code).toBe('');
+    await resendVerificationEmail('/teams');
+    expect(queue).toHaveBeenLastCalledWith('', '/teams');
+    await resendVerificationEmail('/accept-invite?code=ABCDEFGH&type=parent');
+    expect(queue).toHaveBeenLastCalledWith();
+    clearPendingInvite();
+  });
+
+  it('does not infer ownership from legacy, unbound or replaced browser data', async () => {
+    authState.currentUser = { uid: 'parent', reload: vi.fn() } as any;
+    const queue = legacyAuthEmailMocks.queueCurrentUserVerificationEmail;
+    window.localStorage.setItem('inviteCode', 'OLD12345');
+    await resendVerificationEmail();
+    expect(queue).toHaveBeenLastCalledWith();
+    rememberPendingInvite('ABCDEFGH', 'parent');
+    await resendVerificationEmail();
+    expect(queue).toHaveBeenLastCalledWith();
+    rememberPendingInvite('ABCDEFGH', 'parent', 'parent');
+    window.localStorage.setItem('allplays-app-pending-invite-code', 'OTHER123');
+    await resendVerificationEmail();
+    expect(queue).toHaveBeenLastCalledWith();
+    clearPendingInvite();
+  });
+
+  it.each(['reload', 'adapter'] as const)('rechecks the invite after async %s work', async (stage) => {
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    if (stage === 'adapter') {
+      vi.mocked(loadLegacyAuthEmail).mockImplementationOnce(async () => {
+        await blocked;
+        return legacyAuthEmailMocks;
+      });
+    }
+    authState.currentUser = { uid: 'parent', reload: stage === 'reload' ? () => blocked : vi.fn() } as any;
+    rememberPendingInvite('ABCDEFGH', 'parent', 'parent');
+    const pending = resendVerificationEmail('/teams');
+    await Promise.resolve();
+    rememberPendingInvite('NEWCODE1', 'household', 'parent');
+    release();
+    await pending;
+    const queue = legacyAuthEmailMocks.queueCurrentUserVerificationEmail;
+    expect(queue).toHaveBeenLastCalledWith('', '/teams');
+
+    await resendVerificationEmail();
+    expect(queue).toHaveBeenLastCalledWith('', '/accept-invite?code=NEWCODE1&type=household');
+  });
+
+  it.each(['clear', 'account switch'] as const)('handles %s while loading the mail adapter', async (change) => {
+    let release!: () => void;
+    const loading = new Promise<void>((resolve) => { release = resolve; });
+    vi.mocked(loadLegacyAuthEmail).mockImplementationOnce(async () => {
+      await loading;
+      return legacyAuthEmailMocks;
+    });
+    authState.currentUser = { uid: 'parent' } as any;
+    rememberPendingInvite('ABCDEFGH', 'parent', 'parent');
+    const pending = resendVerificationEmail('/teams');
+    await Promise.resolve();
+    if (change === 'clear') {
+      clearPendingInvite();
+      release();
+      await pending;
+      expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).toHaveBeenCalledWith('', '/teams');
+    } else {
+      authState.currentUser = { uid: 'other' } as any;
+      release();
+      await expect(pending).rejects.toThrow('The signed-in account changed.');
+      expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).not.toHaveBeenCalled();
+    }
+  });
+
+  it('does not send the original account’s invite after a switch during reload', async () => {
+    rememberPendingInvite('ABCDEFGH', 'parent', 'parent');
+    authState.currentUser = {
+      uid: 'parent',
+      reload: async () => {
+        authState.currentUser = { uid: 'other' } as any;
+      }
+    } as any;
+    await expect(resendVerificationEmail()).rejects.toThrow();
+    expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).not.toHaveBeenCalled();
+    clearPendingInvite();
+  });
+
   it.each([
     ['static Diamond viewer', '/live-game-diamond-v2.html?teamId=team%2Fone&gameId=game+one&replay=true'],
     ['family fee', '/parent-tools/fees?teamId=team-1&batchId=batch-1&recipientId=recipient-1'],
     ['schedule', '/schedule?teamId=team-1&eventId=event-1']
   ])('preserves a validated %s next when resending verification', async (_label, nextRoute) => {
     const reload = vi.fn().mockResolvedValue(undefined);
-    authState.currentUser = { reload, email: 'coach@allplays.ai' } as any;
+    authState.currentUser = { uid: 'coach', reload, email: 'coach@allplays.ai' } as any;
     legacyAuthEmailMocks.queueCurrentUserVerificationEmail.mockResolvedValue({ queued: true });
 
     await resendVerificationEmail(nextRoute);
@@ -717,7 +838,7 @@ describe('resendVerificationEmail', () => {
     'drops an unsafe verification next route before queueing: %s',
     async (unsafeRoute) => {
       const reload = vi.fn().mockResolvedValue(undefined);
-      authState.currentUser = { reload, email: 'coach@allplays.ai' } as any;
+      authState.currentUser = { uid: 'coach', reload, email: 'coach@allplays.ai' } as any;
       legacyAuthEmailMocks.queueCurrentUserVerificationEmail.mockResolvedValue({ queued: true });
 
       await resendVerificationEmail(unsafeRoute);
@@ -768,6 +889,14 @@ describe('hydrateFirebaseUser', () => {
       coachOf: ['team-1']
     });
     legacyAuthMocks.listMyParentMembershipRequests.mockResolvedValue([]);
+    legacyAuthMocks.readUserProfile.mockReset().mockImplementation(async (uid) => ({
+      value: await legacyAuthMocks.getUserProfile(uid),
+      serverConfirmed: true
+    }));
+    legacyAuthMocks.readMyParentMembershipRequests.mockReset().mockImplementation(async (uid) => ({
+      value: await legacyAuthMocks.listMyParentMembershipRequests(uid),
+      serverConfirmed: true
+    }));
     legacyAuthMocks.getUserTeams.mockResolvedValue([]);
     profileRestMocks.loadAuthProfileViaRest.mockResolvedValue(null);
     parentMembershipMocks.mergeApprovedParentMembershipRequests.mockReturnValue({
@@ -1062,6 +1191,125 @@ describe('hydrateFirebaseUser', () => {
     );
   });
 
+  it.each(['approved', 'empty', 'pending-only', 'rejected', 'merge failed'] as const)(
+    'hands off a late %s membership result through the real auth hook',
+    async (outcome) => {
+      vi.useFakeTimers();
+      vi.mocked(Capacitor.isNativePlatform).mockReturnValueOnce(false);
+      authObserverMocks.onAuthStateChanged.mockImplementationOnce((_auth, observe) => {
+        observe({ uid: 'user-1' });
+        return vi.fn();
+      });
+      let resolveMembership!: (value: unknown[]) => void;
+      let rejectMembership!: (reason: Error) => void;
+      let resolveTeams!: (value: unknown[]) => void;
+      legacyAuthMocks.listMyParentMembershipRequests.mockImplementation(() => new Promise((resolve, reject) => {
+        resolveMembership = resolve;
+        rejectMembership = reject;
+      }));
+      legacyAuthMocks.getUserTeams.mockImplementation(() => new Promise((resolve) => { resolveTeams = resolve; }));
+      const parentOf = [{ teamId: 'team-2', playerId: 'player-1' }];
+      if (outcome === 'approved') {
+        parentMembershipMocks.mergeApprovedParentMembershipRequests.mockReturnValue({
+          changed: true, userUpdate: { parentOf }
+        });
+      } else if (outcome === 'merge failed') {
+        parentMembershipMocks.mergeApprovedParentMembershipRequests.mockImplementation(() => {
+          throw new Error('merge unavailable');
+        });
+      }
+      const { result } = renderHook(() => useAuth());
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+      expect(result.current).toMatchObject({ loading: false, parentLinkStatus: 'pending' });
+
+      await act(async () => { resolveTeams([{ id: 'team-owned' }]); });
+      expect(result.current.user?.coachOf).toEqual(['team-1', 'team-owned']);
+      expect(result.current.parentLinkStatus).toBe('pending');
+
+      await act(async () => {
+        if (outcome === 'rejected') rejectMembership(new Error('offline'));
+        else resolveMembership(outcome === 'empty' || outcome === 'merge failed' ? [] : [
+          { status: outcome === 'approved' ? 'approved' : 'pending', ...parentOf[0] }
+        ]);
+      });
+      expect(result.current).toMatchObject({
+        parentLinkStatus: outcome === 'rejected' || outcome === 'merge failed' ? 'failed' : 'ready',
+        user: { parentOf: outcome === 'approved' ? parentOf : [], coachOf: ['team-1', 'team-owned'] }
+      });
+      expect(result.current.profile).not.toHaveProperty('parentLinkStatus');
+      if (outcome === 'approved') {
+        expect(legacyAuthMocks.updateUserProfile).toHaveBeenCalledExactlyOnceWith('user-1', { parentOf });
+      } else {
+        expect(legacyAuthMocks.updateUserProfile).not.toHaveBeenCalled();
+      }
+    }
+  );
+
+  it.each([true, false])('only a successful profile fallback confirms empty (REST success: %s)', async (restSuccess) => {
+    legacyAuthMocks.getUserProfile.mockRejectedValue(new Error('SDK unavailable'));
+    if (restSuccess) profileRestMocks.loadAuthProfileViaRest.mockResolvedValue(null);
+    else profileRestMocks.loadAuthProfileViaRest.mockRejectedValue(new Error('REST unavailable'));
+    const hydrated = await hydrateFirebaseUser({ uid: 'user-1' });
+    expect(hydrated.parentLinkStatus).toBe(restSuccess ? 'ready' : 'failed');
+    expect(hydrated.user.parentOf).toEqual([]);
+  });
+
+  it.each(['membership', 'profile'] as const)(
+    'offers recovery on an online cache-only %s read and publishes links on retry',
+    async (cachedRead) => {
+      vi.mocked(Capacitor.isNativePlatform).mockReturnValueOnce(false).mockReturnValueOnce(false);
+      const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(true);
+      try {
+        const currentUser = { uid: 'user-1' };
+        const observeCurrentUser = (_auth: unknown, observe: (user: typeof currentUser) => void) => {
+          observe(currentUser);
+          return vi.fn();
+        };
+        authObserverMocks.onAuthStateChanged
+          .mockImplementationOnce(observeCurrentUser)
+          .mockImplementationOnce(observeCurrentUser);
+        if (cachedRead === 'membership') {
+          legacyAuthMocks.readMyParentMembershipRequests.mockResolvedValueOnce({ value: [], serverConfirmed: false });
+        } else {
+          legacyAuthMocks.readUserProfile.mockResolvedValueOnce({ value: null, serverConfirmed: false });
+        }
+        const { result } = renderHook(() => useAuth());
+        await act(async () => {});
+        expect(result.current.loading).toBe(false);
+        expect(result.current).toMatchObject({ parentLinkStatus: 'failed', user: { parentOf: [] } });
+
+        const parentOf = [{ teamId: 'team-2', playerId: 'player-1' }];
+        const requests = [{ status: 'approved', ...parentOf[0] }];
+        legacyAuthMocks.listMyParentMembershipRequests.mockResolvedValueOnce(requests);
+        parentMembershipMocks.mergeApprovedParentMembershipRequests.mockReturnValueOnce({
+          changed: true, userUpdate: { parentOf }
+        });
+        await act(async () => { await result.current.refresh(); });
+
+        expect(parentMembershipMocks.mergeApprovedParentMembershipRequests).toHaveBeenLastCalledWith(
+          expect.any(Object), requests
+        );
+        expect(result.current).toMatchObject({ parentLinkStatus: 'ready', user: { parentOf } });
+      } finally {
+        online.mockRestore();
+      }
+    }
+  );
+
+  it('keeps approved links from a cached membership result', async () => {
+    const parentOf = [{ teamId: 'team-2', playerId: 'player-1' }];
+    legacyAuthMocks.readMyParentMembershipRequests.mockResolvedValueOnce({
+      value: [{ status: 'approved', ...parentOf[0] }],
+      serverConfirmed: false
+    });
+    parentMembershipMocks.mergeApprovedParentMembershipRequests.mockReturnValueOnce({
+      changed: true, userUpdate: { parentOf }
+    });
+    await expect(hydrateFirebaseUser({ uid: 'user-1' })).resolves.toMatchObject({
+      parentLinkStatus: 'ready', user: { parentOf }
+    });
+  });
+
   it('publishes an approved membership that succeeds after the access deadline', async () => {
     vi.useFakeTimers();
     let resolveMembershipRequests: ((value: unknown[]) => void) | undefined;
@@ -1190,6 +1438,11 @@ describe('signUpWithEmail', () => {
     window.localStorage.clear();
   });
 
+  afterEach(() => {
+    authState.currentUser = null;
+    window.localStorage.clear();
+  });
+
   it('normalizes signup input and delegates to the shared access-code redemption flow', async () => {
     await signUpWithEmail(' Player@Example.COM ', 'secret1', ' 85nsbz7k ');
 
@@ -1274,6 +1527,7 @@ describe('signUpWithEmail', () => {
   it('passes a validated family-fee route through the web verification-email handoff', async () => {
     const familyFeeRoute = '/parent-tools/fees?teamId=team-1&batchId=batch-1&recipientId=recipient-1';
     vi.mocked(Capacitor.isNativePlatform).mockReturnValue(false);
+    authState.currentUser = { uid: 'new-user' } as any;
     legacySignupFlowMocks.executeEmailPasswordSignup.mockImplementation(async (options: any) => {
       await options.dependencies.sendVerificationEmail();
       return { user: { uid: 'new-user', email: 'player@example.com' } };
@@ -1282,6 +1536,72 @@ describe('signUpWithEmail', () => {
     await signUpWithEmail('player@example.com', 'secret1', '85NSBZ7K', familyFeeRoute);
 
     expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).toHaveBeenCalledWith('', familyFeeRoute);
+  });
+
+  it('does not attach a previous invite to an ordinary signup, even when the code matches', async () => {
+    vi.mocked(Capacitor.isNativePlatform).mockReturnValue(false);
+    authState.currentUser = { uid: 'new-user' } as any;
+    rememberPendingInvite('ABCDEFGH', 'parent', 'previous');
+    legacySignupFlowMocks.executeEmailPasswordSignup.mockImplementation(async (options: any) => {
+      await options.dependencies.sendVerificationEmail();
+      return { user: { uid: 'new-user' } };
+    });
+
+    await signUpWithEmail('parent@example.com', 'secret1', 'ABCDEFGH', '/teams');
+    expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).toHaveBeenCalledWith('', '/teams');
+  });
+
+  it.each([false, true])('carries the actual deferred signup invite through send and resend (native: %s)', async (native) => {
+    vi.mocked(Capacitor.isNativePlatform).mockReturnValue(native);
+    const user = { uid: 'new-user', email: 'parent@example.com' };
+    const pendingFamilyInvite = { code: 'ABCDEFGH', type: 'parent' };
+    if (native) {
+      window.localStorage.setItem('allplays-native-auth-session', JSON.stringify({ ...user, provider: 'native-plugin' }));
+      nativeAuthenticationMocks.getCurrentUser.mockResolvedValue({ user });
+      nativeAuthenticationMocks.getIdToken.mockResolvedValue({ token: 'native-signup-id-token' });
+    } else {
+      authState.currentUser = user as any;
+    }
+    legacySignupFlowMocks.executeEmailPasswordSignup.mockImplementation(async (options: any) => {
+      window.localStorage.setItem('allplays-app-pending-invite-code', 'OTHER123');
+      await options.dependencies.sendVerificationEmail();
+      return { user, pendingFamilyInvite };
+    });
+
+    await signUpWithEmail(user.email, 'secret1', 'ABCDEFGH', '/accept-invite?code=OTHER123');
+    await resendVerificationEmail();
+    const queue = legacyAuthEmailMocks.queueCurrentUserVerificationEmail;
+    expect(queue).toHaveBeenCalledTimes(2);
+    for (const args of queue.mock.calls) {
+      expect(args).toEqual([native ? 'native-signup-id-token' : '', '/accept-invite?code=ABCDEFGH&type=parent']);
+    }
+  });
+
+  it('does not queue a signup invite for a different current user', async () => {
+    vi.mocked(Capacitor.isNativePlatform).mockReturnValue(false);
+    authState.currentUser = { uid: 'other' } as any;
+    legacySignupFlowMocks.executeEmailPasswordSignup.mockImplementation(async (options: any) => {
+      await options.dependencies.sendVerificationEmail();
+      return { user: { uid: 'new-user' }, pendingFamilyInvite: { code: 'ABCDEFGH', type: 'parent' } };
+    });
+    await signUpWithEmail('parent@example.com', 'secret1', 'ABCDEFGH');
+    expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).not.toHaveBeenCalled();
+  });
+
+  it('keeps a completed signup retryable when delivery fails', async () => {
+    vi.mocked(Capacitor.isNativePlatform).mockReturnValue(false);
+    const user = { uid: 'new-user' };
+    authState.currentUser = user as any;
+    legacySignupFlowMocks.executeEmailPasswordSignup.mockImplementation(async (options: any) => {
+      await options.dependencies.sendVerificationEmail();
+      return { user, pendingFamilyInvite: { code: 'ABCDEFGH', type: 'parent' } };
+    });
+    const queue = legacyAuthEmailMocks.queueCurrentUserVerificationEmail;
+    queue.mockRejectedValueOnce(new Error('Unavailable'));
+    await expect(signUpWithEmail('parent@example.com', 'secret1', 'ABCDEFGH')).resolves.toMatchObject({ user });
+    await resendVerificationEmail();
+    expect(queue).toHaveBeenCalledTimes(2);
+    expect(queue).toHaveBeenLastCalledWith('', '/accept-invite?code=ABCDEFGH&type=parent');
   });
 
   it('drops an unsafe next route from native signup verification email delivery', async () => {
@@ -1385,6 +1705,16 @@ describe('signInWithGoogleAccount invite redemption', () => {
     } as any);
   }
 
+  it('does not adopt an abandoned redirect code on a fresh provider sign-in', async () => {
+    window.sessionStorage.setItem('pendingActivationCode', 'OLD12345');
+    mockExistingGoogleUser('member@example.com');
+    authState.currentUser = { uid: 'existing-google-user' } as any;
+    legacyInviteFlowMocks.processInvite.mockRejectedValue({ details: { reason: 'email-verification-required', inviteType: 'parent' } });
+    await signInWithGoogleAccount();
+    expect(legacyInviteFlowMocks.processInvite).not.toHaveBeenCalled();
+    expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).not.toHaveBeenCalled();
+  });
+
   it('applies a join code when Google returns an existing authenticated account', async () => {
     mockExistingGoogleUser('member@example.com');
 
@@ -1442,6 +1772,7 @@ describe('signInWithGoogleAccount invite redemption', () => {
       })
     );
     expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).toHaveBeenCalledTimes(1);
+    expect(legacyAuthEmailMocks.queueCurrentUserVerificationEmail).toHaveBeenCalledWith('', `/accept-invite?code=CANON123&type=${type}`);
     expect(user.delete).not.toHaveBeenCalled();
     expect(webAuthRuntimeMocks.signOut).not.toHaveBeenCalled();
     expect(legacyAuthMocks.rollbackParentInviteRedemption).not.toHaveBeenCalled();
@@ -1450,6 +1781,7 @@ describe('signInWithGoogleAccount invite redemption', () => {
   });
 
   it.each([false, true])('uses the current friend recipient verification state (%s) before calling the backend', async (emailVerified) => {
+    appDataCacheMocks.invalidateCachedAppData.mockClear();
     authState.currentUser = {
       uid: 'existing-user',
       email: 'recipient@example.com',
@@ -1467,9 +1799,14 @@ describe('signInWithGoogleAccount invite redemption', () => {
     if (emailVerified) {
       await expect(redemption).resolves.toEqual({ success: true });
       expect(legacyAuthMocks.redeemFriendInvite).toHaveBeenCalledWith('existing-user', 'FRIEND12', 'recipient@example.com');
+      expect(appDataCacheMocks.invalidateCachedAppData).toHaveBeenCalledWith('parent-schedule-scope:existing-user');
+      expect(appDataCacheMocks.invalidateCachedAppData).toHaveBeenCalledWith('teams-summary-bootstrap:existing-user');
+      expect(appDataCacheMocks.invalidateCachedAppData).toHaveBeenCalledWith('app-schedule-summary:existing-user');
+      expect(appDataCacheMocks.invalidateCachedAppData).toHaveBeenCalledWith('home-secondary:existing-user');
     } else {
       await expect(redemption).rejects.toMatchObject({ details: { reason: 'email-verification-required' } });
       expect(legacyAuthMocks.redeemFriendInvite).not.toHaveBeenCalled();
+      expect(appDataCacheMocks.invalidateCachedAppData).not.toHaveBeenCalled();
     }
   });
 
@@ -1657,6 +1994,76 @@ describe('signInWithGoogleAccount invite redemption', () => {
     expect(legacyAuthMocks.rollbackParentInviteRedemption).not.toHaveBeenCalled();
     expect(deleteUser).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ['auth/popup-closed-by-user', 'ACT12345'],
+    ['auth/popup-closed-by-user', null],
+    ['auth/cancelled-popup-request', 'ACT12345'],
+    ['auth/cancelled-popup-request', null]
+  ])('rejects %s without redirect or invite redemption (code: %s)', async (code, activationCode) => {
+    const popupError = Object.assign(new Error('Popup ended'), { code });
+    signInWithPopupMock.mockRejectedValue(popupError);
+
+    await expect(signInWithGoogleAccount(activationCode)).rejects.toBe(popupError);
+
+    expect(describeAuthError(popupError)).toBe('Google sign-in was cancelled.');
+    expect(signInWithRedirectMock).not.toHaveBeenCalled();
+    expect(legacyAuthMocks.validateAccessCode).not.toHaveBeenCalled();
+    expect(legacyAuthMocks.redeemParentInvite).not.toHaveBeenCalled();
+    expect(window.sessionStorage.getItem('pendingActivationCode')).toBeNull();
+  });
+
+  it.each(['ACT12345', null])('preserves existing invite handling for unrelated popup failures (code: %s)', async (activationCode) => {
+    const popupError = Object.assign(new Error('Network failure'), { code: 'auth/network-request-failed' });
+    signInWithPopupMock.mockRejectedValue(popupError);
+
+    await expect(signInWithGoogleAccount(activationCode)).rejects.toBe(popupError);
+
+    expect(signInWithRedirectMock).not.toHaveBeenCalled();
+    expect(window.sessionStorage.getItem('pendingActivationCode')).toBe(activationCode);
+  });
+
+  it('leaves the newer attempt’s activation code in place when an older popup is cancelled', async () => {
+    const popupError = Object.assign(new Error('Popup superseded'), { code: 'auth/cancelled-popup-request' });
+    let rejectFirst!: (error: Error) => void;
+    signInWithPopupMock
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectFirst = reject; }))
+      .mockRejectedValueOnce(Object.assign(new Error('Popup blocked'), { code: 'auth/popup-blocked' }));
+    signInWithRedirectMock.mockResolvedValue(undefined);
+
+    const first = signInWithGoogleAccount('ACT12345');
+    await expect(signInWithGoogleAccount('ACT12345')).resolves.toBeNull();
+    rejectFirst(popupError);
+    await expect(first).rejects.toBe(popupError);
+
+    expect(window.sessionStorage.getItem('pendingActivationCode')).toBe('ACT12345');
+  });
+
+  it.each(['auth/popup-closed-by-user', 'auth/cancelled-popup-request'])(
+    'rejects Google account deletion reauthentication on %s',
+    async (code) => {
+      const popupError = Object.assign(new Error('Popup ended'), { code });
+      signInWithPopupMock.mockRejectedValue(popupError);
+
+      await expect(reauthenticateCurrentUserForDeletion('google')).rejects.toBe(popupError);
+
+      expect(signInWithRedirectMock).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(['auth/popup-blocked', 'auth/operation-not-supported-in-this-environment'])(
+    'falls back to signInWithRedirect when Google popup fails with %s',
+    async (code) => {
+      const popupError = Object.assign(new Error(`Popup unavailable (${code})`), { code });
+      signInWithPopupMock.mockRejectedValue(popupError);
+      signInWithRedirectMock.mockResolvedValue(undefined);
+
+      await expect(signInWithGoogleAccount('ACT12345')).resolves.toBeNull();
+
+      expect(signInWithRedirectMock).toHaveBeenCalledOnce();
+      expect(window.sessionStorage.getItem('pendingActivationCode')).toBe('ACT12345');
+    }
+  );
 });
 
 function installTestLocalStorage() {
