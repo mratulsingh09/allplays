@@ -367,8 +367,8 @@
             listFamilyShareTokens,
             revokeFamilyShareToken,
             updateFamilyShareTokenCalendars
-        } from './js/db.js?v=4433225';
-        import { renderHeader, renderFooter, escapeHtml, fetchAndParseCalendar, extractOpponent, isPracticeEvent, expandRecurrence, getCalendarEventTrackingId, isTrackedCalendarEvent } from './js/utils.js?v=443401';
+        } from './js/db.js?v=4433226';
+        import { renderHeader, renderFooter, escapeHtml, fetchAndParseCalendar, extractOpponent, isPracticeEvent, expandRecurrence, getCalendarEventTrackingId, isTrackedCalendarEvent } from './js/utils.js?v=443402';
         import {
             getIncentiveRules,
             saveIncentiveRule as saveIncentiveRuleFn,
@@ -385,12 +385,12 @@
             renderRuleBuilder,
             getCapSetting,
             saveCapSetting as saveCapSettingFn,
-        } from './js/parent-incentives.js?v=11';
-        import { functions, httpsCallable } from './js/firebase.js?v=4433197';
-        import { auth, onAuthStateChanged } from './js/firebase.js?v=4433197';
-        import { createPacketEligibility, getConfirmedPacketProfile, getParentPracticePacketCompletion, validPacketId } from './js/parent-packet-completion.js?v=2';
-        import { requireAuth, checkAuth } from './js/auth.js?v=4433230';
-        import { assertCompletePlayerStatEvidence, loadCompletePlayerStatsForGames } from './js/diamond-legacy-game-context.js?v=3';
+        } from './js/parent-incentives.js?v=12';
+        import { functions, httpsCallable } from './js/firebase.js?v=4433198';
+        import { auth, onAuthStateChanged } from './js/firebase.js?v=4433198';
+        import { createPacketEligibility, getConfirmedPacketProfile, getParentPracticePacketCompletion, validPacketId } from './js/parent-packet-completion.js?v=3';
+        import { requireAuth, checkAuth } from './js/auth.js?v=4433231';
+        import { assertCompletePlayerStatEvidence, loadCompletePlayerStatsForGames } from './js/diamond-legacy-game-context.js?v=4';
         import { hasReplayVideoEvidence, resolveScheduleWatchCta } from './js/schedule-watch-cta.js?v=4';
         import {
             resolvePracticePacketSessionIdForEvent as resolvePracticePacketSessionIdForEventBase,
@@ -406,8 +406,8 @@
         import { resolveSelectedRideChildId, getRideOfferUiState, createRideRequestHandlers } from './js/parent-dashboard-rideshare-controls.js?v=4';
         import { applyRsvpHydration } from './js/rsvp-hydration.js?v=1';
         import { handleParentTeamFeeCheckoutClick, renderParentTeamFees } from './js/parent-dashboard-fees.js?v=8';
-        import { initiateTeamFeeCheckout } from './js/stripe-service.js?v=10';
-        import { renderFamilyPlanSection } from './js/family-plan.js?v=18';
+        import { initiateTeamFeeCheckout } from './js/stripe-service.js?v=11';
+        import { renderFamilyPlanSection } from './js/family-plan.js?v=19';
         import { buildAppJoinUrl } from './js/join-code.js?v=3';
         import { buildAvailabilityNoteRows, formatAvailabilityCutoff, isAvailabilityLocked, normalizeAvailabilityPreferences } from './js/availability-preferences.js?v=1';
 

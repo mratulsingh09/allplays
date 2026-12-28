@@ -6,7 +6,7 @@ const getRedirectResultMock = vi.fn();
 const validateAccessCodeMock = vi.fn();
 const markAccessCodeAsUsedMock = vi.fn();
 
-vi.mock('../../js/firebase.js?v=4433197', () => ({
+vi.mock('../../js/firebase.js?v=4433198', () => ({
     auth: { currentUser: null },
     signInWithEmailAndPassword: vi.fn(),
     createUserWithEmailAndPassword: vi.fn(),
@@ -24,7 +24,7 @@ vi.mock('../../js/firebase.js?v=4433197', () => ({
     updatePassword: vi.fn()
 }));
 
-vi.mock('../../js/db.js?v=4433225', () => ({
+vi.mock('../../js/db.js?v=4433226', () => ({
     validateAccessCode: validateAccessCodeMock,
     markAccessCodeAsUsed: markAccessCodeAsUsedMock,
     updateUserProfile: vi.fn(),
@@ -45,7 +45,7 @@ vi.mock('../../js/signup-flow.js?v=16', () => ({
     executeEmailPasswordSignup: vi.fn()
 }));
 
-vi.mock('../../js/admin-invite.js?v=14', () => ({
+vi.mock('../../js/admin-invite.js?v=15', () => ({
     redeemAdminInviteAcceptance: vi.fn(),
     redeemAdminInviteAtomically: vi.fn()
 }));

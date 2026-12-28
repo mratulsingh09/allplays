@@ -37,7 +37,7 @@ vi.mock('../../js/vendor/firebase-auth.js', () => ({
     applyActionCode: vi.fn()
 }));
 
-vi.mock('../../js/vendor/firebase-firestore.js', () => ({
+const mockFirestore = () => ({
     initializeFirestore: firestoreMocks.initializeFirestore,
     getFirestore: firestoreMocks.getFirestore,
     memoryLocalCache: firestoreMocks.memoryLocalCache,
@@ -68,7 +68,9 @@ vi.mock('../../js/vendor/firebase-firestore.js', () => ({
     documentId: vi.fn(),
     writeBatch: vi.fn(),
     runTransaction: vi.fn()
-}));
+});
+
+vi.mock('../../js/vendor/firebase-firestore.js', () => mockFirestore());
 
 vi.mock('../../js/vendor/firebase-storage.js', () => ({
     getStorage: vi.fn(() => ({ kind: 'storage' })),
@@ -115,15 +117,17 @@ describe('firebase firestore initialization', () => {
             kind: 'persistentMultipleTabManager'
         }));
         delete globalThis.__allplaysFirebaseDb;
+        delete globalThis[Symbol.for('allplays.firebaseReadTransport.v1')];
     });
 
     afterEach(() => {
         vi.unstubAllGlobals();
+        delete globalThis[Symbol.for('allplays.firebaseReadTransport.v1')];
     });
 
     async function loadFirebaseForWindow(windowValue) {
         vi.stubGlobal('window', windowValue);
-        return import('../../js/firebase.js?v=4433197');
+        return import('../../js/firebase.js?v=4433198');
     }
 
     it.each([
@@ -190,6 +194,35 @@ describe('firebase firestore initialization', () => {
         expect(firestoreMocks.initializeFirestore).not.toHaveBeenCalled();
         expect(firestoreMocks.memoryLocalCache).not.toHaveBeenCalled();
         expect(firestoreMocks.persistentLocalCache).not.toHaveBeenCalled();
+    });
+
+    it('keeps read operations and auth with the SDK copy that owns the shared Firestore', async () => {
+        const browser = { location: { protocol: 'https:', hostname: 'allplays.ai' } };
+        const owner = await loadFirebaseForWindow(browser);
+        const ownerTransport = owner.firebaseReadTransport;
+        expect(ownerTransport).toEqual({
+            db: owner.db,
+            doc: owner.doc,
+            onSnapshot: owner.onSnapshot,
+            auth: owner.auth,
+            onAuthStateChanged: owner.onAuthStateChanged
+        });
+
+        vi.resetModules();
+        vi.doMock('../../js/vendor/firebase-firestore.js', () => ({
+            ...mockFirestore(),
+            doc: vi.fn(() => { throw new Error('Firestore belongs to a different SDK copy'); }),
+            onSnapshot: vi.fn()
+        }));
+        try {
+            const other = await loadFirebaseForWindow(browser);
+            expect(other.db).toBe(owner.db);
+            expect(other.doc).not.toBe(owner.doc);
+            expect(other.auth).not.toBe(owner.auth);
+            expect(other.firebaseReadTransport).toBe(ownerTransport);
+        } finally {
+            vi.doMock('../../js/vendor/firebase-firestore.js', () => mockFirestore());
+        }
     });
 
     it('falls back to getFirestore when initializeFirestore was already called elsewhere', async () => {

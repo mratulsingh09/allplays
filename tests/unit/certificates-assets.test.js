@@ -9,7 +9,7 @@ const mocks = vi.hoisted(() => ({
     ref: vi.fn()
 }));
 
-vi.mock('../../js/firebase.js?v=4433197', () => ({
+vi.mock('../../js/firebase.js?v=4433198', () => ({
     db: {},
     auth: { currentUser: { uid: 'user-1' } },
     storage: { name: 'primary-storage' },

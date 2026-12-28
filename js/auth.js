@@ -11,17 +11,17 @@ import {
     isSignInWithEmailLink,
     signInWithEmailLink,
     updatePassword
-} from './firebase.js?v=4433197';
-import { validateAccessCode, markAccessCodeAsUsed, updateUserProfile, redeemParentInvite, redeemHouseholdInvite, redeemCoParentInvite, redeemFriendInvite, rollbackParentInviteRedemption, getUserProfile, getUserTeams, getTeam, listMyParentMembershipRequests, normalizeParentScopeLinks } from './db.js?v=4433225';
+} from './firebase.js?v=4433198';
+import { validateAccessCode, markAccessCodeAsUsed, updateUserProfile, redeemParentInvite, redeemHouseholdInvite, redeemCoParentInvite, redeemFriendInvite, rollbackParentInviteRedemption, getUserProfile, getUserTeams, getTeam, listMyParentMembershipRequests, normalizeParentScopeLinks } from './db.js?v=4433226';
 import { executeEmailPasswordSignup } from './signup-flow.js?v=16';
-import { redeemAdminInviteAcceptance, redeemAdminInviteAtomically } from './admin-invite.js?v=14';
+import { redeemAdminInviteAcceptance, redeemAdminInviteAtomically } from './admin-invite.js?v=15';
 import { mergeApprovedParentMembershipRequests } from './parent-membership-utils.js?v=3';
 import { createInviteProcessor } from './accept-invite-flow.js?v=443316';
 import {
     queueCurrentUserVerificationEmail,
     queueInviteSignInEmail,
     queuePasswordResetEmail
-} from './auth-email.js?v=10';
+} from './auth-email.js?v=11';
 import { loadAuthProfileViaRest } from './auth-profile-rest.js?v=2';
 import { raceFirstSuccessfulRead } from './hedged-read.js?v=1';
 import {

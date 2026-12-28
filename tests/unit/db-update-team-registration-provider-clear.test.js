@@ -4,7 +4,7 @@ const updateDoc = vi.fn();
 const deleteField = vi.fn(() => '__DELETE_FIELD__');
 const doc = vi.fn((database, ...segments) => ({ database, path: segments.join('/') }));
 
-vi.mock('../../js/firebase.js?v=4433197', () => ({
+vi.mock('../../js/firebase.js?v=4433198', () => ({
     db: { name: 'mock-db' },
     auth: {},
     storage: {},

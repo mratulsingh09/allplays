@@ -1,4 +1,4 @@
-import { functions, httpsCallable } from '../firebase.js?v=4433197';
+import { functions, httpsCallable } from '../firebase.js?v=4433198';
 
 export async function commitCertificateDefaults(teamId, defaults = {}) {
     if (!teamId) throw new Error('Missing team for certificate defaults');

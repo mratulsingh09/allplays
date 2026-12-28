@@ -9,7 +9,7 @@ const firebaseMocks = vi.hoisted(() => ({
     where: vi.fn((field, op, value) => ({ type: 'where', field, op, value }))
 }));
 
-vi.mock('../../js/firebase.js?v=4433197', () => ({
+vi.mock('../../js/firebase.js?v=4433198', () => ({
     db: {},
     collection: firebaseMocks.collection,
     getDocs: firebaseMocks.getDocs,

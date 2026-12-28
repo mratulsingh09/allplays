@@ -157,7 +157,7 @@ function watchBrowser(win, change) {
     };
 }
 
-export function createBrowserFeesConfigStore(win, load = () => import('./firebase.js?v=4433197')) {
+export function createBrowserFeesConfigStore(win, load = async () => (await import('./firebase.js?v=4433198')).firebaseReadTransport) {
     return createFeesConfigStore({
         watchEligibility: change => win ? watchBrowser(win, change) : () => {},
         async connect(work) {

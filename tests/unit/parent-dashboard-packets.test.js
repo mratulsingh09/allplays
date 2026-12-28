@@ -163,7 +163,7 @@ describe('parent dashboard packet completion payloads', () => {
 });
 
 const sdk = vi.hoisted(() => ({ auth: { currentUser: { uid: 'p' } }, read: vi.fn() }));
-vi.mock('../../js/firebase.js?v=4433197', () => ({ auth: sdk.auth, db: {}, doc: (_, ...parts) => parts.join('/') }));
+vi.mock('../../js/firebase.js?v=4433198', () => ({ auth: sdk.auth, db: {}, doc: (_, ...parts) => parts.join('/') }));
 vi.mock('../../js/vendor/firebase-firestore.js', () => ({ getDocFromServer: sdk.read }));
 
 describe('parent packet server confirmation', () => {

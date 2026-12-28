@@ -1,9 +1,9 @@
-import { loadReplayActionSource } from './replay-action-source.js?v=5';
+import { loadReplayActionSource } from './replay-action-source.js?v=6';
 import {
     buildReplayActionUrl, createOverlayReplayActions,
     readReplayActionRequest, resolveReplayActionRequest
-} from './live-game-overlay-actions.js?v=5';
-import { replayVideoKey, syncReplayTiming } from './replay-tap-timing.js?v=1';
+} from './live-game-overlay-actions.js?v=6';
+import { replayVideoKey, syncReplayTiming } from './replay-tap-timing.js?v=2';
 import { normalizeYouTubeReplayUrl } from './game-replay-video.js?v=3';
 import { parseOverlayParams, resolveOverlayClip, getOverlayReplayBounds, buildOverlayReplayUrl } from './live-game-overlay-clip.js?v=1';
 import { applyLiveAggregateTotals } from './live-aggregate-stats.js?v=2';
@@ -47,7 +47,7 @@ import {
     resolveSafeProfilePhotoWriteUrl
 } from './safe-image-url.js?v=1';
 import { buildGameWatchShareUrl } from './game-share-links.js?v=2';
-import { shareOrCopy } from './utils.js?v=443401';
+import { shareOrCopy } from './utils.js?v=443402';
 import { createPlayAnnouncer } from './live-game-announcer.js?v=2';
 import { DIAMOND_ENGINE, buildDiamondViewerUrl } from './diamond-scorebook-routing.js?v=2';
 import {
@@ -328,7 +328,7 @@ function usesCompactPanelLayout() {
 }
 
 function loadOverlayDatabase() {
-    return import('./db.js?v=4433225');
+    return import('./db.js?v=4433226');
 }
 
 function getTimestampMs(value) {
@@ -1445,7 +1445,7 @@ async function initializeChatComposer(database, teamId, gameId) {
 
     try {
         const [authTools, chatTools] = await Promise.all([
-            import('./auth.js?v=4433230'),
+            import('./auth.js?v=4433231'),
             import('./live-game-chat.js?v=4')
         ]);
         uiState.chatServices = {
@@ -2771,7 +2771,7 @@ async function startDemoReplayMode(params) {
         { controllableReplay: true }
     );
     uiState.videoDurationMs = 15_000;
-    const stateTools = await import('./live-game-state.js?v=73');
+    const stateTools = await import('./live-game-state.js?v=74');
     await loadReplaySnapshot({
         getLiveEvents: async () => replayEvents,
         getLiveChatHistory: async () => replayChat,
@@ -2940,8 +2940,8 @@ async function startRealMode(params) {
         const [database, videoTools, stateTools, historyTools] = await Promise.all([
             loadOverlayDatabase(),
             import('./live-game-video.js?v=443322'),
-            import('./live-game-state.js?v=73'),
-            import('./live-game-overlay-history.js?v=4')
+            import('./live-game-state.js?v=74'),
+            import('./live-game-overlay-history.js?v=5')
         ]);
         uiState.optionalTeamStatus = 'pending';
         const teamPromise = loadWithBoundedRetry(
@@ -3025,7 +3025,7 @@ async function startRealMode(params) {
                     if (projection !== replayPlaybackProjection) showVideoFallback('Checking replay access…', 'Checking replay access', true);
                     replayPlaybackProjection = projection;
                     if (!await playbackAuthReady || requestId !== uiState.videoRequestId) return false;
-                    const { resolveAuthorizedReplayPlayback } = await import('./game-replay-playback.js?v=5');
+                    const { resolveAuthorizedReplayPlayback } = await import('./game-replay-playback.js?v=6');
                     if (requestId !== uiState.videoRequestId) return false;
                     options = await resolveAuthorizedReplayPlayback({ teamId, gameId });
                     if (requestId !== uiState.videoRequestId) return false;
@@ -3056,7 +3056,7 @@ async function startRealMode(params) {
                         showReplayAccessGate({ state: 'unavailable' });
                         return true;
                     }
-                    const entitlements = await import('./team-entitlements.js?v=11');
+                    const entitlements = await import('./team-entitlements.js?v=12');
                     if (requestId !== uiState.videoRequestId) return false;
                     const gateEnabled = entitlements.isRecordedReplayTeamPassGateEnabled({
                         game: playbackGame,
@@ -3124,7 +3124,7 @@ async function startRealMode(params) {
             // Do not delay score/chat subscriptions on a video-only module.
             // Authorized playback itself waits until this observer is installed.
             playbackAuthReady = (async () => {
-                const { observeReplayPlaybackAuth, createReplayPlaybackRevalidator } = await import('./game-replay-playback.js?v=5');
+                const { observeReplayPlaybackAuth, createReplayPlaybackRevalidator } = await import('./game-replay-playback.js?v=6');
                 if (isReplay && game.hasRecordedReplay !== false && hasCompletedReplayLifecycle(game)) {
                     replayPlaybackRevalidator = createReplayPlaybackRevalidator({
                         refresh: renderVideoNow,

@@ -43,10 +43,10 @@ const authEmailMocks = vi.hoisted(() => ({
     queuePasswordResetEmail: vi.fn()
 }));
 
-vi.mock('../../js/firebase.js?v=4433197', () => firebaseMocks);
-vi.mock('../../js/db.js?v=4433225', () => dbMocks);
-vi.mock('../../js/auth-email.js?v=10', () => authEmailMocks);
-vi.mock('../../js/admin-invite.js?v=14', () => ({
+vi.mock('../../js/firebase.js?v=4433198', () => firebaseMocks);
+vi.mock('../../js/db.js?v=4433226', () => dbMocks);
+vi.mock('../../js/auth-email.js?v=11', () => authEmailMocks);
+vi.mock('../../js/admin-invite.js?v=15', () => ({
     redeemAdminInviteAcceptance: vi.fn()
 }));
 
