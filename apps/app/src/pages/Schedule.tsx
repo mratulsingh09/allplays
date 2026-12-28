@@ -1604,6 +1604,7 @@ export function Schedule({ auth }: { auth: AuthState }) {
             >
               {staffToolsRequested ? (
                 <DeferredScheduleStaffTools
+                  open={desktopStaffToolsOpen}
                   auth={auth}
                   manageableTeamOptions={manageableTeamOptions}
                   selectedTeamId={selectedTeamId}
@@ -1629,6 +1630,7 @@ export function Schedule({ auth }: { auth: AuthState }) {
             >
               {staffToolsRequested ? (
                 <DeferredScheduleStaffTools
+                  open={mobileStaffToolsOpen}
                   auth={auth}
                   manageableTeamOptions={manageableTeamOptions}
                   selectedTeamId={selectedTeamId}
@@ -1659,6 +1661,7 @@ type DeferredScheduleStaffToolsProps = {
   manageableTeamOptions: ParentScheduleTeamOption[];
   selectedTeamId: string;
   initialSection?: string;
+  open: boolean;
   onRefresh: () => Promise<unknown>;
   onStatusMessage: (message: string | null) => void;
   onClearError: () => void;

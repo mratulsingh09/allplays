@@ -147,6 +147,8 @@ My Teams may render streamed cards or the previous list while loading, but Fees 
 
 My Teams computes card totals separately from family summaries: only complete current roster and schedule reads can publish numbers, and those numbers are scoped to the current viewer and chooser load.
 
+Tournament backdate confirmation belongs to the current staff dialog, team, and account. Recheck the affected rows at confirmation, and let retired writes finish without refreshing or changing the active dialog.
+
 ## 5) Deployment and Trust Flow
 
 ```text
