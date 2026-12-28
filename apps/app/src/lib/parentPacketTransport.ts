@@ -31,6 +31,16 @@ function validFields(fields: unknown): fields is Record<string, FirestoreValue> 
   return record(fields) && !Object.hasOwnProperty.call(fields, '__proto__') && Object.values(fields).every(validValue);
 }
 
+function isFirestoreTimestamp(value: unknown) {
+  if (typeof value !== 'string') return false;
+  // Firestore responses use UTC RFC 3339 with up to nanosecond precision.
+  const match = /^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.[0-9]{1,9})?Z$/.exec(value);
+  if (!match || match[0] !== value || value.startsWith('0000')) return false;
+  const seconds = match[1] + 'Z';
+  const parsed = new Date(seconds);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString() === match[1] + '.000Z';
+}
+
 function mergeBody(data: Payload) {
   const now = { timestampValue: new Date().toISOString() };
   const fields = {
@@ -87,10 +97,13 @@ async function native(s: PacketSession, check: Check, target?: Target, data?: Pa
   if (target && (f.parentUserId?.stringValue !== s.uid || f.childId?.stringValue !== target.childId || f.status?.stringValue !== 'completed')) {
     throw Error('Invalid packet status');
   }
-  const row = decodeFirestoreFields(f);
-  if (data && (row.parentName !== data.parentName || row.childName !== data.childName || !f.completedAt?.timestampValue || !f.updatedAt?.timestampValue)) {
+  if (data && (f.parentName?.stringValue !== data.parentName ||
+    (data.childName === null ? (f.childName?.nullValue !== null && f.childName?.nullValue !== 'NULL_VALUE') :
+      f.childName?.stringValue !== data.childName) ||
+    !isFirestoreTimestamp(f.completedAt?.timestampValue) || !isFirestoreTimestamp(f.updatedAt?.timestampValue))) {
     throw Error('Unconfirmed packet write');
   }
+  const row = decodeFirestoreFields(f);
   return target ? { ...row, id } : row;
 }
 

@@ -118,6 +118,32 @@ it.each(['', '球'.repeat(300)])('snapshots merge input and retries an identical
   expect(request).toHaveBeenCalledTimes(4);
 });
 
+it.each([
+  ['childName', { bytesValue: 'AA==' }],
+  ['childName', { referenceValue: name }],
+  ['childName', { geoPointValue: { latitude: 0, longitude: 0 } }],
+  ['completedAt', { timestampValue: '0' }],
+  ['updatedAt', { timestampValue: '0' }],
+  ['updatedAt', { timestampValue: '2026-02-29T00:00:00Z' }]
+] as const)('requires a confirmed typed PATCH echo for %s (%j)', async (field, value) => {
+  request.mockImplementationOnce(async (_, init) => reply({
+    name, fields: { ...JSON.parse(init.body).fields, [field]: value }
+  }));
+  await expect(rest.write(capture(), target, input)).rejects.toThrow('Unconfirmed packet write');
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
+it('accepts a confirmed PATCH with JSON null and nanosecond precision', async () => {
+  request.mockImplementationOnce(async (_, init) => reply({
+    name, fields: {
+      ...JSON.parse(init.body).fields, childName: { nullValue: null },
+      completedAt: { timestampValue: '2024-02-29T00:00:00.123456789Z' },
+      updatedAt: { timestampValue: '2024-02-29T00:00:00Z' }
+    }
+  }));
+  await expect(rest.write(capture(), target, input)).resolves.toBeUndefined();
+});
+
 it.each(['token', 'check', 'request', 'body', 'retry', 'read', 'save'] as const)('fences late %s settlement beside fresh work', async stage => {
   for (const fail of [false, true]) {
     const s = capture(), gate = deferred<void>();

@@ -2767,6 +2767,36 @@ describe('packet session lifecycle', () => {
     expect(a.capturePacketSession('u').uid).toBe('u');
   });
 
+  it.each([
+    ['signed out', false, null],
+    ['signed out', true, null],
+    ['account changed', false, { uid: 'other' }],
+    ['account changed', true, { uid: 'other' }]
+  ] as const)('requires a fresh session after native %s (cleanup rejects: %s)', async (_event, rejects, nativeUser) => {
+    const a = await import('./authService');
+    authState.currentUser = user as never;
+    store();
+    const old = a.capturePacketSession('u');
+    let finish!: () => void;
+    const cleanup = new Promise<void>((resolve, reject) => {
+      finish = rejects ? () => reject(Error('cleanup failed')) : resolve;
+    });
+    webAuthRuntimeMocks.signOut.mockReturnValueOnce(cleanup);
+    const listener = nativeAuthenticationMocks.addListener.mock.calls.find(([event]) => event === 'authStateChange')![1];
+    listener({ user: nativeUser });
+    expect(() => a.assertPacketSession(old, true)).toThrow('Packet session changed');
+    expect(() => a.capturePacketSession('u')).toThrow('Packet session changed');
+    finish();
+    await cleanup.catch(() => undefined);
+    expect(() => a.capturePacketSession('u')).toThrow('Packet session changed');
+    const observer = authObserverMocks.onAuthStateChanged.mock.calls[0][1];
+    observer((authState.currentUser = { ...user } as never));
+    const fresh = await vi.waitFor(() => a.capturePacketSession('u'));
+    a.assertPacketSession(fresh, true);
+    await expect(a.packetToken(fresh, false, vi.fn())).resolves.toBe('sdk');
+    expect(() => a.assertPacketSession(old, true)).toThrow('Packet session changed');
+  });
+
   it('pins plugin credentials, not mutable metadata, and checks retirement after listener registration', async () => {
     const a = await import('./authService');
     store();

@@ -185,13 +185,13 @@ async function ensureNativePluginAuthStateListener() {
       if (!nativeUid || (storedUid && storedUid !== nativeUid)) {
         clearNativeAuthSession();
         clearCachedUserData();
-        void firebaseSignOut(auth).catch((error) => {
+        void signOutWebAuth(auth).catch((error) => {
           logger.warn('Unable to clear WebView authentication after a native auth change.', { error });
         });
         return;
       }
       if (auth.currentUser?.uid && auth.currentUser.uid !== nativeUid) {
-        void firebaseSignOut(auth).catch((error) => {
+        void signOutWebAuth(auth).catch((error) => {
           logger.warn('Unable to clear mismatched WebView authentication.', { error });
         });
       }
@@ -455,6 +455,7 @@ function writeNativeAuthSession(session: NativeAuthSession | VolatileNativeRestS
 }
 
 function clearNativeAuthSession() {
+  retirePacketSession(true);
   resetNativePluginTokenBroker();
   try {
     volatileNativeRestSession = null;
@@ -699,6 +700,20 @@ let packetEpoch = 0;
 let packetTransitions = 0;
 let observedSdk: FirebaseUser | null | undefined;
 let retiredSdk: WeakSet<FirebaseUser> | undefined;
+let packetNativeRetired = false;
+
+function retirePacketSession(retireNative = false) {
+  // A cleanup attempt does not make the same SDK principal a fresh sign-in.
+  packetEpoch++;
+  if (retireNative) packetNativeRetired = true;
+  if (auth.currentUser) (retiredSdk ??= new WeakSet()).add(auth.currentUser);
+}
+
+function signOutWebAuth(authInstance: typeof auth) {
+  retirePacketSession();
+  packetTransitions++;
+  return (async () => firebaseSignOut(authInstance))().finally(endPacketTransition);
+}
 
 function endPacketTransition() {
   packetTransitions--;
@@ -728,7 +743,7 @@ export type PacketSession = ReturnType<typeof capturePacketSession>;
 export function assertPacketSession(s: PacketSession, requireSdk = false) {
   const native = isNativeRuntime() ? readNativeAuthSession() : null;
   trackPacketUser(auth.currentUser);
-  const retired = retiredSdk && (!s.sdk || retiredSdk.has(s.sdk));
+  const retired = (s.sdk && retiredSdk?.has(s.sdk)) || (native && packetNativeRetired);
   if (packetTransitions || retired || packetEpoch !== s.epoch || nativePluginTokenGeneration !== s.generation ||
       s.sdk !== auth.currentUser || (s.sdk ? s.sdk.uid !== s.uid : requireSdk || !native) ||
       native?.provider !== s.provider || (native && native.uid !== s.uid) ||
@@ -831,12 +846,12 @@ export async function ensureNativeWebViewAuthSession(expectedUid = getNativeAuth
     }
 
     if (auth.currentUser && auth.currentUser.uid !== uid) {
-      await firebaseSignOut(auth);
+      await signOutWebAuth(auth);
     }
     const credential = (await signInWithCustomToken(auth, customToken)) as UserCredential;
     const bridgedUser = credential?.user;
     if (!bridgedUser?.uid || bridgedUser.uid !== uid || generation !== nativeWebAuthBridgeGeneration || getNativeAuthUserId() !== uid) {
-      await firebaseSignOut(auth).catch(() => undefined);
+      await signOutWebAuth(auth).catch(() => undefined);
       throw new Error('Native WebView authentication did not match the current account.');
     }
     return bridgedUser;
@@ -971,12 +986,13 @@ async function establishNativeSession(nativeResult: NativePluginSignInResult): P
   } catch (error) {
     clearNativeAuthSession();
     clearCachedUserData();
-    await Promise.allSettled([FirebaseAuthentication.signOut(), firebaseSignOut(auth)]);
+    await Promise.allSettled([FirebaseAuthentication.signOut(), signOutWebAuth(auth)]);
     logger.warn('Unable to finish native WebView authentication.', { error });
     throw new Error('Unable to finish signing in. Check the connection and try again.');
   }
 
   retiredSdk = undefined;
+  packetNativeRetired = false;
   return {
     uid: pluginUser.uid,
     email,
@@ -1051,6 +1067,7 @@ async function callFirebaseAuthRest(endpoint: string, payload: Record<string, un
 }
 
 async function deleteNativeAuthUser() {
+  retirePacketSession(true);
   const session = readNativeAuthSession();
   if (!session?.uid) {
     clearNativeAuthSession();
@@ -1166,6 +1183,7 @@ function toAuthUser(user: FirebaseUser, profile: Record<string, unknown>): AuthU
 }
 
 async function cleanupFailedNewUser(user: FirebaseUser | null, context: string, options: { activationCode?: string | null } = {}) {
+  retirePacketSession(isNativeRuntime());
   const activationCode = normalizeCode(options.activationCode);
   if (user?.uid && activationCode) {
     try {
@@ -1187,7 +1205,7 @@ async function cleanupFailedNewUser(user: FirebaseUser | null, context: string, 
   }
 
   try {
-    await firebaseSignOut(auth);
+    await signOutWebAuth(auth);
   } catch (signOutError) {
     logger.error('Error signing out after auth operation.', { context, error: signOutError });
   }
@@ -1469,7 +1487,7 @@ export function observeFirebaseUser(callback: (user: FirebaseUser | null) => voi
         webAuthUserObserved = false;
         fallbackEmitted = false;
         bridgedUidEmittedBeforeObserver = null;
-        void firebaseSignOut(auth).finally(bootstrapNativeWebAuth);
+        void signOutWebAuth(auth).finally(bootstrapNativeWebAuth);
         return;
       }
       webAuthUserObserved = true;
@@ -1615,7 +1633,7 @@ export async function signUpWithEmail(email: string, password: string, activatio
             await clearFirebaseAuthStorageSession();
             await FirebaseAuthentication.signOut();
           }
-        : firebaseSignOut
+        : signOutWebAuth
     }
   })) as UserCredential;
   const { user, pendingFamilyInvite } = credential;
@@ -2221,8 +2239,6 @@ export function mapLegacyRedirectToAppRoute(redirectUrl?: string) {
 
 export async function signOut() {
   packetTransitions++;
-  // Cleanup is best effort. A lingering SDK principal is not a fresh sign-in.
-  retiredSdk = new WeakSet(auth.currentUser ? [auth.currentUser] : []);
   return cleanUpSignOut().finally(endPacketTransition);
 }
 
@@ -2235,5 +2251,8 @@ async function cleanUpSignOut() {
       await FirebaseAuthentication.signOut();
     }
   });
-  await runBestEffortAuthCleanup('Web Firebase sign-out', () => firebaseSignOut(auth));
+  await runBestEffortAuthCleanup('Web Firebase sign-out', () => {
+    retirePacketSession();
+    return firebaseSignOut(auth);
+  });
 }
