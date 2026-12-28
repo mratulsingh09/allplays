@@ -166,7 +166,7 @@ function deferRedemption() {
   );
   return {
     resolve: () => finish.resolve({ message: 'Old invite accepted.', redirectPath: '/home' }),
-    reject: (error = verificationRequired()) => finish.reject(error)
+    reject: (error: Error = verificationRequired()) => finish.reject(error)
   };
 }
 
