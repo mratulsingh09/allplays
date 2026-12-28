@@ -204,7 +204,7 @@ async function initTrackingItemsAdminPage() {
     renderFooter(document.getElementById('footer-container'));
 
     const [dbModule, authModule, firebaseModule] = await Promise.all([
-        import('./db.js?v=4433225'),
+        import('./db.js?v=4433226'),
         import('./auth.js?v=4433230'),
         import('./firebase.js?v=4433197')
     ]);

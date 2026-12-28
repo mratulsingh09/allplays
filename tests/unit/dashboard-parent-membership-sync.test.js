@@ -39,7 +39,7 @@ describe('dashboard parent membership sync', () => {
     const html = readRepoFile('dashboard.html');
 
     it('uses the rich auth path before loading parent-linked teams', () => {
-        expect(html).toContain("import { deleteTeam, getUnreadChatCounts } from './js/db.js?v=4433225';");
+        expect(html).toContain("import { deleteTeam, getUnreadChatCounts } from './js/db.js?v=4433226';");
         expect(html).toContain("import { loadDashboardTeams } from './js/dashboard-team-load.js?v=8';");
         expect(html).toContain("import { checkAuth } from './js/auth.js?v=4433230';");
         expect(html).toContain('function requireSyncedAuth()');

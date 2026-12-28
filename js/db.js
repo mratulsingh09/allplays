@@ -97,8 +97,9 @@ import {
     createSharedScheduleId,
     buildMirroredGamePayload,
     buildSharedScheduleSourceUpdate,
-    buildSharedScheduleDetachUpdate
-} from './shared-schedule-sync.js?v=3';
+    buildSharedScheduleDetachUpdate,
+    createFinalSchedulePairWriter
+} from './shared-schedule-sync.js?v=4';
 import { normalizeTeamNotificationPreferences } from './notification-preferences.js?v=1';
 import { normalizeAdSpaceSponsors, normalizeLocalAttractionSponsors } from './local-attractions.js?v=2';
 import { generateJoinCode, normalizeJoinCode } from './join-code.js?v=3';
@@ -334,6 +335,14 @@ export function normalizeOfficialDraft(draft = {}) {
 function getTeamGameDocRef(teamId, gameId) {
     return doc(db, 'teams', teamId, 'games', gameId);
 }
+
+export const { openFinalSchedulePair, saveFinalSchedulePair } = createFinalSchedulePairWriter({
+    currentUser: () => auth.currentUser,
+    gameRef: getTeamGameDocRef,
+    transact: (operation) => runTransaction(db, operation),
+    Timestamp,
+    deleteField
+});
 
 function getTeamGameCollectionRef(teamId) {
     return collection(db, `teams/${teamId}/games`);

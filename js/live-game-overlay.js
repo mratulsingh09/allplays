@@ -328,7 +328,7 @@ function usesCompactPanelLayout() {
 }
 
 function loadOverlayDatabase() {
-    return import('./db.js?v=4433225');
+    return import('./db.js?v=4433226');
 }
 
 function getTimestampMs(value) {

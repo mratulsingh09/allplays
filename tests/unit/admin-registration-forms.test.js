@@ -42,7 +42,7 @@ const adminAuthMocks = vi.hoisted(() => ({
     })
 }));
 
-vi.mock('../../js/db.js?v=4433225', () => adminDbMocks);
+vi.mock('../../js/db.js?v=4433226', () => adminDbMocks);
 vi.mock('../../js/firebase.js?v=4433197', () => adminFirebaseMocks);
 vi.mock('../../js/utils.js?v=443401', () => ({
     renderHeader: vi.fn(),
