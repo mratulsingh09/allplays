@@ -794,7 +794,7 @@ async function nativeFirestoreRequest(path: string, init: RequestInit = {}, sess
     }
     return payload;
   };
-  return !session && shouldDedupNativeRestRequest(path, init)
+  return !session && init.cache !== 'no-store' && shouldDedupNativeRestRequest(path, init)
     ? loadDedupedNativeRestRequest(getNativeRestDedupKey(url, init), runRequest)
     : runRequest();
 }
@@ -827,9 +827,9 @@ function decodeFirestoreDocument(document: any): FirestoreDocument | null {
   };
 }
 
-async function nativeGetDocument(path: string) {
+async function nativeGetDocument(path: string, init?: RequestInit) {
   try {
-    return decodeFirestoreDocument(await nativeFirestoreRequest(`/${path}`));
+    return decodeFirestoreDocument(await nativeFirestoreRequest(`/${path}`, init));
   } catch (error: any) {
     if (error?.status === 404) return null;
     throw error;
@@ -944,6 +944,23 @@ async function loadTeamDocument(teamId: string, verifyParentAccess = false) {
     () => verifyParentAccess ? readParentTeam(teamId) : Promise.resolve(getTeam(teamId, { includeInactive: true })),
     () => nativeGetDocument(`teams/${encodeURIComponent(teamId)}`)
   );
+}
+
+async function loadNativeTeamDocument(teamId: string) {
+  // Do not share an in-flight read or reuse a cached owner for a fresh access check.
+  return nativeGetDocument(`teams/${encodeURIComponent(teamId)}`, { cache: 'no-store' });
+}
+
+async function refreshNativeTeamProjection(teamId: string, team: FirestoreDocument | null) {
+  // A signed-out WebView can return either null or a public projection without ownerId.
+  if (team?.ownerId) return team;
+  try {
+    return await loadNativeTeamDocument(teamId);
+  } catch (error) {
+    logger.warn('Unable to refresh team with native authentication.', { teamId, error });
+    // A public viewer may legitimately lack access to the private team document.
+    return team;
+  }
 }
 
 /**
@@ -2018,12 +2035,13 @@ export async function deleteTeamForApp(teamId: string, user: AuthUser | null) {
   const normalizedTeamId = cleanString(teamId);
   if (!normalizedTeamId) throw new Error('Team ID is required.');
   if (!user?.uid) throw new Error('A signed-in account is required.');
-  const team = await loadTeamDocument(normalizedTeamId);
+  const native = isNativeRuntime();
+  const team = native ? await loadNativeTeamDocument(normalizedTeamId) : await loadTeamDocument(normalizedTeamId);
   if (!team) throw new Error('Team not found.');
   if (team.ownerId !== user.uid) {
     throw new Error('Only the team owner can delete this team.');
   }
-  if (isNativeRuntime()) {
+  if (native) {
     const { commitNativeFirestoreWrites } = await import('./nativeFirestoreMutation');
     const now = new Date();
     await commitNativeFirestoreWrites([
@@ -4842,7 +4860,9 @@ async function loadTeamDetailRoster(
     ]);
     if (session) requireCurrentTeamSession(session);
     if (teamResult.status === 'rejected') throw teamResult.reason;
-    const team = teamResult.value;
+    const team = refreshTeam && isNativeRuntime()
+      ? await refreshNativeTeamProjection(teamId, teamResult.value)
+      : teamResult.value;
 
     let players: any[];
     const linkedPlayersOnly = rosterResult.status === 'rejected';
