@@ -367,8 +367,8 @@
             listFamilyShareTokens,
             revokeFamilyShareToken,
             updateFamilyShareTokenCalendars
-        } from './js/db.js?v=4433224';
-        import { renderHeader, renderFooter, escapeHtml, fetchAndParseCalendar, extractOpponent, isPracticeEvent, expandRecurrence, getCalendarEventTrackingId, isTrackedCalendarEvent } from './js/utils.js?v=443400';
+        } from './js/db.js?v=4433225';
+        import { renderHeader, renderFooter, escapeHtml, fetchAndParseCalendar, extractOpponent, isPracticeEvent, expandRecurrence, getCalendarEventTrackingId, isTrackedCalendarEvent } from './js/utils.js?v=443401';
         import {
             getIncentiveRules,
             saveIncentiveRule as saveIncentiveRuleFn,
@@ -389,7 +389,7 @@
         import { functions, httpsCallable } from './js/firebase.js?v=4433197';
         import { auth, onAuthStateChanged } from './js/firebase.js?v=4433197';
         import { getParentPracticePacketCompletion, validPacketId } from './js/parent-packet-completion.js?v=1';
-        import { requireAuth, checkAuth } from './js/auth.js?v=4433229';
+        import { requireAuth, checkAuth } from './js/auth.js?v=4433230';
         import { assertCompletePlayerStatEvidence, loadCompletePlayerStatsForGames } from './js/diamond-legacy-game-context.js?v=3';
         import { hasReplayVideoEvidence, resolveScheduleWatchCta } from './js/schedule-watch-cta.js?v=4';
         import {
@@ -400,10 +400,10 @@
         } from './js/parent-dashboard-packets.js?v=3';
         import { filterVisiblePracticeSessions } from './js/parent-dashboard-practice-sessions.js?v=1';
         import { resolveRsvpPlayerIdsForSubmission, resolveMyRsvpByChildForGame } from './js/parent-dashboard-rsvp.js?v=6';
-        import { createParentDashboardRsvpController } from './js/parent-dashboard-rsvp-controls.js?v=3';
+        import { createParentDashboardRsvpController } from './js/parent-dashboard-rsvp-controls.js?v=4';
         import { getEventRideshareSummary, getOfferSeatInfo } from './js/rideshare-helpers.js?v=2';
         import { mergeAssignmentsWithClaims } from './js/snack-helpers.js?v=1';
-        import { resolveSelectedRideChildId, getRideOfferUiState, createRideRequestHandlers } from './js/parent-dashboard-rideshare-controls.js?v=3';
+        import { resolveSelectedRideChildId, getRideOfferUiState, createRideRequestHandlers } from './js/parent-dashboard-rideshare-controls.js?v=4';
         import { applyRsvpHydration } from './js/rsvp-hydration.js?v=1';
         import { handleParentTeamFeeCheckoutClick, renderParentTeamFees } from './js/parent-dashboard-fees.js?v=8';
         import { initiateTeamFeeCheckout } from './js/stripe-service.js?v=10';
@@ -871,7 +871,7 @@
             if (!active()) return;
             try {
                 const name = currentUser?.displayName || currentUser?.email || 'Parent';
-                await claimAssignmentSlot(teamId, gameId, role, { name });
+                await claimAssignmentSlot(teamId, gameId, role, { name, active });
                 await refreshAssignmentClaimsForEvent(teamId, gameId, active);
                 if (!active()) return;
                 renderScheduleFromControls();
@@ -887,7 +887,7 @@
             const active = captureDashboardAccount();
             if (!active()) return;
             try {
-                await releaseAssignmentClaim(teamId, gameId, role);
+                await releaseAssignmentClaim(teamId, gameId, role, { active });
                 await refreshAssignmentClaimsForEvent(teamId, gameId, active);
                 if (!active()) return;
                 renderScheduleFromControls();
@@ -1115,7 +1115,8 @@
                     note: noteEl?.value || '',
                     driverName: currentUser?.displayName || currentUser?.email || 'Parent Driver'
                 }, {
-                    fallbackGameIds: legacyGameId ? [legacyGameId] : []
+                    fallbackGameIds: legacyGameId ? [legacyGameId] : [],
+                    active
                 });
                 await refreshRideshareForEvent(teamId, gameId, legacyGameId, active);
                 if (!active()) return;
@@ -1152,7 +1153,7 @@
             const active = captureDashboardAccount();
             if (!active()) return;
             try {
-                await updateRideRequestStatus(teamId, offerGameId, offerId, requestId, status);
+                await updateRideRequestStatus(teamId, offerGameId, offerId, requestId, status, { active });
                 await refreshRideshareForEvent(teamId, gameId, legacyGameId, active);
                 if (!active()) return;
                 renderScheduleFromControls();

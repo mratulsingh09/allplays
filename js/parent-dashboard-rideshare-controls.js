@@ -102,7 +102,7 @@ export function createRideRequestHandlers({
                     selectedRideChildByOffer.set(selectionKey, childId);
                 }
 
-                await requestRideSpot(teamId, offerGameId, offerId, { childId, childName });
+                await requestRideSpot(teamId, offerGameId, offerId, { childId, childName, active });
                 await refreshRideshareForEvent(teamId, gameId, legacyGameId, active);
                 if (!active()) return;
                 renderScheduleFromControls();
@@ -118,7 +118,7 @@ export function createRideRequestHandlers({
             const active = captureAccount();
             if (!active()) return;
             try {
-                await cancelRideRequest(teamId, offerGameId, offerId, requestId);
+                await cancelRideRequest(teamId, offerGameId, offerId, requestId, { active });
                 await refreshRideshareForEvent(teamId, gameId, legacyGameId, active);
                 if (!active()) return;
                 renderScheduleFromControls();

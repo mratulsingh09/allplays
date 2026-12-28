@@ -46,7 +46,8 @@ describe('parent dashboard RSVP controller', () => {
         expect(submitRsvp).toHaveBeenCalledWith('team-1', 'game-1', 'parent-1', {
             displayName: 'Parent One',
             playerIds: ['child-a', 'child-b'],
-            response: 'going'
+            response: 'going',
+            active: expect.any(Function)
         });
         expect(submitRsvpForPlayer).not.toHaveBeenCalled();
         expect(allScheduleEvents[0].myRsvp).toBe('going');
@@ -95,7 +96,8 @@ describe('parent dashboard RSVP controller', () => {
         expect(submitRsvpForPlayer).toHaveBeenCalledWith('team-1', 'game-1', 'parent-1', {
             displayName: null,
             playerId: 'child-a',
-            response: 'not_going'
+            response: 'not_going',
+            active: expect.any(Function)
         });
         expect(submitRsvp).not.toHaveBeenCalled();
         expect(allScheduleEvents[0].myRsvp).toBe('not_going');
@@ -182,7 +184,8 @@ describe('parent dashboard RSVP controller', () => {
         expect(submitRsvpForPlayer).toHaveBeenCalledWith('team-1', 'game-1', 'parent-1', {
             displayName: 'Parent One',
             playerId: 'child-a',
-            response: 'going'
+            response: 'going',
+            active: expect.any(Function)
         });
         expect(allScheduleEvents[0].myRsvp).toBe('going');
     });
@@ -229,7 +232,7 @@ describe('parent dashboard RSVP wiring', () => {
     const html = readRepoFile('parent-dashboard.html');
 
     it('imports the RSVP controller helper and preserves grouped plus per-child button datasets', () => {
-        expect(html).toContain("import { createParentDashboardRsvpController } from './js/parent-dashboard-rsvp-controls.js?v=3';");
+        expect(html).toContain("import { createParentDashboardRsvpController } from './js/parent-dashboard-rsvp-controls.js?v=4';");
         expect(html).toContain('const { submitGameRsvp, submitGameRsvpFromButton } = createParentDashboardRsvpController({');
         expect(html).toContain('data-child-ids="${escapeAttr((event.childIds || []).join(\',\'))}"');
         expect(html).toContain('data-child-id="${escapeAttr(game.childId || game.playerId || \'\')}"');

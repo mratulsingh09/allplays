@@ -160,7 +160,7 @@ it.each(['resolve', 'reject'])('scopes ride-offer preparation to the current sig
     }]]);
     expect(createRideOffer.mock.calls).toEqual([['team', 'game', {
         seatCapacity: 2, direction: 'to', note: '', driverName: 'Parent'
-    }, { fallbackGameIds: [] }]]);
+    }, { fallbackGameIds: [], active: expect.any(Function) }]]);
     expect(refreshRideshareForEvent).toHaveBeenCalledTimes(1);
     expect(renderScheduleFromControls).toHaveBeenCalledTimes(1);
     expect(alert).not.toHaveBeenCalled();

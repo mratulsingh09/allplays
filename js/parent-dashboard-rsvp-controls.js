@@ -26,12 +26,14 @@ export function createParentDashboardRsvpController({
                 ? await submitRsvpForPlayer(teamId, gameId, currentUserId, {
                     displayName,
                     playerId: playerIds[0],
-                    response
+                    response,
+                    active
                 })
                 : await submitRsvp(teamId, gameId, currentUserId, {
                     displayName,
                     playerIds,
-                    response
+                    response,
+                    active
                 });
 
             if (!active()) return null;
