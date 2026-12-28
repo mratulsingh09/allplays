@@ -9,8 +9,20 @@ export function createGameDayRsvpController({
     submitRsvpForPlayer,
     loadRsvps,
     setTimeoutFn = setTimeout,
+    clearTimeoutFn = clearTimeout,
     consoleRef = console
 }) {
+    let editNumber = 0;
+    let readNumber = 0;
+    let feedbackTimer;
+
+    function beginRefresh() {
+        const edit = editNumber;
+        const read = ++readNumber;
+        const isCurrent = () => edit === editNumber && read === readNumber;
+        return { isCurrent, finished: (async () => loadRsvps(isCurrent))() };
+    }
+
     function renderRsvpPanel() {
         const breakdown = state.rsvpBreakdown;
         if (!breakdown) return;
@@ -76,39 +88,48 @@ export function createGameDayRsvpController({
             section('Maybe', 'text-amber-600', maybe) +
             section('Not Going', 'text-red-500', notGoing) +
             section('No Response', 'text-gray-400', noResponse) +
-            unmatchedSection +
-            '<div id="coach-rsvp-status" class="text-[11px] text-gray-400 mt-2"></div>';
+            unmatchedSection;
     }
 
     async function setCoachPlayerRsvp(playerId, response) {
-        const statusEl = getStatusElement(documentRef);
         if (!playerId || !response) return;
+        const edit = ++editNumber;
+        // Invalidate reads before the write starts, not just when it settles.
+        ++readNumber;
+        let isCurrent = () => edit === editNumber;
+        if (feedbackTimer !== undefined) clearTimeoutFn(feedbackTimer);
+        feedbackTimer = undefined;
+
+        const { teamId, gameId, user } = state;
+        const statusEl = getStatusElement(documentRef);
+        if (statusEl) statusEl.textContent = 'Saving availability...';
         try {
-            if (statusEl) statusEl.textContent = 'Saving availability...';
-            await submitRsvpForPlayer(state.teamId, state.gameId, state.user?.uid, {
-                displayName: state.user?.displayName || null,
+            await submitRsvpForPlayer(teamId, gameId, user?.uid, {
+                displayName: user?.displayName || null,
                 playerId,
                 response
             });
-            const reloadSucceeded = await loadRsvps();
-            if (reloadSucceeded === false) {
-                throw new Error('RSVP reload failed');
-            }
-            renderRsvpPanel();
-            const nextStatusEl = getStatusElement(documentRef);
-            if (nextStatusEl) nextStatusEl.textContent = 'Saved';
-            setTimeoutFn(() => {
-                const currentStatusEl = getStatusElement(documentRef);
-                if (currentStatusEl) currentStatusEl.textContent = '';
+            if (edit !== editNumber) return;
+            const refresh = beginRefresh();
+            isCurrent = refresh.isCurrent;
+            const reloadSucceeded = await refresh.finished;
+            if (!isCurrent()) return;
+            if (reloadSucceeded !== true) throw new Error('RSVP reload failed');
+            if (statusEl) statusEl.textContent = 'Saved';
+            feedbackTimer = setTimeoutFn(() => {
+                if (!isCurrent()) return;
+                feedbackTimer = undefined;
+                if (statusEl) statusEl.textContent = '';
             }, 1800);
         } catch (err) {
+            if (!isCurrent()) return;
             consoleRef.error('setCoachPlayerRsvp error', err);
-            const nextStatusEl = getStatusElement(documentRef);
-            if (nextStatusEl) nextStatusEl.textContent = 'Save failed';
+            if (statusEl) statusEl.textContent = 'Save failed';
         }
     }
 
     return {
+        refreshRsvps: () => beginRefresh().finished,
         renderRsvpPanel,
         setCoachPlayerRsvp
     };
