@@ -1,4 +1,7 @@
 import {
+  AppCheckCustomProvider,
+  initializeAppCheck,
+  normalizeNativeAppCheckToken,
   beforeAuthStateChanged,
   deleteApp,
   updateCurrentUser,
@@ -26,8 +29,6 @@ import {
   updatePassword,
   verifyPasswordResetCode
 } from './adapters/legacyFirebaseAuthSdk';
-import { CustomProvider, initializeAppCheck } from '@legacy/vendor/firebase-app-check.js';
-import { normalizeNativeAppCheckToken } from '@legacy/firebase-app-check.js';
 import { getPrimaryAppCheckToken } from './adapters/legacyFirebaseAppCheck';
 import { createLogger } from './logger';
 import { isNativeRuntime } from './nativeRuntime';
@@ -89,7 +90,7 @@ export async function withNativeWebViewUser<T>(token: string, apply: (user: any)
     const appCheckToken = await getPrimaryAppCheckToken();
     if (appCheckToken) {
       initializeAppCheck(stagingApp, {
-        provider: new CustomProvider({
+        provider: new AppCheckCustomProvider({
           getToken: async () => normalizeNativeAppCheckToken({ token: appCheckToken })
         }),
         isTokenAutoRefreshEnabled: false

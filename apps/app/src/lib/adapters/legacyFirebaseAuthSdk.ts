@@ -24,7 +24,14 @@ import {
   verifyPasswordResetCode as legacyVerifyPasswordResetCode
 } from '@legacy/vendor/firebase-auth.js';
 import { resolvePrimaryFirebaseConfig as legacyResolvePrimaryFirebaseConfig } from '@legacy/firebase-runtime-config.js';
-import { initializePrimaryAppCheck as legacyInitializePrimaryAppCheck } from '@legacy/firebase-app-check.js';
+import {
+  initializePrimaryAppCheck as legacyInitializePrimaryAppCheck,
+  normalizeNativeAppCheckToken as legacyNormalizeNativeAppCheckToken
+} from '@legacy/firebase-app-check.js';
+import {
+  CustomProvider as LegacyAppCheckCustomProvider,
+  initializeAppCheck as legacyInitializeAppCheck
+} from '@legacy/vendor/firebase-app-check.js';
 
 /**
  * Typed adapter boundary for the vendored Firebase app/auth SDK + runtime config
@@ -60,3 +67,6 @@ export const resolvePrimaryFirebaseConfig = legacyResolvePrimaryFirebaseConfig a
 export const deleteApp = legacyDeleteApp as (app: any) => Promise<void>;
 export const beforeAuthStateChanged = legacyBeforeAuthStateChanged as (auth: any, callback: (user: any) => void) => () => void;
 export const updateCurrentUser = legacyUpdateCurrentUser as (auth: any, user: any) => Promise<void>;
+export const AppCheckCustomProvider = LegacyAppCheckCustomProvider;
+export const initializeAppCheck = legacyInitializeAppCheck;
+export const normalizeNativeAppCheckToken = legacyNormalizeNativeAppCheckToken;
