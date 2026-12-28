@@ -697,17 +697,17 @@ function cacheTeamDetailBaseSnapshot(snapshot: TeamDetailBaseSnapshot) {
 
 async function loadTeamDetailBaseSnapshot(
   teamId: string,
-  options: { includeGamesAndConfigs?: boolean; user?: AuthUser | null } = {}
+  options: { includeGamesAndConfigs?: boolean; user?: AuthUser | null; refreshTeam?: boolean } = {}
 ): Promise<TeamDetailBaseSnapshot & { accessUser: AuthUser | null; recoverySession?: WebAuthSession }> {
   const normalizedTeamId = cleanString(teamId);
   const includeGamesAndConfigs = options.includeGamesAndConfigs !== false;
   const cachedSnapshot = teamDetailBaseSnapshotCache.get(normalizedTeamId);
-  if (!options.user?.uid && cachedSnapshot?.team && (!includeGamesAndConfigs || (cachedSnapshot.gamesLoaded && cachedSnapshot.configsLoaded))) {
+  if (!options.refreshTeam && !options.user?.uid && cachedSnapshot?.team && (!includeGamesAndConfigs || (cachedSnapshot.gamesLoaded && cachedSnapshot.configsLoaded))) {
     return { ...cachedSnapshot, accessUser: null };
   }
 
   const [{ team, players, accessUser, linkedPlayersOnly, recoverySession }, games, configs] = await Promise.all([
-    loadTeamDetailRoster(normalizedTeamId, options.user, cachedSnapshot),
+    loadTeamDetailRoster(normalizedTeamId, options.user, cachedSnapshot, false, options.refreshTeam),
     includeGamesAndConfigs
       ? cachedSnapshot?.gamesLoaded
         ? Promise.resolve(cachedSnapshot.games)
@@ -3365,11 +3365,13 @@ export async function loadParentTeamDetailBootstrap(
 ): Promise<TeamDetailModel> {
   const { team: loadedTeam, players: publicPlayers, accessUser, recoverySession } = await loadTeamDetailBaseSnapshot(teamId, {
     includeGamesAndConfigs: false,
+    // A saved link must not reopen a team deactivated since the last visit.
+    refreshTeam: true,
     user
   });
   const team = recoverySession ? loadedTeam : await recoverAuthoritativeManagedTeam(teamId, user, loadedTeam);
 
-  if (!team) throw new Error('Team not found.');
+  if (!team || !isTeamActive(team)) throw new Error('Team not found.');
 
   const players = await loadPrivilegedTeamPlayers(teamId, recoverySession ? accessUser : user, team, publicPlayers, recoverySession);
 
@@ -4797,11 +4799,11 @@ export async function loadTeamRosterCount(teamId: string, user: AuthUser): Promi
 }
 
 async function loadTeamDetailRoster(
-  teamId: string, user: AuthUser | null | undefined, cached?: TeamDetailBaseSnapshot, requireCurrent = false
+  teamId: string, user: AuthUser | null | undefined, cached?: TeamDetailBaseSnapshot, requireCurrent = false, refreshTeam = false
 ): Promise<{ team: any; players: any[]; accessUser: AuthUser | null; linkedPlayersOnly: boolean; recoverySession?: WebAuthSession }> {
   const readRoster = async (reuse?: TeamDetailBaseSnapshot, verifyParentAccess = false) => {
     const [team, players] = await Promise.all([
-      reuse?.team || loadTeamDocument(teamId, verifyParentAccess),
+      (!refreshTeam && reuse?.team) || loadTeamDocument(teamId, verifyParentAccess),
       reuse?.players || loadTeamPlayers(teamId, verifyParentAccess)
     ]);
     return { team, players };
@@ -4824,7 +4826,7 @@ async function loadTeamDetailRoster(
     const profile = await profileRead;
     const profileKeys = getParentScopeLinkKeys(profile);
     const [teamResult, rosterResult] = await Promise.allSettled([
-      reuse?.team || loadTeamDocument(teamId, requireCurrent || verify),
+      (!refreshTeam && reuse?.team) || loadTeamDocument(teamId, requireCurrent || verify),
       reuse?.players || loadTeamPlayers(teamId, requireCurrent || verify)
     ]);
     if (session) requireCurrentTeamSession(session);

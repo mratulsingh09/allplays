@@ -8,6 +8,7 @@ import {
   loadCachedAppData,
   publicTeamsListingCachePrefix
 } from './appDataCache';
+import type { AuthUser } from './types';
 import { deriveAgeClassification, getDiamondLeaderboardQualification, inviteTeamAdminForApp, loadTeamRosterCount } from './teamDetailService';
 
 describe('deriveAgeClassification', () => {
@@ -1637,6 +1638,30 @@ describe('team detail bootstrap loading', () => {
     dbMocks.getConfigs.mockResolvedValue([{ id: 'config-1', name: 'Config' }]);
     scheduleServiceMocks.loadTeamOverviewSchedule.mockResolvedValue(null);
     __resetTeamDetailBaseSnapshotCacheForTests();
+  });
+
+  it.each([
+    { uid: 'owner-1' },
+    { uid: 'parent-1', parentTeamIds: ['team-1'] }
+  ])('rejects a saved team link after deactivation for $uid', async (user) => {
+    let team = { id: 'team-1', ownerId: 'owner-1', name: 'Bears', active: true };
+    dbMocks.getTeam.mockImplementation(async () => team);
+    const viewer = user as AuthUser;
+    const onOverviewReady = vi.fn();
+
+    await expect(loadParentTeamDetailBootstrap('team-1', viewer, { includeOverviewSchedule: false }))
+      .resolves.toMatchObject({ team: { name: 'Bears' } });
+    team = { ...team, active: false };
+    dbMocks.getPlayersWithPrivateRosterContacts.mockClear();
+
+    await expect(loadParentTeamDetailBootstrap('team-1', viewer, { onOverviewReady }))
+      .rejects.toThrow('Team not found.');
+    __resetTeamDetailBaseSnapshotCacheForTests();
+    await expect(loadParentTeamDetailBootstrap('team-1', viewer, { onOverviewReady }))
+      .rejects.toThrow('Team not found.');
+    expect(dbMocks.getPlayersWithPrivateRosterContacts).not.toHaveBeenCalled();
+    expect(scheduleServiceMocks.loadTeamOverviewSchedule).not.toHaveBeenCalled();
+    expect(onOverviewReady).not.toHaveBeenCalled();
   });
 
   it('skips games and stat config reads for the lightweight bootstrap path', async () => {

@@ -793,6 +793,25 @@ describe('TeamDetail', () => {
     expect(moreTabLoaderMocks.loadMoreTab).toHaveBeenCalledTimes(2);
   });
 
+  it('shows an unavailable state without starting team tools for a rejected saved link', async () => {
+    teamDetailServiceMocks.loadParentTeamDetailBootstrap.mockRejectedValueOnce(new Error('Team not found.'));
+
+    render(
+      <MemoryRouter initialEntries={['/teams/team-1?tab=more']}>
+        <Routes>
+          <Route path="/teams/:teamId" element={<TeamDetail auth={auth} />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText('Team unavailable')).toBeTruthy();
+    expect(screen.getByText('Team not found.')).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Back to teams' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Bears' })).toBeNull();
+    expect(moreTabLoaderMocks.loadMoreTab).not.toHaveBeenCalled();
+    expect(teamDetailServiceMocks.loadParentTeamDetail).not.toHaveBeenCalled();
+  });
+
   it('shows a retryable team detail error state and reloads on retry', async () => {
     teamDetailServiceMocks.loadParentTeamDetail.mockRejectedValueOnce(new Error('Team detail unavailable.')).mockResolvedValueOnce(model);
 
