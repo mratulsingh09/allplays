@@ -1542,10 +1542,12 @@ export async function signUpWithEmail(email: string, password: string, activatio
     rememberPendingInvite(pendingFamilyInvite.code, pendingFamilyInvite.type, user.uid);
   }
   if (verificationRequested) {
-    await queueVerificationForUser(user.uid, requestedVerificationNextRoute, pendingFamilyInvite, nativeSignup).catch((error: unknown) => {
-      // As in the shared signup flow, delivery failure must not undo account creation.
-      logger.warn('Unable to queue signup verification; recipient can retry from verification screen.', { error });
-    });
+    await queueVerificationForUser(user.uid, requestedVerificationNextRoute, () => pendingFamilyInvite, nativeSignup).catch(
+      (error: unknown) => {
+        // As in the shared signup flow, delivery failure must not undo account creation.
+        logger.warn('Unable to queue signup verification; recipient can retry from verification screen.', { error });
+      }
+    );
   }
   return credential;
 }
@@ -1836,7 +1838,12 @@ export async function sendResetEmail(email: string) {
   await queuePasswordResetEmail(requireValidAuthEmail(email));
 }
 
-async function queueVerificationForUser(uid: string, requested: string, invite: UserCredential['pendingFamilyInvite'], native: boolean) {
+async function queueVerificationForUser(
+  uid: string,
+  requested: string,
+  getInvite: () => UserCredential['pendingFamilyInvite'],
+  native: boolean
+) {
   const { queueCurrentUserVerificationEmail } = await loadLegacyAuthEmail();
   const idToken = native ? await getNativeAuthIdToken() : '';
   if (native && !idToken) throw new Error('Native Firebase auth did not return an ID token.');
@@ -1849,6 +1856,7 @@ async function queueVerificationForUser(uid: string, requested: string, invite: 
   const route = getVerificationContinuationRoute(requested);
   // A navigation URL alone cannot authorize including an invite in outgoing email.
   const destination = isAcceptInviteRoute(route) ? '' : route;
+  const invite = getInvite();
   const next = invite ? buildPendingInviteRoute(invite.code, normalizeAppInviteType(invite.type), destination) : destination;
   if (next) await queueCurrentUserVerificationEmail(idToken || '', next);
   else if (idToken) await queueCurrentUserVerificationEmail(idToken);
@@ -1878,9 +1886,19 @@ export async function resendVerificationEmail(requestedVerificationNextRoute = '
   const user = getCurrentFirebaseUser();
   const uid = user?.uid || getNativeAuthUserId();
   if (!uid) throw new Error('No user is currently signed in.');
-  await user?.reload?.();
   const invite = readVerificationInvite();
-  await queueVerificationForUser(uid, requestedVerificationNextRoute, invite?.uid === uid ? invite : undefined, !user);
+  await user?.reload?.();
+  await queueVerificationForUser(
+    uid,
+    requestedVerificationNextRoute,
+    () => {
+      const current = readVerificationInvite();
+      if (invite?.uid === uid && current?.uid === uid && current.code === invite.code && current.type === invite.type) {
+        return invite;
+      }
+    },
+    !user
+  );
 }
 
 async function refreshNativeFallbackVerification() {
@@ -2058,6 +2076,20 @@ export function rememberPendingInvite(code: string, type = 'parent', uid?: strin
     if (uid) window.localStorage.setItem(verificationInviteKey, JSON.stringify({ uid, code: normalizedCode, type }));
   } catch {
     // Signup still carries its own invite when storage is unavailable.
+  }
+}
+
+// Compare raw fields, including incomplete and legacy records. A usable invite
+// and an unchanged storage record are different checks.
+export function snapshotPendingInvite() {
+  try {
+    return JSON.stringify(
+      [pendingInviteCodeKey, pendingInviteTypeKey, verificationInviteKey, 'inviteCode', 'inviteType'].map((key) =>
+        window.localStorage.getItem(key)
+      )
+    );
+  } catch {
+    return null;
   }
 }
 

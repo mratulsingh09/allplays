@@ -9,6 +9,8 @@ import type { AuthState } from '../lib/types';
 const authServiceMocks = vi.hoisted(() => ({
   clearPendingInvite: vi.fn(),
   completeEmailLink: vi.fn(),
+  getNativeAuthUserId: vi.fn<() => string | null>(() => 'user-1'),
+  snapshotPendingInvite: () => null,
   isEmailLink: vi.fn(() => false),
   mapLegacyRedirectToAppRoute: vi.fn(() => '/home'),
   readPendingInvite: vi.fn(() => ({ code: '', type: '' })),
@@ -59,6 +61,7 @@ function renderAcceptInvite(path = '/accept-invite?code=ABCDEFGH&type=parent', i
     <MemoryRouter initialEntries={[path]}>
       <Routes>
         <Route path="/accept-invite" element={<AcceptInvite auth={inviteAuth} />} />
+        <Route path="/auth" element={<div>Auth route</div>} />
         <Route path="/home" element={<div>Home route</div>} />
         <Route path="/teams" element={<div>Requested destination</div>} />
         <Route path="/verify-pending" element={<div>Verify route</div>} />
@@ -86,6 +89,8 @@ function renderAcceptInviteHashRoute() {
 describe('AcceptInvite', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    authServiceMocks.getNativeAuthUserId.mockReturnValue('user-1');
+    authServiceMocks.isEmailLink.mockReturnValue(false);
     authServiceMocks.readPendingInvite.mockReturnValue({ code: '', type: '' });
     inviteRedemptionMocks.redeemSignedInInvite.mockResolvedValue({
       code: 'ABCDEFGH',
@@ -133,6 +138,15 @@ describe('AcceptInvite', () => {
     expect(inviteRedemptionMocks.redeemSignedInInvite).not.toHaveBeenCalled();
   });
 
+  it('stages a signed-out manual invite without binding it or borrowing another code’s type', () => {
+    authServiceMocks.readPendingInvite.mockReturnValue({ code: 'STALE123', type: 'household' });
+    renderAcceptInvite('/accept-invite?code=ABCDEFGH&type=friend', { ...auth, user: null });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Join code' }), { target: { value: 'manual12' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue with code' }));
+    expect(authServiceMocks.rememberPendingInvite).toHaveBeenCalledWith('MANUAL12', 'parent');
+    expect(authServiceMocks.resendVerificationEmail).not.toHaveBeenCalled();
+  });
+
   it('keeps plain sign-in on the email-link completion form even with a code', async () => {
     authServiceMocks.isEmailLink.mockReturnValueOnce(true);
     renderAcceptInvite('/accept-invite?code=ABCDEFGH&type=parent', { ...auth, user: null });
@@ -140,6 +154,77 @@ describe('AcceptInvite', () => {
     expect(await screen.findByRole('button', { name: /^Continue$/ })).toBeVisible();
     expect(screen.queryByText('Join code entered')).not.toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Back to sign in' })).toHaveAttribute('href', '/auth');
+  });
+
+  it('does not redeem or navigate if the email sign-in link finishes after a route change', async () => {
+    const signedOut = { ...auth, user: null };
+    authServiceMocks.isEmailLink.mockReturnValueOnce(true);
+    let complete!: (result: object) => void;
+    authServiceMocks.completeEmailLink.mockImplementationOnce(() => new Promise((resolve) => { complete = resolve; }));
+    window.history.replaceState(null, '', '/app/#/accept-invite?code=ABCDEFGH');
+    render(
+      <HashRouter>
+        <Routes>
+          <Route path="/accept-invite" element={<AcceptInvite auth={signedOut} />} />
+          <Route path="/reset-password" element={<div>Reset route</div>} />
+        </Routes>
+      </HashRouter>
+    );
+    fireEvent.change(await screen.findByPlaceholderText('you@example.com'), { target: { value: 'parent@example.com' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Continue$/ }));
+    expect(await screen.findByText('Completing sign-in link...')).toBeVisible();
+
+    window.location.hash = '#/reset-password';
+    await screen.findByText('Reset route');
+    await act(async () => complete({ user: auth.user }));
+    expect(authServiceMocks.redeemInviteForUser).not.toHaveBeenCalled();
+    expect(authServiceMocks.clearPendingInvite).not.toHaveBeenCalled();
+    expect(screen.getByText('Reset route')).toBeVisible();
+  });
+
+  it.each([
+    ['', 'user-1', 'Signed in successfully.'],
+    ['?code=ABCDEFGH', 'user-1', 'Invite accepted.'],
+    ['', 'other-user', 'Signed in successfully.']
+  ])('only keeps email-link success for the completed account (%s, %s)', async (search, hydratedUid, successMessage) => {
+    const signedOut = { ...auth, user: null };
+    authServiceMocks.isEmailLink.mockReturnValue(true);
+    authServiceMocks.getNativeAuthUserId.mockReturnValue(null);
+    authServiceMocks.completeEmailLink.mockImplementationOnce(async () => {
+      authServiceMocks.getNativeAuthUserId.mockReturnValue('user-1');
+      return { user: auth.user };
+    });
+    if (search) authServiceMocks.redeemInviteForUser.mockResolvedValueOnce({ message: 'Invite accepted.' });
+    window.history.replaceState(null, '', `/app/#/accept-invite${search}`);
+
+    const app = (inviteAuth: AuthState) => (
+      <HashRouter>
+        <Routes>
+          <Route path="/accept-invite" element={<AcceptInvite auth={inviteAuth} />} />
+          <Route path="/home" element={<div>Home route</div>} />
+        </Routes>
+      </HashRouter>
+    );
+    const { rerender } = render(app(signedOut));
+    fireEvent.change(await screen.findByPlaceholderText('you@example.com'), { target: { value: 'parent@example.com' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Continue$/ }));
+    expect(await screen.findByText(successMessage)).toBeVisible();
+
+    // Firebase has finished signing in; the React auth state commits separately.
+    authServiceMocks.getNativeAuthUserId.mockReturnValue(hydratedUid);
+    rerender(app({ ...auth, user: { ...auth.user!, uid: hydratedUid } }));
+
+    if (hydratedUid === 'user-1') {
+      expect(screen.getByText(successMessage)).toBeVisible();
+      expect(await screen.findByText('Home route')).toBeVisible();
+    } else {
+      expect(screen.getByRole('button', { name: 'Apply code' })).toBeEnabled();
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 750)));
+      expect(screen.queryByText('Home route')).not.toBeInTheDocument();
+    }
+    expect(authServiceMocks.redeemInviteForUser).toHaveBeenCalledTimes(search ? 1 : 0);
+    expect(inviteRedemptionMocks.redeemSignedInInvite).not.toHaveBeenCalled();
+    expect(authServiceMocks.resendVerificationEmail).not.toHaveBeenCalled();
   });
 
   it('shows signed-in invite success before redirecting to the destination route', async () => {
@@ -158,7 +243,9 @@ describe('AcceptInvite', () => {
       userId: 'user-1',
       code: 'ABCDEFGH',
       email: 'parent@example.com',
-      refresh: auth.refresh
+      refresh: auth.refresh,
+      isCurrent: expect.any(Function),
+      shouldClearPending: expect.any(Function)
     });
     expect(inviteRedemptionMocks.redeemSignedInInvite).toHaveBeenCalledTimes(1);
   });
@@ -180,7 +267,7 @@ describe('AcceptInvite', () => {
       );
       renderAcceptInvite();
       expect(await screen.findByText('Verify route')).toBeTruthy();
-      expect(authServiceMocks.rememberPendingInvite).toHaveBeenCalledWith('ABCDEFGH', inviteType);
+      expect(authServiceMocks.rememberPendingInvite).toHaveBeenCalledWith('ABCDEFGH', inviteType, 'user-1');
       expect(authServiceMocks.clearPendingInvite).not.toHaveBeenCalled();
     }
   );
