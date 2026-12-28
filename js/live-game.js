@@ -1915,10 +1915,14 @@ function initRecordedReplayControls() {
   }
 }
 
+function isManagedTeamInAwaySlot(game) {
+  return getTeamScorePair({ ...game, homeScore: 0, awayScore: 1 }).teamScore === 1;
+}
+
 function renderGameInfo() {
   const managedTeam = { name: state.team?.name || 'Home Team', photo: state.team?.photoUrl };
   const opponent = { name: resolveOpponentDisplayName(state.game), photo: state.game?.opponentTeamPhoto };
-  const venueAway = getTeamScorePair({ ...state.game, homeScore: 0, awayScore: 1 }).teamScore === 1;
+  const venueAway = isManagedTeamInAwaySlot(state.game);
   const [home, away] = venueAway ? [opponent, managedTeam] : [managedTeam, opponent];
   els.homeTeamName.textContent = home.name;
   els.awayTeamName.textContent = away.name;
@@ -3140,18 +3144,25 @@ function handleGameUpdate(gameDoc) {
   syncViewerClock(gameDoc);
   const gameStatus = String(gameDoc.status || '').trim().toLowerCase();
   const isCancelled = gameStatus === 'cancelled' || gameStatus === 'canceled';
+  const hasActiveLifecycle = hasActiveLiveLifecycle(gameDoc) && !isCancelled;
+  const placementChanged = hasActiveLifecycle
+    && !state.isReplay
+    && state.game?.trackingEngine !== DIAMOND_ENGINE
+    && gameDoc.trackingEngine !== DIAMOND_ENGINE
+    && isManagedTeamInAwaySlot(state.game) !== isManagedTeamInAwaySlot(gameDoc);
   state.game = isCancelled && gameDoc.liveStatus === 'live'
     ? { ...gameDoc, liveStatus: 'cancelled' }
     : gameDoc;
   refreshVideoPanel();
   renderGameInfo();
   const resetAt = getTimestampMs(gameDoc.liveResetAt) || 0;
-  if (resetAt > state.lastResetAt) {
-    state.lastResetAt = resetAt;
+  const hasNewReset = resetAt > state.lastResetAt;
+  if (hasNewReset || shouldResetViewerFromGameDoc(gameDoc, state)) {
+    if (hasNewReset) state.lastResetAt = resetAt;
     resetViewerStateFromGameDoc(gameDoc, 'Game reset. Waiting for plays...');
-  }
-  if (shouldResetViewerFromGameDoc(gameDoc, state)) {
-    resetViewerStateFromGameDoc(gameDoc, 'Game reset. Waiting for plays...');
+  } else if (placementChanged) {
+    // The retained scores belong to the teams, not the previous DOM slots.
+    [state.homeScore, state.awayScore] = [state.awayScore, state.homeScore];
   }
   if (gameDoc.liveLineup) {
     state.onCourt = Array.isArray(gameDoc.liveLineup.onCourt) ? gameDoc.liveLineup.onCourt : state.onCourt;
@@ -3159,8 +3170,8 @@ function handleGameUpdate(gameDoc) {
     renderLineup();
   }
   if (!state.events.length) {
-    state.homeScore = gameDoc.homeScore || state.homeScore;
-    state.awayScore = gameDoc.awayScore || state.awayScore;
+    state.homeScore = gameDoc.homeScore ?? state.homeScore;
+    state.awayScore = gameDoc.awayScore ?? state.awayScore;
     state.period = gameDoc.period || state.period;
     if (Number.isFinite(gameDoc.liveClockMs)) {
       state.gameClockMs = gameDoc.liveClockMs;
@@ -3168,9 +3179,10 @@ function handleGameUpdate(gameDoc) {
       state.gameClockMs = gameDoc.gameClockMs;
     }
     renderScoreboard();
+  } else if (placementChanged) {
+    renderScoreboard();
   }
 
-  const hasActiveLifecycle = hasActiveLiveLifecycle(gameDoc) && !isCancelled;
   const canUseEngagements = !state.isReplay
     && !isCancelled
     && isViewerChatEnabled(gameDoc, { isReplay: false });
