@@ -148,6 +148,8 @@ let nativePluginTokenCache: NativePluginTokenCache | null = null;
 let nativePluginTokenRequest: NativePluginTokenRequest | null = null;
 let nativePluginUserVerificationRequest: NativePluginUserVerificationRequest | null = null;
 let nativePluginAuthStateListenerRegistration: Promise<void> | null = null;
+let nativePluginAuthStateDrain: Promise<void> | null = null;
+let nativePluginAuthStateDrained = false;
 let nativePluginTokenGeneration = 0;
 let nativePluginTokenSequence = 0;
 type NativeWebAuthBridgeRequest = {
@@ -158,7 +160,7 @@ type NativeWebAuthBridgeRequest = {
 let nativeWebAuthBridgeGeneration = 0;
 let nativeWebAuthBridgeRequest: NativeWebAuthBridgeRequest | null = null;
 let nativeWebAuthPublication = Promise.resolve();
-type NativeSignInAttempt = { uid?: string };
+type NativeSignInAttempt = { uid?: string; preparing: boolean; previousUid: string };
 let activeNativeSignIn: NativeSignInAttempt | null = null;
 
 function resetNativeWebAuthBridge() {
@@ -187,11 +189,15 @@ async function ensureNativePluginAuthStateListener() {
       resetNativePluginTokenBroker();
       const nativeUid = normalizeNativeAuthUid(event?.user?.uid);
       const storedUid = normalizeNativeAuthUid(readNativeAuthSession()?.uid);
-      const attemptUid = activeNativeSignIn?.uid;
+      const attempt = activeNativeSignIn;
+      const attemptUid = attempt?.preparing ? attempt.previousUid : attempt?.uid;
       if (!nativeUid || (storedUid && storedUid !== nativeUid) || (attemptUid && attemptUid !== nativeUid)) {
+        // With no prior app session and no provider dispatched, draining retained
+        // events still retires credentials but cannot retire the pending login.
+        const coldStartReplay = attempt?.preparing && !attempt.previousUid && !nativePluginAuthStateDrained;
         // A provider can announce the new principal before returning its result.
-        const expectedSwitch = Boolean(nativeUid && activeNativeSignIn && (!attemptUid || attemptUid === nativeUid));
-        clearNativeAuthSession(expectedSwitch);
+        const expectedSwitch = nativeUid && attempt && !attempt.preparing && (!attemptUid || attemptUid === nativeUid);
+        clearNativeAuthSession(Boolean(coldStartReplay || expectedSwitch));
         clearCachedUserData();
         void signOutWebAuth(auth).catch((error) => {
           logger.warn('Unable to clear WebView authentication after a native auth change.', { error });
@@ -214,6 +220,23 @@ async function ensureNativePluginAuthStateListener() {
     });
   nativePluginAuthStateListenerRegistration = registration;
   return registration;
+}
+
+async function prepareNativePluginSignIn() {
+  await ensureNativePluginAuthStateListener();
+  if (!nativePluginAuthStateListenerRegistration || nativePluginAuthStateDrained) return;
+
+  // Capacitor's listener handle is not a native acknowledgment. A subsequent
+  // call through the same bridge follows registration and its retained events.
+  nativePluginAuthStateDrain ??= withTimeout(
+    FirebaseAuthentication.getCurrentUser(),
+    'Native auth listener setup timed out.'
+  ).then(() => {
+    nativePluginAuthStateDrained = true;
+  }).finally(() => {
+    nativePluginAuthStateDrain = null;
+  });
+  await nativePluginAuthStateDrain;
 }
 
 class NativeUserVerificationInterrupted extends Error {
@@ -997,11 +1020,17 @@ function nativeMetadataToAuthMetadata(metadata: NativePluginUser['metadata'] = {
 }
 
 async function persistNativePluginAuthSession(signIn: () => Promise<NativePluginSignInResult>): Promise<FirebaseUser> {
-  const attempt: NativeSignInAttempt = {};
+  const attempt: NativeSignInAttempt = {
+    preparing: true,
+    previousUid: normalizeNativeAuthUid(readNativeAuthSession()?.uid || auth.currentUser?.uid)
+  };
   activeNativeSignIn = attempt;
   resetNativePluginTokenBroker();
   packetEpoch++;
   try {
+    await prepareNativePluginSignIn();
+    if (activeNativeSignIn !== attempt) throw new Error('Native sign-in changed. Please sign in again.');
+    attempt.preparing = false;
     return await establishNativeSession(await signIn(), attempt);
   } finally {
     if (activeNativeSignIn === attempt) activeNativeSignIn = null;

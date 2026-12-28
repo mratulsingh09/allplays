@@ -91,6 +91,7 @@ const nativeAuthenticationMocks = vi.hoisted(() => ({
   revokeAccessToken: vi.fn(),
   sendEmailVerification: vi.fn(),
   signInWithApple: vi.fn(),
+  signInWithGoogle: vi.fn(),
   signInWithEmailAndPassword: vi.fn(),
   signInWithEmailLink: vi.fn(),
   signOut: vi.fn(),
@@ -2740,6 +2741,7 @@ describe('packet session lifecycle', () => {
   const store = (data = {}) => localStorage.setItem(key, JSON.stringify({ ...user, provider: 'native-plugin', ...data }));
   beforeEach(() => {
     vi.resetModules();
+    localStorage.clear();
     authState.currentUser = null;
     vi.mocked(Capacitor.isNativePlatform).mockReturnValue(true);
     authObserverMocks.onAuthStateChanged.mockReset().mockReturnValue(vi.fn());
@@ -2750,6 +2752,102 @@ describe('packet session lifecycle', () => {
   afterEach(() => {
     localStorage.clear();
     vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ['email', 'signInWithEmailAndPassword'],
+    ['signup', 'createUserWithEmailAndPassword'],
+    ['Google', 'signInWithGoogle'],
+    ['Apple', 'signInWithApple'],
+    ['Apple reauthorization', 'signInWithApple'],
+    ['email link', 'signInWithEmailLink']
+  ] as const)('completes first native %s after retained auth events', async (path, method) => {
+    const a = await import('./authService');
+    const email = 'native@example.test';
+    const principal = { uid: 'u', email };
+    let current: typeof principal | null = null;
+    let replay: (() => void) | undefined;
+    nativeAuthenticationMocks.addListener.mockImplementationOnce((_event, notify) => {
+      replay = () => {
+        notify({ user: null });
+        notify({ user: { uid: 'previous' } });
+        notify({ user: current });
+      };
+      return Promise.resolve({ remove: vi.fn() });
+    });
+    nativeAuthenticationMocks.getCurrentUser.mockImplementation(async () => {
+      replay?.();
+      replay = undefined;
+      return { user: current };
+    });
+    const provider = nativeAuthenticationMocks[method].mockReset().mockImplementation(async () => {
+      current = principal;
+      return { user: principal, credential: { authorizationCode: 'test-code' } };
+    });
+    legacySignupFlowMocks.executeEmailPasswordSignup.mockImplementationOnce(({ dependencies }) =>
+      dependencies.createUserWithEmailAndPassword(null, email, 'test-password')
+    );
+    legacyAuthMocks.updateUserProfile.mockResolvedValue(undefined);
+    nativeAuthenticationMocks.revokeAccessToken.mockResolvedValue(undefined);
+    vi.stubGlobal('fetch', vi.fn(async () => createJsonResponse({ users: [] })));
+
+    switch (path) {
+      case 'email': await a.signInWithEmail(email, 'test-password'); break;
+      case 'signup': await a.signUpWithEmail(email, 'test-password', 'test-code'); break;
+      case 'Google': await a.signInWithGoogleAccount(); break;
+      case 'Apple': await a.signInWithAppleAccount(); break;
+      case 'Apple reauthorization': await a.revokeCurrentAppleAuthorizationForDeletion(); break;
+      case 'email link': await a.completeEmailLink(email, 'https://example.test/?mode=signIn&oobCode=test'); break;
+    }
+    expect(provider).toHaveBeenCalledOnce();
+    expect(authState.currentUser).toMatchObject({ uid: principal.uid });
+    expect(a.capturePacketSession(principal.uid).uid).toBe(principal.uid);
+  });
+
+  it.each(['explicit sign-out', 'native sign-out', 'native replacement'])(
+    'does not dispatch a provider after %s during native sign-in preparation', async (transition) => {
+      const a = await import('./authService');
+      if (transition !== 'explicit sign-out') store();
+      let done!: () => void;
+      nativeAuthenticationMocks.getCurrentUser.mockImplementationOnce(() => new Promise(resolve => {
+        done = () => resolve({ user });
+      }));
+      const provider = nativeAuthenticationMocks.signInWithEmailAndPassword.mockReset().mockResolvedValue({ user });
+      const signIn = a.signInWithEmail('native@example.test', 'test-password');
+      void signIn.catch(() => undefined);
+      await vi.waitFor(() => expect(done).toBeDefined());
+      if (transition === 'explicit sign-out') {
+        await a.signOut();
+      } else {
+        const notify = nativeAuthenticationMocks.addListener.mock.calls[0]?.[1];
+        notify({ user: transition === 'native sign-out' ? null : { uid: 'other' } });
+      }
+      done();
+      await expect(signIn).rejects.toThrow('Native sign-in changed');
+      expect(provider).not.toHaveBeenCalled();
+      expect(authState.currentUser).toBeNull();
+    }
+  );
+
+  it('retires a cold sign-in on a native sign-out after provider dispatch', async () => {
+    const a = await import('./authService');
+    let finish!: () => void;
+    const provider = nativeAuthenticationMocks.signInWithEmailAndPassword.mockReset().mockImplementation(
+      () => new Promise(resolve => {
+        finish = () => resolve({ user });
+      })
+    );
+    const signIn = a.signInWithEmail('native@example.test', 'test-password');
+    void signIn.catch(() => undefined);
+    await vi.waitFor(() => expect(provider).toHaveBeenCalledOnce());
+
+    const notify = nativeAuthenticationMocks.addListener.mock.calls[0][1];
+    notify({ user: null });
+    finish();
+
+    await expect(signIn).rejects.toThrow('Native sign-in changed');
+    expect(nativeAuthenticationMocks.getIdToken).not.toHaveBeenCalled();
+    expect(authState.currentUser).toBeNull();
   });
 
   it('tracks SDK identity once, independent of overlapping observers and failed cleanup', async () => {
