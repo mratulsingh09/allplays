@@ -73,6 +73,11 @@ Pass the initiating game path, UID, reset epoch and result with its original
 orientation and summary metadata; a matching result is reconciliation, not a
 new commit or proof of write permission. Existing callers do not opt in yet.
 
+Basketball can opt in separately with `liveEventContext`: pass one frozen v1
+event without `createdAt` and bind it to the initiating scorer, active game
+session and epoch. An exact match acknowledges the immutable row without a
+write; this helper is not wired into the tracker yet.
+
 The default-off final score correction callables only support direct, unlinked games
 and bind short-lived revisions to both document versions. If a save result is
 uncertain, begin again to read the committed score instead of replaying the save.
@@ -122,6 +127,8 @@ it must not become an application-data bypass.
 | MCP service | User-scoped read tools, app-confirmed write-review requests, and OAuth grants | Service-credentialed app reads or direct in-chat mutations | `services/chatgpt-mcp/src/`, `WRITE_WORKFLOWS.md` |
 | Staging scripts | Reproducible static/deploy artifacts | Production credential acquisition | `scripts/stage-pages-bundle.mjs` |
 | Trusted deploy jobs | Artifact verification, OIDC, exact-target deploy | Execution of untrusted PR code | Trusted workflow files |
+
+The disabled Final score correction service checks local eligibility separately from linked score authority. It resolves reciprocal direct game records from stored links, binds the draft to both team and game versions, and commits score fields and existing aliases together without running a separate mirror sync.
 
 The legacy basketball Match Report derives quarter scores from the existing authorized event snapshot; it does not store separate period totals. It omits the table when the snapshot is not current, a required scoring configuration may have changed since the recorded plays, or the quarters cannot independently reconcile with both final scores.
 

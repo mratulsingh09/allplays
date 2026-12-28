@@ -7,12 +7,12 @@ const { getGameNotificationLifecycle } = require('./game-notification-core.cjs')
 
 const DRAFT_TTL_MS = 15 * 60 * 1000;
 const SCORES = ['homeScore', 'awayScore'];
-const NON_DIRECT_FIELDS = [
+const NON_DIRECT_FIELDS = ['sharedGameId', 'sharedGamePath', '_sharedGamePath', 'diamondSharedGamePath'];
+const LINK_FIELDS = [
   'sharedScheduleId', 'sharedScheduleSourceTeamId', 'sharedScheduleOpponentTeamId',
-  'sharedScheduleOpponentGameId', 'sharedGameId', 'sharedGamePath', '_sharedGamePath',
-  'diamondSharedGamePath',
-  'opponentTeamId', 'teamScore', 'opponentScore'
+  'sharedScheduleOpponentGameId', 'opponentTeamId'
 ];
+const SCORE_ROLES = ['teamScore', 'opponentScore'];
 const DIAMOND_FIELDS = [
   'diamondScorebookInstanceId', 'diamondInstanceId', 'activationId', 'diamondLifecycle',
   'diamondStatConfigSnapshotHash', 'diamondPublicTeamStats', 'diamondRevision', 'diamondAiState',
@@ -31,12 +31,21 @@ function validId(id) {
     Buffer.byteLength(id, 'utf8') <= 1500;
 }
 
+function validGameId(id) {
+  return validId(id) && !/^(shared_|sharedh_|shared::)/.test(id);
+}
+
 function isScore(value) {
   return Number.isSafeInteger(value) && value >= 0;
 }
 
-function isEligible(game) {
-  if (!game || (Object.hasOwn(game, 'type') && game.type !== 'game')) return false;
+// Local eligibility is independent of paired authority and score aliases.
+function isLocallyEligible(game, { teamId, gameId }) {
+  if (!game || !validId(teamId) || !validGameId(gameId) ||
+      (Object.hasOwn(game, 'type') && game.type !== 'game') ||
+      Object.entries({ id: gameId, gameId, teamId }).some(([field, id]) => game[field] != null && game[field] !== id)) {
+    return false;
+  }
   const { hasFinalMarker, canceled, deleted } = getGameNotificationLifecycle(game);
   const engine = typeof game.trackingEngine === 'string' ? game.trackingEngine.trim() : '';
   return hasFinalMarker && !canceled && !deleted && SCORES.every((field) => isScore(game[field])) &&
@@ -45,6 +54,30 @@ function isEligible(game) {
     game.badgeScoreControl !== true && engine !== 'diamond-v2' &&
     !DIAMOND_FIELDS.some((field) => game[field] != null) &&
     !Object.keys(game).some((field) => /^(diamondProjection|diamondSource)/.test(field));
+}
+
+function scoreFields(game) {
+  const fields = getTeamScorePair({ ...game, homeScore: 'homeScore', awayScore: 'awayScore' });
+  return SCORE_ROLES.every((role) => game[role] == null || game[role] === game[fields[role]]) ? fields : null;
+}
+
+function linkId(game) {
+  return typeof game.sharedScheduleId === 'string' ? game.sharedScheduleId.trim() : '';
+}
+
+function pointsTo(game, { teamId, gameId }) {
+  return game.opponentTeamId === teamId && game.sharedScheduleOpponentTeamId === teamId &&
+    game.sharedScheduleOpponentGameId === gameId;
+}
+
+function validSource(source, sourceId, mirror) {
+  return (source.sharedScheduleSourceTeamId == null || source.sharedScheduleSourceTeamId === sourceId) &&
+    mirror.sharedScheduleSourceTeamId === sourceId;
+}
+
+function setScore(updates, game, mapping, role, score) {
+  updates[mapping[role]] = score;
+  if (game[role] != null) updates[role] = score;
 }
 
 function snapshotVersion(snapshot) {
@@ -89,7 +122,7 @@ function createFinalGameCorrection({
     const allowed = saving ? ['teamId', 'gameId', 'revision', 'patch'] : ['teamId', 'gameId'];
     if (!isObject(data) || Object.keys(data).length !== allowed.length ||
         !allowed.every((field) => Object.hasOwn(data, field)) ||
-        !validId(data.teamId) || !validId(data.gameId) || /^(shared_|sharedh_|shared::)/.test(data.gameId)) {
+        !validId(data.teamId) || !validGameId(data.gameId)) {
       throw invalid();
     }
     const { teamId, gameId, patch } = data;
@@ -101,7 +134,7 @@ function createFinalGameCorrection({
     const teamRef = firestore.doc(`teams/${teamId}`);
     const gameRef = firestore.doc(`teams/${teamId}/games/${gameId}`);
 
-    return firestore.runTransaction(async (tx) => {
+    const run = async (tx) => {
       // Auth and eligibility are reloaded, not cached across an SDK retry.
       let user;
       try {
@@ -123,15 +156,43 @@ function createFinalGameCorrection({
       if (!team.exists || !hasTeamAdminAccess({ team: team.data(), uid, email })) throw denied();
       const gameSnap = await tx.get(gameRef);
       const game = gameSnap.exists ? gameSnap.data() : null;
-      if (!isEligible(game)) throw unsupported();
+      if (!isLocallyEligible(game, data)) throw unsupported();
       const teamVersion = snapshotVersion(team);
       const gameVersion = snapshotVersion(gameSnap);
       if (!teamVersion || !gameVersion) throw stale();
-      const binding = [uid, teamId, gameId, teamVersion, gameVersion];
+      const local = [teamId, gameId, teamVersion, gameVersion];
+      const pair = scoreFields(game);
+      if (!pair) throw unsupported();
+      let binding = [uid, 'single', local];
+      let peer;
+      if (LINK_FIELDS.some((field) => game[field] != null)) {
+        const target = { teamId: game.sharedScheduleOpponentTeamId, gameId: game.sharedScheduleOpponentGameId };
+        const sharedId = linkId(game);
+        if (!sharedId || !validId(target.teamId) || target.teamId === teamId ||
+            !validGameId(target.gameId) || !pointsTo(game, target)) throw unsupported();
+
+        const otherTeamRef = firestore.doc(`teams/${target.teamId}`);
+        const otherTeam = await tx.get(otherTeamRef);
+        const otherTeamVersion = snapshotVersion(otherTeam);
+        if (!otherTeam.exists || !otherTeamVersion ||
+            !hasTeamAdminAccess({ team: otherTeam.data(), uid, email })) throw unsupported();
+
+        const ref = firestore.doc(`teams/${target.teamId}/games/${target.gameId}`);
+        const otherSnap = await tx.get(ref);
+        const other = otherSnap.exists ? otherSnap.data() : null;
+        const otherVersion = snapshotVersion(otherSnap);
+        if (!otherVersion || !isLocallyEligible(other, target) || linkId(other) !== sharedId ||
+            !pointsTo(other, data) || !(validSource(game, teamId, other) ||
+              validSource(other, target.teamId, game))) throw unsupported();
+        const mapping = scoreFields(other);
+        if (!mapping || game[pair.teamScore] !== other[mapping.opponentScore] ||
+            game[pair.opponentScore] !== other[mapping.teamScore]) throw unsupported();
+        peer = { ref, game: other, mapping };
+        binding = [uid, 'linked', local, [target.teamId, target.gameId, otherTeamVersion, otherVersion], sharedId];
+      }
 
       if (!saving) {
         const expiry = now() + DRAFT_TTL_MS;
-        const pair = getTeamScorePair({ ...game, homeScore: 'homeScore', awayScore: 'awayScore' });
         return {
           homeScore: game.homeScore,
           awayScore: game.awayScore,
@@ -144,16 +205,29 @@ function createFinalGameCorrection({
       }
 
       if (!revision || !timingSafeEqual(revision.mac, revisionMac(key, binding, revision.expiry))) throw stale();
-      const updates = { status: 'completed', liveStatus: 'completed' };
+      const markers = { status: 'completed', liveStatus: 'completed' };
+      const updates = { ...markers };
+      const peerUpdates = { ...markers };
       for (const field of fields) {
         if (patch[field] === game[field]) throw invalid();
-        updates[field] = patch[field];
+        const index = field === pair.teamScore ? 0 : 1;
+        const role = SCORE_ROLES[index];
+        setScore(updates, game, pair, role, patch[field]);
+        if (peer) setScore(peerUpdates, peer.game, peer.mapping, SCORE_ROLES[1 - index], patch[field]);
       }
       if (now() >= revision.expiry) throw stale();
       tx.update(gameRef, updates);
-      // The callable returns this only once runTransaction has committed.
+      if (peer) tx.update(peer.ref, peerUpdates);
       return { saved: true };
-    });
+    };
+
+    try {
+      // The callable returns success only after both writes have committed.
+      return await firestore.runTransaction(run);
+    } catch (error) {
+      if (error instanceof HttpsError) throw error;
+      throw new HttpsError('unavailable', 'Score corrections are unavailable.');
+    }
   }
   return {
     begin: (data, context) => correct(data, context, false),
@@ -161,4 +235,4 @@ function createFinalGameCorrection({
   };
 }
 
-module.exports = { createFinalGameCorrection };
+module.exports = { createFinalGameCorrection, isLocallyEligible };
