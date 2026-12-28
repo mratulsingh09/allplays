@@ -28,6 +28,10 @@ function harness(options = {}) {
     key: 'synthetic-test-key', version: { seconds: 10, nanoseconds: 1000 },
     teamVersion: { seconds: 10, nanoseconds: 1000 }, reads: [], authReads: 0, writes: []
   };
+  h.records = new Map();
+  h.writePaths = [];
+  h.record = (path) => h.records.get(path) ?? (path.includes('/games/')
+    ? [h.game, h.version] : [h.team, h.teamVersion]);
   const firestore = {
     doc: (path) => ({ path, get: async () => {
       assert.equal(path, 'securityPolicies/verifiedEmail');
@@ -36,20 +40,21 @@ function harness(options = {}) {
     } }),
     async runTransaction(run) {
       for (;;) {
-        let proposed;
-        const readVersion = h.version;
+        const proposed = new Map();
+        const seen = new Map();
         const result = await run({
           async get({ path }) {
-            const team = /^teams\/[^/]+$/.test(path);
-            assert.ok(team || /^teams\/[^/]+\/games\/[^/]+$/.test(path), path);
+            assert.match(path, /^teams\/[^/]+(?:\/games\/[^/]+)?$/);
             h.reads.push(path);
-            const value = team ? h.team : h.game;
-            return { exists: value != null, data: () => value, updateTime: team ? h.teamVersion : h.version };
+            if (h.readError === path) throw new Error('read failed');
+            const [value, version] = h.record(path);
+            seen.set(path, version && JSON.stringify(version));
+            return { exists: value != null, data: () => value, updateTime: version };
           },
           update({ path }, patch) {
-            assert.match(path, /^teams\/[^/]+\/games\/[^/]+$/);
-            assert.equal(proposed, undefined);
-            proposed = patch;
+            assert.ok(seen.has(path) && !proposed.has(path));
+            if (h.updateError === path) throw new Error('update failed');
+            proposed.set(path, patch);
           }
         });
         if (h.retry) {
@@ -58,12 +63,19 @@ function harness(options = {}) {
           retry();
           continue;
         }
-        if (!proposed) return result;
-        if (readVersion !== h.version) continue;
+        if (!proposed.size) return result;
+        if ([...seen].some(([path, v]) => v !== (h.record(path)[1] && JSON.stringify(h.record(path)[1])))) continue;
         if (h.commitError) throw new Error('commit failed');
-        h.writes.push(proposed);
-        h.game = { ...h.game, ...proposed };
-        h.version = { ...h.version, nanoseconds: h.version.nanoseconds + 1000 };
+        for (const [path, patch] of proposed) {
+          const local = path === gamePath && !h.records.has(path);
+          const [game, version] = h.record(path);
+          const next = { ...game, ...patch };
+          const bumped = { ...version, nanoseconds: version.nanoseconds + 1000 };
+          if (local) Object.assign(h, { game: next, version: bumped });
+          else h.records.set(path, [next, bumped]);
+          h.writes.push(patch);
+          h.writePaths.push(path);
+        }
         if (h.lostReply) throw new Error('reply lost');
         return result;
       }
@@ -105,8 +117,8 @@ test('T1: registered exports remain off even with a key; missing or blank key fa
   for (const [enabled, key] of [[false, 'key'], [true, undefined], [true, '  ']]) {
     const h = harness({ enabled });
     h.key = key;
-    await assert.rejects(h.begin(), { code: 'unavailable' });
-    await assert.rejects(h.save('unused'), { code: 'unavailable' });
+    await assert.rejects(h.begin(null), { code: 'unavailable' });
+    await assert.rejects(h.save('unused', null), { code: 'unavailable' });
     assert.deepEqual([h.reads, h.writes, h.authReads], [[], [], 0]);
   }
 });
@@ -241,11 +253,11 @@ test('T7/T8: revisions bind caller, target, fresh versions and expiry; commit is
   await assert.rejects(h.save(changed.revision), stale);
   const next = await h.begin();
   h.commitError = true;
-  await assert.rejects(h.save(next.revision), /commit failed/);
+  await assert.rejects(h.save(next.revision), { code: 'unavailable', message: 'Score corrections are unavailable.' });
   assert.equal((await h.begin()).homeScore, 42);
   h.commitError = false;
   h.lostReply = true;
-  await assert.rejects(h.save(next.revision), /reply lost/);
+  await assert.rejects(h.save(next.revision), { code: 'unavailable', message: 'Score corrections are unavailable.' });
   assert.equal((await h.begin()).homeScore, 0);
   await assert.rejects(h.save(next.revision), stale);
   assert.equal(h.writes.length, 1);
@@ -320,6 +332,192 @@ test('T10: actual Final correction and marker normalization are quiet in the not
       assert.equal(await moduleExports.notifyGameUpdated({
         before: snapshot(before), after: snapshot(after)
       }, { params: ids }), null);
+    }
+    assert.deepEqual([env.messagingCalls, env.inboxWrites, env.auditWrites], [[], [], []]);
+    assert.equal(env.counts.dedupTransactions, 0);
+  } finally { cleanup(); }
+});
+
+const peer = { teamId: 'team-2', gameId: 'game-2' };
+const peerTeam = 'teams/team-2';
+const peerGame = peerTeam + '/games/game-2';
+const markers = { status: 'completed', liveStatus: 'completed' };
+
+async function linked({ legacy = false, tie = false, publisher = false, timed = false } = {}) {
+  const { buildMirroredGamePayload, buildSharedScheduleSourceUpdate } = await import('../../js/shared-schedule-sync.js');
+  const h = harness();
+  const sharedScheduleId = ' opaque identifier ';
+  const homeScore = legacy ? 42 : 38;
+  const awayScore = legacy || tie ? 38 : 42;
+  h.game = { ...final, homeScore, awayScore, isHome: false,
+    ...(legacy ? { liveHasData: true } : timed ? { liveHasData: true, liveStartedAt: 1 } : { scoreOrientation: 'venue' }),
+    ...(publisher ? { sharedScheduleSourceTeamId: ids.teamId } : {}),
+    opponentTeamId: peer.teamId, countsTowardSeasonRecord: false, notes: 'local', teamScore: tie ? 38 : 42,
+    ...buildSharedScheduleSourceUpdate({ sharedScheduleId, counterpartTeamId: peer.teamId, counterpartGameId: peer.gameId }) };
+  const mirror = buildMirroredGamePayload({ sourceTeamId: ids.teamId, sourceGameId: ids.gameId,
+    sourceGame: { ...h.game, status: 'completed' }, sharedScheduleId });
+  h.records.set(peerTeam, [{ ownerId: 'other', adminEmails: ['owner@example.invalid'] }, { ...h.teamVersion }]);
+  h.records.set(peerGame, [{ ...mirror, sharedScheduleId: sharedScheduleId.trim(), notes: 'peer',
+    opponentScore: tie ? 38 : 42, teamScore: null }, { ...h.version }]);
+  return h;
+}
+
+test('T5–T7: real mirrors from either end use role, not raw field position or value', async () => {
+  for (const options of [{}, { legacy: true }, { tie: true }, { timed: true }, { legacy: true, publisher: true }]) {
+    for (const from of [ids, peer]) {
+      const h = await linked(options);
+      const before = [h.game, h.record(peerGame)[0]];
+      const draft = await h.begin(from);
+      assert.deepEqual(Object.keys(draft).sort(), [
+        'awayScore', 'expiresAt', 'homeScore', 'opponentScoreField', 'revision', 'scoreOrientation', 'teamScoreField'
+      ]);
+      const localPatch = { ...markers, [options.legacy ? 'homeScore' : 'awayScore']: 43, teamScore: 43 };
+      const peerPatch = { ...markers, awayScore: 43, opponentScore: 43 };
+      await h.save(draft.revision, { [from === ids ? draft.teamScoreField : draft.opponentScoreField]: 43 }, from);
+      assert.deepEqual(h.writePaths, from === ids ? [gamePath, peerGame] : [peerGame, gamePath]);
+      assert.deepEqual(h.writes, from === ids ? [localPatch, peerPatch] : [peerPatch, localPatch]);
+      assert.deepEqual([h.game, h.record(peerGame)[0]], [{ ...before[0], ...localPatch }, { ...before[1], ...peerPatch }]);
+      const next = await h.begin(from);
+      await h.save(next.revision, { [next.teamScoreField]: 0, [next.opponentScoreField]: 1 }, from);
+      const other = await h.begin(from === ids ? peer : ids);
+      assert.equal(other[other.teamScoreField], 1);
+      assert.equal(other[other.opponentScoreField], 0);
+    }
+  }
+});
+
+test('T7: single score corrections update existing zero aliases without filling nulls', async () => {
+  const h = harness();
+  h.game = { ...h.game, homeScore: 0, teamScore: 0, opponentScore: null };
+  await h.save((await h.begin()).revision, { homeScore: 1, awayScore: 0 });
+  assert.deepEqual(h.writes, [{ ...markers, homeScore: 1, awayScore: 0, teamScore: 1 }]);
+  assert.equal(h.game.opponentScore, null);
+});
+
+test('T2–T4/T7: any ineligible counterpart blocks begin, save and a retried save', async () => {
+  const { isLocallyEligible } = require('../final-game-correction.cjs');
+  const unavailable = { code: 'failed-precondition', message: 'This game cannot be corrected.' };
+  for (const from of [ids, peer]) {
+    const target = from === ids ? peer : ids;
+    const team = from === ids ? peerTeam : teamPath;
+    const game = from === ids ? peerGame : gamePath;
+    for (const [path, change] of [
+      [team, () => null], [team, () => ({ ownerId: 'someone-else' })],
+      [game, () => null],
+      ...[
+        { type: 'practice' }, { status: 'live', liveStatus: 'live' },
+        { status: 'cancelled', liveStatus: 'Final' }, { status: 'Final', liveStatus: 'deleted' },
+        { isDeleted: true }, { isCancelled: true }, { trackingEngine: 'diamond-v2' },
+        { badgeScoreControl: true }, { isPublicProjection: true }, { homeScore: '38' },
+        { sharedScheduleId: ' ' }, { sharedScheduleId: 123 }, { sharedScheduleId: 'different' },
+        { sharedScheduleOpponentTeamId: null }, { sharedScheduleOpponentTeamId: target.teamId },
+        { sharedScheduleOpponentGameId: 'wrong' }, { opponentTeamId: 'wrong' },
+        { sharedScheduleSourceTeamId: 'third' }, { sharedScheduleSourceTeamId: target.gameId },
+        { id: 'wrong' }, { teamId: 'wrong' }, { gameId: 'wrong' },
+        { awayScore: 51 }, { opponentScore: '42' }, { teamScore: 99 }
+      ].map((veto) => [game, (data) => ({ ...data, ...veto })])
+    ]) {
+      const h = await linked();
+      const draft = await h.begin(from);
+      const before = h.record(path);
+      const blocked = [change(before[0]), before[1]];
+      h.records.set(path, blocked);
+      h.reads.length = 0;
+      await assert.rejects(h.begin(from), unavailable);
+      await assert.rejects(h.save(draft.revision, undefined, from), unavailable);
+      if (path === team) assert.ok(!h.reads.includes(game));
+      assert.equal(isLocallyEligible(h.record(from === ids ? gamePath : peerGame)[0], from), true);
+      h.records.set(path, before);
+      h.retry = () => h.records.set(path, blocked);
+      await assert.rejects(h.save(draft.revision, undefined, from), unavailable);
+      assert.deepEqual(h.writes, []);
+    }
+  }
+  for (const gameId of ['shared_x', 'sharedh_x', 'shared::x', 'x/y']) {
+    const h = await linked();
+    h.game.sharedScheduleOpponentGameId = gameId;
+    await assert.rejects(h.begin(), unavailable);
+    assert.deepEqual(h.reads, [teamPath, gamePath]);
+  }
+  const h = await linked();
+  h.game.opponentScore = '38';
+  assert.equal(isLocallyEligible(h.game, ids), true);
+  await assert.rejects(h.begin(), unavailable);
+});
+
+test('T9: linked drafts bind both team/game versions, direction, and expiry across retries', async () => {
+  for (const path of [teamPath, gamePath, peerTeam, peerGame]) {
+    const h = await linked();
+    const { revision } = await h.begin();
+    const [value, version] = h.record(path);
+    h.records.set(path, [value, { ...version, nanoseconds: -1 }]);
+    await assert.rejects(h.begin(), { code: path.startsWith(peerTeam) ? 'failed-precondition' : 'aborted' });
+    h.records.set(path, [value, version]);
+    h.retry = () => h.records.set(path, [value, { ...version, nanoseconds: version.nanoseconds + 1 }]);
+    await assert.rejects(h.save(revision), { code: 'aborted' });
+    assert.deepEqual(h.writes, []);
+    await h.save((await h.begin()).revision);
+  }
+  const h = await linked();
+  const { revision, expiresAt } = await h.begin();
+  await assert.rejects(h.save(revision, undefined, peer), { code: 'aborted' });
+  h.retry = () => { h.now = expiresAt; };
+  await assert.rejects(h.save(revision), { code: 'aborted' });
+  assert.deepEqual(h.writes, []);
+});
+
+test('T10: pair writes commit together; failed reads, staging, commits and lost replies stay opaque', async () => {
+  const h = await linked();
+  const draft = await h.begin();
+  const unavailable = { code: 'unavailable', message: 'Score corrections are unavailable.' };
+  for (const [fault, value] of [['readError', peerGame], ['updateError', peerGame], ['commitError', true]]) {
+    h[fault] = value;
+    await assert.rejects(h.save(draft.revision, { awayScore: 43 }), unavailable);
+    delete h[fault];
+    assert.equal((await h.begin()).awayScore, 42);
+    assert.equal((await h.begin(peer)).awayScore, 42);
+    assert.deepEqual(h.writes, []);
+  }
+  await assert.rejects(h.save(draft.revision, { homeScore: 38, awayScore: 43 }), { code: 'invalid-argument' });
+  assert.deepEqual(h.writes, []);
+  h.lostReply = true;
+  await assert.rejects(h.save(draft.revision, { awayScore: 43 }), unavailable);
+  assert.equal((await h.begin()).awayScore, 43);
+  assert.equal((await h.begin(peer)).awayScore, 43);
+  await assert.rejects(h.save(draft.revision, { awayScore: 43 }), { code: 'aborted' });
+  assert.equal(h.writes.length, 2);
+  h.lostReply = false;
+  const sides = [ids, peer];
+  const drafts = await Promise.all(sides.map((side) => h.begin(side)));
+  const race = await Promise.allSettled(sides.map((side, i) => h.save(drafts[i].revision, { awayScore: 44 + i }, side)));
+  assert.equal(race.filter(({ status }) => status === 'fulfilled').length, 1);
+  assert.equal(race.find(({ status }) => status === 'rejected').reason.code, 'aborted');
+  assert.equal(h.game.awayScore, h.record(peerGame)[0].awayScore);
+  assert.equal(h.writes.length, 4);
+});
+
+test('T11: committed linked scores and existing open slots do not send notifications', async () => {
+  const h = await linked();
+  const before = [h.game, h.record(peerGame)[0]];
+  for (const game of before) {
+    game.liveStatus = game.status === 'completed' ? 'live' : game.liveStatus;
+    game.officiatingSelfAssignmentEnabled = true;
+    game.officiatingSlots = [{ id: 'slot', position: 'Official', status: 'open' }];
+  }
+  await h.save((await h.begin()).revision, { awayScore: 43 });
+  const { moduleExports, env, cleanup } = loadNotificationInternals({
+    teamDoc: { ownerId: 'owner' }, parentUserIds: ['parent'],
+    indexedTargets: [{ uid: 'parent', deviceId: 'device', token: 'test-token',
+      categories: { schedule: true, liveScore: true, officiating: true } }]
+  });
+  try {
+    for (const [i, [params, path, after]] of [[ids, gamePath, h.game], [peer, peerGame, h.record(peerGame)[0]]].entries()) {
+      const ref = env.firestoreState.doc(path);
+      const snapshot = (data) => ({ ref, exists: true, data: () => data });
+      const change = { before: snapshot(before[i]), after: snapshot(after) };
+      assert.equal(after.countsTowardSeasonRecord, false);
+      assert.equal(await moduleExports.notifyGameUpdated(change, { params }), null);
+      assert.equal(await moduleExports.notifyOpenOfficiatingSlots(change, { params }), null);
     }
     assert.deepEqual([env.messagingCalls, env.inboxWrites, env.auditWrites], [[], [], []]);
     assert.equal(env.counts.dedupTransactions, 0);
