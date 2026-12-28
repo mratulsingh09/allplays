@@ -1,4 +1,4 @@
-import { getParentPracticePacketCompletion as get } from '../../js/parent-packet-completion.js';
+import { createPacketEligibility, getConfirmedPacketProfile, getParentPracticePacketCompletion as get } from '../../js/parent-packet-completion.js';
 import { describe, it, expect, vi } from 'vitest';
 import {
   resolvePracticePacketSessionIdForEvent,
@@ -197,5 +197,33 @@ describe('parent packet server confirmation', () => {
     }
     sdk.read.mockImplementationOnce(() => { sdk.auth.currentUser = { uid: 'p' }; return snapshot; });
     await expect(read()).rejects.toThrow();
+  });
+});
+
+describe('Dashboard packet eligibility', () => {
+  const link = (teamId, playerId) => ({ teamId, playerId });
+
+  it('intersects exact team and child pairs for the lifetime of one roster', () => {
+    const eligibility = createPacketEligibility([link('a', 'one'), link('a', 'two'), link('b', 'two')]);
+    expect(eligibility.restrictTo([link('a', 'one'), link('b', 'two'), link('c', 'one')])).toBe(true);
+    expect(eligibility.has('a', 'one')).toBe(true);
+    expect(eligibility.has('a', 'two')).toBe(false);
+    expect(eligibility.has('b', 'two')).toBe(true);
+    expect(eligibility.has('c', 'one')).toBe(false);
+    expect(eligibility.restrictTo([link('a', 'one'), link('a', 'two'), link('b', 'two')])).toBe(false);
+    expect(eligibility.has('a', 'two')).toBe(false);
+  });
+
+  it('uses only confirmed profile snapshots for the current account', async () => {
+    const data = { parentOf: [link('a', 'one')] };
+    const snapshot = { id: 'p', metadata: { fromCache: false, hasPendingWrites: false },
+      exists: () => true, data: () => data };
+    sdk.read.mockResolvedValueOnce(snapshot);
+    await expect(getConfirmedPacketProfile('p')).resolves.toEqual(data);
+    expect(sdk.read).toHaveBeenLastCalledWith('users/p');
+    for (const metadata of [{ fromCache: true, hasPendingWrites: false }, { fromCache: false, hasPendingWrites: true }]) {
+      sdk.read.mockResolvedValueOnce({ ...snapshot, metadata });
+      await expect(getConfirmedPacketProfile('p')).rejects.toThrow('Unconfirmed packet account');
+    }
   });
 });

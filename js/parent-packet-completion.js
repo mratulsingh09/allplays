@@ -6,6 +6,46 @@ export function validPacketId(id) {
         id !== '.' && id !== '..' && !id.includes('/');
 }
 
+function packetLinkKey(teamId, playerId) {
+    return JSON.stringify([teamId, playerId]);
+}
+
+function packetLinkKeys(children) {
+    return new Set((Array.isArray(children) ? children : [])
+        .filter(child => validPacketId(child?.teamId) && validPacketId(child?.playerId))
+        .map(child => packetLinkKey(child.teamId, child.playerId)));
+}
+
+// One Dashboard sign-in may lose links, but only a new roster load can add them.
+export function createPacketEligibility(children) {
+    const keys = packetLinkKeys(children);
+    return {
+        has: (teamId, playerId) => keys.has(packetLinkKey(teamId, playerId)),
+        restrictTo(parentOf) {
+            const current = packetLinkKeys(parentOf);
+            let changed = false;
+            for (const key of keys) {
+                if (!current.has(key)) {
+                    keys.delete(key);
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+    };
+}
+
+export async function getConfirmedPacketProfile(uid) {
+    const user = auth.currentUser;
+    if (user?.uid !== uid || !validPacketId(uid)) throw new Error('Invalid packet account');
+    const snapshot = await getDocFromServer(doc(db, 'users', uid));
+    if (auth.currentUser !== user || snapshot.id !== uid ||
+        snapshot.metadata?.hasPendingWrites !== false || snapshot.metadata?.fromCache !== false) {
+        throw new Error('Unconfirmed packet account');
+    }
+    return snapshot.exists() ? snapshot.data() : null;
+}
+
 export async function getParentPracticePacketCompletion(teamId, sessionId, uid, childId) {
     const user = auth.currentUser;
     if (user?.uid !== uid || ![teamId, sessionId, uid, childId].every(validPacketId)) {

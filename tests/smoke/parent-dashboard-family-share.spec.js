@@ -159,6 +159,19 @@ async function mockParentDashboardModules(page, { useFamilyPlan = false } = {}) 
     }));
     await page.route(/\/js\/telemetry\.js(\?.*)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: '' }));
     await page.route(/\/js\/db\.js(\?.*)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: dbStub }));
+    await page.route('**/vendor/firebase-firestore.js', route => route.fulfill({
+        contentType: 'application/javascript',
+        body: `export async function getDocFromServer(path) {
+            if (!path.startsWith('users/')) return window.read(path);
+            await window.repair?.();
+            return {
+                id: path.split('/').pop(),
+                metadata: { hasPendingWrites: false, fromCache: false },
+                exists: () => true,
+                data: () => ({ parentOf: window.packetProfile || window.roster || ${JSON.stringify(children)} })
+            };
+        }`
+    }));
     await page.route(/\/js\/utils\.js(\?.*)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: utilsStub }));
     await page.route(/\/js\/auth\.js(\?.*)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: authStub }));
     await page.route(/\/js\/firebase\.js(\?.*)?$/, (route) => route.fulfill({
@@ -545,11 +558,9 @@ for (const state of ['locked', 'allowed', 'server denied', 'account switch']) {
     });
 }
 
-async function packetDashboard(page) {
+async function packetDashboard(page, { profile } = {}) {
     await mockParentDashboardModules(page);
-    await page.route('**/vendor/firebase-firestore.js', route => route.fulfill({
-        contentType: 'application/javascript', body: 'export const getDocFromServer = path => window.read(path);'
-    }));
+    if (profile) await page.addInitScript(links => { window.packetProfile = links; }, profile);
     await page.addInitScript(() => {
         const linked = (teamId, playerId) => ({ teamId, teamName: teamId, playerId, playerName: playerId });
         window.roster = [linked('a','one'), linked('a','two'), linked('a','two'), linked('b','three')];
@@ -595,7 +606,7 @@ test('packet status stays scoped across sibling retries, preview, filters and te
     await mark.press('Enter');
     await cards.getByText('Mark Complete: two').evaluate(el => el.click());
     await expect(mark).toHaveAttribute('aria-busy', 'true');
-    expect(await page.evaluate(() => writes)).toEqual([['a','shared', expect.objectContaining({ parentUserId: 'parent-1', childId: 'two' })]]);
+    await expect.poll(() => page.evaluate(() => writes)).toEqual([['a','shared', expect.objectContaining({ parentUserId: 'parent-1', childId: 'two' })]]);
     await page.evaluate(() => confirmSave());
     await expect(preview.getByText('Completed: two')).toBeFocused();
     await expect(cards).toContainText('Packet Completed: 2/2');
@@ -613,10 +624,49 @@ test('packet status stays scoped across sibling retries, preview, filters and te
     await expect.poll(() => page.evaluate(() => writes[1]?.slice(0,2))).toEqual(['b','shared']);
 });
 
+test('Dashboard packet card and preview use the confirmed roster', async ({ page }) => {
+    const cards = await packetDashboard(page, { profile: [
+        { teamId: 'a', playerId: 'one' }, { teamId: 'b', playerId: 'three' }
+    ] });
+    const preview = page.locator('#packet-preview-content');
+    await expect(cards).toContainText('Packet Completed: 1/1');
+    await cards.getByText('Open Packet').first().click();
+    await expect(preview.getByRole('button')).toHaveText(['Completed: one']);
+    expect(await page.evaluate(() => reads.sort())).toEqual([
+        'teams/a/practiceSessions/shared/packetCompletions/parent-1__one',
+        'teams/b/practiceSessions/shared/packetCompletions/parent-1__three'
+    ]);
+});
+
+for (const surface of ['card', 'preview']) {
+    test(`Dashboard packet ${surface} saves an eligible child and refreshes both surfaces`, async ({ page }) => {
+        const cards = await packetDashboard(page);
+        const preview = page.locator('#packet-preview-content');
+        await cards.getByText('Open Packet').first().click();
+        await expect(preview.getByText('Completed: one')).toBeVisible();
+        await page.evaluate(() => {
+            window.packetProfile = [{ teamId: 'a', playerId: 'two' }, { teamId: 'b', playerId: 'three' }];
+        });
+        const mark = (surface === 'preview' ? preview : cards).getByText('Mark Complete: two');
+        if (surface === 'preview') await mark.click();
+        else {
+            await page.locator('#packet-preview-modal button[onclick]').click();
+            await mark.click();
+        }
+        await expect.poll(() => page.evaluate(() => writes.map(([team, session, payload]) =>
+            [team, session, payload.parentUserId, payload.childId]))).toEqual([['a', 'shared', 'parent-1', 'two']]);
+        await page.evaluate(() => confirmSave());
+        await expect(cards).toContainText('Packet Completed: 1/1');
+        if (surface === 'card') await cards.getByText('Open Packet').first().click();
+        await expect(preview.getByRole('button')).toHaveText(['Completed: two']);
+    });
+}
+
 test('pending packet access cannot carry over to a fresh login', async ({ page }) => {
     const cards = await packetDashboard(page);
     await page.evaluate(() => { window.repair = () => new Promise(resolve => { window.release = resolve; }); });
     await cards.getByText('Mark Complete: two').click();
+    await expect.poll(() => page.evaluate(() => typeof window.release)).toBe('function');
     await page.evaluate(() => {
         window.repair = null;
         switchViewer(null);

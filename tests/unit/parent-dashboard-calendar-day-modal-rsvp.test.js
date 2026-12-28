@@ -110,7 +110,7 @@ const Blob = deps.Blob;
         .replace(/import\s*\{[\s\S]*?\}\s*from '\.\/js\/parent-incentives\.js\?v=\d+';/, 'const { getIncentiveRules, saveIncentiveRule: saveIncentiveRuleFn, toggleIncentiveRule: toggleIncentiveRuleFn, retireIncentiveRule: retireIncentiveRuleFn, markGamePaid: markGamePaidFn, unmarkGamePaid: unmarkGamePaidFn, getPaidGames, calculateEarnings, formatCents, getApplicableRulesForGame, getStatOptionsForTeam, renderIncentivesPanel, renderRuleBuilder, getCapSetting, saveCapSetting: saveCapSettingFn } = deps.parentIncentives;')
         .replace("import { functions, httpsCallable } from './js/firebase.js?v=4433197';", '')
         .replace("import { auth, onAuthStateChanged } from './js/firebase.js?v=4433197';", 'const { auth, onAuthStateChanged } = deps.firebase;')
-        .replace("import { getParentPracticePacketCompletion, validPacketId } from './js/parent-packet-completion.js?v=1';", 'const { getParentPracticePacketCompletion, validPacketId } = deps.db;')
+        .replace("import { createPacketEligibility, getConfirmedPacketProfile, getParentPracticePacketCompletion, validPacketId } from './js/parent-packet-completion.js?v=2';", 'const { createPacketEligibility, getConfirmedPacketProfile, getParentPracticePacketCompletion, validPacketId } = deps.db;')
         .replace(/import \{ assertCompletePlayerStatEvidence[^}]+\} from [^;]+;/, '')
         .replace(/import \{ hasReplayVideoEvidence[^}]+\} from [^;]+;/, '')
         .replace(/import \{ requireAuth, checkAuth \} from '\.\/js\/auth\.js\?v=\d+';/, 'const { requireAuth, checkAuth } = deps.auth;')
