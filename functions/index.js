@@ -643,6 +643,10 @@ const {
   cleanupAccountDiamondPrivateNotes,
   createAccountDiamondPrivateNoteAuthDeleteHandler,
   createAccountDeletionRequestHandler,
+  ACCOUNT_ATHLETE_COLLECTIONS,
+  createAccountDeletionRequestGuard,
+  createDeletedAthleteProfilePrivacyHandler,
+  deleteOwnedAthletePage,
   deleteAccountMediaStoragePages,
   deleteAccountQueryPages,
   getAccountDeletionCollectionQueries,
@@ -22113,19 +22117,23 @@ async function deleteAccountQuery(query) {
   return deleteAccountQueryPages({ firestore, query });
 }
 
-async function deleteAccountStorage(uid, mediaQueries, profilePhotoUrls = []) {
+async function deleteAccountStorage(uid, mediaQueries, profilePhotoUrls, requireCurrent) {
   const primaryBucket = admin.storage().bucket();
   const imageBucket = admin.storage().bucket(
     process.env.IMAGE_STORAGE_BUCKET || 'game-flow-img.firebasestorage.app'
   );
   const athletePrefix = `athlete-profile-media/${uid}/`;
-  await Promise.all([
+  const prefixResults = await Promise.allSettled([
     primaryBucket.deleteFiles({ prefix: athletePrefix, force: true }),
     primaryBucket.deleteFiles({ prefix: `profile-photos/users/${uid}/`, force: true }),
     primaryBucket.deleteFiles({ prefix: `profile-photos/team-drafts/${uid}/`, force: true }),
     imageBucket.deleteFiles({ prefix: athletePrefix, force: true }),
     imageBucket.deleteFiles({ prefix: `user-photos/${uid}/`, force: true })
   ]);
+  if (prefixResults.some((result) => result.status === 'rejected')) {
+    throw new Error('Account storage cleanup failed.');
+  }
+  await requireCurrent();
   await deleteAccountMediaStoragePages({
     uid,
     queries: mediaQueries,
@@ -22322,8 +22330,17 @@ exports.processAccountDeletionRequest = functions
     const snapshot = change.after;
     const uid = context.params.uid;
     const requestRef = snapshot.ref;
-    const now = admin.firestore.Timestamp.now();
-    await requestRef.set({ status: 'processing', processingStartedAt: now, updatedAt: now }, { merge: true });
+    const guarded = createAccountDeletionRequestGuard({ firestore, snapshot, uid });
+    const claimed = await guarded((transaction) => {
+      const now = admin.firestore.Timestamp.now();
+      transaction.update(requestRef, { status: 'processing', processingStartedAt: now, updatedAt: now });
+      return true;
+    }, { claim: true });
+    if (!claimed) return null;
+    const superseded = new Error('Account deletion request is no longer current.');
+    const requireCurrent = async () => {
+      if (!await guarded()) throw superseded;
+    };
 
     try {
       const userRef = firestore.doc(`users/${uid}`);
@@ -22353,8 +22370,10 @@ exports.processAccountDeletionRequest = functions
         throw migrationError;
       }
 
+      await requireCurrent();
       await cleanupResourcePacketAccount(firestore, uid);
 
+      await requireCurrent();
       await cleanupAccountDiamondPrivateNotes({
         firestore,
         uid,
@@ -22362,6 +22381,7 @@ exports.processAccountDeletionRequest = functions
         redactedAt: admin.firestore.Timestamp.now().toDate().toISOString()
       });
 
+      await requireCurrent();
       await deleteAccountStorage(uid, [
         firestore.collectionGroup('media').where('uploadedBy', '==', uid),
         firestore.collectionGroup('mediaItems').where('uploadedBy', '==', uid),
@@ -22370,16 +22390,22 @@ exports.processAccountDeletionRequest = functions
       ], [
         userDoc.data()?.photoUrl,
         authUser?.photoURL
-      ]);
+      ], requireCurrent);
+      await requireCurrent();
       await scrubAccountTeamGrants(uid, ownerEmail, userDoc.data() || {});
+      await requireCurrent();
       await scrubAccountChatConversationMembership(uid, ownerEmail);
+      await requireCurrent();
       await scrubAccountRegistrationLinks(uid, ownerEmail);
+      await requireCurrent();
       await scrubAccountRosterParentLinks(uid, userDoc.data() || {}, authUser);
+      await requireCurrent();
       await cleanupAccountCalendarCredentials({
         firestore,
         uid,
         documentIdField: admin.firestore.FieldPath.documentId()
       });
+      await requireCurrent();
       await anonymizeAccountReplayArchiveAttribution({
         firestore,
         uid,
@@ -22391,48 +22417,78 @@ exports.processAccountDeletionRequest = functions
         `publicUserProfiles/${uid}`,
         `privateAiUsers/${uid}`
       ];
+      await requireCurrent();
       await Promise.all(directDocuments.map(async (path) => {
         const ref = firestore.doc(path);
         const doc = await ref.get();
-        if (doc.exists) await firestore.recursiveDelete(ref);
+        if (doc.exists) {
+          await requireCurrent();
+          await firestore.recursiveDelete(ref);
+        }
       }));
 
       for (const [collectionName, field, operator] of getAccountDeletionCollectionQueries()) {
-        await deleteAccountQuery(firestore.collection(collectionName).where(field, operator, uid));
+        if (Object.hasOwn(ACCOUNT_ATHLETE_COLLECTIONS, collectionName)) {
+          let size;
+          do {
+            size = await guarded((transaction) => deleteOwnedAthletePage({
+              transaction, firestore, collection: collectionName, uid
+            }));
+            if (size === null) return null;
+          } while (size > 0);
+        } else {
+          await requireCurrent();
+          await deleteAccountQuery(firestore.collection(collectionName).where(field, operator, uid));
+        }
       }
 
       for (const [collectionName, field] of getAccountDeletionCollectionGroupQueries()) {
+        await requireCurrent();
         await deleteAccountQuery(firestore.collectionGroup(collectionName).where(field, '==', uid));
       }
 
+      await requireCurrent();
       if (userDoc.exists) await firestore.recursiveDelete(userRef);
 
+      await requireCurrent();
       await admin.auth().deleteUser(uid).catch((error) => {
         if (error?.code !== 'auth/user-not-found') throw error;
       });
 
-      await firestore.doc(`accountDeletionAudit/${buildDeletionAuditId(uid)}`).set({
-        completedAt: admin.firestore.Timestamp.now(),
-        outcome: 'deleted',
-        version: 1
+      const auditRef = firestore.doc(`accountDeletionAudit/${buildDeletionAuditId(uid)}`);
+      await guarded(async (transaction) => {
+        for (const collection of Object.keys(ACCOUNT_ATHLETE_COLLECTIONS)) {
+          await deleteOwnedAthletePage({ transaction, firestore, collection, uid, checkEmpty: true });
+        }
+        transaction.set(auditRef, { completedAt: admin.firestore.Timestamp.now(), outcome: 'deleted', version: 1 });
+        transaction.delete(requestRef);
       });
-      await requestRef.delete();
     } catch (error) {
-      functions.logger.error('Account deletion processing failed.', { uid, error });
-      await requestRef.set({
-        status: 'failed',
-        updatedAt: admin.firestore.Timestamp.now(),
-        failureCode: [
-          'legacy-profile-photo-migration-required',
-          'diamond-private-note-migration-required',
-          'diamond-private-note-integrity-failed'
-        ].includes(error?.code)
-          ? error.code
-          : 'processing-failed'
-      }, { merge: true });
-      throw error;
+      if (error === superseded) return null;
+      const failed = await guarded((transaction) => {
+        transaction.update(requestRef, {
+          status: 'failed',
+          updatedAt: admin.firestore.Timestamp.now(),
+          failureCode: [
+            'legacy-profile-photo-migration-required',
+            'diamond-private-note-migration-required',
+            'diamond-private-note-integrity-failed'
+          ].includes(error?.code) ? error.code : 'processing-failed'
+        });
+        return true;
+      });
+      if (!failed) return null;
+      functions.logger.error('Account deletion processing failed.');
+      throw new Error('Account deletion processing failed. Try again.');
     }
   });
+
+exports.cleanupDeletedAthleteProfilePrivacy = functions.firestore
+  .document('athleteProfiles/{profileId}')
+  .onDelete(createDeletedAthleteProfilePrivacyHandler({
+    firestore,
+    documentIdField: admin.firestore.FieldPath.documentId()
+  }));
 
 
 // Diamond Scorebook v2 remains dark unless the server policy and team opt-in

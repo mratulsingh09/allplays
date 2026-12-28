@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { Timestamp } = require('firebase-admin/firestore');
 const diamondDomainEngine = require('./diamond-engine');
 const diamondPrivateNoteCore = require('./diamond-private-note-core.cjs');
 
@@ -2929,13 +2930,16 @@ function configurationImagePrincipal(beforeImage) {
   return beforeImage.value.configuredBy;
 }
 
-async function principalHasDeletionMarker(transaction, firestore, uid) {
+async function principalHasDeletionMarker(transaction, firestore, uid, { requireDefinite = false } = {}) {
   if (!uid) return false;
   const snapshots = await Promise.all([
     transaction.get(firestore.doc(`accountDeletionRequests/${uid}`)),
     transaction.get(firestore.doc(directAuthDeletionBarrierPath(uid))),
     transaction.get(firestore.doc(`accountDeletionAudit/${buildDeletionAuditId(uid)}`))
   ]);
+  if (requireDefinite && snapshots.some((snapshot) => typeof snapshot?.exists !== 'boolean')) {
+    throw new Error('Deletion marker read was incomplete.');
+  }
   return snapshots.some((snapshot) => snapshot?.exists === true);
 }
 
@@ -4330,11 +4334,120 @@ function buildDeletionAuditId(uid) {
   return crypto.createHash('sha256').update(String(uid || '')).digest('hex');
 }
 
+function sameAccountTimestamp(left, right) {
+  return left instanceof Timestamp && right instanceof Timestamp && timestampsExactlyEqual(left, right);
+}
+
+function readAccountDeletionRequest(snapshot, uid) {
+  if (!isValidAccountUid(uid) || snapshot?.exists !== true
+    || snapshot.ref?.path !== `accountDeletionRequests/${uid}`
+    || !(snapshot.createTime instanceof Timestamp)) return null;
+  const data = snapshot.data();
+  return data?.uid === uid && data.requestedAt instanceof Timestamp ? data : null;
+}
+
 function shouldProcessAccountDeletionRequest(beforeSnapshot, afterSnapshot) {
-  if (!afterSnapshot?.exists) return false;
-  const beforeStatus = String(beforeSnapshot?.data?.()?.status || '').trim().toLowerCase();
-  const afterStatus = String(afterSnapshot.data()?.status || '').trim().toLowerCase();
-  return afterStatus === 'queued' && beforeStatus !== 'queued';
+  const uid = afterSnapshot?.data?.()?.uid;
+  const after = readAccountDeletionRequest(afterSnapshot, uid);
+  if (after?.status !== 'queued') return false;
+  const before = readAccountDeletionRequest(beforeSnapshot, uid);
+  return before?.status !== 'queued'
+    || !sameAccountTimestamp(before.requestedAt, after.requestedAt)
+    || !sameAccountTimestamp(beforeSnapshot.createTime, afterSnapshot.createTime);
+}
+
+const ACCOUNT_ATHLETE_COLLECTIONS = Object.freeze({
+  athleteProfiles: 8,
+  athleteProfilePrivacyReceipts: 100,
+  athleteProfilePrivacyOperations: 100
+});
+
+function readDefiniteSnapshot(snapshot) {
+  if (typeof snapshot?.exists !== 'boolean') throw new Error('Account cleanup read was incomplete.');
+  return snapshot.exists;
+}
+
+function createAccountDeletionRequestGuard({ firestore, snapshot, uid }) {
+  const original = readAccountDeletionRequest(snapshot, uid);
+  const auditRef = isValidAccountUid(uid) ? firestore.doc(`accountDeletionAudit/${buildDeletionAuditId(uid)}`) : null;
+  return async (work = () => true, { claim = false } = {}) => {
+    if (original?.status !== 'queued') return null;
+    try {
+      return await firestore.runTransaction(async (transaction) => {
+        const [current, audit] = await Promise.all([transaction.get(snapshot.ref), transaction.get(auditRef)]);
+        if (readDefiniteSnapshot(audit) || !readDefiniteSnapshot(current)) return null;
+        const data = readAccountDeletionRequest(current, uid);
+        if (!data || !sameAccountTimestamp(current.createTime, snapshot.createTime)
+          || !sameAccountTimestamp(data.requestedAt, original.requestedAt)
+          || !(claim ? ['queued', 'processing', 'failed'].includes(data.status) : data.status === 'processing')) return null;
+        return work(transaction);
+      });
+    } catch {
+      throw new Error('Account deletion transaction failed. Try again.');
+    }
+  };
+}
+
+async function readAthleteCleanupPage(transaction, query, collection, limit) {
+  const page = await transaction.get(query);
+  if (!Array.isArray(page?.docs) || page.docs.length > limit || page.empty !== (page.docs.length === 0)
+    || page.docs.some((doc) => doc?.exists !== true || doc.ref?.parent?.path !== collection)) {
+    throw new Error('Athlete privacy cleanup page was invalid.');
+  }
+  return page.docs;
+}
+
+async function deleteOwnedAthletePage({ transaction, firestore, collection, uid, checkEmpty = false }) {
+  const limit = checkEmpty ? 1 : ACCOUNT_ATHLETE_COLLECTIONS[collection];
+  const query = firestore.collection(collection).where('parentUserId', '==', uid).limit(limit);
+  const docs = await readAthleteCleanupPage(transaction, query, collection, limit);
+  if (docs.some((doc) => doc.data()?.parentUserId !== uid) || (checkEmpty && docs.length)) {
+    throw new Error('Athlete privacy cleanup is incomplete.');
+  }
+  docs.forEach((doc) => transaction.delete(doc.ref));
+  return docs.length;
+}
+
+function createDeletedAthleteProfilePrivacyHandler({ firestore, documentIdField }) {
+  const receipts = 'athleteProfilePrivacyReceipts';
+  return async (snapshot) => {
+    const profileId = snapshot?.id;
+    const owner = snapshot?.data?.()?.parentUserId;
+    const created = snapshot?.createTime;
+    try {
+      if (!profileId || snapshot.ref?.path !== `athleteProfiles/${profileId}`
+        || !isValidAccountUid(owner) || !(created instanceof Timestamp)) {
+        throw new Error('Deleted athlete profile identity was invalid.');
+      }
+      const base = firestore.collection(receipts).where('profileId', '==', profileId)
+        .orderBy(documentIdField).limit(100);
+      let cursor;
+      do {
+        const query = cursor ? base.startAfter(cursor) : base;
+        cursor = await firestore.runTransaction(async (transaction) => {
+          const docs = await readAthleteCleanupPage(transaction, query, receipts, 100);
+          for (const doc of docs) {
+            const record = doc.data();
+            if (record?.profileId !== profileId) throw new Error('Athlete receipt did not match its query.');
+            if (record.parentUserId !== owner) continue;
+            if (!(record.profileCreateTime instanceof Timestamp)) throw new Error('Athlete receipt identity was invalid.');
+            if (sameAccountTimestamp(record.profileCreateTime, created)) transaction.delete(doc.ref);
+          }
+          return docs.at(-1);
+        });
+      } while (cursor);
+      const ref = firestore.doc(`athleteProfilePrivacyOperations/${profileId}`);
+      await firestore.runTransaction(async (transaction) => {
+        const operation = await transaction.get(ref);
+        if (!readDefiniteSnapshot(operation)) return;
+        const record = operation.data();
+        if (record?.parentUserId === owner && sameAccountTimestamp(record.profileCreateTime, created)
+          && (!Object.hasOwn(record, 'profileId') || record.profileId === profileId)) transaction.delete(ref);
+      });
+    } catch {
+      throw new Error('Athlete profile privacy cleanup failed. Try again.');
+    }
+  };
 }
 
 function extractFirebaseStoragePath(value) {
@@ -4948,7 +5061,7 @@ function getAccountDeletionCollectionQueries() {
     ['opportunityInquiries', 'senderId', '=='],
     ['opportunityInquiries', 'participantIds', 'array-contains'],
     ['opportunityInquiries', 'recipientUserIds', 'array-contains'],
-    ['athleteProfiles', 'parentUserId', '=='],
+    ...Object.keys(ACCOUNT_ATHLETE_COLLECTIONS).map((name) => [name, 'parentUserId', '==']),
     ['accountMergeRequests', 'requestedBy', '=='],
     ['familyShareTokens', 'ownerUserId', '=='],
     ['accessCodes', 'generatedBy', '=='],
@@ -5532,6 +5645,11 @@ function createAccountDeletionRequestHandler({ firestore, auth, Timestamp, Https
 }
 
 module.exports = {
+  ACCOUNT_ATHLETE_COLLECTIONS,
+  createAccountDeletionRequestGuard,
+  createDeletedAthleteProfilePrivacyHandler,
+  deleteOwnedAthletePage,
+  principalHasDeletionMarker,
   ACCOUNT_DIAMOND_PRIVATE_NOTE_PAGE_SIZE,
   ACCOUNT_DIAMOND_PRIVATE_NOTE_TRANSACTION_SIZE,
   ACCOUNT_CALENDAR_CREDENTIAL_PAGE_SIZE,
