@@ -73,6 +73,11 @@ Pass the initiating game path, UID, reset epoch and result with its original
 orientation and summary metadata; a matching result is reconciliation, not a
 new commit or proof of write permission. Existing callers do not opt in yet.
 
+Basketball can opt in separately with `liveEventContext`: pass one frozen v1
+event without `createdAt` and bind it to the initiating scorer, active game
+session and epoch. An exact match acknowledges the immutable row without a
+write; this helper is not wired into the tracker yet.
+
 The default-off final score correction callables only support direct, unlinked games
 and bind short-lived revisions to both document versions. If a save result is
 uncertain, begin again to read the committed score instead of replaying the save.

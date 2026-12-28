@@ -1,5 +1,6 @@
 import { getLiveStatsEpoch, liveStatsMetadata, readLiveStatsForWrite } from './live-aggregate-stats.js?v=2';
 import { getTeamScorePair } from './season-record.js';
+import { isSharedGameSyntheticId } from './shared-games.js';
 
 const lifecycle = ['scheduled', 'live', 'completed'];
 const tagged = outcome => ({ outcome });
@@ -53,19 +54,33 @@ function captureFinish(context, gameRef) {
     return { phase, gamePath, uid, getCurrentUid, getActiveGamePath, Timestamp, serverTimestamp, replay, patch, result };
 }
 
-function decideFinish(finish, game, expectedEpoch) {
-    const uid = finish.getCurrentUid();
+function checkLiveSession(context) {
+    const uid = context.getCurrentUid();
     if (!uid) return refused('signed-out');
-    if (uid !== finish.uid) return refused('account-changed');
-    if (finish.getActiveGamePath() !== finish.gamePath) return refused('game-changed');
+    if (uid !== context.uid) return refused('account-changed');
+    if (context.getActiveGamePath() !== context.gamePath) return refused('game-changed');
+    return null;
+}
+
+function checkLiveGame(context, game, expectedEpoch) {
+    const session = checkLiveSession(context);
+    if (session) return session;
     if (!game) return refused('missing-game');
     if (getLiveStatsEpoch(game) !== expectedEpoch) return refused('reset-changed');
     const { status = 'scheduled', liveStatus = 'scheduled' } = game;
     if (!lifecycle.includes(status) || !lifecycle.includes(liveStatus)) return refused('unsupported-lifecycle');
-    if (status !== 'completed' && liveStatus !== 'completed') return null;
+    return null;
+}
+
+const isCompleted = game => game.status === 'completed' || game.liveStatus === 'completed';
+
+function decideFinish(finish, game, expectedEpoch) {
+    const guard = checkLiveGame(finish, game, expectedEpoch);
+    if (guard || !isCompleted(game)) return guard;
+    const { status, liveStatus } = game;
     if (typeof game.completedBy !== 'string' || !game.completedBy.trim() ||
         !(game.completedAt instanceof finish.Timestamp)) return refused('invalid-attribution');
-    if (finish.replay && game.completedBy !== uid) return refused('replay-scorer-mismatch');
+    if (finish.replay && game.completedBy !== finish.uid) return refused('replay-scorer-mismatch');
     if (!hasScores(game) || !sameValue(comparableResult(game), finish.result)) return tagged('conflict');
     return tagged(status === liveStatus ? 'matched' : 'half-matched');
 }
@@ -120,11 +135,87 @@ export async function persistLiveAggregateSnapshot(options) {
     });
 }
 
+// Reject values the SDK could omit, reinterpret, or reject; compare the
+// actual persisted map against an independent copy of this same intent.
+function isEventValue(value, depth = 0, inArray = false) {
+    if (value === null || typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value)) return true;
+    if (depth > 20) return false;
+    if (Array.isArray(value)) {
+        return !inArray && Reflect.ownKeys(value).length === value.length + 1 &&
+            Array.from(value, (entry, i) => Object.hasOwn(value, i) && isEventValue(entry, depth + 1, true)).every(Boolean);
+    }
+    return plainMap(value) && Reflect.ownKeys(value).every(key => {
+        const field = Object.getOwnPropertyDescriptor(value, key);
+        return typeof key === 'string' && key && !/^__.*__$/.test(key) && field.enumerable &&
+            Object.hasOwn(field, 'value') && isEventValue(field.value, depth + 1);
+    });
+}
+
+function authoritativeExists(snapshot) {
+    const exists = snapshot.exists();
+    if (snapshot.metadata?.fromCache !== false || snapshot.metadata.hasPendingWrites !== false ||
+        typeof exists !== 'boolean') throw new Error('Could not verify Live event transaction snapshot.');
+    return exists;
+}
+
+function persistImmutableLiveEvent(options) {
+    const { db, runTransaction, gameRef, expectedEpoch, writes, liveEventContext } = options;
+    const { mode, phase, uid, gamePath, getCurrentUid, getActiveGamePath, Timestamp, serverTimestamp } = liveEventContext || {};
+    const gameId = typeof gamePath === 'string' && gamePath.match(/^teams\/[^/]+\/games\/([^/]+)$/)?.[1];
+    const { ref, data, kind } = writes?.[0] || {};
+    const eventId = gameId && gameRef?.path === gamePath && childPath(ref, gameRef, /^liveEvents\/([^/]+)$/)?.[1];
+    if (Object.hasOwn(options, 'finishContext') || !['finish', 'standalone'].includes(mode) ||
+        (phase !== undefined && phase !== 'details') || !db || gameRef?.firestore !== db ||
+        gameRef.converter != null || ref?.converter != null || isSharedGameSyntheticId(gameId) ||
+        !eventId || !eventId.trim() || eventId !== eventId.trim() ||
+        !Array.isArray(writes) || writes.length !== 1 || kind !== 'set' ||
+        typeof uid !== 'string' || !uid.trim() ||
+        [getCurrentUid, getActiveGamePath, Timestamp, serverTimestamp].some(fn => typeof fn !== 'function') ||
+        !plainMap(data) || !isEventValue(data) || Object.hasOwn(data, 'createdAt') ||
+        !['eventId', 'createdBy', 'liveStatsVersion', 'liveStatsEpoch', 'clientCreatedAt'].every(key => Object.hasOwn(data, key)) ||
+        data.eventId !== eventId || data.createdBy !== uid ||
+        (Object.hasOwn(data, 'actorUid') && data.actorUid !== uid) ||
+        data.liveStatsVersion !== 1 || data.liveStatsEpoch !== expectedEpoch) {
+        throw new Error('Invalid immutable Live event intent.');
+    }
+    const clientTime = typeof data.clientCreatedAt === 'string' ? Date.parse(data.clientCreatedAt) : NaN;
+    if (!Number.isFinite(clientTime) || new Date(clientTime).toISOString() !== data.clientCreatedAt) {
+        throw new Error('Invalid immutable Live event client time.');
+    }
+    const intent = captureValue(data);
+    const session = { uid, gamePath, getCurrentUid, getActiveGamePath };
+    const finish = mode === 'finish' && captureFinish({ ...liveEventContext, phase: 'details', replay: true }, gameRef);
+    const decide = game => finish ? decideFinish(finish, game, expectedEpoch) :
+        checkLiveGame(session, game, expectedEpoch) || (isCompleted(game) ? refused('game-completed') : null);
+    return runTransaction(db, async transaction => {
+        const entry = checkLiveSession(session);
+        if (entry) return entry;
+        const gameSnapshot = await transaction.get(gameRef);
+        const game = authoritativeExists(gameSnapshot) ? gameSnapshot.data() : undefined;
+        const decision = decide(game);
+        if (decision) return decision;
+        const row = await transaction.get(ref);
+        const recheck = decide(game);
+        if (recheck) return recheck;
+        if (!authoritativeExists(row)) {
+            transaction.set(ref, { ...intent, createdAt: serverTimestamp() });
+        } else {
+            const stored = row.data();
+            if (!plainMap(stored)) return refused('event-mismatch');
+            const { createdAt, ...payload } = stored;
+            const millis = createdAt instanceof Timestamp ? createdAt.toMillis() : NaN;
+            if (!Number.isFinite(millis) || millis <= 0 || !sameValue(payload, intent)) return refused('event-mismatch');
+        }
+        return tagged('details-saved');
+    });
+}
+
 // Each finish chunk checks the epoch in the same transaction as its writes.
 // This includes zero-player finishes and retries of persisted plans.
 export async function persistLiveEpochWrites(options) {
     const { db, runTransaction, gameRef, expectedEpoch, writes } = options;
     if (typeof expectedEpoch !== 'string') throw new Error('Missing player totals reset epoch.');
+    if (Object.hasOwn(options, 'liveEventContext')) return persistImmutableLiveEvent(options);
     if (Object.hasOwn(options, 'finishContext')) {
         const finish = captureFinish(options.finishContext, gameRef);
         const isFinal = finish.phase === 'final';
