@@ -64,6 +64,10 @@ The live overlay displays completed legacy baseball and softball totals from
 the latest raw game snapshot in the current reset epoch. The display override
 never feeds event reconstruction or replay.
 
+The default-off final score correction callables only support direct, unlinked games
+and bind short-lived revisions to both document versions. If a save result is
+uncertain, begin again to read the committed score instead of replaying the save.
+
 The React game hub saves score corrections separately from optional live posts.
 It shares the final and stale checks in `liveScoreEligibility.ts` with the web
 and native publisher, which still checks fresh game data before writing history;
