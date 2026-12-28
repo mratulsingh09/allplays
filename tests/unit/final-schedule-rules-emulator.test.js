@@ -74,6 +74,21 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('linked Finals under exist
         }
     }, 30_000);
 
+    it('does not rewrite a cleared tournament but deletes a present source null', async () => {
+        await seed(['owner', 'owner'], 'owner');
+        const { open, save } = session('owner');
+        const clear = { tournament: null };
+        expect(await save(await open(0), clear)).toBe('confirmed');
+        const expected = fixtures.map(row => ({ ...row, tournament: null }));
+        delete expected[0].tournament;
+        expect(await save(await open(0), clear)).toBe('unchanged');
+        await readback(expected);
+        expect(await save(await open(1), clear)).toBe('confirmed');
+        expected[0].tournament = null;
+        delete expected[1].tournament;
+        await readback(expected);
+    }, 30_000);
+
     it('keeps both Finals discoverable by timestamp range after a string date edit', async () => {
         await seed(['owner', 'owner'], 'owner');
         const { db, open, save } = session('owner');

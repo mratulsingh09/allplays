@@ -13,7 +13,7 @@ describe('shared schedule sync helpers', () => {
   it('cache-busts the shared schedule helper from the deployed db module', () => {
     const dbSource = readFileSync(new URL('../../js/db.js', import.meta.url), 'utf8');
 
-    expect(dbSource).toContain("from './shared-schedule-sync.js?v=5';");
+    expect(dbSource).toContain("from './shared-schedule-sync.js?v=6';");
   });
 
   it('keeps placeholder tournament fixtures local until a real opponent team is linked', () => {

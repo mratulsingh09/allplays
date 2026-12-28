@@ -154,7 +154,7 @@ function cloneEdit(value, Timestamp, inArray = false) {
   return value;
 }
 
-function projectFinalEdit(patch, source, Timestamp, deleteField) {
+function projectFinalEdit(patch, [source, mirror], Timestamp, deleteField) {
   requirePair(plainMap(patch));
   const edits = Reflect.ownKeys(patch).map(key => {
     const value = patch[key];
@@ -173,9 +173,13 @@ function projectFinalEdit(patch, source, Timestamp, deleteField) {
       return [key, Timestamp.fromDate(date)];
     }
     return [key, edit];
-  }).filter(([key, value]) => !sameField(source, { [key]: value }, key, Timestamp)
-    // Null stored on a mirror is still present when clearing it from that side.
-    || (key === 'tournament' && value === null && Object.hasOwn(source, key)));
+  }).filter(([key, value]) => {
+    if (key === 'tournament' && value === null) {
+      // A clear deletes the source key and stores explicit null on the mirror.
+      return Object.hasOwn(source, key) || !sameField(mirror, { tournament: null }, key, Timestamp);
+    }
+    return !sameField(source, { [key]: value }, key, Timestamp);
+  });
   const oneNotePrefix = value => {
     while (value?.startsWith(SOURCE_NOTES_PREFIX)) value = value.slice(SOURCE_NOTES_PREFIX.length);
     return mirrorNotes(value);
@@ -258,7 +262,7 @@ export function createFinalSchedulePairWriter({ currentUser, gameRef, transact, 
       requirePair(baseline);
       const { user, ids, refs, rows } = baseline;
       checkUser(user);
-      const edit = projectFinalEdit(patch, rows[0], Timestamp, deleteField);
+      const edit = projectFinalEdit(patch, rows, Timestamp, deleteField);
       if (!edit.keys.length) return 'unchanged';
       // Consume before awaiting: no overlapping saves or replay after an unknown commit.
       requirePair(baselines.delete(handle));

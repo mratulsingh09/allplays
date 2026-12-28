@@ -83,6 +83,22 @@ describe('linked Final SDK writer', () => {
         }
     });
 
+    it.each([0, 1])('skips an already-cleared tournament from side %i', async i => {
+        const { open, saveFinalSchedulePair, rows, state } = setup();
+        rows[1 - i].tournament = null;
+        expect(await saveFinalSchedulePair(await open(i), { tournament: null })).toBe('unchanged');
+        expect(state.writes).toEqual([]);
+        expect(rows[i]).not.toHaveProperty('tournament');
+        expect(rows[1 - i].tournament).toBeNull();
+    });
+
+    it('clears a stale mirror tournament even when the source key is absent', async () => {
+        const { open, saveFinalSchedulePair, rows, state } = setup();
+        rows[1].tournament = bracket;
+        expect(await saveFinalSchedulePair(await open(), { tournament: null })).toBe('confirmed');
+        expect(state.writes).toEqual([[paths[0], { tournament: deletion }], [paths[1], { tournament: null }]]);
+    });
+
     it('rejects invalid date strings and treats the same timestamp as unchanged', async () => {
         const { open, saveFinalSchedulePair, rows, state } = setup();
         const date = '2026-12-31T23:15:00-05:00';
