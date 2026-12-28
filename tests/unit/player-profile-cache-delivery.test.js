@@ -14,10 +14,10 @@ describe('player profile cache delivery', () => {
             'certificates.html': 'js/certificates/studio.js?v=443399',
             'live-game.html': 'js/live-game.js?v=443396',
             'live-game-overlay.html': 'js/live-game-overlay.js?v=104',
-            'live-tracker.html': 'js/live-tracker.js?v=443354',
+            'live-tracker.html': 'js/live-tracker.js?v=443355',
             'team-fees.html': 'js/team-fees-admin.js?v=443395',
             'team-media.html': 'js/team-media.js?v=44558',
-            'track-basketball.html': 'js/track-basketball.js?v=443350',
+            'track-basketball.html': 'js/track-basketball.js?v=443351',
             'tracking-items.html': 'js/tracking-items-admin.js?v=443393'
         };
 
