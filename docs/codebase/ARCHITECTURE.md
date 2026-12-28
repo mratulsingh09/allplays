@@ -144,6 +144,8 @@ Private web team-detail recovery verifies the current Firebase session and exact
 The React Standard tracker shows a server aggregate of the game’s typed `stat` event documents. The score-matched local session still owns undo history; the aggregate never restores undo or reconstructs events from score or tally totals.
 Legacy Standard, Standard Basketball and multi-sport Live treat finish summaries as partial updates. Omit the field unless the scorer authorizes the draft (an empty string is an explicit clear); never prefill from persisted report text or reuse consumed intent on retry.
 
+Game Day candidate inventory uses a read-only snapshot and returns only ordinary team-local games supported by both the delegated resolver and the scoped Firestore read policy. Inventory is not authority for subsequent actions; check the specific game separately.
+
 App Edit team loads the full description from the managed team document, not a capped public projection. The editor omits unchanged description and visibility fields from web and native updates so concurrent edits survive.
 
 In the React/Capacitor chat, Team Email uses the current chat audience only as
