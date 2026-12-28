@@ -28,6 +28,8 @@ import {
 
 import { commitStandardTrackerFinishData, resetStandardTrackerData } from '../../js/track-finish.js';
 
+import { persistLiveAggregateSnapshot, persistLiveEpochWrites } from '../../js/live-aggregate-persistence.js';
+
 const rules = readFileSync(new URL('../../firestore.rules', import.meta.url), 'utf8');
 
 describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('public canonical Firestore data boundary', () => {
@@ -875,6 +877,138 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('public canonical Firestor
             expect(retried.completedAt.isEqual(saved.completedAt)).toBe(true);
             expect((await getDocs(events)).docs.map(play => play.id)).toEqual(['finish-log-000001']);
         }
+    });
+
+    function liveFinish(db, uid, gameId = 'game-1', patch = {}) {
+        const path = `teams/public-team/games/${gameId}`;
+        const gameRef = doc(db, path);
+        const ref = suffix => doc(db, `${path}/${suffix}`);
+        const resultPatch = { homeScore: 0, awayScore: 2, scoreOrientation: 'venue', ...patch };
+        const finishContext = { phase: 'details', uid, gamePath: path, getCurrentUid: () => uid,
+            getActiveGamePath: () => path, resultPatch, Timestamp, serverTimestamp, replay: false };
+        const options = { db, gameRef, expectedEpoch: '', runTransaction, finishContext };
+        const event = (suffix, data = { points: 2 }, replay = false) => persistLiveEpochWrites({ ...options,
+            finishContext: { ...finishContext, replay }, writes: [{ kind: 'set', ref: ref(suffix), data }] });
+        const total = (privatePayload = null, replay = false) => persistLiveAggregateSnapshot({ ...options,
+            finishContext: { ...finishContext, replay }, statsRef: ref('aggregatedStats/p1'),
+            privateRef: ref('privatePlayerStats/p1'), payload: { stats: { pts: 2 } }, privatePayload });
+        const final = (replay = false, run = runTransaction) => persistLiveEpochWrites({ ...options, runTransaction: run,
+            finishContext: { ...finishContext, phase: 'final', replay }, writes: [{ kind: 'update', ref: gameRef }] });
+        return { gameRef, ref, event, total, final };
+    }
+
+    it.each(['scorekeeper-1', 'parent-1', 'second-parent', 'owner-1', 'team-admin-1', 'assistant-1'])(
+        'saves guarded Live details and Final under the current grant (%s)', async uid => {
+            const parent = ['parent-1', 'second-parent'].includes(uid);
+            const gameId = parent ? 'game-2' : 'game-1';
+            const owner = liveFinish(authedDb('owner-1'), 'owner-1', gameId);
+            const meta = { liveStatsVersion: 1, liveStatsEpoch: '' };
+            await testEnv.withSecurityRulesDisabled(async ctx => {
+                const db = ctx.firestore(), team = doc(db, 'teams/public-team');
+                if (parent) {
+                    await setDoc(doc(db, `users/${uid}`), { isAdmin: false, parentTeamIds: ['public-team'] }, { merge: true });
+                    await updateDoc(team, { 'teamPermissions.scorekeeping.mode': 'all_confirmed' });
+                    await setDoc(doc(db, `${owner.gameRef.path}/rsvps/${uid}`), { response: 'confirmed' });
+                }
+                if (uid === 'assistant-1') await updateDoc(team, { adminEmails: [fixtureEmail(uid)] });
+                await setDoc(doc(db, owner.ref('aggregatedStats/p1').path), { keep: 1 });
+                await setDoc(doc(db, owner.ref('privatePlayerStats/p1').path), { stale: true });
+            });
+            const live = liveFinish(authedDb(uid, uid === 'team-admin-1' ? 'team-admin@example.com' : fixtureEmail(uid), uid !== 'scorekeeper-1'), uid, gameId,
+                { completedBy: 'queued', completedAt: Timestamp.fromMillis(0), completedByName: 'Queued' });
+            for (const suffix of ['events/new', 'liveEvents/new']) {
+                expect(await live.event(suffix)).toEqual({ outcome: 'details-saved' });
+                expect((await getDocFromServer(owner.ref(suffix))).data()).toEqual({ points: 2, ...meta });
+            }
+            await assertFails(live.event('liveEvents/new'));
+            expect(await live.total({ stats: { hidden: 3 } })).toEqual({ outcome: 'details-saved' });
+            expect((await getDocFromServer(owner.ref('aggregatedStats/p1'))).data()).toEqual({ keep: 1, stats: { pts: 2 }, ...meta });
+            expect((await getDocFromServer(owner.ref('privatePlayerStats/p1'))).data()).toEqual({ stats: { hidden: 3 }, ...meta });
+            expect(await live.total()).toEqual({ outcome: 'details-saved' });
+            expect((await getDocFromServer(owner.ref('privatePlayerStats/p1'))).exists()).toBe(false);
+            expect(await live.final()).toEqual({ outcome: 'committed' });
+            const saved = (await getDocFromServer(owner.gameRef)).data();
+            expect(saved).toMatchObject({ homeScore: 0, awayScore: 2, status: 'completed', liveStatus: 'completed', completedBy: uid });
+            expect(saved.completedAt).toBeInstanceOf(Timestamp);
+            expect(saved.completedAt.toMillis()).toBeGreaterThan(0);
+            expect(saved).not.toHaveProperty('completedByName');
+        },
+    );
+
+    it.each(['status', 'liveStatus'])('repairs only an authorized matching half (%s) and permits a read-only replay', async field => {
+        const owner = liveFinish(authedDb('owner-1'), 'owner-1');
+        const scorer = liveFinish(authedDb('scorekeeper-1'), 'scorekeeper-1');
+        const parent = liveFinish(authedDb('parent-1'), 'parent-1');
+        await testEnv.withSecurityRulesDisabled(async ctx => {
+            const db = ctx.firestore();
+            await updateDoc(doc(db, 'users/parent-1'), { isAdmin: false });
+            await updateDoc(doc(db, 'teams/public-team'), { 'teamPermissions.scorekeeping.memberIds': ['parent-1', 'scorekeeper-1'] });
+        });
+        expect(await parent.event('events/before-revocation')).toEqual({ outcome: 'details-saved' });
+        const original = { [field]: 'completed', homeScore: 0, awayScore: 2,
+            completedBy: 'parent-1', completedAt: Timestamp.fromMillis(1000), completedByName: 'Original scorer' };
+        await assertSucceeds(updateDoc(owner.gameRef, original));
+        await testEnv.withSecurityRulesDisabled(ctx => updateDoc(doc(ctx.firestore(), 'teams/public-team'), {
+            'teamPermissions.scorekeeping.memberIds': ['scorekeeper-1']
+        }));
+        expect(await scorer.event('events/blocked')).toEqual({ outcome: 'half-matched' });
+        expect(await scorer.final(true)).toEqual({ outcome: 'refused', cause: 'replay-scorer-mismatch' });
+        await assertFails(parent.final(true));
+        expect(await scorer.final()).toEqual({ outcome: 'repaired' });
+        await assertFails(getDocFromServer(parent.ref('privatePlayerStats/p1')));
+        expect(await parent.total(null, true)).toEqual({ outcome: 'matched' });
+        expect(await parent.event('liveEvents/blocked', {}, true)).toEqual({ outcome: 'matched' });
+        expect(await parent.final(true)).toEqual({ outcome: 'matched' });
+        expect((await getDocFromServer(owner.gameRef)).data()).toMatchObject({ ...original, status: 'completed', liveStatus: 'completed' });
+        for (const suffix of ['events/blocked', 'liveEvents/blocked', 'aggregatedStats/p1']) {
+            expect((await getDocFromServer(owner.ref(suffix))).exists()).toBe(false);
+        }
+    });
+
+    it('preserves a winner across a real SDK transaction retry and blocks later details', async () => {
+        const scorer = liveFinish(authedDb('owner-1'), 'owner-1');
+        const winner = liveFinish(authedDb('scorekeeper-2'), 'scorekeeper-2', 'game-1', { homeScore: 3 });
+        expect(await winner.event('events/first', { points: 3 })).toEqual({ outcome: 'details-saved' });
+        expect(await winner.total({ stats: { hidden: 4 } })).toEqual({ outcome: 'details-saved' });
+        const outcomes = [];
+        const race = (db, callback) => runTransaction(db, async tx => {
+            const result = await callback(tx);
+            outcomes.push(result.outcome);
+            if (outcomes.length === 1) expect(await winner.final()).toEqual({ outcome: 'committed' });
+            return result;
+        });
+        expect(await scorer.final(false, race)).toEqual({ outcome: 'conflict' });
+        expect(outcomes).toEqual(['committed', 'conflict']);
+        expect(await scorer.event('liveEvents/late')).toEqual({ outcome: 'conflict' });
+        expect(await scorer.total()).toEqual({ outcome: 'conflict' });
+        expect((await getDocFromServer(winner.gameRef)).data()).toMatchObject({ homeScore: 3, completedBy: 'scorekeeper-2' });
+        expect((await getDocFromServer(winner.ref('events/first'))).data().points).toBe(3);
+        expect((await getDocFromServer(winner.ref('privatePlayerStats/p1'))).data().stats).toEqual({ hidden: 4 });
+        expect((await getDocFromServer(winner.ref('liveEvents/late'))).exists()).toBe(false);
+    });
+
+    it('retains Live detail and Final denial without grants and on Badge and Diamond games', async () => {
+        const owner = liveFinish(authedDb('owner-1'), 'owner-1');
+        for (const uid of ['parent-1', 'self-player', 'videographer-1', 'newcomer', 'other-coach', 'second-parent', 'anonymous']) {
+            const db = uid === 'anonymous' ? testEnv.unauthenticatedContext().firestore() : authedDb(uid);
+            const actor = liveFinish(db, uid);
+            await assertFails(actor.event('events/denied'));
+            await assertFails(actor.total({ stats: { hidden: 1 } }));
+            await assertFails(actor.final());
+        }
+        for (const protection of [{ badgeScoreControl: true }, { badgeScoreControl: false, trackingEngine: 'diamond-v2' }]) {
+            await testEnv.withSecurityRulesDisabled(ctx => updateDoc(doc(ctx.firestore(), owner.gameRef.path), protection));
+            await assertFails(owner.event('events/denied'));
+            await assertFails(owner.total({ stats: { hidden: 1 } }));
+            await assertFails(owner.final());
+        }
+        await testEnv.withSecurityRulesDisabled(async ctx => {
+            const db = ctx.firestore();
+            expect((await getDocFromServer(doc(db, owner.gameRef.path))).data().status).toBe('scheduled');
+            for (const suffix of ['events/denied', 'aggregatedStats/p1', 'privatePlayerStats/p1']) {
+                expect((await getDocFromServer(doc(db, owner.ref(suffix).path))).exists()).toBe(false);
+            }
+        });
     });
 
     it('requires valid historic attribution when only liveStatus was completed', async () => {

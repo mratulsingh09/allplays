@@ -68,6 +68,11 @@ The live overlay displays completed legacy baseball and softball totals from
 the latest raw game snapshot in the current reset epoch. The display override
 never feeds event reconstruction or replay.
 
+Legacy Live Finish has an opt-in transaction guard in `live-aggregate-persistence.js`.
+Pass the initiating game path, UID, reset epoch and result with its original
+orientation and summary metadata; a matching result is reconciliation, not a
+new commit or proof of write permission. Existing callers do not opt in yet.
+
 The default-off final score correction callables only support direct, unlinked games
 and bind short-lived revisions to both document versions. If a save result is
 uncertain, begin again to read the committed score instead of replaying the save.
