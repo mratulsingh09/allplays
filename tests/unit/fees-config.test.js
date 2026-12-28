@@ -215,6 +215,53 @@ describe('browser fees store', () => {
         }
     );
 
+    it.each(['reset notification', 'later pagehide handler', 'after pageshow'])(
+        'keeps pagehide suspended through a remount from %s even while visible', async remount => {
+            const f = fixture(), seen = [];
+            const observe = () => seen.push(f.store.getSnapshot().enabled);
+            let replacement;
+            const stop = f.store.subscribe(() => {
+                if (f.store.getSnapshot().enabled) return;
+                stop();
+                if (remount === 'reset notification') replacement = f.store.subscribe(observe);
+            });
+            const old = await f.confirmAuth();
+            old.next(snap({ enabled: true }));
+
+            f.win.addEventListener('pagehide', () => {
+                if (remount === 'later pagehide handler') replacement = f.store.subscribe(observe);
+                f.store.retry();
+            }, { once: true });
+            f.win.dispatchEvent(new Event('pagehide'));
+            await f.flush();
+            old.next(snap({ enabled: true }));
+            old.fail();
+
+            expect(f.win.document.visibilityState).toBe('visible');
+            expect(f.load).toHaveBeenCalledTimes(1);
+            expect(f.firebase.onSnapshot).toHaveBeenCalledTimes(1);
+            expect(old.stop).toHaveBeenCalledTimes(1);
+            expect(f.store.getSnapshot().enabled).toBe(false);
+            expect(seen).not.toContain(true);
+            expect(vi.getTimerCount()).toBe(0);
+
+            f.win.dispatchEvent(new Event('pageshow'));
+            if (remount === 'after pageshow') {
+                expect(f.load).toHaveBeenCalledTimes(1);
+                replacement = f.store.subscribe(observe);
+            }
+            const fresh = await f.confirmAuth();
+            expect(f.load).toHaveBeenCalledTimes(2);
+            expect(f.firebase.onSnapshot).toHaveBeenCalledTimes(2);
+            expect(f.store.getSnapshot().enabled).toBe(false);
+            fresh.next(snap({ enabled: true }));
+            expect(seen).toContain(true);
+            replacement();
+            expect(fresh.stop).toHaveBeenCalledTimes(1);
+            expect(vi.getTimerCount()).toBe(0);
+        }
+    );
+
     it('checks the live UID, all visibility conditions and persisted restoration', async () => {
         const f = fixture(), stop = f.store.subscribe(vi.fn());
         const old = await f.confirmAuth();

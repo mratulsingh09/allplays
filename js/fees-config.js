@@ -145,26 +145,45 @@ export function createFeesConfigStore({ watchEligibility, isEligible = () => tru
     });
 }
 
+const pageLifecycles = new WeakMap();
+
+function pageLifecycle(win) {
+    let page = pageLifecycles.get(win);
+    if (page) return page;
+    page = { shown: true, watchers: new Set() };
+    pageLifecycles.set(win, page);
+
+    // Once observed, keep the document latch even between subscriptions.
+    // Capture runs before ordinary Window handlers can retry or remount.
+    win.addEventListener('pagehide', () => {
+        page.shown = false;
+        for (const update of [...page.watchers]) update();
+    }, true);
+    win.addEventListener('pageshow', event => {
+        if (page.shown && !event.persisted) return;
+        page.shown = true;
+        for (const update of [...page.watchers]) update(event.persisted === true);
+    }, true);
+    return page;
+}
+
 function browserEligibility(win) {
-    let shown = true;
-    const isEligible = () => shown && win?.navigator.onLine === true && win.document.visibilityState === 'visible';
+    let page;
+    const isEligible = () => page?.shown === true && win.navigator.onLine === true && win.document.visibilityState === 'visible';
     function watchEligibility(change) {
         if (!win) return () => {};
-        shown = true;
+        page = pageLifecycle(win);
         const update = (restored = false) => change(isEligible(), restored);
         const refresh = () => update();
-        const hide = () => { shown = false; update(); };
-        const show = event => {
-            if (shown && !event.persisted) return;
-            shown = true;
-            update(event.persisted === true);
-        };
-        const handlers = { online: refresh, offline: refresh, pagehide: hide, pageshow: show };
-        for (const [type, handler] of Object.entries(handlers)) win.addEventListener(type, handler);
+        page.watchers.add(update);
+        win.addEventListener('online', refresh);
+        win.addEventListener('offline', refresh);
         win.document.addEventListener('visibilitychange', refresh);
         update();
         return () => {
-            for (const [type, handler] of Object.entries(handlers)) win.removeEventListener(type, handler);
+            page.watchers.delete(update);
+            win.removeEventListener('online', refresh);
+            win.removeEventListener('offline', refresh);
             win.document.removeEventListener('visibilitychange', refresh);
         };
     }
