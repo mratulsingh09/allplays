@@ -3,7 +3,7 @@ import type { FormEvent } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { CheckCircle2, KeyRound, LogIn, ShieldCheck, UserPlus, XCircle } from 'lucide-react';
 import { AuthFrame } from '../components/AuthFrame';
-import { completeAuthNavigation, getSafeAuthNextRoute } from '../lib/authNextRoute';
+import { completeAuthNavigation, getSafeAuthNextRoute, isAcceptInviteRoute } from '../lib/authNextRoute';
 import { isNativeRuntime } from '../lib/nativeRuntime';
 import { openPublicUrl } from '../lib/publicActions';
 import {
@@ -325,11 +325,11 @@ function isCurrentInviteRoute(fallbackPathname: string) {
   if (typeof window !== 'undefined') {
     const hashPath = window.location.hash.replace(/^#/, '').split('?')[0];
     if (hashPath) {
-      return hashPath === '/accept-invite';
+      return isAcceptInviteRoute(hashPath);
     }
   }
 
-  return fallbackPathname === '/accept-invite';
+  return isAcceptInviteRoute(fallbackPathname);
 }
 
 function buildInviteAuthUrl(code: string, inviteType: string, nextRoute = '') {

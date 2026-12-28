@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
+import { HashRouter, MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { AuthState } from '../lib/types';
 import { rememberPendingInvite, readPendingInvite } from '../lib/authService';
@@ -42,21 +42,23 @@ function NewInviteLink() {
 }
 
 function openInvite(path = '/accept-invite?code=abcdefgh&type=parent') {
-  return render(
-    <MemoryRouter initialEntries={[path]}>
-      <Routes>
-        <Route
-          path="/accept-invite"
-          element={
-            <>
-              <NewInviteLink />
-              <AcceptInvite auth={auth} />
-            </>
-          }
-        />
-        <Route path="/verify-pending" element={<VerifyPending auth={auth} />} />
-      </Routes>
-    </MemoryRouter>
+  return render(<MemoryRouter initialEntries={[path]}>{inviteRoutes()}</MemoryRouter>);
+}
+
+function inviteRoutes() {
+  return (
+    <Routes>
+      <Route
+        path="/accept-invite"
+        element={
+          <>
+            <NewInviteLink />
+            <AcceptInvite auth={auth} />
+          </>
+        }
+      />
+      <Route path="/verify-pending" element={<VerifyPending auth={auth} />} />
+    </Routes>
   );
 }
 
@@ -65,7 +67,18 @@ beforeEach(() => {
   localStorage.clear();
   mocks.redeem.mockRejectedValue(verificationRequired());
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  window.history.replaceState(null, '', '/');
+});
+
+it.each(['/accept-invite/', '/ACCEPT-INVITE'])('queues verification from the hash route %s', async (pathname) => {
+  window.history.replaceState(null, '', `/app/#${pathname}?code=abcdefgh`);
+  render(<HashRouter>{inviteRoutes()}</HashRouter>);
+
+  expect(await screen.findByRole('heading', { name: 'Verify your email' })).toBeVisible();
+  await waitFor(() => expect(mocks.queue).toHaveBeenCalledExactlyOnceWith('', '/accept-invite?code=ABCDEFGH&type=parent'));
+});
 
 it.each([
   ['', '/accept-invite?code=ABCDEFGH&type=parent'],
