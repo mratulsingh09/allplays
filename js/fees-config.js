@@ -146,15 +146,17 @@ export function createFeesConfigStore({ watchEligibility, isEligible = () => tru
 }
 
 const pageLifecycles = new WeakMap();
+const dispatchingPagehide = win => win.event?.type === 'pagehide';
 
 function pageLifecycle(win) {
     let page = pageLifecycles.get(win);
     if (page) return page;
-    page = { shown: true, watchers: new Set() };
+    page = { shown: !dispatchingPagehide(win), watchers: new Set() };
     pageLifecycles.set(win, page);
 
     // Once observed, keep the document latch even between subscriptions.
-    // Capture runs before ordinary Window handlers can retry or remount.
+    // Prefer capture, but Window can also invoke handlers in registration order
+    // at the target. Eligibility checks the in-flight event in that case.
     win.addEventListener('pagehide', () => {
         page.shown = false;
         for (const update of [...page.watchers]) update();
@@ -169,7 +171,8 @@ function pageLifecycle(win) {
 
 function browserEligibility(win) {
     let page;
-    const isEligible = () => page?.shown === true && win.navigator.onLine === true && win.document.visibilityState === 'visible';
+    const isEligible = () => page?.shown === true && !dispatchingPagehide(win)
+        && win.navigator.onLine === true && win.document.visibilityState === 'visible';
     function watchEligibility(change) {
         if (!win) return () => {};
         page = pageLifecycle(win);

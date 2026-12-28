@@ -220,6 +220,12 @@ describe('browser fees store', () => {
             const f = fixture(), seen = [];
             const observe = () => seen.push(f.store.getSnapshot().enabled);
             let replacement;
+            // Some Window targets invoke an earlier ordinary handler before
+            // the capture handler. Model their current event during that call.
+            f.win.addEventListener('pagehide', event => {
+                f.win.event = event;
+                try { f.store.retry(); } finally { delete f.win.event; }
+            }, { once: true });
             const stop = f.store.subscribe(() => {
                 if (f.store.getSnapshot().enabled) return;
                 stop();
