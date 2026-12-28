@@ -352,11 +352,7 @@ describe('pages bundle staging', () => {
             .map((match) => match[1]);
 
         expect(dbModuleKeys).toHaveLength(40);
-<<<<<<< ours normalized
-        expect(new Set(dbModuleKeys)).toEqual(new Set(['4433224']));
-=======
         expect(new Set(dbModuleKeys)).toEqual(new Set(['4433226']));
->>>>>>> master
         expect(fs.readFileSync(path.join(destinationDir, 'js', 'team-fees-admin.js'), 'utf8')).toContain(
             "import('./db.js?v=4433226')"
         );
