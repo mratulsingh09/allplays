@@ -2797,6 +2797,82 @@ describe('packet session lifecycle', () => {
     expect(() => a.assertPacketSession(old, true)).toThrow('Packet session changed');
   });
 
+  it.each([
+    ['explicit sign-out', 'profile'],
+    ['explicit sign-out', 'bridge'],
+    ['native sign-out', 'profile'],
+    ['native sign-out', 'bridge'],
+    ['native account change', 'profile'],
+    ['native account change', 'bridge']
+  ] as const)('requires a current sign-in after %s during %s preparation', async (transition, stage) => {
+    const a = await import('./authService');
+    store();
+    nativeAuthenticationMocks.signInWithEmailAndPassword.mockResolvedValue({ user });
+    let finish!: () => void;
+    let start!: () => void;
+    const started = new Promise<void>((resolve) => { start = resolve; });
+    const profile = () => createJsonResponse({ users: [] });
+    const fetchMock = vi.fn(async () => profile());
+    if (stage === 'profile') {
+      fetchMock.mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve(profile());
+        start();
+      }));
+    } else {
+      nativeCallableMocks.callNativeFirebaseFunctionWithAuth.mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve({ customToken: 'test-token' });
+        start();
+      }));
+    }
+    vi.stubGlobal('fetch', fetchMock);
+    const old = a.signInWithEmail('parent@example.test', 'example-password');
+    void old.catch(() => undefined);
+    await started;
+    if (transition === 'explicit sign-out') {
+      await a.signOut();
+    } else {
+      const listener = nativeAuthenticationMocks.addListener.mock.calls.find(([event]) => event === 'authStateChange')![1];
+      listener({ user: transition === 'native sign-out' ? null : { uid: 'another' } });
+    }
+    finish();
+    await expect(old).rejects.toThrow();
+    expect(localStorage.getItem(key)).toBeNull();
+
+    authState.currentUser = user as never;
+    vi.stubGlobal('fetch', vi.fn(async () => createJsonResponse({ users: [] })));
+    await expect(a.signInWithEmail('parent@example.test', 'example-password')).resolves.toMatchObject({ user: { uid: 'u' } });
+    a.assertPacketSession(a.capturePacketSession('u'), true);
+  });
+
+  it.each([false, true])('keeps the latest completed native sign-in when an older lookup settles (rejects: %s)', async (rejects) => {
+    const a = await import('./authService');
+    authState.currentUser = user as never;
+    nativeAuthenticationMocks.signInWithEmailAndPassword
+      .mockResolvedValueOnce({ user: { ...user, displayName: 'First' } })
+      .mockResolvedValueOnce({ user: { ...user, displayName: 'Latest' } });
+    let finish!: () => void;
+    const delayed = new Promise<ReturnType<typeof createJsonResponse>>((resolve, reject) => {
+      finish = () => rejects ? reject(Error('Lookup failed')) : resolve(createJsonResponse({ users: [] }));
+    });
+    let start!: () => void;
+    const started = new Promise<void>((resolve) => { start = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async () => createJsonResponse({ users: [] })).mockImplementationOnce(() => {
+      start();
+      return delayed;
+    }));
+    const old = a.signInWithEmail('parent@example.test', 'example-password');
+    void old.catch(() => undefined);
+    await started;
+    await expect(a.signInWithEmail('parent@example.test', 'example-password')).resolves.toMatchObject({
+      user: { displayName: 'Latest' }
+    });
+    const current = a.capturePacketSession('u');
+    finish();
+    await expect(old).rejects.toThrow();
+    expect(JSON.parse(localStorage.getItem(key)!)).toMatchObject({ displayName: 'Latest' });
+    a.assertPacketSession(current, true);
+  });
+
   it('pins plugin credentials, not mutable metadata, and checks retirement after listener registration', async () => {
     const a = await import('./authService');
     store();

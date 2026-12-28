@@ -155,6 +155,8 @@ type NativeWebAuthBridgeRequest = {
 };
 let nativeWebAuthBridgeGeneration = 0;
 let nativeWebAuthBridgeRequest: NativeWebAuthBridgeRequest | null = null;
+type NativeSignInAttempt = { uid?: string };
+let activeNativeSignIn: NativeSignInAttempt | null = null;
 
 function resetNativeWebAuthBridge() {
   nativeWebAuthBridgeGeneration += 1;
@@ -182,8 +184,11 @@ async function ensureNativePluginAuthStateListener() {
       resetNativePluginTokenBroker();
       const nativeUid = normalizeNativeAuthUid(event?.user?.uid);
       const storedUid = normalizeNativeAuthUid(readNativeAuthSession()?.uid);
-      if (!nativeUid || (storedUid && storedUid !== nativeUid)) {
-        clearNativeAuthSession();
+      const attemptUid = activeNativeSignIn?.uid;
+      if (!nativeUid || (storedUid && storedUid !== nativeUid) || (attemptUid && attemptUid !== nativeUid)) {
+        // A provider can announce the new principal before returning its result.
+        const expectedSwitch = Boolean(nativeUid && activeNativeSignIn && (!attemptUid || attemptUid === nativeUid));
+        clearNativeAuthSession(expectedSwitch);
         clearCachedUserData();
         void signOutWebAuth(auth).catch((error) => {
           logger.warn('Unable to clear WebView authentication after a native auth change.', { error });
@@ -454,8 +459,8 @@ function writeNativeAuthSession(session: NativeAuthSession | VolatileNativeRestS
   }
 }
 
-function clearNativeAuthSession() {
-  retirePacketSession(true);
+function clearNativeAuthSession(preserveSignIn = false) {
+  retirePacketSession(true, preserveSignIn);
   resetNativePluginTokenBroker();
   try {
     volatileNativeRestSession = null;
@@ -478,7 +483,7 @@ function clearCachedUserData() {
   }
 }
 
-async function clearFirebaseAuthStorageSession() {
+async function clearFirebaseAuthStorageSession(check?: () => void) {
   if (!window.indexedDB) {
     return;
   }
@@ -486,6 +491,7 @@ async function clearFirebaseAuthStorageSession() {
   let database: IDBDatabase | null = null;
   try {
     database = await openFirebaseAuthStorage();
+    check?.();
     await new Promise<void>((resolve, reject) => {
       const transaction = database?.transaction(firebaseAuthStorageStore, 'readwrite');
       if (!transaction) {
@@ -702,10 +708,13 @@ let observedSdk: FirebaseUser | null | undefined;
 let retiredSdk: WeakSet<FirebaseUser> | undefined;
 let packetNativeRetired = false;
 
-function retirePacketSession(retireNative = false) {
+function retirePacketSession(retireNative = false, preserveSignIn = false) {
   // A cleanup attempt does not make the same SDK principal a fresh sign-in.
   packetEpoch++;
-  if (retireNative) packetNativeRetired = true;
+  if (retireNative) {
+    packetNativeRetired = true;
+    if (!preserveSignIn) activeNativeSignIn = null;
+  }
   if (auth.currentUser) (retiredSdk ??= new WeakSet()).add(auth.currentUser);
 }
 
@@ -744,7 +753,7 @@ export function assertPacketSession(s: PacketSession, requireSdk = false) {
   const native = isNativeRuntime() ? readNativeAuthSession() : null;
   trackPacketUser(auth.currentUser);
   const retired = (s.sdk && retiredSdk?.has(s.sdk)) || (native && packetNativeRetired);
-  if (packetTransitions || retired || packetEpoch !== s.epoch || nativePluginTokenGeneration !== s.generation ||
+  if (packetTransitions || activeNativeSignIn || retired || packetEpoch !== s.epoch || nativePluginTokenGeneration !== s.generation ||
       s.sdk !== auth.currentUser || (s.sdk ? s.sdk.uid !== s.uid : requireSdk || !native) ||
       native?.provider !== s.provider || (native && native.uid !== s.uid) ||
       (s.provider === 'rest' && volatileNativeRestSession?.uid !== s.uid)) {
@@ -847,10 +856,16 @@ export async function ensureNativeWebViewAuthSession(expectedUid = getNativeAuth
 
     if (auth.currentUser && auth.currentUser.uid !== uid) {
       await signOutWebAuth(auth);
+      if (generation !== nativeWebAuthBridgeGeneration || getNativeAuthUserId() !== uid) {
+        throw new Error('Native authentication changed before the WebView session was applied.');
+      }
     }
     const credential = (await signInWithCustomToken(auth, customToken)) as UserCredential;
+    if (generation !== nativeWebAuthBridgeGeneration) {
+      throw new Error('Native authentication changed while applying the WebView session.');
+    }
     const bridgedUser = credential?.user;
-    if (!bridgedUser?.uid || bridgedUser.uid !== uid || generation !== nativeWebAuthBridgeGeneration || getNativeAuthUserId() !== uid) {
+    if (!bridgedUser?.uid || bridgedUser.uid !== uid || getNativeAuthUserId() !== uid) {
       await signOutWebAuth(auth).catch(() => undefined);
       throw new Error('Native WebView authentication did not match the current account.');
     }
@@ -940,18 +955,30 @@ function nativeMetadataToAuthMetadata(metadata: NativePluginUser['metadata'] = {
   };
 }
 
-async function persistNativePluginAuthSession(nativeResult: NativePluginSignInResult): Promise<FirebaseUser> {
+async function persistNativePluginAuthSession(signIn: () => Promise<NativePluginSignInResult>): Promise<FirebaseUser> {
+  const attempt: NativeSignInAttempt = {};
+  activeNativeSignIn = attempt;
+  resetNativePluginTokenBroker();
   packetEpoch++;
-  packetTransitions++;
-  return establishNativeSession(nativeResult).finally(endPacketTransition);
+  try {
+    return await establishNativeSession(await signIn(), attempt);
+  } finally {
+    if (activeNativeSignIn === attempt) activeNativeSignIn = null;
+  }
 }
 
-async function establishNativeSession(nativeResult: NativePluginSignInResult): Promise<FirebaseUser> {
+async function establishNativeSession(nativeResult: NativePluginSignInResult, attempt: NativeSignInAttempt): Promise<FirebaseUser> {
+  const check = () => {
+    if (activeNativeSignIn !== attempt) throw new Error('Native sign-in changed. Please sign in again.');
+  };
+  check();
   const currentUserResult = await FirebaseAuthentication.getCurrentUser().catch(() => ({ user: null }));
+  check();
   const pluginUser = nativeResult.user || (currentUserResult?.user as NativePluginUser | null);
   if (!pluginUser?.uid) {
     throw new Error('Native Firebase sign-in did not return a user.');
   }
+  attempt.uid = pluginUser.uid;
   const previousUid = auth.currentUser?.uid || readNativeAuthSession()?.uid || null;
   if (previousUid && previousUid !== pluginUser.uid) {
     resetNativePluginTokenBroker();
@@ -959,6 +986,7 @@ async function establishNativeSession(nativeResult: NativePluginSignInResult): P
   }
 
   const idToken = await getNativePluginToken(true, pluginUser.uid);
+  check();
   const lookupPayload = (await callFirebaseAuthRest('accounts:lookup', {
     idToken
   }).catch((error) => {
@@ -972,6 +1000,9 @@ async function establishNativeSession(nativeResult: NativePluginSignInResult): P
   const metadata = nativeMetadataToAuthMetadata(pluginUser.metadata);
   const isNewUser = nativeResult.additionalUserInfo?.isNewUser === true;
 
+  check();
+  await clearFirebaseAuthStorageSession(check);
+  check();
   writeNativeAuthSession({
     uid: pluginUser.uid,
     email,
@@ -980,10 +1011,11 @@ async function establishNativeSession(nativeResult: NativePluginSignInResult): P
     emailVerified: pluginUser.emailVerified === true || lookupUser.emailVerified === true,
     provider: 'native-plugin'
   });
-  await clearFirebaseAuthStorageSession();
+  let bridgedUser: FirebaseUser | null;
   try {
-    await ensureNativeWebViewAuthSession(pluginUser.uid);
+    bridgedUser = await ensureNativeWebViewAuthSession(pluginUser.uid);
   } catch (error) {
+    check();
     clearNativeAuthSession();
     clearCachedUserData();
     await Promise.allSettled([FirebaseAuthentication.signOut(), signOutWebAuth(auth)]);
@@ -991,7 +1023,8 @@ async function establishNativeSession(nativeResult: NativePluginSignInResult): P
     throw new Error('Unable to finish signing in. Check the connection and try again.');
   }
 
-  retiredSdk = undefined;
+  check();
+  if (bridgedUser) retiredSdk?.delete(bridgedUser);
   packetNativeRetired = false;
   return {
     uid: pluginUser.uid,
@@ -1534,14 +1567,15 @@ export async function signInWithEmail(email: string, password: string) {
     if (!(Capacitor as any).isPluginAvailable?.('FirebaseAuthentication')) {
       throw new Error('Native Firebase auth is unavailable.');
     }
-    const nativeResult = await withTimeout(
-      FirebaseAuthentication.signInWithEmailAndPassword({
-        email: normalizedEmail,
-        password
-      }) as Promise<NativePluginSignInResult>,
-      'Firebase sign-in timed out.'
+    const user = await persistNativePluginAuthSession(() =>
+      withTimeout(
+        FirebaseAuthentication.signInWithEmailAndPassword({
+          email: normalizedEmail,
+          password
+        }) as Promise<NativePluginSignInResult>,
+        'Firebase sign-in timed out.'
+      )
     );
-    const user = await persistNativePluginAuthSession(nativeResult);
     updateUserProfile(user.uid, {
       email: normalizedEmail,
       lastLogin: new Date()
@@ -1602,12 +1636,13 @@ export async function signUpWithEmail(email: string, password: string, activatio
             if (!(Capacitor as any).isPluginAvailable?.('FirebaseAuthentication')) {
               throw new Error('Native Firebase auth is unavailable.');
             }
-            const nativeResult = (await FirebaseAuthentication.createUserWithEmailAndPassword({
-              email: signupEmail,
-              password: signupPassword
-            })) as NativePluginSignInResult;
             return {
-              user: await persistNativePluginAuthSession(nativeResult),
+              user: await persistNativePluginAuthSession(() =>
+                FirebaseAuthentication.createUserWithEmailAndPassword({
+                  email: signupEmail,
+                  password: signupPassword
+                }) as Promise<NativePluginSignInResult>
+              ),
               nativeRest: true
             };
           }
@@ -1657,12 +1692,13 @@ async function signInWithNativeGoogleCredential() {
   }
 
   logger.info('Native Google: requesting Google ID token.');
-  const result = await withTimeout(
-    FirebaseAuthentication.signInWithGoogle(getNativeGoogleSignInOptions()) as Promise<NativePluginSignInResult>,
-    'Native Google sign-in timed out.',
-    authTimeoutMs
+  const user = await persistNativePluginAuthSession(() =>
+    withTimeout(
+      FirebaseAuthentication.signInWithGoogle(getNativeGoogleSignInOptions()) as Promise<NativePluginSignInResult>,
+      'Native Google sign-in timed out.',
+      authTimeoutMs
+    )
   );
-  const user = await persistNativePluginAuthSession(result);
   return {
     user,
     nativeRest: true
@@ -1674,12 +1710,13 @@ async function signInWithNativeAppleCredential() {
     throw new Error('Sign in with Apple is available in the iOS app.');
   }
 
-  const result = await withTimeout(
-    FirebaseAuthentication.signInWithApple({ skipNativeAuth: false } as any) as Promise<NativePluginSignInResult>,
-    'Sign in with Apple timed out.',
-    authTimeoutMs
+  const user = await persistNativePluginAuthSession(() =>
+    withTimeout(
+      FirebaseAuthentication.signInWithApple({ skipNativeAuth: false } as any) as Promise<NativePluginSignInResult>,
+      'Sign in with Apple timed out.',
+      authTimeoutMs
+    )
   );
-  const user = await persistNativePluginAuthSession(result);
   return {
     user,
     nativeRest: true
@@ -1691,16 +1728,19 @@ export async function revokeCurrentAppleAuthorizationForDeletion() {
     throw new Error('Sign in with Apple account deletion is only available in the iOS app.');
   }
 
-  const result = await withTimeout(
-    FirebaseAuthentication.signInWithApple({ skipNativeAuth: false } as any) as Promise<NativePluginSignInResult>,
-    'Sign in with Apple timed out.',
-    authTimeoutMs
-  );
-  const authorizationCode = String(result?.credential?.authorizationCode || '').trim();
-  if (!authorizationCode) {
-    throw new Error('Sign in with Apple did not return an authorization code for account deletion.');
-  }
-  await persistNativePluginAuthSession(result);
+  let authorizationCode = '';
+  await persistNativePluginAuthSession(async () => {
+    const result = await withTimeout(
+      FirebaseAuthentication.signInWithApple({ skipNativeAuth: false } as any) as Promise<NativePluginSignInResult>,
+      'Sign in with Apple timed out.',
+      authTimeoutMs
+    );
+    authorizationCode = String(result?.credential?.authorizationCode || '').trim();
+    if (!authorizationCode) {
+      throw new Error('Sign in with Apple did not return an authorization code for account deletion.');
+    }
+    return result;
+  });
   await withTimeout(
     FirebaseAuthentication.revokeAccessToken({ token: authorizationCode }),
     'Apple authorization revocation timed out.',
@@ -2071,10 +2111,10 @@ export async function completeEmailLink(email: string, url: string) {
     isNativeRuntime() && (Capacitor as any).isPluginAvailable?.('FirebaseAuthentication')
       ? ({
           user: await persistNativePluginAuthSession(
-            (await FirebaseAuthentication.signInWithEmailLink({
+            () => FirebaseAuthentication.signInWithEmailLink({
               email: normalizedEmail,
               emailLink
-            })) as NativePluginSignInResult
+            }) as Promise<NativePluginSignInResult>
           ),
           nativeRest: true
         } as UserCredential)
