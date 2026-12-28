@@ -57,7 +57,7 @@ const diamondManagerStatsMocks = vi.hoisted(() => ({
 
 vi.mock('../../../../js/db.js', () => dbMocks);
 vi.mock('../../../../js/firebase.js', () => firebaseMocks);
-vi.mock('../../../../js/firebase.js?v=4433197', () => firebaseMocks);
+vi.mock('../../../../js/firebase.js?v=4433199', () => firebaseMocks);
 vi.mock('../../../../js/firebase-images.js?v=18', () => ({ imageStorage: {}, ensureImageAuth: vi.fn(), requireImageAuth: vi.fn() }));
 vi.mock('./adapters/legacyDiamondScorebookFirebase', () => ({
   functions: diamondFirebaseMocks.functions,
