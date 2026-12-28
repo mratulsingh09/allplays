@@ -65,6 +65,8 @@ export function Teams({ auth }: { auth: AuthState }) {
   const [teamsLoadError, setTeamsLoadError] = useState<AppServiceError | null>(null);
   const [loadedTeamSummaryUserId, setLoadedTeamSummaryUserId] = useState<string | null>(null);
   const [loadedTeamUserId, setLoadedTeamUserId] = useState<string | null>(null);
+  const [confirmedLoadId, setConfirmedLoadId] = useState<number | null>(null);
+  const [incompleteTeamList, setIncompleteTeamList] = useState(false);
   const [countLoad, setCountLoad] = useState<{ uid: string; id: number; teams: CountsByTeam }>();
   const countQueue = useRef<Record<CountMetric, { running: number; pending: (() => Promise<void>)[] }>>({
     players: { running: 0, pending: [] },
@@ -82,6 +84,7 @@ export function Teams({ auth }: { auth: AuthState }) {
     loading: teamEnrichmentLoading,
     error: teamEnrichmentError,
     clearError: clearTeamEnrichmentError,
+    invalidate: invalidateTeamEnrichment,
     run: runTeamEnrichmentLoad
   } = useAsyncOperation();
   const selectedTeamId = searchParams.get('selectedTeamId') || '';
@@ -93,13 +96,18 @@ export function Teams({ auth }: { auth: AuthState }) {
   const isInitialTeamLoad = Boolean(authUserId) && !hasLoadedTeamSummary && !teamsLoadError;
   const loading = isInitialTeamLoad && (teamSummaryLoading || !hasStartedInitialTeamLoadRef.current);
   const refreshing = !loading && (teamSummaryLoading || teamEnrichmentLoading);
-  const error = teamSummaryError || teamEnrichmentError || '';
+  const error = teamSummaryError || teamEnrichmentError || (
+    incompleteTeamList && hasLoadedTeamDetails ? 'Could not confirm the full team list. Refresh teams to try again.' : ''
+  );
 
-  const loadTeams = async ({ showLoading = false, force }: { showLoading?: boolean; force?: boolean } = {}) => {
+  const loadTeams = async ({ showLoading = false } = {}) => {
     const user = auth.user;
     if (!user) return;
     const loadId = activeLoadIdRef.current + 1;
     activeLoadIdRef.current = loadId;
+    setConfirmedLoadId(null);
+    setIncompleteTeamList(false);
+    invalidateTeamEnrichment();
     // Share pending discovery within this load, never across refreshes.
     const countUser = { ...user };
     const confirmed = new Map<string, object>();
@@ -140,15 +148,20 @@ export function Teams({ auth }: { auth: AuthState }) {
 
     const hasExistingTeams = loadedTeamUserId === user.uid;
     if (showLoading) {
+      // Streamed cards may extend the current viewer's list, never a previous viewer's.
+      if (!hasExistingTeams) {
+        setHome(emptyHome());
+        setLoadedTeamUserId(null);
+      }
       setLoadedTeamSummaryUserId(null);
     }
     clearTeamSummaryError();
     clearTeamEnrichmentError();
     setTeamsLoadError(null);
-    const forceLoad = force ?? !showLoading;
 
     let teamSummaryBootstrap: Awaited<ReturnType<typeof loadParentTeamsSummaryBootstrap>> | null = null;
     let hasStreamedTeams = false;
+    let discoveryIncomplete = false;
     const applyTeamSummary = (fastHome: ParentHomeModel, preserveExisting = false) => {
       if (loadId !== activeLoadIdRef.current) return;
       confirmCounts(fastHome.teams, !preserveExisting);
@@ -159,11 +172,21 @@ export function Teams({ auth }: { auth: AuthState }) {
     };
     const fastHome = await runTeamSummaryLoad(
       async () => {
-        teamSummaryBootstrap = await loadParentTeamsSummaryBootstrap(user, {
-          force: forceLoad,
-          onPartial: (partialHome) => applyTeamSummary(partialHome, true)
+        let streamOpen = true;
+        const bootstrap = await loadParentTeamsSummaryBootstrap(user, {
+          force: true,
+          onPartial: (partialHome) => {
+            if (streamOpen) applyTeamSummary(partialHome, true);
+          }
+        }).finally(() => {
+          streamOpen = false;
         });
-        return teamSummaryBootstrap.home;
+        teamSummaryBootstrap = bootstrap;
+        discoveryIncomplete = Boolean(
+          bootstrap.chatDiscoveryIncomplete || bootstrap.home.isPartial ||
+          bootstrap.scheduleScope.isPartial || bootstrap.scheduleScope.staffTeamsPartial
+        );
+        return bootstrap.home;
       },
       {
         ignoreStale: true,
@@ -187,7 +210,7 @@ export function Teams({ auth }: { auth: AuthState }) {
     const hasFastTeams = fastHome.teams.length > 0;
     await runTeamEnrichmentLoad(
       () => loadParentHomeSummary(user, {
-        force: forceLoad,
+        force: true,
         scheduleScope: teamSummaryBootstrap?.scheduleScope
       }),
       {
@@ -199,6 +222,11 @@ export function Teams({ auth }: { auth: AuthState }) {
           if (loadId !== activeLoadIdRef.current) return;
           confirmCounts(enrichedHome.teams);
           setHome((current) => mergeTeamSummary(current, enrichedHome));
+          if (discoveryIncomplete || enrichedHome.isPartial) {
+            setIncompleteTeamList(true);
+          } else {
+            setConfirmedLoadId(loadId);
+          }
           setLoadedTeamSummaryUserId(user.uid);
           setLoadedTeamUserId(user.uid);
           setTeamsLoadError(null);
@@ -232,9 +260,8 @@ export function Teams({ auth }: { auth: AuthState }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [auth.user?.uid]);
 
-  // Foreground returns revalidate from cache instead of forcing a full reload:
-  // useRefreshOnResume already waits for the 5-minute staleness window.
-  useRefreshOnResume(() => loadTeams({ force: false }), { enabled: Boolean(auth.user?.uid) });
+  // Keep the resume throttle, but confirm shortcuts against fresh discovery and enrichment.
+  useRefreshOnResume(() => loadTeams(), { enabled: Boolean(auth.user?.uid) });
 
   const showBlockingErrorState = !loading && !hasLoadedTeamSummary && !hasLoadedTeamDetails && Boolean(teamsLoadError);
 
@@ -245,10 +272,11 @@ export function Teams({ auth }: { auth: AuthState }) {
     // only one team. Only explicit workflow links may skip the chooser, and only
     // once the completed enrichment load has confirmed the team list.
     if (loading || selectedTeamId || !hasLoadedTeamDetails || !requestedWorkflow) return;
+    if (confirmedLoadId !== activeLoadIdRef.current) return;
     if (shouldOpenSingleTeamDirectly(home.teams)) {
       navigate(getSingleTeamDestination(home.teams[0].teamId, requestedWorkflow), { replace: true });
     }
-  }, [hasLoadedTeamDetails, home.teams, loading, navigate, requestedWorkflow, selectedTeamId]);
+  }, [confirmedLoadId, hasLoadedTeamDetails, home.teams, loading, navigate, requestedWorkflow, selectedTeamId]);
 
   useEffect(() => {
     if (loading || !hasLoadedTeamSummary) return;
@@ -271,7 +299,9 @@ export function Teams({ auth }: { auth: AuthState }) {
         onRefresh={() => loadTeams()}
       />
 
-      {error ? <Status tone="error" message={error} /> : null}
+      <div role="status" className="empty:absolute">
+        {error ? <Status tone="error" message={error} /> : null}
+      </div>
 
       {loading ? (
         <section className="app-card p-6 text-center">
@@ -280,7 +310,7 @@ export function Teams({ auth }: { auth: AuthState }) {
           <div className="mt-1 text-xs font-semibold text-gray-500">Pulling team access, linked players, schedule, and chat counts.</div>
         </section>
       ) : showBlockingErrorState && teamsLoadError ? (
-        <TeamsLoadErrorState error={teamsLoadError} onRetry={() => loadTeams({ showLoading: true, force: true })} retrying={loading || refreshing} />
+        <TeamsLoadErrorState error={teamsLoadError} onRetry={() => loadTeams({ showLoading: true })} retrying={loading || refreshing} />
       ) : home.teams.length ? (
         isDesktopWeb ? (
           <div className="teams-web-workbench">

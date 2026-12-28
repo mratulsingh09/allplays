@@ -224,7 +224,11 @@ export async function loadParentTeamsSummary(user: AuthUser | null, options: { f
 export async function loadParentTeamsSummaryBootstrap(
   user: AuthUser | null,
   options: ParentTeamsSummaryBootstrapOptions = {}
-): Promise<{ home: ParentHomeModel; scheduleScope: ParentScheduleScope }> {
+): Promise<{
+  home: ParentHomeModel;
+  scheduleScope: ParentScheduleScope;
+  chatDiscoveryIncomplete?: true;
+}> {
   if (!user?.uid) {
     return {
       home: buildParentHomeModel({ children: [], events: [], inboxTeams: [], fees: [] }),
@@ -326,7 +330,8 @@ export async function loadParentTeamsSummaryBootstrap(
         });
         return {
           home: model,
-          scheduleScope
+          scheduleScope,
+          ...(chatComplete ? {} : { chatDiscoveryIncomplete: true as const })
         };
       } catch (error: any) {
         timer.end({ error: error?.message || 'Unable to load team summary.' });

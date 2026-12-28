@@ -1339,15 +1339,13 @@ function getDefaultDestination(
   return 'stay';
 }
 
-function defaultRunnerCause(result: string, from: RunnerMoveDraft['from'], to: RunnerDestination): DiamondRunnerAdvanceCause {
-  if (result === 'strikeout' && from === 'batter' && to === 'out') return 'other';
-  if (isDiamondDroppedThirdStrikeAdvance(result, to)) return 'other';
+function defaultRunnerCause(result: string, _from: RunnerMoveDraft['from'], to: RunnerDestination): DiamondRunnerAdvanceCause {
+  if (result === 'strikeout' || result === 'dropped_third_strike') return 'other';
   if (result === 'walk' || result === 'intentional_walk') return 'walk';
   if (result === 'hit_by_pitch') return 'hit_by_pitch';
   if (result === 'reached_on_error') return 'error';
   if (result === 'interference') return 'obstruction';
   if (to === 'out' && ['fielders_choice', 'double_play', 'triple_play'].includes(result)) return 'force_out';
-  if (result === 'dropped_third_strike') return 'other';
   return 'batted_ball';
 }
 
@@ -2267,7 +2265,7 @@ export function DiamondScorebook({
   const backTarget = teamId && gameId ? `/schedule/${encodeURIComponent(teamId)}/${encodeURIComponent(gameId)}?section=game` : '/schedule';
 
   const refreshSnapshot = useCallback(
-    async (showLoading = false) => {
+    async (showLoading = false, acceptedRevision?: number) => {
       expireHandoffCandidates();
       if (!auth.user || !teamId || !gameId) {
         setLoading(false);
@@ -2277,7 +2275,17 @@ export function DiamondScorebook({
       if (showLoading) setLoading(true);
       try {
         const next = await client.load(teamId, gameId);
-        const previousInstanceId = snapshotRef.current?.instanceId || null;
+        const current = snapshotRef.current;
+        const previousInstanceId = current?.instanceId || null;
+        if (
+          current &&
+          next.teamId === current.teamId &&
+          next.gameId === current.gameId &&
+          next.instanceId === current.instanceId &&
+          next.revision < Math.max(current.revision, acceptedRevision ?? 0)
+        ) {
+          return null;
+        }
         setSnapshot(next);
         if (!previousInstanceId || previousInstanceId !== next.instanceId) {
           setControlMode(next.captureMode);
@@ -2574,7 +2582,7 @@ export function DiamondScorebook({
       } else {
         setSnapshot((current) => (current ? { ...current, revision: outcome.revision, authoritative: false } : current));
       }
-      const refreshed = await refreshSnapshot(false);
+      const refreshed = await refreshSnapshot(false, outcome.revision);
       setNotice(
         refreshed
           ? { tone: 'success', message: `${successMessage} Authoritative revision ${refreshed.revision}.` }

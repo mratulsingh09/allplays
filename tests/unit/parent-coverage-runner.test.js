@@ -1,8 +1,13 @@
+import { friendMessageRoute } from '../smoke/helpers/parent-friend-lifecycle.js';
 import { readFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
     createParentCoverageMutationTracker,
+    clickAndExpectDownload,
+    openP32AwardAndDownload,
+    P32_AWARD_TITLE,
+    resolveP32Award,
     createParentCoverageRuntime,
     clickAndExpectGoogleAuth,
     executeParentCoverageCleanup,
@@ -20,6 +25,7 @@ import {
 vi.mock('@playwright/test', () => {
     const expect = (locator) => ({
         toHaveCount: async (count) => { if (count !== 1) throw new Error('unexpected target count'); },
+        toMatch: (pattern) => { if (!pattern.test(locator)) throw new Error('unexpected download type'); },
         toBeVisible: (options) => locator.assertVisible(options),
         toBeHidden: (options) => locator.assertHidden(options),
         toBeEnabled: (options) => locator.assertEnabled(options)
@@ -123,11 +129,16 @@ describe('parent coverage cleanup execution', () => {
         expect(tracker.shouldExecute({ action: 'click', mutationId: 'synthetic-upload' })).toBe(true);
     });
 
-    it('restores exactly one pending or accepted peer friendship state', () => {
-        expect(runnerSource).toContain("actorCredentials('peer').email");
-        expect(runnerSource).toContain("name: 'Cancel request', exact: true");
-        expect(runnerSource).toContain("name: 'Remove friend', exact: true");
-        expect(runnerSource).toContain('if (visible.length !== 1)');
+    it('requires the exact team and one matching direct recipient before following a friend link', () => {
+        const allowed = (hash) => friendMessageRoute(new URL('https://example.test/app/#' + hash), 'team', 'peer');
+        expect(allowed('/messages/team?compose=user%3Apeer&recipientName=Parent')).toBe(true);
+        expect(allowed('/messages/team?compose=user%3Apeer2')).toBe(false);
+        expect(allowed('/messages/team?compose=user%3Apeer&compose=user%3Aother')).toBe(false);
+        expect(allowed('/messages/other?compose=user%3Apeer')).toBe(false);
+        expect(allowed('/messages/team')).toBe(false);
+        const restoration = runnerSource.slice(runnerSource.indexOf('async function countVisibleRestorationTargets'),
+            runnerSource.indexOf('async function assertRelationshipRestored'));
+        expect(restoration).not.toContain('rounded-xl');
     });
 
     it('never writes raw Playwright messages into the uploaded report', () => {
@@ -294,8 +305,100 @@ describe('parent coverage cleanup execution', () => {
         expect(runnerSource).toContain('PARENT_CENSUS_REDEMPTION_PLAYER_ID');
         expect(runnerSource).toContain('redemptionTeamId === variables.TEAM_ID');
     });
+
 });
 
+describe('P32 award verification and download', () => {
+    const award = { teamId: 't1', certificateId: 'c1' };
+    const origin = 'https://allplays.ai';
+    const viewerUrl = origin + '/certificates.html#teamId=t1&certificateId=c1';
+    const appBase = origin + '/app/';
+    const failure = 'P32 clickAndExpectDownload failed on /parent-tools/certificates';
+    const document = (fields = {}, path = 'teams/t1/certificates/c1') => ({
+        name: 'projects/demo/databases/(default)/documents/' + path,
+        fields: Object.fromEntries(Object.entries({
+            title: P32_AWARD_TITLE, playerId: 'p1', status: 'published', ...fields
+        }).map(([name, value]) => [name, { stringValue: value }]))
+    });
+
+    it('only resolves a unique synthetic title published to the configured team and linked player', () => {
+        expect(resolveP32Award([document(), document({ title: 'Another award' })], 't1', 'p1')).toEqual(award);
+        for (const documents of [
+            [], [document({ status: 'draft' })], [document({ playerId: 'p2' })],
+            [document(), document({}, 'teams/t1/certificates/c2')],
+            [document({}, 'teams/t2/certificates/c1')]
+        ]) {
+            expect(() => resolveP32Award(documents, 't1', 'p1')).toThrow(/P32/);
+        }
+    });
+
+    function download(filename, reason = null) {
+        return {
+            suggestedFilename: () => filename,
+            failure: vi.fn().mockResolvedValue(reason),
+            cancel: vi.fn().mockResolvedValue(undefined),
+            delete: vi.fn().mockResolvedValue(undefined)
+        };
+    }
+
+    it('does not expand the P29 calendar download type to PNG', async () => {
+        for (const [name, valid] of [['calendar.ics', true], ['calendar.png', false]]) {
+            const file = download(name);
+            const operation = clickAndExpectDownload({ waitForEvent: async () => file }, { click: async () => {} });
+            if (valid) await expect(operation).resolves.toBeUndefined();
+            else await expect(operation).rejects.toThrow();
+            expect(file.cancel).toHaveBeenCalledOnce();
+        }
+    });
+
+    // Event-only unit tests cover runtime cleanup after real Playwright locators
+    // resolve. The isolated browser test covers the title and control locators.
+    it.each([
+        ['direct download', viewerUrl, 'award.png', null],
+        ['foreign origin', 'https://outside.test/certificates.html#teamId=t1&certificateId=c1', 'award.png', null],
+        ['wrong path', viewerUrl.replace('certificates.html', 'other.html'), 'award.png', null],
+        ['wrong team', viewerUrl.replace('t1', 't2'), 'award.png', null],
+        ['wrong certificate', viewerUrl.replace('c1', 'c2'), 'award.png', null],
+        ['duplicate fragment key', viewerUrl + '&certificateId=c1', 'award.png', null],
+        ['PDF', viewerUrl, 'award.pdf', null],
+        ['failed PNG', viewerUrl, 'award.png', 'download failed'],
+        ['export timeout', viewerUrl, '', null],
+        ['handoff timeout', '', '', null]
+    ])('rejects %s and disposes browser resources', async (kind, url, filename, reason) => {
+        const expectable = { assertVisible: async () => {} };
+        const opener = new EventEmitter();
+        const popup = new EventEmitter();
+        const file = download(filename, reason);
+        const exportClick = vi.fn(() => { if (filename) popup.emit('download', file); });
+        const button = { ...expectable, click: exportClick, and: () => button };
+        Object.assign(popup, {
+            waitForLoadState: async () => {}, url: () => url,
+            close: vi.fn().mockResolvedValue(undefined),
+            getByRole: () => button, locator: () => button
+        });
+        const card = {
+            ...expectable, filter: () => card,
+            getByRole: () => ({ click: async () => {
+                if (kind === 'direct download') opener.emit('download', file);
+                else if (url) opener.emit('popup', popup);
+            } })
+        };
+        Object.assign(opener, {
+            url: () => appBase + '#/parent-tools/certificates',
+            getByText: () => expectable, locator: () => card
+        });
+        await expect(openP32AwardAndDownload(opener, appBase, award, 20)).rejects.toThrow(failure);
+        const clicked = ['PDF', 'failed PNG', 'export timeout'].includes(kind);
+        expect(exportClick).toHaveBeenCalledTimes(Number(clicked));
+        expect(popup.close).toHaveBeenCalledTimes(Number(!!url && kind !== 'direct download'));
+        const hasDownload = kind === 'direct download' || (clicked && !!filename);
+        expect(file.cancel).toHaveBeenCalledTimes(Number(hasDownload));
+        expect(file.delete).toHaveBeenCalledTimes(Number(hasDownload));
+        expect(opener.listenerCount('popup')).toBe(0);
+        expect(opener.listenerCount('download')).toBe(0);
+        expect(popup.listenerCount('download')).toBe(0);
+    });
+});
 describe('P37 deletion transition', () => {
     const base = 'http://localhost:4173/app';
     const settings = `${base}/#/profile/settings?section=security`;

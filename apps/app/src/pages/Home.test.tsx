@@ -2118,7 +2118,11 @@ describe('Home', () => {
       expect(socialServiceMocks.loadSocialHome).toHaveBeenCalledTimes(1);
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Accept' }));
+    const accept = screen.getByRole('button', { name: 'Accept' });
+    expect(accept.closest('[data-friends-viewer]')?.getAttribute('data-friends-viewer')).toBe('parent-1');
+    expect(accept.closest('[data-friend-user]')?.getAttribute('data-friend-user')).toBe('friend-1');
+    expect(accept.closest('[data-friend-key]')?.getAttribute('data-friend-key')).toBe('friendship-1');
+    fireEvent.click(accept);
 
     await waitFor(() => {
       expect(socialServiceMocks.respondToFriendRequest).toHaveBeenCalledWith('friendship-1', 'accepted');

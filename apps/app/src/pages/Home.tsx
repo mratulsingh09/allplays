@@ -1910,7 +1910,10 @@ function FriendsSection({
   };
 
   return (
-    <section className="home-section-content space-y-3">
+    <section
+      className="home-section-content space-y-3"
+      data-friends-viewer={!loading && !searching && !social.friendshipsError ? auth.user?.uid : undefined}
+    >
       <div className="app-card overflow-hidden">
         <div className="border-b border-gray-100 px-4 py-3">
           <div className="app-label">Social</div>
@@ -2041,7 +2044,7 @@ function FriendsSection({
 
 function FriendPanel({ title, count, urgent = false, children }: { title: string; count: number; urgent?: boolean; children: ReactNode }) {
   return (
-    <section className={`rounded-xl border p-3 ${urgent ? 'border-amber-200 bg-amber-50' : 'border-gray-200 bg-gray-50'}`}>
+    <section aria-label={title} className={`rounded-xl border p-3 ${urgent ? 'border-amber-200 bg-amber-50' : 'border-gray-200 bg-gray-50'}`}>
       <div className="flex items-center justify-between gap-3">
         <h3 className={`text-sm font-black ${urgent ? 'text-amber-950' : 'text-gray-950'}`}>{title}</h3>
         <span className={`rounded-full px-2 py-0.5 text-[10px] font-black ${urgent ? 'bg-amber-200 text-amber-950' : 'bg-white text-gray-700'}`}>{count}</span>
@@ -2082,7 +2085,12 @@ function FriendCard({
   };
 
   return (
-    <div className="rounded-xl border border-gray-200 bg-white p-3">
+    <div
+      className="rounded-xl border border-gray-200 bg-white p-3"
+      data-friend-user={friend.userId}
+      data-friend-key={friend.id}
+      data-friend-team={friend.sharedTeamIds[0]}
+    >
       <div className="flex items-start gap-3">
         {friend.status === 'accepted' ? (
           <Link to={`/people/${encodeURIComponent(friend.userId)}`} aria-label={`View ${friend.name}'s profile`} className="flex-none rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 focus-visible:ring-offset-2">

@@ -77,6 +77,11 @@ Both fee managers bind each cash payment draft to its displayed due and paid
 totals and latest audit ID. The shared Firestore transaction checks that
 snapshot on every attempt; reconciliation only reads server-confirmed balances.
 
+The private fee billing rules allow managers to replace only the `latest`
+offline summary with the current action, authenticated actor and commit time;
+legacy same-type writes remain compatible. Verify that the exact ruleset is
+active before releasing any client writer that relies on replacement.
+
 The MCP flow is intentionally narrower:
 
 ```text
@@ -124,6 +129,7 @@ The legacy basketball Match Report derives quarter scores from the existing auth
 Private web team-detail recovery verifies the current Firebase session and exact team, then reads every roster page before building the model. Recovery reads and hydrated contacts bypass the shared team-detail caches.
 
 The React Standard tracker shows a server aggregate of the game’s typed `stat` event documents. The score-matched local session still owns undo history; the aggregate never restores undo or reconstructs events from score or tally totals.
+Legacy Standard, Standard Basketball and multi-sport Live treat finish summaries as partial updates. Omit the field unless the scorer authorizes the draft (an empty string is an explicit clear); never prefill from persisted report text or reuse consumed intent on retry.
 
 App Edit team loads the full description from the managed team document, not a capped public projection. The editor omits unchanged description and visibility fields from web and native updates so concurrent edits survive.
 
@@ -133,6 +139,8 @@ team-scoped override shared by the email picker, preview, draft save and send;
 it never changes the active conversation or chat composer recipients.
 
 React/Capacitor game wrap-up includes summary and practice focus in its completion patch only when this run successfully generates both. The optional email recap uses only the generated summary from that successful save, not the open screen’s snapshot.
+
+My Teams may render streamed cards or the previous list while loading, but Fees and Add player only auto-open after the current load completes fresh discovery and enrichment with no incomplete source.
 
 My Teams computes card totals separately from family summaries: only complete current roster and schedule reads can publish numbers, and those numbers are scoped to the current viewer and chooser load.
 

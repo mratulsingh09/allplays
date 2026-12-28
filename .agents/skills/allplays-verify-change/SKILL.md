@@ -37,7 +37,7 @@ ALL PLAYS has no repository-wide numeric coverage threshold; green runs do not p
 ## Step-by-Step Verification Workflow
 
 1. **Confirm clean install parity:** Use `npm ci` (root), `npm ci --prefix apps/app`, and `npm ci --prefix functions` when dependencies are missing or lockfiles changed.
-2. **Run focused tests first** during iteration, then run the full applicable suite(s) before final commit. Confirm each new regression's name in the normal suite output (use verbose reporting if needed).
+2. **Run focused tests first** during iteration, then run the full applicable suite(s) before final commit. Confirm each new regression's name in the normal suite output (use verbose reporting if needed). For changed legacy JS or inline HTML functions, search tests/unit contents for the old function name and source filename. Include matching source-extraction tests in the focused run and check helper dependencies and return shapes without weakening assertions.
 3. **Prefer fast `readFileSync` contract tests** for static HTML structure checks when a browser is unnecessary; use `assertPageBootsWithoutFatalErrors` and `tests/smoke/page-registry.js` for public legacy pages.
 4. **Check curated coverage map** when adding or moving shipped HTML pages, React routes, or exported Functions (`npm run test:coverage-map`).
 5. **Report exact commands and results** in the PR body and distinguish local producer validation from PaulBot landing completion.

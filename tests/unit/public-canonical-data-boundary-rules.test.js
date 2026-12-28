@@ -196,6 +196,36 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('public canonical Firestor
         await assertSucceeds(setDoc(doc(authedDb('other-owner'), 'teams/other-practice-team/games/series'), series));
     });
 
+    it('retains classic Final stat permissions without trusting an unverified team-admin alias', async () => {
+        const teamPath = 'teams/public-team';
+        const finalPath = `${teamPath}/games/classic-final`;
+        const privatePath = `${teamPath}/games/classic-private-final`;
+        const alias = fixtureEmail('admin-alias');
+        const total = { stats: { pts: 12 } };
+        await testEnv.withSecurityRulesDisabled(async (context) => {
+            const db = context.firestore();
+            await updateDoc(doc(db, teamPath), { adminEmails: [alias] });
+            await setDoc(doc(db, finalPath), { type: 'game', status: 'completed', visibility: 'public' });
+            await setDoc(doc(db, privatePath), { type: 'game', status: 'completed', visibility: 'private' });
+            await setDoc(doc(db, `${finalPath}/privatePlayerStats/player-1`), { stats: { effort: 7 } });
+            await setDoc(doc(db, `${privatePath}/aggregatedStats/player-1`), total);
+        });
+
+        for (const [uid, email] of [['owner-1'], ['team-admin-1', alias], ['admin-1']]) {
+            const db = authedDb(uid, email);
+            await assertSucceeds(setDoc(doc(db, `${finalPath}/aggregatedStats/player-1`), total));
+            await assertSucceeds(setDoc(doc(db, `${finalPath}/teamStats/team`), { stats: { turnovers: 2 } }));
+        }
+        const visitor = testEnv.unauthenticatedContext().firestore();
+        expect((await assertSucceeds(getDoc(doc(visitor, `${finalPath}/aggregatedStats/player-1`)))).data()).toEqual(total);
+        await assertFails(getDoc(doc(visitor, `${privatePath}/aggregatedStats/player-1`)));
+        for (const db of [visitor, authedDb('parent-1'), authedDb('unrelated-1'), authedDb('email-only', alias, false)]) {
+            await assertFails(getDoc(doc(db, `${finalPath}/privatePlayerStats/player-1`)));
+            await assertFails(setDoc(doc(db, `${finalPath}/aggregatedStats/player-1`), { stats: { pts: 13 } }));
+            await assertFails(setDoc(doc(db, `${finalPath}/teamStats/team`), { stats: { turnovers: 3 } }));
+        }
+    });
+
     it('denies anonymous and unrelated reads of public canonical team and game documents', async () => {
         const anonymousDb = testEnv.unauthenticatedContext().firestore();
         const unrelatedDb = authedDb('unrelated-1');
@@ -513,10 +543,14 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('public canonical Firestor
         const stat = includeTimeMs ? 'pts' : 'goals';
         const finalHome = includeTimeMs ? 2 : 1;
         const opponentStats = { opponent: { [stat]: 0 } };
+        const savedSummary = 'Earlier report\nSecond line';
+        await testEnv.withSecurityRulesDisabled(async context => {
+            await updateDoc(doc(context.firestore(), path), { summary: savedSummary });
+        });
         const finish = {
             db, doc, collection, runTransaction, serverTimestamp,
             teamId, gameId, currentUserUid: uid, expectedEpoch: '', includeTimeMs,
-            finalHome, finalAway: 0, summary: 'Synthetic finish', opponentStats,
+            finalHome, finalAway: 0, summary: includeTimeMs ? '' : undefined, opponentStats,
             gameLog: [{ text: 'Recorded score', time: '00:05', period: '1',
                 undoData: { type: 'stat', playerId: 'player-1', statKey: stat, value: finalHome } }],
             players: [{ id: 'player-1', name: 'Fixture player' }],
@@ -532,7 +566,9 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('public canonical Firestor
         const events = collection(reportDb, `${path}/events`);
         const publicRef = doc(reportDb, `${path}/aggregatedStats/player-1`);
         const privateRef = doc(db, `${path}/privatePlayerStats/player-1`);
-        expect((await getDoc(gameRef)).data().status).toBe(includeTimeMs ? 'live' : 'scheduled');
+        expect((await getDoc(gameRef)).data()).toMatchObject({
+            status: includeTimeMs ? 'live' : 'scheduled', summary: savedSummary
+        });
         expect((await getDocs(events)).empty).toBe(true);
         expect((await getDoc(publicRef)).exists()).toBe(false);
         expect((await getDoc(privateRef)).exists()).toBe(false);
@@ -542,7 +578,7 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('public canonical Firestor
         expect(saved).toMatchObject({
             status: 'completed', liveStatus: includeTimeMs ? 'live' : 'scheduled',
             completedBy: uid, homeScore: finalHome, awayScore: 0,
-            scoreOrientation: 'team-opponent', summary: finish.summary, opponentStats
+            scoreOrientation: 'team-opponent', summary: includeTimeMs ? '' : savedSummary, opponentStats
         });
         expect(saved.completedAt).toBeInstanceOf(Timestamp);
         expect(saved).not.toHaveProperty('completedByName');
