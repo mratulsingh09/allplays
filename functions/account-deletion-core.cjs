@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const { Timestamp } = require('firebase-admin/firestore');
+const { FieldPath, Timestamp } = require('firebase-admin/firestore');
 const diamondDomainEngine = require('./diamond-engine');
 const diamondPrivateNoteCore = require('./diamond-private-note-core.cjs');
 
@@ -4408,7 +4408,7 @@ async function deleteOwnedAthletePage({ transaction, firestore, collection, uid,
   return docs.length;
 }
 
-function createDeletedAthleteProfilePrivacyHandler({ firestore, documentIdField }) {
+function createDeletedAthleteProfilePrivacyHandler({ firestore }) {
   const receipts = 'athleteProfilePrivacyReceipts';
   return async (snapshot) => {
     const profileId = snapshot?.id;
@@ -4420,7 +4420,7 @@ function createDeletedAthleteProfilePrivacyHandler({ firestore, documentIdField 
         throw new Error('Deleted athlete profile identity was invalid.');
       }
       const base = firestore.collection(receipts).where('profileId', '==', profileId)
-        .orderBy(documentIdField).limit(100);
+        .orderBy(FieldPath.documentId()).limit(100);
       let cursor;
       do {
         const query = cursor ? base.startAfter(cursor) : base;

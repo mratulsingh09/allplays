@@ -22485,10 +22485,7 @@ exports.processAccountDeletionRequest = functions
 
 exports.cleanupDeletedAthleteProfilePrivacy = functions.firestore
   .document('athleteProfiles/{profileId}')
-  .onDelete(createDeletedAthleteProfilePrivacyHandler({
-    firestore,
-    documentIdField: admin.firestore.FieldPath.documentId()
-  }));
+  .onDelete(createDeletedAthleteProfilePrivacyHandler({ firestore }));
 
 
 // Diamond Scorebook v2 remains dark unless the server policy and team opt-in
