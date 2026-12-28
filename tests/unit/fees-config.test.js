@@ -148,6 +148,54 @@ describe('browser fees store', () => {
         expect(vi.getTimerCount()).toBe(0);
     });
 
+    it.each(['before the initial callback', 'after the initial callback'])(
+        'fails closed and retries once when Auth registration throws %s', async phase => {
+            const f = fixture(), seen = [];
+            let staleNext, staleError;
+            f.firebase.onAuthStateChanged.mockImplementationOnce((_, next, error) => {
+                staleNext = next;
+                staleError = error;
+                if (phase === 'after the initial callback') next(null);
+                throw Error('synthetic Auth registration failure');
+            });
+            const stop = f.store.subscribe(() => seen.push(f.store.getSnapshot()));
+            await expect(f.flush()).resolves.toBeUndefined();
+            const failed = f.store.getSnapshot();
+            expect(failed).toMatchObject({ state: 'unavailable', enabled: false, exists: null });
+            expect(f.firebase.doc).not.toHaveBeenCalled();
+            expect(f.firebase.onSnapshot).not.toHaveBeenCalled();
+            expect(vi.getTimerCount()).toBe(1);
+
+            staleNext(null);
+            staleError();
+            await vi.advanceTimersByTimeAsync(4998);
+            expect(f.store.getSnapshot()).toBe(failed);
+            expect(f.load).toHaveBeenCalledTimes(1);
+            expect(f.firebase.onSnapshot).not.toHaveBeenCalled();
+
+            await vi.advanceTimersByTimeAsync(1);
+            const fresh = await f.confirmAuth();
+            expect(f.load).toHaveBeenCalledTimes(2);
+            expect(f.firebase.onAuthStateChanged).toHaveBeenCalledTimes(2);
+            expect(f.firebase.onSnapshot).toHaveBeenCalledTimes(1);
+            for (const enabled of [false, true]) {
+                fresh.next(snap({ enabled }));
+                await f.flush();
+                const replacement = f.store.getSnapshot();
+                staleNext(null);
+                staleError();
+                await f.flush();
+                expect(f.store.getSnapshot()).toBe(replacement);
+                expect(replacement).toMatchObject({ state: 'ready', enabled });
+            }
+            expect(seen.map(value => value.enabled)).toEqual([false, false, true]);
+            stop();
+            expect(fresh.stop).toHaveBeenCalledTimes(1);
+            expect(f.firebase.onAuthStateChanged.mock.results[1].value).toHaveBeenCalledTimes(1);
+            expect(vi.getTimerCount()).toBe(0);
+        }
+    );
+
     it('cleans up partial setup and cancels the terminal retry on suspension', async () => {
         const f = fixture();
         f.firebase.onSnapshot.mockImplementationOnce(() => { throw Error('synthetic attach failure'); });

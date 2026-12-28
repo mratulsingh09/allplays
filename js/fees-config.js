@@ -254,11 +254,16 @@ export function createBrowserFeesConfigStore(win, load = async () => (await impo
             }
             work.afterDispatch(() => {
                 if (!current()) return;
-                work.attach(sdk.onAuthStateChanged(sdk.auth, user => {
-                    if (!current() || principal !== uid(user) || listening) return;
-                    listening = true;
-                    work.afterDispatch(listen);
-                }, () => { if (current()) work.fail(); }));
+                try {
+                    work.attach(sdk.onAuthStateChanged(sdk.auth, user => {
+                        if (!current() || principal !== uid(user) || listening) return;
+                        listening = true;
+                        work.afterDispatch(listen);
+                    }, () => { if (current()) work.fail(); }));
+                } catch {
+                    // Registration can throw after queuing listen; retire both.
+                    work.fail();
+                }
             });
         }
     });
