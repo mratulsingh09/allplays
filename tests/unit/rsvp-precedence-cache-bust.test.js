@@ -54,13 +54,13 @@ describe('RSVP precedence cache delivery', () => {
 
     it('propagates fresh keys through cached wrapper and shared utility entry modules', () => {
         const consumerVersions = {
-            'admin.html': 'js/admin.js?v=443375',
+            'admin.html': 'js/admin.js?v=443376',
             'certificates.html': 'js/certificates/studio.js?v=443396',
             'live-game.html': 'js/live-game.js?v=443394',
-            'live-tracker.html': 'js/live-tracker.js?v=443353',
+            'live-tracker.html': 'js/live-tracker.js?v=443354',
             'team-fees.html': 'js/team-fees-admin.js?v=443392',
-            'team-media.html': 'js/team-media.js?v=44557',
-            'track-basketball.html': 'js/track-basketball.js?v=443349',
+            'team-media.html': 'js/team-media.js?v=44558',
+            'track-basketball.html': 'js/track-basketball.js?v=443350',
             'tracking-items.html': 'js/tracking-items-admin.js?v=443390',
             'team.html': 'js/team-staff-permissions.js?v=443375',
             'game-day.html': 'js/team-admin-banner.js?v=443377'

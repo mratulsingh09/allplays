@@ -1136,47 +1136,64 @@ describe('parent coverage contract boundary', () => {
 
     it('models a P22 ride request and owner confirmation as one cancellable lifecycle', () => {
         const button = (name) => ({ kind: 'role', role: 'button', name, exact: true });
-        const ride = validContract({
+        const route = '/schedule/{TEAM_ID}/{EVENT_ID}?section=rideshare';
+        const mutation = { mutationId: 'ride-request', scope: '{RUN_MARKER}' };
+        const status = (name) => ({ kind: 'text', name, exact: true });
+        const confirmed = 'Your request for QA Player: confirmed';
+        const ride = {
+            ...validContract(),
             workflowId: 'P22', title: catalog.workflows[21].title, actors: ['primary', 'peer'],
             mutatesProduction: true, cleanupRequired: true,
             steps: [
-                { action: 'click', actor: 'peer', target: button('Request spot'), mutationId: 'ride-request', scope: '{RUN_MARKER}', commitMutation: true },
-                { action: 'expectText', actor: 'primary', target: { kind: 'text', name: 'Ride request pending', exact: true }, value: 'pending' },
-                { action: 'click', actor: 'primary', target: button('Confirm'), mutationId: 'ride-request', scope: '{RUN_MARKER}', commitMutation: true },
-                { action: 'expectText', actor: 'peer', target: { kind: 'text', name: 'confirmed', exact: false }, value: 'confirmed' }
+                { action: 'login', actor: 'peer' },
+                { action: 'login', actor: 'primary' },
+                { action: 'goto', actor: 'peer', route },
+                { action: 'click', actor: 'peer', target: button('Request spot'), ...mutation, commitMutation: true },
+                { action: 'goto', actor: 'primary', route },
+                { action: 'expectText', actor: 'primary', target: status('pending'), scope: '{RUN_MARKER}', value: 'pending' },
+                { action: 'click', actor: 'primary', target: button('Confirm'), ...mutation, commitMutation: true },
+                { action: 'expectText', actor: 'peer', target: status(confirmed), scope: '{RUN_MARKER}', value: confirmed }
             ],
             cleanupSteps: [
-                { action: 'click', actor: 'peer', target: button('Cancel'), mutationId: 'ride-request', scope: '{RUN_MARKER}' }
+                { action: 'click', actor: 'peer', target: button('Cancel'), ...mutation }
             ]
+        };
+        expect(validateContract(ride, catalog, 'P22')).toBe(ride);
+        const authoring = parentCoverageAuthoringContext('P22');
+        expect(authoring.routes).toEqual([route]);
+        const resolved = '/schedule/qa-team/qa-event?section=rideshare';
+        expect(workflowRouteAllowed('P22', resolved, true)).toBe(true);
+        expect(workflowRouteAllowed('P22', resolved + '&extra=1', true)).toBe(false);
+        expect(workflowRouteAllowed('P22', resolved.split('?')[0], true)).toBe(false);
+        expect(authoring.allowedActions).toEqual(['login', 'goto', 'click', 'expectText']);
+        expect(authoring.actionConstraints.click.target.roles).toEqual(['button']);
+        expect(authoring.orderedEvidence.filter((step) => step.action === 'goto')).toHaveLength(2);
+
+        const update = (index, patch) => ({
+            ...ride, steps: ride.steps.map((step, i) => i === index ? { ...step, ...patch } : step)
         });
-        expect(validateContract(ride, catalog, 'P22').workflowId).toBe('P22');
-
-        const staleRequest = {
-            ...ride,
-            steps: ride.steps.map((step, index) => index === 0
-                ? { ...step, target: button('Request ride') }
-                : step)
-        };
-        expect(() => validateContract(staleRequest, catalog, 'P22'))
-            .toThrow(/outside the trusted P22\/peer mutation capability/);
-
-        const staleDecision = {
-            ...ride,
-            steps: ride.steps.map((step, index) => index === 2
-                ? { ...step, target: button('Approve') }
-                : step)
-        };
-        expect(() => validateContract(staleDecision, catalog, 'P22'))
-            .toThrow(/outside the trusted P22\/primary mutation capability/);
-
-        const staleOutcome = {
-            ...ride,
-            steps: ride.steps.map((step, index) => index === 3
-                ? { ...step, target: { kind: 'text', name: 'Approved', exact: true }, value: 'Approved' }
-                : step)
-        };
-        expect(() => validateContract(staleOutcome, catalog, 'P22'))
-            .toThrow(/ordered trusted P22 peer expectVisible\|expectText workflow behavior/);
+        const invalid = [
+            update(2, { route: route.split('?')[0] }),
+            update(4, { route: route.split('?')[0] }),
+            update(2, { route: route.replace('rideshare', 'availability') }),
+            update(4, { route: route + '&other=1' }),
+            update(2, { actor: 'primary' }),
+            update(3, { target: button('Request ride') }),
+            update(3, { target: { ...button('Request spot'), role: 'link' } }),
+            update(5, { target: status('Requests') }),
+            update(5, { target: status('1 pending · 0 confirmed') }),
+            update(5, { scope: undefined }),
+            update(5, { target: { ...status('pending'), exact: false } }),
+            update(6, { target: button('Approve') }),
+            update(7, { target: status('1/2 confirmed'), value: '1/2 confirmed' }),
+            update(7, { target: status(confirmed + ' yesterday'), value: confirmed + ' yesterday' }),
+            update(7, { value: 'confirmed' }),
+            { ...ride, steps: [...ride.steps.slice(0, 3), ride.steps[2], ...ride.steps.slice(3)] },
+            { ...ride, steps: [...ride.steps.slice(0, 3), ride.steps[3], ...ride.steps.slice(3)] },
+            { ...ride, steps: [...ride.steps, { action: 'click', actor: 'peer', target: button('Rideshare') }] },
+            { ...ride, cleanupSteps: [{ ...ride.cleanupSteps[0], target: button('Cancel ride') }] }
+        ];
+        for (const contract of invalid) expect(() => validateContract(contract, catalog, 'P22')).toThrow();
     });
 
     it('requires a distinct run-scoped inverse for every AI attachment', () => {

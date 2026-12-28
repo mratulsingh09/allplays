@@ -602,3 +602,131 @@ it('replays the event scores and seeks back rather than replaying the document f
         expect(overlay.scores()).toEqual(['0', '0']);
     } finally { overlay.close(); }
 });
+
+const { scoreOrientation: _orientation, ...unmarkedAway } = {
+    ...legacyGame, status: 'live', homeScore: 0, awayScore: 0, opponentTeamId: 'fixture-opponent'
+};
+const firstHr = { ...baseballPlay, id: 'first-hr', baseballAction: 'home_run',
+    description: 'Fixture home run', homeScore: 1, awayScore: 0 };
+const teamFirst = { scoreOrientation: 'team-opponent', homeScore: 1, awayScore: 0 };
+
+function expectScoreboard(overlay, visitorFirst, visitor, host) {
+    const expected = [
+        [managedTeam.name, visitor, managedTeam.photoUrl, 'fixture-team'],
+        [legacyGame.opponent, host, legacyGame.opponentTeamPhoto, 'fixture-opponent']
+    ];
+    if (!visitorFirst) expected.reverse();
+    for (const [index, side] of ['home', 'away'].entries()) {
+        const [name, score, photo, linkId] = expected[index];
+        const nameNode = overlay.node(side + '-team-name');
+        const scoreNode = overlay.node(side + '-score');
+        const image = overlay.node(side + '-team-photo');
+        expect([nameNode.textContent, scoreNode.textContent, image.src, image.alt]).toEqual(
+            [name, String(score), photo, name + ' team photo']);
+        expect(nameNode.querySelector('a')?.getAttribute('href')).toBe('team.html#teamId=' + linkId);
+        const group = scoreNode.closest('[role="group"]');
+        expect(group?.getAttribute('aria-labelledby').split(' ').map(id => overlay.text(id)).join(' '))
+            .toBe(name + ' ' + score);
+    }
+}
+
+it.each([true, false])('pairs the first away HR with the visitor after each callback (event first: %s)', async eventFirst => {
+    const overlay = await finalOverlay(unmarkedAway);
+    try {
+        expectScoreboard(overlay, false, 0, 0);
+        if (eventFirst) {
+            overlay.events([firstHr]);
+            expectScoreboard(overlay, false, 1, 0);
+        }
+        const announcement = overlay.text('screen-reader-update');
+        overlay.game(teamFirst);
+        expectScoreboard(overlay, true, 1, 0);
+        expect(overlay.text('screen-reader-update')).toBe(announcement);
+        expect(overlay.uiState.game.events).toHaveLength(eventFirst ? 1 : 0);
+        if (!eventFirst) {
+            overlay.events([]);
+            expectScoreboard(overlay, true, 1, 0);
+            overlay.events([firstHr]);
+            expectScoreboard(overlay, true, 1, 0);
+        }
+        expect(overlay.uiState.game.events.map(row => row.id)).toEqual([firstHr.id]);
+    } finally { overlay.close(); }
+});
+
+it.each(['venue', 'team-opponent'])('keeps event totals and restores the asymmetric baseline in %s order', async lastOrder => {
+    const overlay = await finalOverlay({ ...unmarkedAway, sport: 'Softball', homeScore: 2, awayScore: 3 });
+    const hr = Object.freeze({ ...firstHr, homeScore: 4, awayScore: 2 });
+    try {
+        overlay.events([hr]);
+        expectScoreboard(overlay, false, 4, 2);
+        const announcement = overlay.text('screen-reader-update');
+        for (const [patch, visitorFirst] of [
+            [{ opponentStats: null }, true], [{ opponentStats: null }, true],
+            [{ scoreOrientation: 'venue' }, false], [{ homeScore: 99, awayScore: 98 }, false],
+            [{ scoreOrientation: 'venue' }, false], [{ scoreOrientation: 'team-opponent' }, true],
+            [{ scoreOrientation: lastOrder }, lastOrder !== 'venue']
+        ]) {
+            overlay.game(patch);
+            expectScoreboard(overlay, visitorFirst, 4, 2);
+            const { liveBaseline } = overlay.uiState.game;
+            expect([liveBaseline.homeScore, liveBaseline.awayScore]).toEqual(visitorFirst ? [3, 2] : [2, 3]);
+            overlay.events([hr, hr]);
+            expectScoreboard(overlay, visitorFirst, 4, 2);
+            expect(overlay.uiState.game.events.map(row => row.id)).toEqual([hr.id]);
+            expect(overlay.text('screen-reader-update')).toBe(announcement);
+        }
+        const visitorFirst = lastOrder !== 'venue';
+        await overlay.history([{ ...hr, homeScore: 5 }]);
+        expectScoreboard(overlay, visitorFirst, 5, 2);
+        expect(overlay.uiState.game.events.map(row => row.id)).toEqual([hr.id]);
+        await overlay.history([]);
+        expectScoreboard(overlay, visitorFirst, 3, 2);
+        expect(overlay.uiState.game.events).toHaveLength(0);
+        overlay.game({ homeScore: 6, awayScore: 7 });
+        expectScoreboard(overlay, visitorFirst, visitorFirst ? 6 : 7, visitorFirst ? 7 : 6);
+        expect(hr).toEqual({ ...firstHr, homeScore: 4, awayScore: 2 });
+    } finally { overlay.close(); }
+});
+
+it('carries omitted document scores by team through order changes with no events', async () => {
+    const overlay = await finalOverlay({ ...unmarkedAway, homeScore: 2, awayScore: 3 });
+    try {
+        for (const [patch, visitorFirst, visitor, host] of [
+            [{ scoreOrientation: 'team-opponent' }, true, 3, 2],
+            [{ scoreOrientation: 'venue', homeScore: 0 }, false, 3, 0],
+            [{ scoreOrientation: 'team-opponent', awayScore: 4 }, true, 3, 4],
+            [{ scoreOrientation: 'venue', homeScore: 5, awayScore: 6 }, false, 6, 5]
+        ]) {
+            overlay.game(patch);
+            expectScoreboard(overlay, visitorFirst, visitor, host);
+            overlay.events([]);
+            expectScoreboard(overlay, visitorFirst, visitor, host);
+        }
+    } finally { overlay.close(); }
+});
+
+it('does not transpose a home game when its orientation marker changes', async () => {
+    const overlay = await finalOverlay({ ...unmarkedAway, isHome: true, homeScore: 3, awayScore: 2 });
+    try {
+        overlay.events([{ ...firstHr, homeScore: 4, awayScore: 2 }]);
+        overlay.game({ scoreOrientation: 'venue', homeScore: 98, awayScore: 99 });
+        expectScoreboard(overlay, true, 4, 2);
+        await overlay.history([]);
+        expectScoreboard(overlay, true, 3, 2);
+    } finally { overlay.close(); }
+});
+
+it('uses reset totals in the new order and accepts the first play of the new epoch', async () => {
+    const overlay = await finalOverlay({ ...unmarkedAway, homeScore: 2, awayScore: 3 });
+    try {
+        overlay.events([{ ...firstHr, homeScore: 4, awayScore: 2 }]);
+        expectScoreboard(overlay, false, 4, 2);
+        overlay.game({ scoreOrientation: 'team-opponent', homeScore: 0, awayScore: 1, liveResetAt: 2000 });
+        expectScoreboard(overlay, true, 0, 1);
+        expect(overlay.uiState.game.events).toHaveLength(0);
+        const next = { ...firstHr, id: 'new-epoch-hr', createdAt: 2001, homeScore: 2, awayScore: 1 };
+        overlay.events([firstHr, next]);
+        expectScoreboard(overlay, true, 2, 1);
+        expect(overlay.uiState.game.events.map(row => row.id)).toEqual([next.id]);
+    } finally { overlay.close(); }
+});
