@@ -48,7 +48,9 @@ const firebaseMocks = vi.hoisted(() => ({
     sendPasswordResetEmail: vi.fn(),
     signInWithCredential: vi.fn(),
     signInWithEmailAndPassword: vi.fn(),
-    signInWithCustomToken: vi.fn(),
+    withNativeWebViewUser: vi.fn(),
+    beforeAuthStateChanged: vi.fn(),
+    updateCurrentUser: vi.fn(),
     signInWithEmailLink: vi.fn(),
     signInWithPopup: vi.fn(),
     signInWithRedirect: vi.fn(),
@@ -284,15 +286,23 @@ beforeEach(() => {
     capacitorState.plugins = new Set(['FirebaseAuthentication']);
     firebaseMocks.auth.currentUser = null;
     nativeAuthMocks.reload.mockResolvedValue(undefined);
-    firebaseMocks.signInWithCustomToken.mockImplementation(async () => {
+    firebaseMocks.withNativeWebViewUser.mockImplementation(async (_token, apply) => {
         const user = {
             uid: 'native-google-user',
             email: 'parent@example.com',
             displayName: 'Parent User',
             emailVerified: true
         };
-        firebaseMocks.auth.currentUser = user;
-        return { user };
+        return apply(user);
+    });
+    let beforeChange;
+    firebaseMocks.beforeAuthStateChanged.mockImplementation((_auth, callback) => {
+        beforeChange = callback;
+        return () => { beforeChange = undefined; };
+    });
+    firebaseMocks.updateCurrentUser.mockImplementation(async (auth, user) => {
+        beforeChange?.(user);
+        auth.currentUser = user;
     });
     firebaseMocks.signOut.mockImplementation(async () => {
         firebaseMocks.auth.currentUser = null;
@@ -337,9 +347,9 @@ describe('React app native Google auth', () => {
             expect.objectContaining({ idToken: 'firebase-id-token' }),
             expect.any(Object)
         );
-        expect(firebaseMocks.signInWithCustomToken).toHaveBeenCalledWith(
-            firebaseMocks.auth,
-            'native-web-custom-token'
+        expect(firebaseMocks.withNativeWebViewUser).toHaveBeenCalledWith(
+            'native-web-custom-token',
+            expect.any(Function)
         );
         expect(result?.nativeRest).toBe(true);
         expect(result?.user).toMatchObject({

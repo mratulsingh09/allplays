@@ -39,9 +39,14 @@ export const functions = getFunctions(app); connectFunctionsEmulator(functions, 
 export const db = initializeFirestore(app, { experimentalForceLongPolling: true, useFetchStreams: false }); connectFirestoreEmulator(db, '127.0.0.1', 8280);
 `);
   writeFileSync(join(dir, 'auth-sdk.ts'), `
-import './firebase'; export * from 'firebase/app'; export * from 'firebase/auth';
+import './firebase';
+export * from 'firebase/app';
+export * from 'firebase/auth';
+export { CustomProvider as AppCheckCustomProvider, initializeAppCheck } from 'firebase/app-check';
 export const resolvePrimaryFirebaseConfig = async () => ({ projectId: 'demo-allplays-resource', apiKey: 'local-only', authDomain: 'localhost' });
 export const initializePrimaryAppCheck = async () => null;
+// These browser fixtures never issue native App Check tokens.
+export const normalizeNativeAppCheckToken = () => { throw new Error('Unexpected native App Check token in browser fixture'); };
 `);
   writeFileSync(join(dir, 'app-check.ts'), `export const initializePrimaryAppCheck = async () => null; export const getPrimaryAppCheckToken = async () => null; export const preparePrimaryAppCheckToken = async () => null; export const getPrimaryAppCheckHeaders = async (headers = {}) => headers;`);
   writeFileSync(join(dir, 'images.ts'), `import { storage } from './firebase'; export const imageStorage = storage; export const ensureImageAuth = async () => null; export const requireImageAuth = async () => null;`);
