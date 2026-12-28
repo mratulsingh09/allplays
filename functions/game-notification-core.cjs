@@ -81,6 +81,7 @@ function detectGameNotificationCategory(beforeGame, afterGame) {
 }
 
 module.exports = {
+  getGameNotificationLifecycle,
   detectGameNotificationCategory,
   normalizeScheduleStatus,
   toNumericScore,

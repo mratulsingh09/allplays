@@ -213,6 +213,8 @@ async function mockAppModules(page, { user = null, signInUser = null, emailLink 
                     window.localStorage.setItem('allplays-app-pending-invite-type', type);
                 }
 
+                export function snapshotPendingInvite() { return null; }
+
                 export function readPendingInvite() {
                     return {
                         code: window.localStorage.getItem('allplays-app-pending-invite-code') || '',
@@ -994,9 +996,9 @@ test('friend invite acceptance resumes a same-account replay successfully', asyn
     ]);
 });
 
-test('an unverified friend recipient verifies and resumes the original invitation', async ({ page, baseURL }) => {
+test('an unverified friend recipient verifies and resumes a trailing-slash invitation', async ({ page, baseURL }) => {
     await mockAppModules(page, { user: { uid: 'recipient', email: 'friend@example.com', emailVerified: false, roles: [] }, friendInviteVerification: true });
-    await page.goto(appUrl(baseURL, '/accept-invite?code=FRIEND12&type=friend'), { waitUntil: 'domcontentloaded' });
+    await page.goto(appUrl(baseURL, '/accept-invite/?code=FRIEND12&type=friend'), { waitUntil: 'domcontentloaded' });
     await expect(page.getByRole('heading', { name: 'Verify your email' })).toBeVisible();
     expect(await page.evaluate(() => window.localStorage.getItem('allplays-app-pending-invite-code'))).toBe('FRIEND12');
     await page.evaluate(() => { window.__mockAuthState.user.emailVerified = true; });

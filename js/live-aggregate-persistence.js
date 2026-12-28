@@ -1,9 +1,114 @@
 import { getLiveStatsEpoch, liveStatsMetadata, readLiveStatsForWrite } from './live-aggregate-stats.js?v=2';
+import { getTeamScorePair } from './season-record.js';
+
+const lifecycle = ['scheduled', 'live', 'completed'];
+const tagged = outcome => ({ outcome });
+const refused = cause => ({ outcome: 'refused', cause });
+const hasScores = ({ homeScore, awayScore }) => Number.isFinite(homeScore) && Number.isFinite(awayScore);
+const plainMap = value => value && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+
+// Snapshot mutable containers without converting SDK values into plain objects.
+function captureValue(value) {
+    if (Array.isArray(value)) return value.map(captureValue);
+    if (plainMap(value)) return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, captureValue(entry)]));
+    if (value instanceof Date) return new Date(value.getTime());
+    return value;
+}
+
+function sameValue(a, b) {
+    if (a === b || Object.is(a, b)) return true;
+    if (Array.isArray(a) || Array.isArray(b)) {
+        return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+            Object.keys(a).length === Object.keys(b).length &&
+            Object.keys(a).every(key => Object.hasOwn(b, key) && sameValue(a[key], b[key]));
+    }
+    if (!plainMap(a) || !plainMap(b)) return false;
+    return Object.keys(a).length === Object.keys(b).length &&
+        Object.keys(a).every(key => Object.hasOwn(b, key) && sameValue(a[key], b[key]));
+}
+
+function comparableResult(game) {
+    return { ...getTeamScorePair(game),
+        summary: Object.hasOwn(game, 'summary') ? game.summary : '',
+        opponentStats: Object.hasOwn(game, 'opponentStats') ? game.opponentStats : {} };
+}
+
+// Use the initiating game metadata, never metadata from the saved winner, to
+// resolve absent orientation fields and the effective value of an omitted summary.
+function captureFinish(context, gameRef) {
+    const { phase, gamePath, uid, getCurrentUid, getActiveGamePath, Timestamp, serverTimestamp,
+        resultPatch, gameAtCapture = {}, replay } = context || {};
+    if (!['details', 'final'].includes(phase) || typeof gamePath !== 'string' ||
+        !/^teams\/[^/]+\/games\/[^/]+$/.test(gamePath) || gameRef?.path !== gamePath ||
+        typeof uid !== 'string' || !uid.trim() ||
+        [getCurrentUid, getActiveGamePath, Timestamp, serverTimestamp].some(fn => typeof fn !== 'function') ||
+        typeof replay !== 'boolean' || !plainMap(gameAtCapture) || !plainMap(resultPatch) || !hasScores(resultPatch)) {
+        throw new Error('Invalid Live Finish context.');
+    }
+    const patch = captureValue(resultPatch);
+    const result = comparableResult(captureValue({ ...gameAtCapture, ...patch }));
+    for (const field of Object.keys(patch)) {
+        if (['completedBy', 'completedByName', 'completedAt'].includes(field.split('.')[0])) delete patch[field];
+    }
+    return { phase, gamePath, uid, getCurrentUid, getActiveGamePath, Timestamp, serverTimestamp, replay, patch, result };
+}
+
+function decideFinish(finish, game, expectedEpoch) {
+    const uid = finish.getCurrentUid();
+    if (!uid) return refused('signed-out');
+    if (uid !== finish.uid) return refused('account-changed');
+    if (finish.getActiveGamePath() !== finish.gamePath) return refused('game-changed');
+    if (!game) return refused('missing-game');
+    if (getLiveStatsEpoch(game) !== expectedEpoch) return refused('reset-changed');
+    const { status = 'scheduled', liveStatus = 'scheduled' } = game;
+    if (!lifecycle.includes(status) || !lifecycle.includes(liveStatus)) return refused('unsupported-lifecycle');
+    if (status !== 'completed' && liveStatus !== 'completed') return null;
+    if (typeof game.completedBy !== 'string' || !game.completedBy.trim() ||
+        !(game.completedAt instanceof finish.Timestamp)) return refused('invalid-attribution');
+    if (finish.replay && game.completedBy !== uid) return refused('replay-scorer-mismatch');
+    if (!hasScores(game) || !sameValue(comparableResult(game), finish.result)) return tagged('conflict');
+    return tagged(status === liveStatus ? 'matched' : 'half-matched');
+}
+
+function childPath(ref, gameRef, pattern) {
+    if (!ref || ref.firestore !== gameRef.firestore || typeof ref.path !== 'string' ||
+        !ref.path.startsWith(gameRef.path + '/')) return null;
+    return ref.path.slice(gameRef.path.length + 1).match(pattern);
+}
 
 // Pure dependency-injected transaction boundary; callers supply existing SDK access.
-export async function persistLiveAggregateSnapshot({ db, runTransaction, gameRef, statsRef,
-    payload, expectedEpoch, privateRef, privatePayload }) {
+export async function persistLiveAggregateSnapshot(options) {
+    const { db, runTransaction, gameRef, statsRef, payload, expectedEpoch, privateRef, privatePayload } = options;
     if (typeof expectedEpoch !== 'string') throw new Error('Missing player totals reset epoch.');
+    function stageTotals(transaction, game, statsSnapshot, privateSnapshot, publicData, privateData) {
+        readLiveStatsForWrite(statsSnapshot.data() || {}, game);
+        if (privateSnapshot) readLiveStatsForWrite(privateSnapshot.data() || {}, game);
+        const data = { ...publicData, ...liveStatsMetadata(game) };
+        transaction.set(statsRef, data, { mergeFields: Object.keys(data) });
+        if (privateRef) {
+            if (privateData) transaction.set(privateRef, { ...privateData, ...liveStatsMetadata(game) });
+            else transaction.delete(privateRef);
+        }
+    }
+    if (Object.hasOwn(options, 'finishContext')) {
+        const finish = captureFinish(options.finishContext, gameRef);
+        const statId = childPath(statsRef, gameRef, /^aggregatedStats\/([^/]+)$/)?.[1];
+        if (finish.phase !== 'details' || !statId ||
+            childPath(privateRef, gameRef, /^privatePlayerStats\/([^/]+)$/)?.[1] !== statId) {
+            throw new Error('Invalid Live Finish aggregate targets.');
+        }
+        const publicData = captureValue(payload), privateData = captureValue(privatePayload);
+        return runTransaction(db, async transaction => {
+            const game = (await transaction.get(gameRef)).data();
+            const decision = decideFinish(finish, game, expectedEpoch);
+            if (decision) return decision;
+            const [stats, privateStats] = await Promise.all([transaction.get(statsRef), transaction.get(privateRef)]);
+            const recheck = decideFinish(finish, game, expectedEpoch);
+            if (recheck) return recheck;
+            stageTotals(transaction, game, stats, privateStats, publicData, privateData);
+            return tagged('details-saved');
+        });
+    }
     return runTransaction(db, async transaction => {
         const [gameSnapshot, statsSnapshot, privateSnapshot] = await Promise.all([
             transaction.get(gameRef), transaction.get(statsRef),
@@ -11,21 +116,47 @@ export async function persistLiveAggregateSnapshot({ db, runTransaction, gameRef
         ]);
         const game = gameSnapshot.data() || {};
         if (getLiveStatsEpoch(game) !== expectedEpoch) throw new Error('Tracking reset changed; totals were not saved.');
-        readLiveStatsForWrite(statsSnapshot.data() || {}, game);
-        if (privateSnapshot) readLiveStatsForWrite(privateSnapshot.data() || {}, game);
-        const data = { ...payload, ...liveStatsMetadata(game) };
-        transaction.set(statsRef, data, { mergeFields: Object.keys(data) });
-        if (privateRef) {
-            if (privatePayload) transaction.set(privateRef, { ...privatePayload, ...liveStatsMetadata(game) });
-            else transaction.delete(privateRef);
-        }
+        stageTotals(transaction, game, statsSnapshot, privateSnapshot, payload, privatePayload);
     });
 }
 
 // Each finish chunk checks the epoch in the same transaction as its writes.
 // This includes zero-player finishes and retries of persisted plans.
-export async function persistLiveEpochWrites({ db, runTransaction, gameRef, expectedEpoch, writes }) {
+export async function persistLiveEpochWrites(options) {
+    const { db, runTransaction, gameRef, expectedEpoch, writes } = options;
     if (typeof expectedEpoch !== 'string') throw new Error('Missing player totals reset epoch.');
+    if (Object.hasOwn(options, 'finishContext')) {
+        const finish = captureFinish(options.finishContext, gameRef);
+        const isFinal = finish.phase === 'final';
+        const eventTarget = /^(events|liveEvents)\/[^/]+$/;
+        const detailCollection = !isFinal && childPath(writes?.[0]?.ref, gameRef, eventTarget)?.[1];
+        if (!Array.isArray(writes) || (isFinal ? writes.length !== 1 || writes[0]?.kind !== 'update' ||
+            writes[0].ref?.path !== finish.gamePath || writes[0].ref?.firestore !== gameRef.firestore :
+            writes.some(write => {
+                const collection = childPath(write?.ref, gameRef, eventTarget)?.[1];
+                return write?.kind !== 'set' || !collection || collection !== detailCollection;
+            }))) {
+            throw new Error('Invalid Live Finish write targets.');
+        }
+        const details = isFinal ? [] : writes.map(({ ref, data }) => ({ ref, data: captureValue(data) }));
+        return runTransaction(db, async transaction => {
+            const game = (await transaction.get(gameRef)).data();
+            const decision = decideFinish(finish, game, expectedEpoch);
+            if (decision) {
+                if (!isFinal || decision.outcome !== 'half-matched') return decision;
+                const field = game.status === 'completed' ? 'liveStatus' : 'status';
+                transaction.update(gameRef, { [field]: 'completed' });
+                return tagged('repaired');
+            }
+            if (isFinal) {
+                transaction.update(gameRef, { ...finish.patch, status: 'completed', liveStatus: 'completed',
+                    completedBy: finish.uid, completedAt: finish.serverTimestamp() });
+                return tagged('committed');
+            }
+            for (const { ref, data } of details) transaction.set(ref, { ...data, ...liveStatsMetadata(game) });
+            return tagged('details-saved');
+        });
+    }
     return runTransaction(db, async transaction => {
         const snapshot = await transaction.get(gameRef);
         const game = snapshot.data();

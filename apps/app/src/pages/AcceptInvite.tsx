@@ -1,20 +1,22 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, parsePath, useHref, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { CheckCircle2, KeyRound, LogIn, ShieldCheck, UserPlus, XCircle } from 'lucide-react';
 import { AuthFrame } from '../components/AuthFrame';
-import { completeAuthNavigation, getSafeAuthNextRoute } from '../lib/authNextRoute';
+import { completeAuthNavigation, getSafeAuthNextRoute, isAcceptInviteRoute } from '../lib/authNextRoute';
 import { isNativeRuntime } from '../lib/nativeRuntime';
 import { openPublicUrl } from '../lib/publicActions';
 import {
   clearPendingInvite,
   completeEmailLink,
+  getNativeAuthUserId,
   isEmailLink,
   mapLegacyRedirectToAppRoute,
   readPendingInvite,
   redeemInviteForUser,
   rememberPendingInvite,
-  resendVerificationEmail
+  resendVerificationEmail,
+  snapshotPendingInvite
 } from '../lib/authService';
 import { getValidatedInviteCode, normalizeInviteCode, redeemSignedInInvite } from '../lib/inviteRedemption';
 import type { AuthState } from '../lib/types';
@@ -31,73 +33,133 @@ function readEmailForSignIn() {
   }
 }
 
+type InviteSession = {
+  routeKey: string;
+  uid?: string;
+  active: boolean;
+  autoStarted: boolean;
+  attempt: { code: string } | null;
+};
+
+type EmailLinkAttempt = { routeKey: string; uid?: string };
+
 export function AcceptInvite({ auth }: { auth: AuthState }) {
   const [searchParams] = useSearchParams();
   const location = useLocation();
   const nextRoute = getSafeAuthNextRoute(searchParams.get('next'));
   const navigate = useNavigate();
-  const pendingInvite = readPendingInvite();
-  const urlCode = (searchParams.get('code') || '').trim().toUpperCase();
-  const code = urlCode || pendingInvite.code.trim().toUpperCase();
-  const inviteType = (searchParams.get('type') || pendingInvite.type || 'parent').trim().toLowerCase();
+  const uid = auth.user?.uid;
+  const pendingInvite = readPendingInvite(uid);
+  const urlCode = normalizeInviteCode(searchParams.get('code'));
+  const urlType = searchParams.get('type')?.trim().toLowerCase();
+  const savedCode = normalizeInviteCode(pendingInvite.code);
+  const savedType = pendingInvite.type.trim().toLowerCase();
+  const code = urlCode || savedCode;
+  const typeForCode = useCallback(
+    (value: string) => (value === urlCode && urlType) || (value === savedCode && savedType) || 'parent',
+    [urlCode, urlType, savedCode, savedType]
+  );
+  const displayedInviteType = typeForCode(code);
   const [manualCode, setManualCode] = useState(code);
   const [email, setEmail] = useState(readEmailForSignIn);
   const [state, setState] = useState<'idle' | 'processing' | 'email-link' | 'success' | 'error'>('idle');
   const [message, setMessage] = useState('');
-  const processedKeyRef = useRef('');
+  const routeKey = JSON.stringify([location.key, location.pathname, location.search, location.hash]);
+  const usesHashRouter = useHref({ pathname: location.pathname, search: location.search }).includes('#');
+  const sessionRef = useRef<InviteSession | null>(null);
+  const emailLinkRef = useRef<EmailLinkAttempt | null>(null);
   const redirectTimerRef = useRef<number | null>(null);
-  const currentPathnameRef = useRef(location.pathname);
 
   const authUrl = useMemo(() => {
-    return buildInviteAuthUrl(code, inviteType, nextRoute);
-  }, [code, inviteType, nextRoute]);
+    return buildInviteAuthUrl(code, displayedInviteType, nextRoute);
+  }, [code, displayedInviteType, nextRoute]);
 
-  useEffect(() => {
-    currentPathnameRef.current = location.pathname;
-  }, [location.pathname]);
+  const matchesLiveRoute = useCallback(() => {
+    if (!usesHashRouter) return true;
+    // The URL may already have changed while HashRouter still renders the old location.
+    const live = parsePath(window.location.hash.slice(1));
+    const pathname = live.pathname?.startsWith('/') ? live.pathname : '/' + (live.pathname || '');
+    return (
+      pathname === location.pathname &&
+      isAcceptInviteRoute(pathname) &&
+      (live.search || '') === location.search &&
+      (live.hash || '') === location.hash
+    );
+  }, [usesHashRouter, location.pathname, location.search, location.hash]);
 
-  useEffect(() => {
-    return () => {
-      if (redirectTimerRef.current !== null) {
-        window.clearTimeout(redirectTimerRef.current);
-        redirectTimerRef.current = null;
-      }
-    };
+  const cancelRedirect = useCallback(() => {
+    if (redirectTimerRef.current !== null) {
+      window.clearTimeout(redirectTimerRef.current);
+      redirectTimerRef.current = null;
+    }
   }, []);
 
+  useLayoutEffect(() => cancelRedirect, [routeKey, cancelRedirect]);
+
+  useLayoutEffect(() => {
+    const previous = sessionRef.current;
+    // Keep the duplicate guard when React replays effects on the same route/account.
+    if (previous?.routeKey !== routeKey || previous.uid !== uid) {
+      const pending = readPendingInvite(uid);
+      const initialCode = normalizeInviteCode(new URLSearchParams(location.search).get('code')) || normalizeInviteCode(pending.code);
+      const emailLink = emailLinkRef.current;
+      const continuingEmailLink =
+        previous?.routeKey === routeKey && !previous.uid && !!uid &&
+        emailLink?.routeKey === routeKey && (!emailLink.uid || emailLink.uid === uid);
+      sessionRef.current = { routeKey, uid, active: true, autoStarted: continuingEmailLink, attempt: null };
+      setManualCode(initialCode);
+      if (continuingEmailLink) {
+        // Auth hydration can commit after the email link already succeeded.
+        emailLink.uid = uid;
+      } else {
+        emailLinkRef.current = null;
+        cancelRedirect();
+        setState('idle');
+        setMessage('');
+      }
+    }
+    const session = sessionRef.current!;
+    session.active = true;
+    return () => {
+      session.active = false;
+    };
+  }, [routeKey, location.search, uid, cancelRedirect]);
+
   const scheduleRedirect = useCallback(
-    (path: string) => {
+    (path: string, isCurrent: () => boolean) => {
       if (!path) return;
 
-      if (redirectTimerRef.current !== null) {
-        window.clearTimeout(redirectTimerRef.current);
-      }
-
+      cancelRedirect();
       redirectTimerRef.current = window.setTimeout(() => {
         redirectTimerRef.current = null;
-        if (!isCurrentInviteRoute(currentPathnameRef.current)) {
-          return;
+        if (isCurrent()) {
+          void completeAuthNavigation(nextRoute || path, navigate, { nativeRuntime: isNativeRuntime(), openHostedAuth: openPublicUrl });
         }
-        void completeAuthNavigation(nextRoute || path, navigate, { nativeRuntime: isNativeRuntime(), openHostedAuth: openPublicUrl });
       }, 700);
     },
-    [navigate, nextRoute]
+    [cancelRedirect, navigate, nextRoute]
   );
 
   const redeem = useCallback(
     async (codeToRedeem: string) => {
       const normalizedCode = normalizeInviteCode(codeToRedeem);
+      const inviteType = typeForCode(normalizedCode);
+      if (!matchesLiveRoute()) return;
       if (!auth.user) {
         rememberPendingInvite(normalizedCode, inviteType);
         navigate(`${buildInviteAuthUrl(normalizedCode, inviteType, nextRoute)}&mode=login`);
         return;
       }
 
-      const key = `${auth.user.uid}:${normalizedCode}`;
-      if (processedKeyRef.current === key) {
-        return;
-      }
-      processedKeyRef.current = key;
+      const session = sessionRef.current;
+      if (!session?.active || session.attempt?.code === normalizedCode) return;
+      const attempt = { code: normalizedCode };
+      session.attempt = attempt;
+      session.autoStarted = true;
+      const pendingAtSubmission = snapshotPendingInvite();
+      const isCurrent = () =>
+        session.active && session.attempt === attempt && matchesLiveRoute() && getNativeAuthUserId() === auth.user?.uid;
+      const pendingUnchanged = () => snapshotPendingInvite() === pendingAtSubmission;
 
       setState('processing');
       setMessage('Processing invite...');
@@ -107,15 +169,24 @@ export function AcceptInvite({ auth }: { auth: AuthState }) {
           userId: auth.user.uid,
           code: normalizedCode,
           email: auth.user.email,
-          refresh: auth.refresh
+          refresh: auth.refresh,
+          isCurrent,
+          shouldClearPending: pendingUnchanged
         });
+        if (!isCurrent()) return;
         setState('success');
         setMessage(result.message);
-        scheduleRedirect(result.redirectPath);
+        scheduleRedirect(result.redirectPath, isCurrent);
       } catch (error: any) {
-        processedKeyRef.current = '';
+        if (!isCurrent()) return;
+        session.attempt = null;
         if (error?.details?.reason === 'email-verification-required') {
-          rememberPendingInvite(normalizedCode, error.details.inviteType || inviteType);
+          if (!pendingUnchanged()) {
+            setState('idle');
+            setMessage('');
+            return;
+          }
+          rememberPendingInvite(normalizedCode, error.details.inviteType || inviteType, auth.user.uid);
           // The verification screen tells the user to open an email, so queue one.
           // A returning user's signup-time email is usually long gone.
           void resendVerificationEmail(nextRoute).catch((verificationError: unknown) => {
@@ -124,7 +195,7 @@ export function AcceptInvite({ auth }: { auth: AuthState }) {
           navigate(nextRoute ? `/verify-pending?next=${encodeURIComponent(nextRoute)}` : '/verify-pending', { replace: true });
           return;
         }
-        if (isTerminalInviteError(error) && normalizeInviteCode(readPendingInvite().code) === normalizedCode) {
+        if (isTerminalInviteError(error) && pendingUnchanged() && normalizeInviteCode(readPendingInvite().code) === normalizedCode) {
           // Clear the failed code, not a different invite saved while this link was open.
           clearPendingInvite();
         }
@@ -132,51 +203,75 @@ export function AcceptInvite({ auth }: { auth: AuthState }) {
         setMessage(error?.message || 'Unable to accept this invite.');
       }
     },
-    [auth.refresh, auth.user, inviteType, navigate, nextRoute, scheduleRedirect]
+    [auth.refresh, auth.user, matchesLiveRoute, navigate, nextRoute, scheduleRedirect, typeForCode]
   );
 
   useEffect(() => {
-    if (isEmailLink(window.location.href) && !auth.user) {
+    if (isEmailLink(window.location.href) && !auth.user && !emailLinkRef.current) {
       setState('email-link');
       return;
     }
 
-    if (!auth.loading && auth.user && code) {
-      redeem(code);
+    const session = sessionRef.current;
+    if (!auth.loading && auth.user && session && !session.autoStarted && matchesLiveRoute()) {
+      // Consume this route/account's initial fallback (even when blank), not later storage writes.
+      session.autoStarted = true;
+      if (code) void redeem(code);
     }
-  }, [auth.loading, auth.user, code, redeem]);
+  }, [auth.loading, auth.user, code, matchesLiveRoute, redeem, routeKey]);
 
   const handleManualSubmit = async (event: FormEvent) => {
     event.preventDefault();
+    if (state === 'processing') return;
+    emailLinkRef.current = null;
     try {
-      await redeem(getValidatedInviteCode(manualCode));
+      const validCode = getValidatedInviteCode(manualCode);
+      await redeem(validCode);
     } catch (error: any) {
       setState('error');
+      if (sessionRef.current) sessionRef.current.attempt = null;
       setMessage(error?.message || 'Please enter a valid 8-character invite code.');
     }
   };
 
   const handleEmailLink = async (event: FormEvent) => {
     event.preventDefault();
+    if (!matchesLiveRoute() || emailLinkRef.current) return;
+    const attempt: EmailLinkAttempt = { routeKey };
+    emailLinkRef.current = attempt;
+    const pendingAtSubmission = snapshotPendingInvite();
+    const isOnRoute = () => !!sessionRef.current?.active && emailLinkRef.current === attempt && matchesLiveRoute();
+    const isCurrent = () => isOnRoute() && (!attempt.uid || getNativeAuthUserId() === attempt.uid);
     setState('processing');
     setMessage('Completing sign-in link...');
 
     try {
       const result = await completeEmailLink(email, window.location.href);
+      if (!isOnRoute()) return;
+      if (getNativeAuthUserId() !== result.user.uid || (attempt.uid && attempt.uid !== result.user.uid)) {
+        emailLinkRef.current = null;
+        setState('idle');
+        setMessage('');
+        return;
+      }
+      attempt.uid = result.user.uid;
       await auth.refresh();
-      const codeToRedeem = code || pendingInvite.code;
-      if (codeToRedeem) {
-        const inviteResult = await redeemInviteForUser(result.user.uid, codeToRedeem, result.user.email || email);
-        clearPendingInvite();
+      if (!isCurrent()) return;
+      if (code) {
+        const inviteResult = await redeemInviteForUser(result.user.uid, code, result.user.email || email);
+        if (!isCurrent()) return;
+        if (snapshotPendingInvite() === pendingAtSubmission) clearPendingInvite();
         setState('success');
         setMessage(inviteResult?.message || 'Invite accepted.');
-        scheduleRedirect(mapLegacyRedirectToAppRoute(inviteResult?.redirectUrl));
+        scheduleRedirect(mapLegacyRedirectToAppRoute(inviteResult?.redirectUrl), isCurrent);
       } else {
         setState('success');
         setMessage('Signed in successfully.');
-        scheduleRedirect('/home');
+        scheduleRedirect('/home', isCurrent);
       }
     } catch (error: any) {
+      if (!isCurrent()) return;
+      emailLinkRef.current = null;
       setState('error');
       setMessage(error?.message || 'Unable to complete this sign-in link.');
     }
@@ -283,23 +378,15 @@ const terminalInviteMessages = new Set([
 function isTerminalInviteError(error: { message?: unknown } | null | undefined) {
   // Some redemption paths replace the original error with a generic message.
   // Keep the saved invite unless the failure identifies a dead or mismatched code.
-  const message = String(error?.message || '').trim().toLowerCase().replace(/\.$/, '');
+  const message = String(error?.message || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\.$/, '');
   return (
     terminalInviteMessages.has(message) ||
     /^(?:parent|co-parent|admin) invite has expired$/.test(message) ||
     /^this invite was sent to .+\. sign in with that email to accept it$/.test(message)
   );
-}
-
-function isCurrentInviteRoute(fallbackPathname: string) {
-  if (typeof window !== 'undefined') {
-    const hashPath = window.location.hash.replace(/^#/, '').split('?')[0];
-    if (hashPath) {
-      return hashPath === '/accept-invite';
-    }
-  }
-
-  return fallbackPathname === '/accept-invite';
 }
 
 function buildInviteAuthUrl(code: string, inviteType: string, nextRoute = '') {

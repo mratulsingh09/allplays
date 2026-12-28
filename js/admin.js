@@ -15,7 +15,7 @@ import {
     getTelemetryRouteDaily,
     getTelemetryEventDaily,
     getTelemetrySessions
-} from './db.js?v=4433226';
+} from './db.js?v=4433227';
 import {
     db,
     collection,

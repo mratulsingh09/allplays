@@ -10,17 +10,17 @@ describe('RSVP precedence cache delivery', () => {
         const dbSource = readRepoFile('js/db.js');
         const breakdownSource = readRepoFile('js/game-day-rsvp-breakdown.js');
         const runtimeSources = {
-            'accept-invite.html': 'db.js?v=4433226',
-            'calendar.html': 'db.js?v=4433226',
-            'edit-schedule.html': 'db.js?v=4433226',
-            'game-day.html': 'db.js?v=4433226',
-            'login.html': 'db.js?v=4433226',
-            'parent-dashboard.html': 'db.js?v=4433226',
-            'team.html': 'db.js?v=4433226',
-            'team-chat.html': 'db.js?v=4433226',
-            'js/auth.js': 'db.js?v=4433226',
-            'profile.html': 'db.js?v=4433226',
-            'js/team-media.js': 'db.js?v=4433226'
+            'accept-invite.html': 'db.js?v=4433227',
+            'calendar.html': 'db.js?v=4433227',
+            'edit-schedule.html': 'db.js?v=4433227',
+            'game-day.html': 'db.js?v=4433227',
+            'login.html': 'db.js?v=4433227',
+            'parent-dashboard.html': 'db.js?v=4433227',
+            'team.html': 'db.js?v=4433227',
+            'team-chat.html': 'db.js?v=4433227',
+            'js/auth.js': 'db.js?v=4433227',
+            'profile.html': 'db.js?v=4433227',
+            'js/team-media.js': 'db.js?v=4433227'
         };
 
         for (const [path, expectedVersion] of Object.entries(runtimeSources)) {
@@ -54,13 +54,13 @@ describe('RSVP precedence cache delivery', () => {
 
     it('propagates fresh keys through cached wrapper and shared utility entry modules', () => {
         const consumerVersions = {
-            'admin.html': 'js/admin.js?v=443375',
+            'admin.html': 'js/admin.js?v=443376',
             'certificates.html': 'js/certificates/studio.js?v=443396',
-            'live-game.html': 'js/live-game.js?v=443394',
-            'live-tracker.html': 'js/live-tracker.js?v=443351',
+            'live-game.html': 'js/live-game.js?v=443395',
+            'live-tracker.html': 'js/live-tracker.js?v=443353',
             'team-fees.html': 'js/team-fees-admin.js?v=443392',
-            'team-media.html': 'js/team-media.js?v=44557',
-            'track-basketball.html': 'js/track-basketball.js?v=443349',
+            'team-media.html': 'js/team-media.js?v=44558',
+            'track-basketball.html': 'js/track-basketball.js?v=443350',
             'tracking-items.html': 'js/tracking-items-admin.js?v=443390',
             'team.html': 'js/team-staff-permissions.js?v=443375',
             'game-day.html': 'js/team-admin-banner.js?v=443377'

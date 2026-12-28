@@ -258,7 +258,7 @@ describe('live game overlay page', () => {
         expect(html).toContain('id="away-team-photo"');
         expect(html).toContain('data-score-hidden="false"');
         expect(html).toMatch(/\.panel-tab\s*\{[^}]*min-width:\s*44px;/);
-        expect(html).toContain('js/live-game-overlay.js?v=102');
+        expect(html).toContain('js/live-game-overlay.js?v=103');
     });
 
     it('does not present placeholder score or waiting copy as the loaded game state', () => {
@@ -290,7 +290,7 @@ describe('live game overlay page', () => {
         expect(source).toContain("params.demo === '1'");
         expect(source).toContain("params.replay === 'true'");
         expect(source).toContain('startDemoReplayMode');
-        expect(source).toContain("return import('./db.js?v=4433226')");
+        expect(source).toContain("return import('./db.js?v=4433227')");
         expect(source).toContain("import('./live-game-state.js?v=74')");
         expect(source).toContain('stateTools.applyResetEventState');
         expect(source).toContain('reconcileOverlayLiveEvents');

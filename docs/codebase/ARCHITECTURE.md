@@ -47,6 +47,10 @@ offers recovery without unlocking a panel or blocking the signed-in shell.
 Only server-confirmed profile and membership reads can establish that there
 are no links. Cached positive results still follow the existing link path.
 
+React invite verification emails only carry a stored invite when its code and
+type are still bound to the same account at dispatch. The continuation survives
+sign-in in a fresh browser, but the server still authorizes redemption.
+
 Public team discovery uses one lookahead row per datastore query. Its cursors
 resume after the last consumed raw row, not the lookahead. An empty page with a
 cursor still has unchecked candidates, so listings keep pagination available
@@ -63,6 +67,15 @@ scoreboard totals; the side is not persisted or used for player attribution.
 The live overlay displays completed legacy baseball and softball totals from
 the latest raw game snapshot in the current reset epoch. The display override
 never feeds event reconstruction or replay.
+
+Legacy Live Finish has an opt-in transaction guard in `live-aggregate-persistence.js`.
+Pass the initiating game path, UID, reset epoch and result with its original
+orientation and summary metadata; a matching result is reconciliation, not a
+new commit or proof of write permission. Existing callers do not opt in yet.
+
+The default-off final score correction callables only support direct, unlinked games
+and bind short-lived revisions to both document versions. If a save result is
+uncertain, begin again to read the committed score instead of replaying the save.
 
 The React game hub saves score corrections separately from optional live posts.
 It shares the final and stale checks in `liveScoreEligibility.ts` with the web

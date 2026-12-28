@@ -22,7 +22,7 @@ import {
     archiveCertificate,
     canAccessCertificates,
     canViewSavedCertificate
-} from '../db.js?v=4433226';
+} from '../db.js?v=4433227';
 import { loadCompleteCertificateNarrativeStats } from '../diamond-legacy-game-context.js?v=3';
 import { renderHeader, renderFooter, escapeHtml, shareOrCopy } from '../utils.js?v=443402';
 import { renderTeamAdminBanner, getTeamAccessInfo } from '../team-admin-banner.js?v=443377';
