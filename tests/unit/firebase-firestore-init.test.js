@@ -127,7 +127,7 @@ describe('firebase firestore initialization', () => {
 
     async function loadFirebaseForWindow(windowValue) {
         vi.stubGlobal('window', windowValue);
-        return import('../../js/firebase.js?v=4433198');
+        return import('../../js/firebase.js?v=4433199');
     }
 
     it.each([

@@ -1,4 +1,4 @@
-import { auth, functions, httpsCallable } from './firebase.js?v=4433198';
+import { auth, functions, httpsCallable } from './firebase.js?v=4433199';
 import { getPrimaryAppCheckHeaders } from './firebase-app-check-rest.js?v=2';
 import { filterTeamsByActive } from './team-visibility.js?v=2';
 

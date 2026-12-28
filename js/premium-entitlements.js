@@ -4,13 +4,13 @@ import {
     isValidPremiumEntitlementRecord,
     resolvePremiumAccess
 } from './premium-access-core.js?v=1';
-import { readPremiumAccessConfig } from './premium-access.js?v=10';
+import { readPremiumAccessConfig } from './premium-access.js?v=11';
 
 export { isValidPremiumEntitlementRecord } from './premium-access-core.js?v=1';
 
 async function loadFirebase(deps = {}) {
     if (deps.firebase) return deps.firebase;
-    return import('./firebase.js?v=4433198');
+    return import('./firebase.js?v=4433199');
 }
 
 function dataFromSnapshot(docSnap) {

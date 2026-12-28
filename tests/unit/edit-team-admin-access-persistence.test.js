@@ -394,7 +394,7 @@ function extractEditTeamModule() {
             'const { buildTeamSportConfigMigrationPlan } = deps.teamStatConfigMigration;'
         )
         .replace(
-            "import { configureDiamondTeamForSport } from './js/diamond-scorebook-client.js?v=7';",
+            "import { configureDiamondTeamForSport } from './js/diamond-scorebook-client.js?v=8';",
             'const { configureDiamondTeamForSport } = deps.diamondScorebookClient;'
         )
         .replace(

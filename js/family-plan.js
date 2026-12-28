@@ -1,4 +1,4 @@
-import { readAccountPremiumEntitlement } from './premium-entitlements.js?v=11';
+import { readAccountPremiumEntitlement } from './premium-entitlements.js?v=12';
 import { PREMIUM_FEATURES } from './premium-access-core.js?v=1';
 import { buildAppJoinUrl } from './join-code.js?v=3';
 
@@ -28,7 +28,7 @@ function normalizePlayerLinks(playerLinks = []) {
 
 function loadFirebase(deps = {}) {
     if (deps.firebase) return Promise.resolve(deps.firebase);
-    return import('./firebase.js?v=4433198');
+    return import('./firebase.js?v=4433199');
 }
 
 function normalizeAccessLinks(links = []) {

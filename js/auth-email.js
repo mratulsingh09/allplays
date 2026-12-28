@@ -1,4 +1,4 @@
-import { functions, httpsCallable } from './firebase.js?v=4433198';
+import { functions, httpsCallable } from './firebase.js?v=4433199';
 
 async function callAuthEmailFunction(name, data = {}) {
     const callable = httpsCallable(functions, name);

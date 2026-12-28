@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => ({
     queueCurrentUserVerificationEmail: vi.fn()
 }));
 
-vi.mock('../../js/firebase.js?v=4433198', () => ({
+vi.mock('../../js/firebase.js?v=4433199', () => ({
     auth: { currentUser: null },
     signInWithEmailAndPassword: vi.fn(),
     createUserWithEmailAndPassword: vi.fn(),
@@ -30,7 +30,7 @@ vi.mock('../../js/firebase.js?v=4433198', () => ({
     signInWithEmailLink: vi.fn(),
     updatePassword: vi.fn()
 }));
-vi.mock('../../js/db.js?v=4433226', () => ({
+vi.mock('../../js/db.js?v=4433231', () => ({
     ...mocks,
     getUserProfile: vi.fn(),
     getUserTeams: vi.fn(),
@@ -38,11 +38,11 @@ vi.mock('../../js/db.js?v=4433226', () => ({
     listMyParentMembershipRequests: vi.fn(),
     normalizeParentScopeLinks: vi.fn()
 }));
-vi.mock('../../js/admin-invite.js?v=15', () => ({
+vi.mock('../../js/admin-invite.js?v=16', () => ({
     redeemAdminInviteAcceptance: mocks.redeemAdminInviteAcceptance,
     redeemAdminInviteAtomically: vi.fn()
 }));
-vi.mock('../../js/auth-email.js?v=11', () => ({
+vi.mock('../../js/auth-email.js?v=12', () => ({
     queueCurrentUserVerificationEmail: mocks.queueCurrentUserVerificationEmail,
     queueInviteSignInEmail: vi.fn(),
     queuePasswordResetEmail: vi.fn()

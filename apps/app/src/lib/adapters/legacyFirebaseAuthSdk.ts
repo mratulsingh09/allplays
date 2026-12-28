@@ -1,5 +1,7 @@
-import { getApp as legacyGetApp, getApps as legacyGetApps, initializeApp as legacyInitializeApp } from '@legacy/vendor/firebase-app.js';
+import { deleteApp as legacyDeleteApp, getApp as legacyGetApp, getApps as legacyGetApps, initializeApp as legacyInitializeApp } from '@legacy/vendor/firebase-app.js';
 import {
+  beforeAuthStateChanged as legacyBeforeAuthStateChanged,
+  updateCurrentUser as legacyUpdateCurrentUser,
   applyActionCode as legacyApplyActionCode,
   confirmPasswordReset as legacyConfirmPasswordReset,
   createUserWithEmailAndPassword as legacyCreateUserWithEmailAndPassword,
@@ -22,7 +24,14 @@ import {
   verifyPasswordResetCode as legacyVerifyPasswordResetCode
 } from '@legacy/vendor/firebase-auth.js';
 import { resolvePrimaryFirebaseConfig as legacyResolvePrimaryFirebaseConfig } from '@legacy/firebase-runtime-config.js';
-import { initializePrimaryAppCheck as legacyInitializePrimaryAppCheck } from '@legacy/firebase-app-check.js';
+import {
+  initializePrimaryAppCheck as legacyInitializePrimaryAppCheck,
+  normalizeNativeAppCheckToken as legacyNormalizeNativeAppCheckToken
+} from '@legacy/firebase-app-check.js';
+import {
+  CustomProvider as LegacyAppCheckCustomProvider,
+  initializeAppCheck as legacyInitializeAppCheck
+} from '@legacy/vendor/firebase-app-check.js';
 
 /**
  * Typed adapter boundary for the vendored Firebase app/auth SDK + runtime config
@@ -54,3 +63,10 @@ export const setPersistence = legacySetPersistence as (...args: any[]) => Promis
 export const updatePassword = legacyUpdatePassword as (...args: any[]) => Promise<any>;
 export const verifyPasswordResetCode = legacyVerifyPasswordResetCode as (...args: any[]) => Promise<any>;
 export const resolvePrimaryFirebaseConfig = legacyResolvePrimaryFirebaseConfig as (...args: any[]) => Promise<any>;
+
+export const deleteApp = legacyDeleteApp as (app: any) => Promise<void>;
+export const beforeAuthStateChanged = legacyBeforeAuthStateChanged as (auth: any, callback: (user: any) => void) => () => void;
+export const updateCurrentUser = legacyUpdateCurrentUser as (auth: any, user: any) => Promise<void>;
+export const AppCheckCustomProvider = LegacyAppCheckCustomProvider;
+export const initializeAppCheck = legacyInitializeAppCheck;
+export const normalizeNativeAppCheckToken = legacyNormalizeNativeAppCheckToken;

@@ -5,7 +5,7 @@ const mocks = vi.hoisted(() => ({
     httpsCallable: vi.fn()
 }));
 
-vi.mock('../../js/firebase.js?v=4433198', () => ({
+vi.mock('../../js/firebase.js?v=4433199', () => ({
     functions: { name: 'functions' },
     httpsCallable: mocks.httpsCallable
 }));
