@@ -33,8 +33,15 @@ const LEGACY_ENGINE_TRACKERS = [
 ];
 
 function buildDbStub({ scorekeeping, gameStatus = 'scheduled', sport = 'Basketball', trackingEngine = null,
-    opponent = 'Rockets', homeScore = 0, awayScore = 0 }) {
+    opponent = 'Rockets', homeScore = 0, awayScore = 0, delayHydration = false }) {
+    const config = delayHydration
+        ? { id: 'config-1', columns: ['SHOTS'],
+            statDefinitions: [{ id: 'effort', label: 'Effort', scope: 'player', visibility: 'private' }] }
+        : { id: 'config-1', name: `${sport} standard`, baseType: sport, columns: ['PTS'] };
     return `
+const holdHydration = name => new Promise(resolve => {
+    window.pendingTrackerRead = { name, release: resolve };
+});
 const team = {
     id: 'team-1',
     name: 'Private Comets',
@@ -67,12 +74,15 @@ export async function getGame() {
         liveStatus: '${gameStatus}',
         trackingEngine: ${JSON.stringify(trackingEngine)},
         statTrackerConfigId: 'config-1',
-        opponentStats: {}
+        opponentStats: ${delayHydration ? '{ opp1: { name: "Riley", number: "7", shots: 4 } }' : '{}'}
     };
 }
 export async function getLiveEvents() { return []; }
 export async function getPlayers() { return [{ id: 'player-1', name: 'Avery', number: '4' }]; }
-export async function getConfigs() { return [{ id: 'config-1', name: ${JSON.stringify(`${sport} standard`)}, baseType: ${JSON.stringify(sport)}, columns: ['PTS'] }]; }
+export async function getConfigs() {
+    if (${delayHydration}) await holdHydration('config');
+    return [${JSON.stringify(config)}];
+}
 export async function getMyRsvp() { return { userId: 'helper-1', response: 'going' }; }
 export async function logStatEvent() {}
 export async function updatePlayerStats() {}
@@ -86,7 +96,15 @@ export async function postLiveChatMessage() {}
 export function subscribeLiveChat() { return () => {}; }
 export function collection(_db, path) { return { path }; }
 export function query(ref) { return ref; }
-export async function getDocs() {
+export async function getDocs(ref) {
+    if (${delayHydration}) {
+        const name = ref.path.split('/').at(-1);
+        if (name === 'events') {
+            window.trackerEventReads = (window.trackerEventReads || 0) + 1;
+            return { size: 1 };
+        }
+        await holdHydration(name);
+    }
     return { docs: [], size: 0, empty: true, forEach() {} };
 }
 `;
@@ -172,6 +190,57 @@ async function installScenario(page, scenario) {
         contentType: 'application/javascript',
         body: buildDbStub(scenario)
     }));
+}
+
+for (const action of ['resetBtn', 'startBtn']) {
+    test(`standard tracker blocks ${action} until hydration finishes`, async ({ page, baseURL }) => {
+        await page.route('https://www.googletagmanager.com/**', route => route.abort());
+        await installScenario(page, { scorekeeping: true, delayHydration: true });
+        await page.route(/\/js\/track-finish\.js(?:\?v=\d+)?$/, route => route.fulfill({
+            contentType: 'application/javascript',
+            body: `
+                export async function resetStandardTrackerData() {
+                    window.trackerResets = (window.trackerResets || 0) + 1;
+                    return { liveResetId: 'cleared', opponentStats: {} };
+                }
+                export async function commitStandardTrackerFinishData() {
+                    throw new Error('Unexpected Finish');
+                }
+            `
+        }));
+        const dialogs = [];
+        page.on('dialog', async dialog => {
+            dialogs.push(dialog.message());
+            await dialog.accept();
+        });
+        await page.goto(`${baseURL}${LEGACY_ENGINE_TRACKERS[0].path}`, { waitUntil: 'domcontentloaded' });
+        const tracker = page.locator('#standard-tracker');
+        for (const stage of ['config', 'aggregatedStats', 'privatePlayerStats']) {
+            await expect.poll(() => page.evaluate(() => window.pendingTrackerRead?.name)).toBe(stage);
+            await expect(page.locator('#game-title')).toHaveText('vs. Rockets');
+            // Programmatic click bypasses inert, exercising the handler guard too.
+            await page.locator(`#${action}`).evaluate(button => button.click());
+            expect(await page.evaluate(() => window.trackerResets || 0)).toBe(0);
+            expect(await page.evaluate(() => window.trackerEventReads || 0)).toBe(0);
+            expect(dialogs).toEqual([]);
+            await expect(tracker).toHaveJSProperty('inert', true);
+            await page.evaluate(() => window.pendingTrackerRead.release());
+        }
+
+        const count = page.locator('#stat-opp1-shots');
+        await expect(count).toHaveText('4');
+        await expect(tracker).toHaveJSProperty('inert', false);
+        await page.locator(`#${action}`).click();
+        await expect(count).toHaveText('0');
+        await expect(tracker).toHaveJSProperty('inert', false);
+        expect(await page.evaluate(() => window.trackerResets)).toBe(1);
+        expect(dialogs).toEqual([action === 'resetBtn'
+            ? expect.stringContaining('Reset timer and clear all stats')
+            : expect.stringContaining('Starting fresh will clear them')]);
+        const name = page.locator('#opponentTableBody').getByPlaceholder('Player name...');
+        await expect(name).toHaveValue('Riley');
+        await expect(name).toBeEditable();
+    });
 }
 
 for (const tracker of TRACKERS) {
@@ -363,7 +432,7 @@ export const getGenerativeModel = () => ({
                 body: buildDbStub({ scorekeeping: true, homeScore: 7, awayScore: 4 })
                     .replace('isDelegatedTeamContext: true', "ownerId: 'helper-1'")
                     .replace("id: 'game-1',", "id: 'game-1', ...window.fixtureGame,")
-                    .replace('function getDocs() {', `function getDocs(ref) {
+                    .replace('function getDocs(ref) {', `function getDocs(ref) {
     if (window.finishCase === 'retry after follow-up' &&
         ref?.path === 'teams/team-1/games' && window.finishAttempts.length === 2) {
         throw new Error('Fixture follow-up failed');

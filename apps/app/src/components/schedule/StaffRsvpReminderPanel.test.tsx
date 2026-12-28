@@ -106,7 +106,7 @@ function TestPanel({
 describe('StaffRsvpReminderPanel', () => {
     afterEach(() => {
         cleanup();
-        vi.clearAllMocks();
+        vi.mocked(sendStaffRsvpReminder).mockReset();
         vi.restoreAllMocks();
     });
 
@@ -124,7 +124,7 @@ describe('StaffRsvpReminderPanel', () => {
             expect(screen.getByText('Staff RSVP reminder')).toBeTruthy();
         });
         expect(staffRsvpLoader.loadReminderPreview).toHaveBeenCalledWith(expect.objectContaining({ id: 'game-1' }), auth.user);
-        expect(screen.getByText('2 no-response players · 3 eligible parent/guardian emails.')).toBeTruthy();
+        expect(screen.getByText('Preview: 2 no-response players · 3 eligible parent/guardian emails.')).toBeTruthy();
         expect(screen.queryByRole('button', { name: 'Review players without email' })).toBeNull();
 
         fireEvent.click(screen.getByRole('button', { name: 'Send reminder' }));
@@ -132,7 +132,7 @@ describe('StaffRsvpReminderPanel', () => {
         // #5312: confirmation is the in-app dialog, never window.confirm().
         const dialog = await screen.findByRole('dialog', { name: 'Send RSVP reminder?' });
         expect(
-            within(dialog).getByText('Send an RSVP reminder to 2 no-response players? 3 eligible parent/guardian emails will be targeted.')
+            within(dialog).getByText('Send an RSVP reminder to 2 no-response players? Preview: 3 eligible parent/guardian emails. This posts to team chat. We check RSVPs and email eligibility again when you send, so the email count can change.')
         ).toBeTruthy();
         fireEvent.click(within(dialog).getByRole('button', { name: 'Send reminder' }));
 
@@ -160,20 +160,24 @@ describe('StaffRsvpReminderPanel', () => {
 
         renderPanel({}, staffRsvpLoader);
 
-        expect(await screen.findByText('1 no-response player has no eligible parent/guardian email. Reminder still posts to team chat; emails only reach eligible guardians.')).toBeVisible();
+        expect(await screen.findByText('In this preview, 1 no-response player has no eligible parent/guardian email. We check again when you send.')).toBeVisible();
         expect(screen.queryByText('Blake Jones')).toBeNull();
         const disclosure = screen.getByRole('button', { name: 'Review players without email' });
         expect(disclosure).toHaveAttribute('aria-expanded', 'false');
         fireEvent.click(disclosure);
+        expect(disclosure).toHaveAttribute('aria-expanded', 'true');
         expect(screen.getByText('Blake Jones')).toBeVisible();
         expect(screen.queryByText('Avery Smith')).toBeNull();
+        fireEvent.click(disclosure);
+        expect(disclosure).toHaveAttribute('aria-expanded', 'false');
+        expect(screen.queryByText('Blake Jones')).toBeNull();
 
         fireEvent.click(screen.getByRole('button', { name: 'Send reminder' }));
 
         // #5312: cancelling the in-app dialog sends nothing and never touches window.confirm().
         const dialog = await screen.findByRole('dialog', { name: 'Send RSVP reminder?' });
         expect(
-            within(dialog).getByText('Send an RSVP reminder to 2 no-response players? 1 eligible parent/guardian email will be targeted. 1 no-response player has no eligible parent/guardian email. The reminder will also post to team chat.')
+            within(dialog).getByText('Send an RSVP reminder to 2 no-response players? Preview: 1 eligible parent/guardian email. This posts to team chat. We check RSVPs and email eligibility again when you send, so the email count can change. In this preview, 1 no-response player has no eligible parent/guardian email.')
         ).toBeTruthy();
         fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
 
@@ -182,7 +186,7 @@ describe('StaffRsvpReminderPanel', () => {
         await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     });
 
-    it('uses team-chat-only copy and the existing send path when no email is eligible', async () => {
+    it('warns that a zero preview can send email and reports each confirmed send result', async () => {
         const zeroEmailPreview = {
             ...preview,
             eligibleEmailCount: 0,
@@ -193,36 +197,50 @@ describe('StaffRsvpReminderPanel', () => {
         };
         const staffRsvpLoader = createStaffRsvpLoader();
         staffRsvpLoader.loadReminderPreview.mockResolvedValue(zeroEmailPreview);
-        vi.mocked(sendStaffRsvpReminder).mockResolvedValue({
-            ...zeroEmailPreview,
-            emailSentCount: 0
-        });
+        vi.mocked(sendStaffRsvpReminder)
+            .mockResolvedValueOnce({ ...zeroEmailPreview, emailSentCount: 1 })
+            .mockResolvedValueOnce({ ...zeroEmailPreview, emailSentCount: 0 });
 
         renderPanel({}, staffRsvpLoader);
 
-        expect(await screen.findByText('No eligible parent/guardian emails for 2 no-response players. Reminder will post to team chat only.')).toBeVisible();
+        expect(await screen.findByText('In this preview, 2 no-response players have no eligible parent/guardian email. We check again when you send. Emails may still be sent.')).toBeVisible();
         expect(screen.getByRole('button', { name: 'Send reminder' })).toBeVisible();
         fireEvent.click(screen.getByRole('button', { name: 'Send reminder' }));
 
         // #5312: confirmation is the in-app dialog, never window.confirm().
         const dialog = await screen.findByRole('dialog', { name: 'Send RSVP reminder?' });
         expect(
-            within(dialog).getByText('Send an RSVP reminder to 2 no-response players? No parent/guardian emails will be sent. The reminder will post to team chat only.')
+            within(dialog).getByText('Send an RSVP reminder to 2 no-response players? Preview: 0 eligible parent/guardian emails. This posts to team chat. We check RSVPs and email eligibility again when you send, so the email count can change. Emails may still be sent. In this preview, 2 no-response players have no eligible parent/guardian email.')
         ).toBeTruthy();
         fireEvent.click(within(dialog).getByRole('button', { name: 'Send reminder' }));
 
         await waitFor(() => {
             expect(sendStaffRsvpReminder).toHaveBeenCalledWith(expect.objectContaining({ id: 'game-1' }), auth.user, auth.profile);
         });
-        expect(screen.getByText('RSVP reminder sent to team chat. No parent/guardian emails were sent.')).toBeVisible();
+        expect(screen.getByText('RSVP reminder sent to team chat and 1 parent/guardian email.')).toBeVisible();
+        expect(sendStaffRsvpReminder).toHaveBeenCalledTimes(1);
+
+        fireEvent.click(screen.getByRole('button', { name: 'Send again' }));
+        const repeatDialog = screen.getByRole('dialog', { name: 'Send RSVP reminder?' });
+        expect(within(repeatDialog).getByText('Send an RSVP reminder to 2 no-response players? Preview: 0 eligible parent/guardian emails. This posts to team chat. We check RSVPs and email eligibility again when you send, so the email count can change. Emails may still be sent. In this preview, 2 no-response players have no eligible parent/guardian email.')).toBeVisible();
+        fireEvent.click(within(repeatDialog).getByRole('button', { name: 'Cancel' }));
+        expect(screen.queryByRole('dialog')).toBeNull();
+        expect(sendStaffRsvpReminder).toHaveBeenCalledTimes(1);
+
+        fireEvent.click(screen.getByRole('button', { name: 'Send again' }));
+        fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Send reminder' }));
+        expect(await screen.findByText('RSVP reminder sent to team chat. No parent/guardian emails were sent.')).toBeVisible();
+        expect(screen.queryByText('RSVP reminder sent to team chat and 1 parent/guardian email.')).toBeNull();
+        expect(sendStaffRsvpReminder).toHaveBeenCalledTimes(2);
+        expect(staffRsvpLoader.loadReminderPreview).toHaveBeenCalledTimes(1);
     });
 
-    it('keeps repeat reminders secondary and confirmed after a successful send', async () => {
+    it('reports zero sent emails after a positive preview and keeps repeat reminders confirmed', async () => {
         const staffRsvpLoader = createStaffRsvpLoader();
         staffRsvpLoader.loadReminderPreview.mockResolvedValue(preview);
         vi.mocked(sendStaffRsvpReminder).mockResolvedValue({
             ...preview,
-            emailSentCount: 3
+            emailSentCount: 0
         });
         const confirmSpy = vi.spyOn(window, 'confirm');
 
@@ -243,8 +261,10 @@ describe('StaffRsvpReminderPanel', () => {
         });
         expect(sendStaffRsvpReminder).toHaveBeenCalledTimes(1);
 
+        expect(screen.getByText('RSVP reminder sent to team chat. No parent/guardian emails were sent.')).toBeVisible();
         fireEvent.click(screen.getByRole('button', { name: 'Send again' }));
         const cancelDialog = await screen.findByRole('dialog', { name: 'Send RSVP reminder?' });
+        expect(within(cancelDialog).getByText('Send an RSVP reminder to 2 no-response players? Preview: 3 eligible parent/guardian emails. This posts to team chat. We check RSVPs and email eligibility again when you send, so the email count can change.')).toBeVisible();
         fireEvent.click(within(cancelDialog).getByRole('button', { name: 'Cancel' }));
         expect(confirmSpy).not.toHaveBeenCalled();
         expect(sendStaffRsvpReminder).toHaveBeenCalledTimes(1);
@@ -306,7 +326,7 @@ describe('StaffRsvpReminderPanel', () => {
         );
     });
 
-    it('shows a recoverable error when preview loading fails', async () => {
+    it('retries preview loading and recovers from one failed send without resending', async () => {
         const staffRsvpLoader = createStaffRsvpLoader();
         staffRsvpLoader.loadReminderPreview
             .mockRejectedValueOnce(new Error('Preview service unavailable.'))
@@ -323,5 +343,22 @@ describe('StaffRsvpReminderPanel', () => {
         expect(await screen.findByRole('button', { name: 'Send reminder' })).toBeVisible();
         expect(staffRsvpLoader.loadReminderPreview).toHaveBeenCalledTimes(2);
         expect(screen.queryByText('Preview service unavailable.')).toBeNull();
+
+        let rejectSend!: (error: Error) => void;
+        vi.mocked(sendStaffRsvpReminder).mockReturnValueOnce(new Promise((_, reject) => {
+            rejectSend = reject;
+        }));
+        fireEvent.click(screen.getByRole('button', { name: 'Send reminder' }));
+        const confirm = within(screen.getByRole('dialog')).getByRole('button', { name: 'Send reminder' });
+        fireEvent.click(confirm, { detail: 1 });
+        fireEvent.click(confirm, { detail: 2 });
+
+        expect(screen.getByRole('button', { name: 'Sending…' })).toBeDisabled();
+        expect(sendStaffRsvpReminder).toHaveBeenCalledTimes(1);
+        rejectSend(new Error('Everyone has already responded.'));
+        expect(await screen.findByText('Everyone has already responded.')).toBeVisible();
+        expect(screen.queryByText('Sent')).toBeNull();
+        await waitFor(() => expect(screen.getByRole('button', { name: 'Send reminder' })).toBeEnabled());
+        expect(sendStaffRsvpReminder).toHaveBeenCalledTimes(1);
     });
 });

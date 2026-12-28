@@ -6,23 +6,19 @@ const require = createRequire(import.meta.url);
 const functionsSource = readFileSync(new URL('../../functions/index.js', import.meta.url), 'utf8');
 const scheduleNotificationUtils = require('../../functions/schedule-notification-utils.cjs');
 
-function getScheduleNotificationHelpers() {
-    const start = functionsSource.indexOf('function toNumericScore');
-    const end = functionsSource.indexOf('function buildNotificationLink');
-    const firstSlice = functionsSource.slice(start, end);
-    const secondStart = functionsSource.indexOf('function normalizeScheduleStatus');
-    const secondEnd = functionsSource.indexOf('function getReminderDueAt');
-    const secondSlice = functionsSource.slice(secondStart, secondEnd);
-    return new Function(
-        'deps',
-        `${firstSlice}\nconst { getEventTitle, formatScheduleUpdateDate } = deps;\n${secondSlice}; return { buildScheduleUpdateNotificationPayload, detectGameNotificationCategory };`
-    )(scheduleNotificationUtils);
-}
+const { detectGameNotificationCategory, normalizeScheduleStatus, valuesDiffer } =
+    require('../../functions/game-notification-core.cjs');
 
-const {
-    buildScheduleUpdateNotificationPayload,
-    detectGameNotificationCategory
-} = getScheduleNotificationHelpers();
+const payloadStart = functionsSource.indexOf('function truncateNotificationBody');
+const payloadEnd = functionsSource.indexOf('function getReminderDueAt');
+const buildScheduleUpdateNotificationPayload = new Function(
+    'deps',
+    'normalizeScheduleStatus',
+    'valuesDiffer',
+    `const { getEventTitle, formatScheduleUpdateDate } = deps;
+${functionsSource.slice(payloadStart, payloadEnd)}
+return buildScheduleUpdateNotificationPayload;`
+)(scheduleNotificationUtils, normalizeScheduleStatus, valuesDiffer);
 
 describe('game schedule update push notifications', () => {
     it('builds a cancellation payload that names the event', () => {

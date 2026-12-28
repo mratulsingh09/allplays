@@ -27,7 +27,7 @@ test('renders saved opponent counts on reopen and retains them when adding a row
 
     try {
         new Function('document', 'gameState', 'opponentPlayers', 'currentConfig', 'escapeHtml',
-            `${renderer}\n${addOpponent}\nrenderOpponentTable();`
+            `const isTrackerInputBlocked = () => false;\n${renderer}\n${addOpponent}\nrenderOpponentTable();`
         )(document, gameState, opponentPlayers, currentConfig, value => value);
         assertSavedCounts();
 

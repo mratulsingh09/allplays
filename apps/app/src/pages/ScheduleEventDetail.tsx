@@ -196,6 +196,34 @@ function createLazyScheduleGameHubPrivateNotes() {
 
 let LazyScheduleGameHubPrivateNotes = createLazyScheduleGameHubPrivateNotes();
 
+type ConfirmedGamePatch = Partial<Pick<ParentScheduleEvent,
+  'homeScore' | 'awayScore' | 'status' | 'liveStatus' | 'postGameNotes' | 'summary' | 'practiceFeedItems'
+>> & { statSheetPhotoUrl?: string };
+type ConfirmedGameField = keyof ConfirmedGamePatch;
+type GameFieldRevisions = Partial<Record<ConfirmedGameField, number>>;
+
+function canRetainConfirmedArtifacts(incoming: ParentScheduleEvent, previous: ParentScheduleEvent) {
+  return incoming.canUpdateScore
+    && (!previous.isTeamAdmin || incoming.isTeamAdmin)
+    && (!previous.isTeamStaff || incoming.isTeamStaff);
+}
+
+function isPublicGameField(field: ConfirmedGameField) {
+  return field === 'homeScore' || field === 'awayScore' || field === 'status' || field === 'liveStatus';
+}
+
+function patchConfirmedGame(event: ParentScheduleEvent, patch: ConfirmedGamePatch): ParentScheduleEvent {
+  const lifecycle = {
+    ...('status' in patch ? { status: patch.status } : {}),
+    ...('liveStatus' in patch ? { liveStatus: patch.liveStatus } : {})
+  };
+  return {
+    ...event,
+    ...patch,
+    ...(Object.keys(lifecycle).length ? { rawReplayLifecycle: { ...event.rawReplayLifecycle, ...lifecycle } } : {})
+  };
+}
+
 export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
   const { teamId = '', eventId = '' } = useParams();
   const navigate = useNavigate();
@@ -211,10 +239,18 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
     teamId: decodedTeamId,
     eventId: decodedEventId
   }), [auth.user?.uid, decodedTeamId, decodedEventId]);
-  const scoreRevisionRef = useRef({ scope: scoreScope, revision: 0 });
+  const gameConfirmationRef = useRef<{ scope: typeof scoreScope | null; revisions: GameFieldRevisions }>({
+    scope: scoreScope, revisions: {}
+  });
   useLayoutEffect(() => {
-    scoreRevisionRef.current = { scope: scoreScope, revision: 0 };
+    gameConfirmationRef.current = { scope: scoreScope, revisions: {} };
+    return () => {
+      gameConfirmationRef.current = { scope: null, revisions: {} };
+    };
   }, [scoreScope]);
+  const matchesGame = useCallback((event: ParentScheduleEvent) =>
+    event.type === 'game' && event.teamId === scoreScope.teamId && event.id === scoreScope.eventId,
+  [scoreScope]);
   const sharedGamePath = String(searchParams.get('sharedGamePath') || '').trim();
   const [GameHubSection, setGameHubSection] = useState(() => LazyScheduleGameHubSection);
   const [GameHubPrivateNotes, setGameHubPrivateNotes] = useState(() => LazyScheduleGameHubPrivateNotes);
@@ -255,7 +291,12 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
   const [initialLoadPending, setInitialLoadPending] = useState(() => !initialHandoffRef.current);
   const hasLoadedEventRef = useRef(Boolean(initialHandoffRef.current?.events.length));
   const loadGenerationRef = useRef(0);
-  const { loading, error, clearError, setError, run: runPrimaryLoad } = useAsyncOperation();
+  const { loading, error, clearError, invalidate, setError, run: runPrimaryLoad } = useAsyncOperation();
+  useLayoutEffect(() => {
+    invalidate();
+    clearError();
+    setStatusMessage(null);
+  }, [scoreScope, invalidate, clearError]);
 
   const replaceEventRouteParams = (updates: { section?: EventDetailSectionId; childId?: string; panel?: GameHubPanelId | null }) => {
     const nextParams = new URLSearchParams(searchParams);
@@ -309,19 +350,24 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
   const applyLoadedEvent = useCallback((
     result: ParentScheduleLoadResult,
     loadGeneration: number,
-    preserveScore = false
+    confirmedFields: ConfirmedGameField[] = []
   ) => {
-    if (preserveScore) {
-      // Reconcile the refreshed rows, but keep the score confirmed while this read was in flight.
-      const matchesGame = (event: ParentScheduleEvent) =>
-        event.type === 'game' && event.teamId === scoreScope.teamId && event.id === scoreScope.eventId;
+    if (confirmedFields.length) {
+      // The incoming rows own identity, permissions and unrelated details.
+      // Read confirmed values from current state so a subsequent edit wins.
       setEvents((current) => {
-        const confirmed = current.find(matchesGame);
-        return confirmed
-          ? result.events.map((event) => matchesGame(event)
-            ? { ...event, homeScore: confirmed.homeScore, awayScore: confirmed.awayScore }
-            : event)
-          : result.events;
+        const matchingRows = current.filter(matchesGame);
+        return result.events.map((event) => {
+          if (!matchesGame(event) || event.isCancelled) return event;
+          const confirmed: (ParentScheduleEvent & ConfirmedGamePatch) | undefined =
+            matchingRows.find((row) => row.eventKey === event.eventKey) ?? matchingRows[0];
+          if (!confirmed || confirmed.isCancelled) return event;
+          const retainArtifacts = canRetainConfirmedArtifacts(event, confirmed);
+          const patch = Object.fromEntries(confirmedFields
+            .filter((field) => retainArtifacts || isPublicGameField(field))
+            .map((field) => [field, confirmed[field]]));
+          return patchConfirmedGame(event, patch);
+        });
       });
     } else {
       setEvents(result.events);
@@ -341,7 +387,7 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
       events: result.events.map((event) => ({ ...event }))
     };
     void hydrateParentScheduleEventOptionalDetails(optionalSnapshot).then((hydrated) => {
-      if (loadGenerationRef.current !== loadGeneration) return;
+      if (loadGenerationRef.current !== loadGeneration || gameConfirmationRef.current.scope !== scoreScope) return;
       const hydratedByKey = new Map(hydrated.events.map((event) => [event.eventKey, event]));
       setEvents((current) => current.map((event) => {
         const optionalBaseline = optionalBaselines.get(event.eventKey);
@@ -364,11 +410,11 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
         };
       }));
     }).catch(() => undefined);
-  }, [scoreScope, selectedChildId]);
+  }, [matchesGame, scoreScope, selectedChildId]);
 
   const loadEvent = useCallback(async () => {
-    if (scoreRevisionRef.current.scope !== scoreScope) return;
-    const scoreRevisionAtStart = scoreRevisionRef.current.revision;
+    if (gameConfirmationRef.current.scope !== scoreScope) return;
+    const revisionsAtStart = { ...gameConfirmationRef.current.revisions };
     const loadGeneration = ++loadGenerationRef.current;
     if (!auth.user) {
       setInitialLoadPending(false);
@@ -392,11 +438,13 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
           rethrow: false,
           ignoreStale: true,
           onSuccess: (result) => {
-            const currentScoreRevision = scoreRevisionRef.current;
-            if (currentScoreRevision.scope !== scoreScope) return;
-            applyLoadedEvent(result, loadGeneration, currentScoreRevision.revision !== scoreRevisionAtStart);
+            const { scope, revisions } = gameConfirmationRef.current;
+            if (scope !== scoreScope || loadGenerationRef.current !== loadGeneration) return;
+            const confirmedFields = (Object.keys(revisions) as ConfirmedGameField[])
+              .filter((field) => revisions[field] !== revisionsAtStart[field]);
+            applyLoadedEvent(result, loadGeneration, confirmedFields);
           },
-          shouldHandleError: () => scoreRevisionRef.current.scope === scoreScope,
+          shouldHandleError: () => gameConfirmationRef.current.scope === scoreScope,
           onError: () => {
             if (!hasExistingEvent) {
               setEvents([]);
@@ -406,7 +454,9 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
         }
       );
     } finally {
-      if (loadGenerationRef.current === loadGeneration) setInitialLoadPending(false);
+      if (loadGenerationRef.current === loadGeneration && gameConfirmationRef.current.scope === scoreScope) {
+        setInitialLoadPending(false);
+      }
     }
   }, [applyLoadedEvent, auth.user, clearError, decodedEventId, decodedTeamId, runPrimaryLoad, scoreScope, sharedGamePath]);
 
@@ -524,17 +574,27 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
     setEvents((current) => updater(current));
   }, []);
 
+  const confirmGamePatch = useCallback((patch: ConfirmedGamePatch) => {
+    const confirmation = gameConfirmationRef.current;
+    if (confirmation.scope !== scoreScope) return;
+    for (const field of Object.keys(patch) as ConfirmedGameField[]) {
+      confirmation.revisions[field] = (confirmation.revisions[field] ?? 0) + 1;
+    }
+    setEvents((current) => current.map((event) => {
+      if (!matchesGame(event) || event.isCancelled) return event;
+      const allowedPatch = selectedEvent && canRetainConfirmedArtifacts(event, selectedEvent)
+        ? patch
+        : Object.fromEntries(Object.entries(patch).filter(([field]) => isPublicGameField(field as ConfirmedGameField)));
+      return patchConfirmedGame(event, allowedPatch);
+    }));
+  }, [matchesGame, scoreScope, selectedEvent]);
+
   const handleScoreUpdated = useCallback((homeScore: number, awayScore: number) => {
-    if (scoreRevisionRef.current.scope !== scoreScope) return;
-    scoreRevisionRef.current.revision += 1;
-    setEvents((current) => current.map((event) => (
-      event.type === 'game' && event.teamId === scoreScope.teamId && event.id === scoreScope.eventId
-        ? { ...event, homeScore, awayScore }
-        : event
-    )));
-  }, [scoreScope]);
+    confirmGamePatch({ homeScore, awayScore });
+  }, [confirmGamePatch]);
 
   const handleLiveClockUpdated = useCallback((payload: Partial<ParentScheduleEvent> & { period?: string | null }) => {
+    if (gameConfirmationRef.current.scope !== scoreScope) return;
     setEvents((current) => current.map((event) => (
       event.teamId === decodedTeamId && event.id === decodedEventId
         ? {
@@ -549,7 +609,7 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
         }
         : event
     )));
-  }, [decodedEventId, decodedTeamId]);
+  }, [decodedEventId, decodedTeamId, scoreScope]);
 
   const handleGameCancelled = useCallback(() => {
     setEvents((current) => current.map((event) => (
@@ -603,46 +663,26 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
   }, [decodedEventId, decodedTeamId]);
 
   const handleWrapupCompleted = useCallback((payload: { homeScore: number; awayScore: number; postGameNotes: string; summary?: string; practiceFeedItems?: PracticeFeedItem[] }) => {
-    setEvents((current) => current.map((event) => (
-      event.teamId === decodedTeamId && event.id === decodedEventId
-        ? {
-          ...event,
-          homeScore: payload.homeScore,
-          awayScore: payload.awayScore,
-          postGameNotes: payload.postGameNotes,
-          ...(payload.summary !== undefined ? { summary: payload.summary } : {}),
-          ...(payload.practiceFeedItems !== undefined ? { practiceFeedItems: payload.practiceFeedItems } : {}),
-          status: 'completed',
-          liveStatus: 'completed',
-          rawReplayLifecycle: {
-            ...event.rawReplayLifecycle,
-            status: 'completed',
-            liveStatus: 'completed'
-          }
-        }
-        : event
-    )));
-  }, [decodedEventId, decodedTeamId]);
+    confirmGamePatch({
+      homeScore: payload.homeScore,
+      awayScore: payload.awayScore,
+      postGameNotes: payload.postGameNotes,
+      ...(payload.summary !== undefined ? { summary: payload.summary } : {}),
+      ...(payload.practiceFeedItems !== undefined ? { practiceFeedItems: payload.practiceFeedItems } : {}),
+      status: 'completed',
+      liveStatus: 'completed'
+    });
+  }, [confirmGamePatch]);
 
   const handleStatsheetImported = useCallback((payload: { homeScore: number; awayScore: number; statSheetPhotoUrl?: string | null }) => {
-    setEvents((current) => current.map((event) => (
-      event.teamId === decodedTeamId && event.id === decodedEventId
-        ? {
-          ...event,
-          homeScore: payload.homeScore,
-          awayScore: payload.awayScore,
-          status: 'completed',
-          liveStatus: 'scheduled',
-          rawReplayLifecycle: {
-            ...event.rawReplayLifecycle,
-            status: 'completed',
-            liveStatus: 'scheduled'
-          },
-          ...(payload.statSheetPhotoUrl ? { statSheetPhotoUrl: payload.statSheetPhotoUrl } : {})
-        }
-        : event
-    )));
-  }, [decodedEventId, decodedTeamId]);
+    confirmGamePatch({
+      homeScore: payload.homeScore,
+      awayScore: payload.awayScore,
+      status: 'completed',
+      liveStatus: 'scheduled',
+      ...(payload.statSheetPhotoUrl ? { statSheetPhotoUrl: payload.statSheetPhotoUrl } : {})
+    });
+  }, [confirmGamePatch]);
 
   // Keep the full-page skeleton for cold loads only; once a cached or fetched
   // event is available, render it and let the background refresh reconcile (#2649).
@@ -868,7 +908,7 @@ export function ScheduleEventDetail({ auth }: { auth: AuthState }) {
                 sharedGamePath={sharedGamePath}
               />
               <GameHubSection
-                key={selectedEvent.eventKey}
+                key={JSON.stringify([auth.user?.uid, selectedEvent.eventKey])}
                 auth={auth}
                 event={selectedEvent}
                 childEvents={events}

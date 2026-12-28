@@ -409,6 +409,7 @@ function revertLogEntry(logEntry) {
 }
 
 function removeLogEntry(index) {
+  if (trackerBusy) return;
   if (isNaN(index) || index < 0 || index >= state.log.length) {
     return;
   }
@@ -466,6 +467,7 @@ function saveHistory(action) {
 }
 
 function undo() {
+  if (trackerBusy) return;
   if (!state.history.length) {
     addLog('Nothing to undo');
     return;
@@ -708,7 +710,8 @@ function generateEmailRecap() {
 }
 
 async function saveAndComplete() {
-  if (isFinishing || els.finishSave.disabled) return;
+  if (trackerBusy || trackerNeedsReload || isFinishing || els.finishSave.disabled) return;
+  setTrackerBusy(true);
   els.finishSave.disabled = true;
 
   try {
@@ -800,7 +803,10 @@ async function saveAndComplete() {
     console.error('Error finishing game:', error);
     alert('Error finishing game: ' + error.message);
   } finally {
-    if (!isFinishing) els.finishSave.disabled = false;
+    if (!isFinishing) {
+      els.finishSave.disabled = false;
+      setTrackerBusy(false);
+    }
   }
 }
 
@@ -851,12 +857,43 @@ function pauseTimer() {
   clearInterval(state.tick);
 }
 
+let trackerBusy = false;
+let trackerNeedsReload = false;
+
+function setTrackerBusy(active) {
+  trackerBusy = active;
+  q('main').inert = active;
+  els.subModal.inert = active;
+}
+
+function applyFreshStart() {
+  finishSummaryDraft.reset();
+  state.opp.forEach(opp => { opp.stats = statDefaults(currentConfig.columns); });
+  state.stats = Object.fromEntries(roster.map(({ id }) => [id, statDefaults(currentConfig.columns)]));
+  Object.assign(state, {
+    clock: 0, home: 0, away: 0, log: [], subs: [], history: [], subQueue: [], scoreLogIsComplete: true
+  });
+  closeSubModal();
+  setSubMode('quick');
+  renderQueue();
+  updateSubsButton();
+  els.finishSendEmail.checked = false;
+  els.aiSummaryOutput.classList.add('hidden');
+  els.emailOutput.classList.add('hidden');
+  renderFinish();
+  renderAll();
+}
+
 async function startStop() {
+  if (trackerBusy || trackerNeedsReload) return;
   if (state.running) {
     pauseTimer();
-  } else {
+    return;
+  }
+  setTrackerBusy(true);
+  try {
     // If no local activity yet, check for existing tracked data and offer to clear
-    const hasLocalActivity = state.clock > 0 || state.home > 0 || state.away > 0 || (state.log && state.log.length > 0);
+    const hasLocalActivity = state.clock > 0 || state.home > 0 || state.away > 0 || state.log.length > 0;
     if (!hasLocalActivity && currentTeamId && currentGameId) {
       const eventsSnap = await getDocs(collection(db, `teams/${currentTeamId}/games/${currentGameId}/events`));
       if (eventsSnap.size > 0) {
@@ -866,8 +903,7 @@ async function startStop() {
         const resetPatch = await resetStandardTrackerData({ db, runTransaction, doc, collection, getDocs,
           teamId: currentTeamId, gameId: currentGameId, expectedEpoch: getLiveStatsEpoch(currentGame) });
         Object.assign(currentGame, resetPatch);
-        finishSummaryDraft.reset();
-
+        applyFreshStart();
       }
     }
 
@@ -877,6 +913,11 @@ async function startStop() {
     els.startStop.classList.add('bg-red-600', 'border-red-700');
     state.lastTick = performance.now();
     state.tick = setInterval(tick, 500);
+  } catch (error) {
+    trackerNeedsReload = true;
+    alert('Error resetting game: ' + error.message + ' Reload before trying again.');
+  } finally {
+    setTrackerBusy(false);
   }
 }
 
@@ -916,6 +957,7 @@ function setPeriod(p) {
 }
 
 function addStat(id, key, delta) {
+  if (trackerBusy) return;
   // Prevent stat tracking before game starts
   if (!state.running && state.clock === 0) {
     alert('Please start the game timer before recording stats.');
@@ -936,6 +978,7 @@ function addStat(id, key, delta) {
 }
 
 function addOppStat(id, key, delta) {
+  if (trackerBusy) return;
   const opp = state.opp.find(o => o.id === id);
   if (!opp) return;
   if (!state.running && state.clock === 0) {
