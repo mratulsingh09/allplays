@@ -7,17 +7,23 @@ import {
 } from '@firebase/rules-unit-testing';
 import {
     collection,
+    deleteDoc,
     deleteField,
     doc,
     getDoc,
+    getDocFromServer,
     getDocs,
+    getDocsFromServer,
+    limit,
+    orderBy,
     query,
     runTransaction,
     serverTimestamp,
     Timestamp,
     setDoc,
     updateDoc,
-    where
+    where,
+    writeBatch
 } from 'firebase/firestore';
 
 import { commitStandardTrackerFinishData, resetStandardTrackerData } from '../../js/track-finish.js';
@@ -152,6 +158,274 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('public canonical Firestor
             email_verified: emailVerified
         }).firestore();
     }
+
+    describe('private legacy basketball scoring', () => {
+        const teamA = 'basketball-a';
+        const teamB = 'basketball-b';
+        const teamPath = team => `teams/${team}`;
+        const gamePath = (team = teamA, game = 'active') => `${teamPath(team)}/games/${game}`;
+        const rsvpPath = `${gamePath(teamB)}/rsvps/rsvp-helper`;
+        const seedIds = Array.from({ length: 21 }, (_, index) => `seed-${index}`).reverse();
+        const stat = { type: 'stat', playerId: 'fixture-player', statKey: 'pts', value: 2,
+            timestamp: Timestamp.fromMillis(1000) };
+        const score = uid => ({
+            type: 'score_update', homeScore: 2, awayScore: 0, createdBy: uid, actorUid: uid
+        });
+        const play = (db, path, id) => doc(db, `${path}/liveEvents/${id}`);
+        const event = (db, path, id) => doc(db, `${path}/events/${id}`);
+        const privileged = action => testEnv.withSecurityRulesDisabled(context => action(context.firestore()));
+        const selectedDb = () => authedDb('uid-helper', fixtureEmail('uid-helper'), false);
+        const feed = (db, path, cap = 20) => getDocsFromServer(query(
+            collection(db, `${path}/liveEvents`), orderBy('createdAt', 'desc'),
+            ...(cap === null ? [] : [limit(cap)])
+        ));
+        const denied = async operation => {
+            const error = await assertFails(operation);
+            expect(error.code).toBe('permission-denied');
+            expect(error.message).not.toMatch(/maximum.*(expressions|calls)|evaluation.*(limit|budget)/i);
+        };
+        const ids = snapshot => snapshot.docs.map(entry => entry.id);
+
+        async function seedBasketball() {
+            await privileged(async db => {
+                const team = { active: true, isPublic: false, sport: 'basketball' };
+                await setDoc(doc(db, teamPath(teamA)), {
+                    ...team, ownerId: 'basketball-owner',
+                    adminEmails: ['listed-admin', 'listed-coach'].map(fixtureEmail),
+                    teamPermissions: {
+                        scorekeeping: { mode: 'selected', memberIds: ['uid-helper'] },
+                        videography: { mode: 'selected', memberIds: ['video-only'] }
+                    }
+                });
+                await setDoc(doc(db, teamPath(teamB)), {
+                    ...team, ownerId: 'other-basketball-owner', adminEmails: [fixtureEmail('other-coach')],
+                    teamPermissions: { scorekeeping: { mode: 'all_confirmed', memberIds: [] } }
+                });
+                for (const [uid, parentTeamIds] of [
+                    ['uid-helper', []], ['rsvp-helper', []], ['basketball-owner', []],
+                    ['listed-admin', []], ['listed-coach', []], ['other-coach', []],
+                    ['global-basketball-admin', []], ['video-only', []], ['newcomer', []],
+                    ['one-team-parent', [teamA]], ['two-team-parent', [teamA, teamB]],
+                    ['unassigned-player', []], ['email-only-admin', []]
+                ]) {
+                    await setDoc(doc(db, `users/${uid}`), {
+                        isAdmin: uid === 'global-basketball-admin', parentTeamIds, parentPlayerKeys: []
+                    });
+                }
+                await setDoc(doc(db, `${teamPath(teamA)}/players/unassigned-player`), {
+                    userId: 'unassigned-player'
+                });
+                const game = { type: 'game', visibility: 'private', status: 'scheduled', liveStatus: 'scheduled' };
+                for (const [path, overrides] of [
+                    [gamePath(), {}], [gamePath(teamB), {}],
+                    [gamePath(teamA, 'cancelled'), { status: 'cancelled' }],
+                    [gamePath(teamA, 'deleted'), { liveStatus: 'deleted' }],
+                    [gamePath(teamA, 'badge'), { badgeScoreControl: true }],
+                    [gamePath(teamA, 'diamond'), { trackingEngine: 'diamond-v2' }]
+                ]) {
+                    await setDoc(doc(db, path), { ...game, ...overrides });
+                    await setDoc(event(db, path, 'existing'), stat);
+                }
+                for (const path of [gamePath(), gamePath(teamB)]) {
+                    const batch = writeBatch(db);
+                    for (const [index, id] of seedIds.entries()) {
+                        batch.set(play(db, path, id), {
+                            ...score('basketball-owner'), createdAt: Timestamp.fromMillis(1000 - index)
+                        });
+                    }
+                    await batch.commit();
+                }
+            });
+        }
+
+        async function publishAndCorrect(db, path, uid) {
+            const live = play(db, path, uid);
+            const statRef = event(db, path, uid);
+            await assertSucceeds(setDoc(live, { ...score(uid), createdAt: serverTimestamp() }));
+            await assertSucceeds(setDoc(statRef, stat));
+            await assertSucceeds(updateDoc(statRef, { value: 3 }));
+            const latest = (await assertSucceeds(feed(db, path))).docs.filter(entry => entry.id === live.id);
+            expect(latest).toHaveLength(1);
+            expect(latest[0].data()).toMatchObject(score(uid));
+            expect(latest[0].data().createdAt).toBeInstanceOf(Timestamp);
+            const corrected = await assertSucceeds(getDocFromServer(statRef));
+            expect(corrected.id).toBe(uid);
+            expect(corrected.data()).toEqual({ ...stat, value: 3 });
+        }
+
+        async function expectBoundedFeed(db, path) {
+            expect(ids(await assertSucceeds(feed(db, path)))).toEqual(seedIds.slice(0, 20));
+            await denied(feed(db, path, 21));
+            await denied(feed(db, path, null));
+        }
+
+        async function expectNoScoring(db, path, uid, existingId = 'existing', existingValue = 2) {
+            const rejectedId = `rejected-${uid}`;
+            const absent = async admin => {
+                expect((await getDocFromServer(play(admin, path, rejectedId))).exists()).toBe(false);
+                expect((await getDocFromServer(event(admin, path, rejectedId))).exists()).toBe(false);
+            };
+            await privileged(absent);
+            await denied(setDoc(play(db, path, rejectedId), { ...score(uid), createdAt: serverTimestamp() }));
+            await denied(setDoc(event(db, path, rejectedId), stat));
+            await denied(updateDoc(event(db, path, existingId), { value: 9 }));
+            await privileged(async admin => {
+                await absent(admin);
+                expect((await getDocFromServer(event(admin, path, existingId))).data())
+                    .toEqual({ ...stat, value: existingValue });
+                if (existingId !== 'existing') {
+                    expect((await getDocFromServer(play(admin, path, existingId))).data())
+                        .toMatchObject(score(uid));
+                }
+            });
+        }
+
+        it('lets an unverified selected UID read and score until membership is removed', async () => {
+            await seedBasketball();
+            const db = selectedDb();
+            await expectBoundedFeed(db, gamePath());
+            await publishAndCorrect(db, gamePath(), 'uid-helper');
+            await privileged(admin => updateDoc(doc(admin, teamPath(teamA)), {
+                'teamPermissions.scorekeeping.memberIds': []
+            }));
+            await expectNoScoring(db, gamePath(), 'uid-helper', 'uid-helper', 3);
+        });
+
+        it.each([
+            ['confirmed response', { response: 'confirmed' }],
+            ['legacy yes status', { status: 'yes' }]
+        ])('lets an all-confirmed helper with %s score until response becomes no', async (_, rsvp) => {
+            await seedBasketball();
+            await privileged(admin => setDoc(doc(admin, rsvpPath), rsvp));
+            const path = gamePath(teamB);
+            const db = authedDb('rsvp-helper');
+            await expectBoundedFeed(db, path);
+            await publishAndCorrect(db, path, 'rsvp-helper');
+            await privileged(admin => updateDoc(doc(admin, rsvpPath), { response: 'no' }));
+            await expectNoScoring(db, path, 'rsvp-helper', 'rsvp-helper', 3);
+        });
+
+        it.each([
+            ['team owner', 'basketball-owner'],
+            ['verified team admin', 'listed-admin'],
+            ['verified coach on the admin list', 'listed-coach'],
+            ['global admin', 'global-basketball-admin']
+        ])('lets the %s read and score a private game', async (_, uid) => {
+            await seedBasketball();
+            const db = authedDb(uid);
+            await expectBoundedFeed(db, gamePath());
+            await publishAndCorrect(db, gamePath(), uid);
+        });
+
+        it('keeps private-feed read access separate from scoring access', async () => {
+            await seedBasketball();
+            const path = gamePath();
+            await publishAndCorrect(selectedDb(), path, 'uid-helper');
+            for (const [uid, db, canRead] of [
+                ['anonymous', testEnv.unauthenticatedContext().firestore(), false],
+                ['one-team-parent', authedDb('one-team-parent'), true],
+                ['two-team-parent', authedDb('two-team-parent'), true],
+                ['video-only', authedDb('video-only'), true],
+                ['email-only-admin', authedDb('email-only-admin', fixtureEmail('listed-admin'), false), false],
+                ['unassigned-player', authedDb('unassigned-player'), false],
+                ['newcomer', authedDb('newcomer'), false]
+            ]) {
+                if (canRead) {
+                    expect(ids(await assertSucceeds(feed(db, path)))).toContain('uid-helper');
+                } else {
+                    await denied(feed(db, path));
+                }
+                await expectNoScoring(db, path, uid);
+            }
+        }, 15_000);
+
+        it('keeps stat deletion manager-only and live plays immutable even for the owner', async () => {
+            await seedBasketball();
+            const path = gamePath();
+            const helper = selectedDb();
+            await publishAndCorrect(helper, path, 'uid-helper');
+            await denied(deleteDoc(event(helper, path, 'uid-helper')));
+            const owner = authedDb('basketball-owner');
+            const statRef = event(owner, path, 'uid-helper');
+            expect((await assertSucceeds(getDocFromServer(statRef))).data()).toEqual({ ...stat, value: 3 });
+            const live = play(owner, path, 'uid-helper');
+            const original = (await assertSucceeds(getDocFromServer(live))).data();
+            await denied(updateDoc(live, { homeScore: 99 }));
+            await denied(deleteDoc(live));
+            expect((await assertSucceeds(getDocFromServer(live))).data()).toEqual(original);
+            await assertSucceeds(deleteDoc(statRef));
+            expect((await assertSucceeds(getDocFromServer(statRef))).exists()).toBe(false);
+        });
+
+        it('rejects each mismatched live-event attribution field independently', async () => {
+            await seedBasketball();
+            const uid = 'uid-helper';
+            const db = selectedDb();
+            await publishAndCorrect(db, gamePath(), uid);
+            for (const field of ['createdBy', 'actorUid']) {
+                const ref = play(db, gamePath(), `wrong-${field}`);
+                expect((await assertSucceeds(getDocFromServer(ref))).exists()).toBe(false);
+                await denied(setDoc(ref, { ...score(uid), [field]: 'newcomer', createdAt: serverTimestamp() }));
+                expect((await assertSucceeds(getDocFromServer(ref))).exists()).toBe(false);
+            }
+        });
+
+        it('isolates delegated scorekeepers and listed coaches to their own teams', async () => {
+            await seedBasketball();
+            const helper = selectedDb();
+            const coach = authedDb('other-coach');
+            await publishAndCorrect(helper, gamePath(), 'uid-helper');
+            await publishAndCorrect(coach, gamePath(teamB), 'other-coach');
+            await expectNoScoring(helper, gamePath(teamB), 'uid-helper');
+            await denied(feed(coach, gamePath()));
+            await expectNoScoring(coach, gamePath(), 'other-coach');
+        });
+
+        it.each(['cancelled', 'deleted'])('blocks delegated scoring on a %s game', async game => {
+            await seedBasketball();
+            const db = selectedDb();
+            await publishAndCorrect(db, gamePath(), 'uid-helper');
+            await expectNoScoring(db, gamePath(teamA, game), 'uid-helper');
+        });
+
+        it.each(['badge', 'diamond'])('blocks legacy scoring by helpers and managers on a %s game', async engine => {
+            await seedBasketball();
+            const helper = selectedDb();
+            const owner = authedDb('basketball-owner');
+            await publishAndCorrect(helper, gamePath(), 'uid-helper');
+            await publishAndCorrect(owner, gamePath(), 'basketball-owner');
+            await expectNoScoring(helper, gamePath(teamA, engine), 'uid-helper');
+            await expectNoScoring(owner, gamePath(teamA, engine), 'basketball-owner');
+        });
+
+        it('requires boolean true for social report reads and blocks self-promotion', async () => {
+            const path = 'socialReports/fixture-report';
+            const report = { postId: 'fixture-post', reporterId: 'fixture-reporter' };
+            const flags = [
+                ['boolean-true', { isAdmin: true }], ['boolean-false', { isAdmin: false }],
+                ['absent', {}], ['null-flag', { isAdmin: null }], ['string-true', { isAdmin: 'true' }]
+            ];
+            await privileged(async db => {
+                await setDoc(doc(db, path), report);
+                for (const [uid, flag] of flags) {
+                    await setDoc(doc(db, `users/${uid}`), { parentTeamIds: [], parentPlayerKeys: [], ...flag });
+                }
+            });
+            for (const [uid, flag] of flags) {
+                const read = getDocFromServer(doc(authedDb(uid), path));
+                if (flag.isAdmin === true) {
+                    expect((await assertSucceeds(read)).data()).toEqual(report);
+                } else {
+                    await denied(read);
+                }
+            }
+            const profile = 'users/boolean-false';
+            await denied(updateDoc(doc(authedDb('boolean-false'), profile), { isAdmin: true }));
+            await privileged(async db => {
+                expect((await getDocFromServer(doc(db, profile))).data().isAdmin).toBe(false);
+            });
+        });
+    });
 
     it('limits private recurring practice writes to managers of the selected team', async () => {
         const teamPath = 'teams/practice-team';
