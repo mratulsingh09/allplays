@@ -2,6 +2,7 @@ import type { LucideIcon } from 'lucide-react';
 
 export type UserRole = 'parent' | 'coach' | 'admin' | 'platformAdmin';
 export type ProfileHydrationStatus = 'success' | 'fallback';
+export type ParentLinkStatus = 'pending' | 'ready' | 'failed';
 
 export type CapabilityCategory =
   | 'Entry'
@@ -63,6 +64,7 @@ export interface AuthState {
   user: AuthUser | null;
   profile: Record<string, unknown> | null;
   profileHydration?: ProfileHydrationStatus | null;
+  parentLinkStatus?: ParentLinkStatus;
   loading: boolean;
   error: string | null;
   roles: UserRole[];

@@ -1,4 +1,4 @@
-import { loadReplayActionSource } from './replay-action-source.js?v=1';
+import { loadReplayActionSource } from './replay-action-source.js?v=6';
 import {
     buildReplayActionUrl, createOverlayReplayActions,
     readReplayActionRequest, resolveReplayActionRequest
@@ -24,11 +24,14 @@ import {
     getOverlayReplayStartAt,
     getSafeOverlayProviderUrl,
     hasCompletedReplayLifecycle,
+    overlayScoreDocumentMatchesEpoch,
     parseYouTubeReplayTelemetry,
+    readOverlayScoreDocument,
     reconcileOverlayLiveEvents,
     resolvePublicProjectionVideoOptions,
-    replaceOverlayChat
-} from './live-game-overlay-model.js?v=34';
+    replaceOverlayChat,
+    selectOverlayFinalScore
+} from './live-game-overlay-model.js?v=39';
 import {
     buildReplaySessionState,
     collectReplayEventWindow,
@@ -44,7 +47,7 @@ import {
     resolveSafeProfilePhotoWriteUrl
 } from './safe-image-url.js?v=1';
 import { buildGameWatchShareUrl } from './game-share-links.js?v=2';
-import { shareOrCopy } from './utils.js?v=443399';
+import { shareOrCopy } from './utils.js?v=443401';
 import { createPlayAnnouncer } from './live-game-announcer.js?v=2';
 import { DIAMOND_ENGINE, buildDiamondViewerUrl } from './diamond-scorebook-routing.js?v=2';
 import {
@@ -196,6 +199,10 @@ const uiState = {
     activeInsight: 'lineup',
     hasLiveEventSnapshot: false,
     lastLiveEvents: [],
+    scoreDocument: null,
+    finalDisplayScore: null,
+    useRawScoreFallback: false,
+    hasScoringHistory: false,
     reactionIds: new Set(),
     isReplay: false,
     replaySession: null,
@@ -321,7 +328,7 @@ function usesCompactPanelLayout() {
 }
 
 function loadOverlayDatabase() {
-    return import('./db.js?v=4433224');
+    return import('./db.js?v=4433226');
 }
 
 function getTimestampMs(value) {
@@ -629,9 +636,32 @@ function renderTeamPhoto(image, value, alt) {
     };
 }
 
+function refreshLiveDisplayScore() {
+    const state = uiState.game;
+    if (!overlayScoreDocumentMatchesEpoch(uiState.scoreDocument, state)) uiState.scoreDocument = null;
+    const doc = uiState.scoreDocument;
+    // After a potential legacy final, merged/baseline scores can still carry
+    // the old totals. With no score-bearing plays, fall back only to raw sides.
+    if (doc?.completed && !doc.diamond && (doc.projected || doc.legacy)) {
+        uiState.useRawScoreFallback = true;
+    }
+    uiState.finalDisplayScore = selectOverlayFinalScore(doc, state);
+}
+
+function displayedScore() {
+    if (!uiState.isReplay && !uiState.isDemo) {
+        if (uiState.finalDisplayScore) return uiState.finalDisplayScore;
+        if (uiState.useRawScoreFallback && !uiState.hasScoringHistory) {
+            return { homeScore: uiState.scoreDocument?.homeScore ?? 0, awayScore: uiState.scoreDocument?.awayScore ?? 0 };
+        }
+    }
+    return uiState.game;
+}
+
 function renderScoreboard() {
     const state = uiState.game;
     if (!state) return;
+    const { homeScore, awayScore } = displayedScore();
     const completed = isCompletedGame();
     const displayedClockMs = uiState.isReplay
         ? Math.max(0, Number(Array.isArray(uiState.replaySession?.mediaEventRows) ?
@@ -642,8 +672,8 @@ function renderScoreboard() {
     setLinkedText(elements.awayName, state.awayName, teamHrefs.away);
     renderTeamPhoto(elements.homeTeamPhoto, state.homePhoto, `${state.homeName} team photo`);
     renderTeamPhoto(elements.awayTeamPhoto, state.awayPhoto, `${state.awayName} team photo`);
-    elements.homeScore.textContent = String(state.homeScore);
-    elements.awayScore.textContent = String(state.awayScore);
+    elements.homeScore.textContent = String(homeScore);
+    elements.awayScore.textContent = String(awayScore);
     renderDockPill();
     elements.period.textContent = state.period;
     // Display ceiling for live spectators, not a sport or period duration.
@@ -663,10 +693,10 @@ function renderScoreboard() {
     elements.viewerCount.textContent = `${state.viewerCount} watching`;
     setStatus(completed ? 'completed' : state.liveStatus);
 
-    if (uiState.previousHomeScore !== null && uiState.previousHomeScore !== state.homeScore) flashScore(elements.homeScore);
-    if (uiState.previousAwayScore !== null && uiState.previousAwayScore !== state.awayScore) flashScore(elements.awayScore);
-    uiState.previousHomeScore = state.homeScore;
-    uiState.previousAwayScore = state.awayScore;
+    if (uiState.previousHomeScore !== null && uiState.previousHomeScore !== homeScore) flashScore(elements.homeScore);
+    if (uiState.previousAwayScore !== null && uiState.previousAwayScore !== awayScore) flashScore(elements.awayScore);
+    uiState.previousHomeScore = homeScore;
+    uiState.previousAwayScore = awayScore;
 }
 
 function trackedPlayerHref(playerId) {
@@ -687,8 +717,11 @@ function renderEventCard(event, isNew = false) {
     const context = document.createElement('div');
     context.className = 'event-context';
     context.appendChild(createTextElement('span', '', `${displayPeriod} · ${formatOverlayClock(displayClockMs)}`));
-    if (event.tone !== 'system') {
-        context.appendChild(createTextElement('span', 'event-side-tag', event.isOpponent ? 'Away' : 'Home'));
+    const side = event.manualScoreSide === undefined
+        ? (event.isOpponent ? 'away' : 'home')
+        : event.manualScoreSide;
+    if (side && event.tone !== 'system') {
+        context.appendChild(createTextElement('span', 'event-side-tag', side === 'away' ? 'Away' : 'Home'));
     }
     meta.appendChild(context);
     if (event.label) meta.appendChild(createTextElement('span', 'event-label', event.label));
@@ -873,7 +906,8 @@ function renderEvents() {
         elements.heroEventDescription.textContent = latest.description;
         elements.heroEventTime.textContent = `${latest.period || state.period || '—'} · ${formatOverlayClock(latest.gameClockMs ?? state.gameClockMs)}`;
         if (isNewLatest) {
-            elements.screenReaderUpdate.textContent = `${latest.description}. Score ${state.homeScore} to ${state.awayScore}.`;
+            const { homeScore, awayScore } = displayedScore();
+            elements.screenReaderUpdate.textContent = `${latest.description}. Score ${homeScore} to ${awayScore}.`;
             playAnnouncer.announceEvent(latest, { playbackSessionId: uiState.isReplay ? 'replay' : 'live' });
         }
     } else {
@@ -941,8 +975,16 @@ function renderLineup() {
     const state = uiState.game;
     if (!state) return;
     const options = { excludePlayingTime: shouldExcludePlayingTime(state), linkPlayers: true };
-    renderLineupList(elements.onFieldList, getOverlayLineup(state, 'onCourt'), 'No on-field lineup has been posted yet.', options);
-    renderLineupList(elements.benchList, getOverlayLineup(state, 'bench'), 'No bench lineup has been posted yet.', options);
+    // A normalized empty group is not proof that a live lineup was never posted.
+    const canConfirmAbsence = uiState.optionalPlayersStatus === 'ready' && state.game.isPublicProjection !== true;
+    const emptyText = (group, notPosted) => {
+        const source = state.game.liveLineup?.[group];
+        return uiState.isDemo || uiState.isReplay || (canConfirmAbsence && Array.isArray(source) && source.length === 0)
+            ? notPosted
+            : 'Lineup information is unavailable.';
+    };
+    renderLineupList(elements.onFieldList, getOverlayLineup(state, 'onCourt'), emptyText('onCourt', 'No on-field lineup has been posted yet.'), options);
+    renderLineupList(elements.benchList, getOverlayLineup(state, 'bench'), emptyText('bench', 'No bench lineup has been posted yet.'), options);
 }
 
 function renderLeaders() {
@@ -1198,12 +1240,13 @@ function buildAiPrompt(question) {
             .join(', ');
         return `${player.number ? `#${player.number} ` : ''}${player.name}: ${values || 'No stats'}`;
     }).join('\n');
+    const { homeScore, awayScore } = displayedScore();
     const chatContext = uiState.game.chatMessages.slice(0, 10).reverse()
         .map((message) => `${message.senderName || 'Fan'}: ${message.text}`)
         .join('\n');
 
     return appendExcludePlayingTimeAiInstruction(
-        `You are ALL PLAYS, a helpful game assistant for a live sports broadcast.\n\nCurrent score: ${uiState.game.homeScore} - ${uiState.game.awayScore}\nPeriod: ${uiState.game.period}\nClock: ${formatOverlayClock(uiState.game.gameClockMs)}\n\nRecent plays:\n${recentEvents || 'No events yet.'}\n\nPlayer stats:\n${statLines || 'No stats yet.'}\n\nRecent chat:\n${chatContext || 'No chat yet.'}\n\nQuestion: ${question}\n\nRespond in a concise, friendly broadcast tone.`,
+        `You are ALL PLAYS, a helpful game assistant for a live sports broadcast.\n\nCurrent score: ${homeScore} - ${awayScore}\nPeriod: ${uiState.game.period}\nClock: ${formatOverlayClock(uiState.game.gameClockMs)}\n\nRecent plays:\n${recentEvents || 'No events yet.'}\n\nPlayer stats:\n${statLines || 'No stats yet.'}\n\nRecent chat:\n${chatContext || 'No chat yet.'}\n\nQuestion: ${question}\n\nRespond in a concise, friendly broadcast tone.`,
         excludePlayingTime
     );
 }
@@ -1402,7 +1445,7 @@ async function initializeChatComposer(database, teamId, gameId) {
 
     try {
         const [authTools, chatTools] = await Promise.all([
-            import('./auth.js?v=4433228'),
+            import('./auth.js?v=4433230'),
             import('./live-game-chat.js?v=4')
         ]);
         uiState.chatServices = {
@@ -1503,7 +1546,11 @@ function resetOverlayFromGame(game = {}, stateTools, message = 'Game reset. Wait
 
 function processLiveEventSnapshot(events = [], stateTools) {
     const previousClock = captureLiveClockState();
-    reconcileOverlayLiveEvents(uiState.game, events, stateTools);
+    const result = reconcileOverlayLiveEvents(uiState.game, events, stateTools, { useDocumentClock: !uiState.isReplay });
+    if (!uiState.isReplay && !uiState.isDemo) {
+        uiState.hasScoringHistory = result.hasScoringHistory;
+        refreshLiveDisplayScore();
+    }
     syncLiveClockAnchor(previousClock);
     renderAll();
 }
@@ -2724,7 +2771,7 @@ async function startDemoReplayMode(params) {
         { controllableReplay: true }
     );
     uiState.videoDurationMs = 15_000;
-    const stateTools = await import('./live-game-state.js?v=71');
+    const stateTools = await import('./live-game-state.js?v=73');
     await loadReplaySnapshot({
         getLiveEvents: async () => replayEvents,
         getLiveChatHistory: async () => replayChat,
@@ -2893,7 +2940,7 @@ async function startRealMode(params) {
         const [database, videoTools, stateTools, historyTools] = await Promise.all([
             loadOverlayDatabase(),
             import('./live-game-video.js?v=443322'),
-            import('./live-game-state.js?v=71'),
+            import('./live-game-state.js?v=73'),
             import('./live-game-overlay-history.js?v=4')
         ]);
         uiState.optionalTeamStatus = 'pending';
@@ -2934,6 +2981,10 @@ async function startRealMode(params) {
         let resolvedTeam = {};
         let resolvedPlayers = [];
         uiState.game = createOverlayState({ team: resolvedTeam, game, players: resolvedPlayers });
+        if (!isReplay) {
+            uiState.scoreDocument = readOverlayScoreDocument(game);
+            refreshLiveDisplayScore();
+        }
         // The canonical viewer derives home-player stats from the ordered event
         // stream. Keep the demo fixture's seeded stats, but avoid double-counting
         // persisted liveStats when the initial live snapshot arrives.
@@ -3158,7 +3209,12 @@ async function startRealMode(params) {
         }
 
         uiState.unsubscribers.push(database.subscribeGame(teamId, gameId, (updatedGame) => {
-            if (!updatedGame) return;
+            uiState.scoreDocument = readOverlayScoreDocument(updatedGame);
+            if (!updatedGame) {
+                refreshLiveDisplayScore();
+                renderAll();
+                return;
+            }
             try {
                 const previousClock = captureLiveClockState();
                 const resetAt = getTimestampMs(updatedGame.liveResetAt);
@@ -3168,15 +3224,16 @@ async function startRealMode(params) {
                 applyOverlayGame(uiState.game, updatedGame, {
                     preserveEventState: hasEventAuthority && !crossedResetBoundary
                 });
+                // Reconciliation may refine a reset marker before the next render.
+                if (!crossedResetBoundary || !uiState.hasLiveEventSnapshot) refreshLiveDisplayScore();
                 syncLiveClockAnchor(previousClock);
                 configureGameActions();
                 if (crossedResetBoundary && uiState.hasLiveEventSnapshot) {
                     processLiveEventSnapshot(uiState.lastLiveEvents, stateTools);
                 } else if (hasEventAuthority) {
-                    // The event listener already owns score, clock, period,
-                    // lineup, and stats. Rendering the safe game-document fields
-                    // directly avoids rebuilding event state from a stale public
-                    // projection poll.
+                    // Events still own score, period, lineup, and stats. The
+                    // game refresh can advance clock authority independently
+                    // without rebuilding those fields from a public projection.
                     renderAll();
                 } else if (uiState.hasLiveEventSnapshot) {
                     processLiveEventSnapshot(uiState.lastLiveEvents, stateTools);

@@ -116,6 +116,41 @@ describe('gameWrapupService', () => {
     expect(fallbackDraft?.mailto).toContain('mailto:coach@example.com?subject=');
   });
 
+  it.each([undefined, 'Generated recap.'])('builds a localized recap with optional summary %j and no blank notes section', (summary) => {
+    const teamName = 'Équipe des Étoiles — Junior & Senior Division';
+    const opponentName = 'L’Académie';
+    const gameDate = new Date('2026-06-10T00:30:00Z');
+    const draft = buildGameWrapupEmailDraft({
+      teamName, opponentName, gameDate, summary,
+      score: { home: 42, away: 38 },
+      postGameNotes: '  ',
+      userEmail: 'coach@example.com'
+    });
+    const parts = new URL(draft!.mailto).searchParams;
+    expect(parts.get('subject')).toBe(`${teamName} vs ${opponentName} - Game Summary`);
+    expect(parts.get('body')).toContain(`Date: ${gameDate.toLocaleDateString()}`);
+    expect(parts.get('body')).toContain('Final Score: 42 - 38');
+    expect(parts.get('body')).not.toContain('POST-GAME NOTES:');
+    if (summary) {
+      expect(parts.get('body')).toContain('SUMMARY:');
+      expect(parts.get('body')).toContain(summary);
+    } else {
+      expect(parts.get('body')).not.toContain('SUMMARY:');
+    }
+  });
+
+  it.each([1, 2])('rejects the complete artifact pair when AI request %s rejects', async (rejectedRequest) => {
+    const success = { response: { text: () => '' } };
+    for (const request of [1, 2]) {
+      if (request === rejectedRequest) aiMocks.generateContent.mockRejectedValueOnce(new Error('AI unavailable'));
+      else aiMocks.generateContent.mockResolvedValueOnce(success);
+    }
+    await expect(generateGameWrapupArtifactsForApp({
+      teamId: 'team-1', gameId: 'game-1', score: { home: 42, away: 38 }, notes: ''
+    })).rejects.toThrow('AI unavailable');
+    expect(aiMocks.generateContent).toHaveBeenCalledTimes(2);
+  });
+
   it('assembles the same legacy prompts and returns persisted artifacts', async () => {
     aiMocks.generateContent
       .mockResolvedValueOnce({

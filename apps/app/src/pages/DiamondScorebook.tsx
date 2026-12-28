@@ -1339,14 +1339,13 @@ function getDefaultDestination(
   return 'stay';
 }
 
-function defaultRunnerCause(result: string, to: RunnerDestination): DiamondRunnerAdvanceCause {
-  if (isDiamondDroppedThirdStrikeAdvance(result, to)) return 'other';
+function defaultRunnerCause(result: string, _from: RunnerMoveDraft['from'], to: RunnerDestination): DiamondRunnerAdvanceCause {
+  if (result === 'strikeout' || result === 'dropped_third_strike') return 'other';
   if (result === 'walk' || result === 'intentional_walk') return 'walk';
   if (result === 'hit_by_pitch') return 'hit_by_pitch';
   if (result === 'reached_on_error') return 'error';
   if (result === 'interference') return 'obstruction';
   if (to === 'out' && ['fielders_choice', 'double_play', 'triple_play'].includes(result)) return 'force_out';
-  if (result === 'dropped_third_strike') return 'other';
   return 'batted_ball';
 }
 
@@ -1389,7 +1388,7 @@ function buildRunnerMoves(snapshot: DiamondScorebookSnapshot, result: string): R
       (droppedThirdStrike.disallowWhenFirstOccupiedWithFewerThanTwoOuts && snapshot.bases.first && snapshot.inning.outs < 2))
       ? 'out'
       : getDefaultDestination(result, 'batter', occupiedBases);
-  const batterCause = defaultRunnerCause(result, batterDestination);
+  const batterCause = defaultRunnerCause(result, 'batter', batterDestination);
   const moves: RunnerMoveDraft[] = batter
     ? [
         {
@@ -1414,7 +1413,7 @@ function buildRunnerMoves(snapshot: DiamondScorebookSnapshot, result: string): R
     const runner = snapshot.bases[base];
     if (!runner) return;
     const destination = getDefaultDestination(result, base, occupiedBases);
-    const cause = defaultRunnerCause(result, destination);
+    const cause = defaultRunnerCause(result, base, destination);
     moves.push({
       key: `${base}:${runner.playerId}`,
       label: `${base[0]!.toUpperCase()}${base.slice(1)} · ${playerLabel(runner)}`,
@@ -1479,7 +1478,7 @@ function retargetCorrectionOutcome(pending: PendingPlay, option: OutcomeOption):
   const occupiedBases = new Set(pending.runnerMoves.flatMap((move) => (move.from === 'batter' ? [] : [move.from])));
   const runnerMoves = pending.runnerMoves.map((move): RunnerMoveDraft => {
     const to = getDefaultDestination(option.result, move.from, occupiedBases);
-    const cause = defaultRunnerCause(option.result, to);
+    const cause = defaultRunnerCause(option.result, move.from, to);
     return {
       ...move,
       to,
@@ -1548,7 +1547,7 @@ function buildPendingPlateAppearanceCorrection(
       from: 'batter',
       to: readString(batterAdvance.to) as RunnerDestination,
       cause: (readString(batterAdvance.cause) ||
-        defaultRunnerCause(result, readString(batterAdvance.to) as RunnerDestination)) as DiamondRunnerAdvanceCause,
+        defaultRunnerCause(result, 'batter', readString(batterAdvance.to) as RunnerDestination)) as DiamondRunnerAdvanceCause,
       ...(readString(batterAdvance.outKind) ? { outKind: readString(batterAdvance.outKind) as DiamondOutKind } : {}),
       ...(typeof batterAdvance.countsRun === 'boolean' ? { countsRun: batterAdvance.countsRun } : {}),
       ...(typeof batterAdvance.earned === 'boolean' ? { earned: batterAdvance.earned } : {}),
@@ -1569,7 +1568,7 @@ function buildPendingPlateAppearanceCorrection(
           playerId: runnerId,
           from,
           to,
-          cause: (readString(advance.cause) || defaultRunnerCause(result, to)) as DiamondRunnerAdvanceCause,
+          cause: (readString(advance.cause) || defaultRunnerCause(result, from, to)) as DiamondRunnerAdvanceCause,
           ...(readString(advance.outKind) ? { outKind: readString(advance.outKind) as DiamondOutKind } : {}),
           ...(typeof advance.countsRun === 'boolean' ? { countsRun: advance.countsRun } : {}),
           ...(typeof advance.earned === 'boolean' ? { earned: advance.earned } : {}),
@@ -2266,7 +2265,7 @@ export function DiamondScorebook({
   const backTarget = teamId && gameId ? `/schedule/${encodeURIComponent(teamId)}/${encodeURIComponent(gameId)}?section=game` : '/schedule';
 
   const refreshSnapshot = useCallback(
-    async (showLoading = false) => {
+    async (showLoading = false, acceptedRevision?: number) => {
       expireHandoffCandidates();
       if (!auth.user || !teamId || !gameId) {
         setLoading(false);
@@ -2276,7 +2275,17 @@ export function DiamondScorebook({
       if (showLoading) setLoading(true);
       try {
         const next = await client.load(teamId, gameId);
-        const previousInstanceId = snapshotRef.current?.instanceId || null;
+        const current = snapshotRef.current;
+        const previousInstanceId = current?.instanceId || null;
+        if (
+          current &&
+          next.teamId === current.teamId &&
+          next.gameId === current.gameId &&
+          next.instanceId === current.instanceId &&
+          next.revision < Math.max(current.revision, acceptedRevision ?? 0)
+        ) {
+          return null;
+        }
         setSnapshot(next);
         if (!previousInstanceId || previousInstanceId !== next.instanceId) {
           setControlMode(next.captureMode);
@@ -2573,7 +2582,7 @@ export function DiamondScorebook({
       } else {
         setSnapshot((current) => (current ? { ...current, revision: outcome.revision, authoritative: false } : current));
       }
-      const refreshed = await refreshSnapshot(false);
+      const refreshed = await refreshSnapshot(false, outcome.revision);
       setNotice(
         refreshed
           ? { tone: 'success', message: `${successMessage} Authoritative revision ${refreshed.revision}.` }
@@ -7276,7 +7285,7 @@ function PlayReviewModal({
                           value={move.to}
                           onChange={(event) => {
                             const to = event.target.value as RunnerDestination;
-                            const cause = defaultRunnerCause(pending.result, to);
+                            const cause = defaultRunnerCause(pending.result, move.from, to);
                             updateRunnerMove(move.key, {
                               to,
                               cause,

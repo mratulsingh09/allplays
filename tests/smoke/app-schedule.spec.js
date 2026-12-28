@@ -400,7 +400,8 @@ async function mockScheduleModules(page, options = {}) {
 
                 export async function createScheduledTournamentBlockForApp(teamId, form, user) {
                     window.__scheduleCalls.tournamentCreates = (window.__scheduleCalls.tournamentCreates || []).concat({ teamId, form, userId: user?.uid || null });
-                    return { id: 'tournament-created' };
+                    if (${Boolean(options.rejectTournament)}) throw new Error('Tournament save denied.');
+                    return ['tournament-created'];
                 }
 
                 export async function createScheduledPracticeForApp(teamId, form, user) {
@@ -731,6 +732,7 @@ async function mockScheduleModules(page, options = {}) {
                         userId: user?.uid || null
                     };
                     window.__scheduleCalls.liveScoreEvents = (window.__scheduleCalls.liveScoreEvents || []).concat({ teamId, gameId, payload });
+                    if (${JSON.stringify(options.scorePublishError || '')}) throw new Error(${JSON.stringify(options.scorePublishError || '')});
                     return { type: 'score_update', ...payload };
                 }
 
@@ -1517,6 +1519,47 @@ test('tournament game keeps RSVP, tracking, finalization, and reports on the sha
     expect(await page.evaluate(() => window.__scheduleCalls.gameReport)).toEqual({ teamId: 'team-1', gameId: 'game-1' });
 });
 
+for (const width of [390, 1280]) {
+    test(`corrects a completed wrap-up without posting at ${width}px`, async ({ page, baseURL }) => {
+        await page.setViewportSize({ width, height: 900 });
+        const localOrigin = new URL(appBaseUrl).origin;
+        await page.route('**/*', route => new URL(route.request().url()).origin === localOrigin
+            ? route.fallback()
+            : route.abort());
+        await mockScheduleModules(page, {
+            isCoach: true,
+            staffManageable: true,
+            gameStatus: 'completed',
+            gameLiveStatus: 'completed',
+            gameHomeScore: 3,
+            gameAwayScore: 0,
+            scorePublishError: 'Live feed closed'
+        });
+        await page.goto(appUrl(baseURL, '/schedule/team-1/game-1?childId=player-1&section=game'), { waitUntil: 'domcontentloaded' });
+        const wrapup = page.getByRole('button', { name: 'Post-game wrap-up', exact: true });
+        await waitForScheduleRoute(page, wrapup);
+        await wrapup.click();
+        await page.getByLabel('Generate AI summary').uncheck();
+        await expect(page.getByLabel('Email recap after save')).not.toBeChecked();
+        await page.getByRole('button', { name: 'Final home score up' }).click();
+        await page.getByRole('button', { name: 'Run wrap-up again' }).click();
+        await expect(page.getByText('Wrap-up saved without AI summary.')).toBeVisible();
+        expect(await page.evaluate(() => window.__scheduleCalls.scoreUpdates)).toEqual([
+            expect.objectContaining({ payload: expect.objectContaining({ homeScore: 4, awayScore: 0 }) })
+        ]);
+        expect(await page.evaluate(() => window.__scheduleCalls.wrapup)).toEqual([
+            expect.objectContaining({ payload: expect.objectContaining({ homeScore: 4, awayScore: 0 }) })
+        ]);
+        await expect(page.getByText('4-0', { exact: true }).first()).toBeVisible();
+        await page.getByRole('button', { name: 'Run wrap-up again' }).click();
+        await expect(page.getByText('Wrap-up saved without AI summary.')).toBeVisible();
+        expect(await page.evaluate(() => window.__scheduleCalls.wrapup.at(-1).payload))
+            .toMatchObject({ homeScore: 4, awayScore: 0 });
+        expect(await page.evaluate(() => window.__scheduleCalls.wrapup.length)).toBe(2);
+        expect(await page.evaluate(() => window.__scheduleCalls.liveScoreEvents || [])).toEqual([]);
+    });
+}
+
 test('calendar day selection opens a visible event picker for multiple events', async ({ page, baseURL }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await mockScheduleModules(page, { practiceDate: '2030-05-28T19:00:00Z' });
@@ -1977,6 +2020,61 @@ test('iOS-sized staff schedule submits every row in a multi-game tournament bloc
     await expect(page.getByRole('heading', { name: 'Add tournament for Bears' })).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1)).toBe(true);
 });
+
+for (const width of [390, 1280]) {
+    test.describe(`Tournament review at ${width}px`, () => {
+        test.use({ timezoneId: 'America/Los_Angeles' });
+        test(`past tournament starts require separate confirmation at ${width}px`, async ({ page, baseURL }) => {
+            const desktop = width === 1280;
+            const url = appUrl(baseURL, '/schedule');
+            await page.setViewportSize({ width, height: 844 });
+            await installVisualNetworkGuard(page, url);
+            await mockScheduleModules(page, { isCoach: true, staffManageable: true, rejectTournament: desktop });
+            await page.goto(url, { waitUntil: 'domcontentloaded' });
+            await page.getByRole('button', { name: /Manage schedule/ }).click();
+            await page.getByRole('button', { name: 'New tournament block' }).click();
+            const dialog = page.getByRole('dialog', { name: 'Create tournament block' });
+            const review = dialog.getByRole('button', { name: 'Create tournament', exact: true });
+            const confirm = dialog.getByRole('button', { name: 'Create tournament anyway' });
+            const calls = () => page.evaluate(() => window.__scheduleCalls.tournamentCreates || []);
+            await review.click();
+            await expect(dialog.getByText('Tournament division is required.').first()).toBeVisible();
+            await expect(confirm).toHaveCount(0);
+            await dialog.getByLabel('Tournament division').fill('10U');
+            await dialog.getByLabel('Tournament bracket').fill('Gold');
+            await dialog.getByLabel('Tournament round').fill('Semifinal');
+            await dialog.getByLabel('Game 1 opponent').fill('Tigers');
+            await dialog.getByLabel('Game 1 starts').fill('2026-05-19T23:55');
+            await dialog.getByLabel('Game 1 ends').fill('2026-05-20T01:00');
+            await dialog.getByRole('button', { name: 'Add another game' }).click();
+            await dialog.getByLabel('Game 2 opponent').fill('Lions');
+            if (desktop) await dialog.getByLabel('Game 2 starts').fill('2026-05-19T18:30');
+            if (!desktop) await review.dblclick();
+            await dialog.getByLabel('Game 1 opponent').press('Enter');
+            await dialog.getByLabel('Game 1 opponent').press('Enter');
+            const alert = dialog.getByRole('alert');
+            await expect(alert).toContainText('Game 1 (May 19, 2026, 11:55 PM)');
+            if (desktop) await expect(alert).toContainText('Game 2 (May 19, 2026, 6:30 PM)');
+            else await expect(alert).not.toContainText('Game 2');
+            expect(await calls()).toEqual([]);
+            expect(await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+            await confirm.press('Enter');
+            const attempts = await calls();
+            expect(attempts).toHaveLength(1);
+            expect(attempts[0].form.games[0].startDate.toISOString()).toBe('2026-05-20T06:55:00.000Z');
+            expect(attempts[0].form.games.map((game) => game.opponent)).toEqual(['Tigers', 'Lions']);
+            if (desktop) {
+                await expect(dialog.getByText('Tournament save denied.')).toBeVisible();
+                await review.click();
+                await expect(confirm).toBeVisible();
+                expect(await calls()).toHaveLength(1);
+            } else {
+                await expect(page.getByText('Tournament created and schedule refreshed.')).toBeVisible();
+                await expect(dialog).toHaveCount(0);
+            }
+        });
+    });
+}
 
 test('Android-sized schedule smoke covers practice packet and More workflow without overflow', async ({ page, baseURL }) => {
     await page.setViewportSize({ width: 412, height: 915 });

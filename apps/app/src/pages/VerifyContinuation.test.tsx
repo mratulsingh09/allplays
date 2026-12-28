@@ -15,6 +15,8 @@ const authServiceMocks = vi.hoisted(() => ({
   completeEmailLink: vi.fn(),
   confirmReset: vi.fn(),
   getRouteForUser: vi.fn((user: unknown) => (user ? '/home' : '/auth')),
+  getNativeAuthUserId: () => 'user-1',
+  snapshotPendingInvite: () => null,
   isEmailLink: vi.fn(() => false),
   mapLegacyRedirectToAppRoute: vi.fn(() => '/home'),
   readPendingInvite: vi.fn(() => ({ code: state.pending.code, type: state.pending.type || 'parent' })),

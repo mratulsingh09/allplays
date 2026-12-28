@@ -457,16 +457,16 @@
     <script type="module">
         import { getTeamScorePair } from './js/season-record.js';
         import { getLiveStatsEpoch } from './js/live-aggregate-stats.js?v=2';
-        import { getTeam, getDelegatedTeamContext, getGame, getPlayers, getUnreadChatCounts, getUserProfile, updateGame, uploadStatSheetPhoto, deleteUploadedMediaObjects, setCompletedGamePlayerStats, getTeamStatsForGame, setCompletedGameTeamStats } from './js/db.js?v=4433224';
+        import { getTeam, getDelegatedTeamContext, getGame, getPlayers, getUnreadChatCounts, getUserProfile, updateGame, uploadStatSheetPhoto, deleteUploadedMediaObjects, setCompletedGamePlayerStats, getTeamStatsForGame, setCompletedGameTeamStats } from './js/db.js?v=4433226';
         import { generateGameInsights } from './js/post-game-insights.js?v=3';
         import { appendExcludePlayingTimeAiInstruction, filterPlayingTimeStatColumns, isPlayingTimeExcluded } from './js/playing-time-visibility.js?v=1';
-        import { renderHeader, renderFooter, getUrlParams, formatDate, formatShortDate, escapeHtml, shareOrCopy } from './js/utils.js?v=443399';
-        import { checkAuth } from './js/auth.js?v=4433228';
+        import { renderHeader, renderFooter, getUrlParams, formatDate, formatShortDate, escapeHtml, shareOrCopy } from './js/utils.js?v=443401';
+        import { checkAuth } from './js/auth.js?v=4433230';
         import { collection, deleteField, doc, functions, getDocs, httpsCallable, query, orderBy, runTransaction } from "./js/firebase.js?v=4433197";
         import { db } from './js/firebase.js?v=4433197';
-        import { renderTeamAdminBanner, getTeamAccessInfo } from './js/team-admin-banner.js?v=443374';
-        import { resolveLiveStatConfig } from './js/live-game-state.js?v=71';
-        import { splitPlayerStatsByVisibility } from './js/stat-leaderboards.js?v=4';
+        import { renderTeamAdminBanner, getTeamAccessInfo } from './js/team-admin-banner.js?v=443376';
+        import { resolveLiveStatConfig } from './js/live-game-state.js?v=73';
+        import { normalizeStatTrackerConfig, splitPlayerStatsByVisibility } from './js/stat-leaderboards.js?v=4';
         import { formatGameReportEventTimestamp, resolveReportStatColumns, resolveOpponentReportStatColumns } from './js/game-report-stats.js?v=8';
         import { normalizeStatKey, resolvePostGameStatFields, resolvePostGameTeamStatFields, resolvePostGameEditorDidNotPlay, buildCompletedGamePlayerStatsPayload, buildCompletedGameTeamStatsPayload, getPostGameEditorNextIndex } from './js/post-game-stat-editor.js?v=11';
         import { getActivationPinnedDiamondStatCatalog, getCoverageAwareStatValue, getDiamondProjectionIdentity, getDiamondPublicPlayerStatsCollectionPath, isDiamondV2Game, readCoverageAwareOpponentStats, readCoverageAwareStatDocument, resolveDiamondManagerStatDocuments, resolveDiamondManagerTeamStatDocument, resolveDiamondProjectionState, resolveDiamondPublicStatDocuments, resolveDiamondPublicTeamStatDocument, resolveDiamondStatConfigsForGames } from './js/diamond-stat-presentation.js?v=7';
@@ -478,7 +478,7 @@
         import { normalizePublishedDiamondAiArtifact } from './js/diamond-ai-presentation.js?v=1';
         import { GAME_REPLAY_ARCHIVE_FIELDS, GAME_REPLAY_CLEAR_FIELDS, buildYouTubeReplayVideo, fingerprintGameReplayArchiveState, getGameReplayArchiveState, getGameReplayLifecycle, hasGameReplayArchiveEvidence, normalizeYouTubeReplayUrl } from './js/game-replay-video.js?v=3';
         import { loadCompleteDiamondReportEvents } from './js/diamond-report-events.js?v=1';
-        import { cleanPlayByPlayText, filterMeaningfulOpponentPlayers, formatStatColumnHeader, renderAvatarMarkup, renderGameVisualsMarkup } from './js/public-page-ux.js?v=9';
+        import { cleanPlayByPlayText, filterMeaningfulOpponentPlayers, formatStatColumnHeader, renderAvatarMarkup, renderGameVisualsMarkup } from './js/public-page-ux.js?v=13';
         import { prependTeamBanner } from './js/team-banner.js?v=1';
 
         let currentUser = null;
@@ -1724,14 +1724,22 @@ Write the match report now:`, excludePlayingTime);
             addAuthBoundEventListener(cancelBtn, 'click', closeEditor, actionContext);
         }
 
+        function isFreshReportSnapshot(snapshot) {
+            return snapshot?.metadata?.fromCache === false && snapshot.metadata.hasPendingWrites === false;
+        }
+
         function resolveGameReportScoreView(game = {}) {
             const scores = getTeamScorePair(game);
-            const teamScore = Number(game.teamScore ?? scores.teamScore ?? 0);
-            const opponentScore = Number(game.opponentScore ?? scores.opponentScore ?? 0);
+            const teamFinal = game.teamScore ?? scores.teamScore;
+            const opponentFinal = game.opponentScore ?? scores.opponentScore;
+            const teamScore = Number(teamFinal ?? 0);
+            const opponentScore = Number(opponentFinal ?? 0);
 
             return {
                 teamScore,
                 opponentScore,
+                teamFinal,
+                opponentFinal,
                 isWin: teamScore > opponentScore,
                 isLoss: teamScore < opponentScore,
                 isTie: teamScore === opponentScore && game.status === 'completed'
@@ -2483,6 +2491,7 @@ Write the match report now:`, excludePlayingTime);
                 }
 
                 // Render Header
+                const opponentLabel = game.opponent || game.opponentTeamName || 'TBD';
                 const scoreView = resolveGameReportScoreView(game);
                 const { teamScore, opponentScore, isWin, isLoss, isTie } = scoreView;
                 const reportLifecycle = getGameReplayLifecycle(game);
@@ -2507,7 +2516,7 @@ Write the match report now:`, excludePlayingTime);
                         <span class="text-gray-400 mx-2 md:mx-3">vs</span>
                         <span class="inline-flex items-center gap-2">
                             ${game.opponentTeamPhoto ? `<img decoding="async" src="${escapeHtml(game.opponentTeamPhoto)}" alt="" class="w-10 h-10 rounded-full object-cover border border-gray-200">` : ''}
-                            ${escapeHtml(game.opponent)}
+                            ${escapeHtml(opponentLabel)}
                         </span>
                     </h1>
                     <div class="flex justify-center items-center gap-6 md:gap-8 mb-6">
@@ -2520,7 +2529,7 @@ Write the match report now:`, excludePlayingTime);
                         <div class="text-center">
                             <div class="text-sm text-gray-500 mb-2 font-medium flex items-center justify-center gap-2">
                                 ${game.opponentTeamPhoto ? `<img decoding="async" src="${escapeHtml(game.opponentTeamPhoto)}" alt="" class="w-6 h-6 rounded-full object-cover border border-gray-200">` : ''}
-                                <span>${escapeHtml(game.opponent)}</span>
+                                <span>${escapeHtml(opponentLabel)}</span>
                             </div>
                             <div class="text-5xl md:text-6xl lg:text-7xl font-mono font-bold ${isLoss ? 'text-red-600' : 'text-gray-600'
                     }">${opponentScore}</div>
@@ -2615,7 +2624,7 @@ Write the match report now:`, excludePlayingTime);
                                 return {};
                             })
                             : Promise.resolve({}),
-                        getDocs(query(collection(db, `teams/${diamondReadTeamId}/statTrackerConfigs`)))
+                        getDocs(query(collection(db, `teams/${diamondReadTeamId}/statTrackerConfigs`), orderBy('name')))
                             .then((docSnap) => ({ ok: true, docSnap }), (error) => ({ ok: false, error })),
                         !canEditStats
                             ? loadLegacyGameEventsSnapshot()
@@ -2691,6 +2700,8 @@ Write the match report now:`, excludePlayingTime);
                 // usable only when its canonical visibility material matches
                 // the activation hash; retry once before surfacing unavailable.
                 let resolvedConfig = null;
+                let freshPeriodConfig = null;
+                let legacyCatalogResolved = false;
                 let diamondConfigResolution = null;
                 const configAttempts = diamondGame ? 2 : 1;
                 for (let attempt = 0; attempt < configAttempts; attempt += 1) {
@@ -2703,7 +2714,10 @@ Write the match report now:`, excludePlayingTime);
                             configDoc = await getDocs(query(collection(db, `teams/${diamondReadTeamId}/statTrackerConfigs`)));
                         }
                         if (!isCurrentGameLoad(generation, expectedUid)) return;
-                        const configs = configDoc.docs.map(d => ({ id: d.id, ...d.data() }));
+                        const configs = configDoc.docs.map(d => {
+                            const data = { id: d.id, ...d.data() };
+                            return diamondGame ? data : normalizeStatTrackerConfig(data);
+                        });
                         if (diamondGame) {
                             diamondConfigResolution = resolveDiamondStatConfigsForGames({
                                 teamId: diamondReadTeamId,
@@ -2720,6 +2734,15 @@ Write the match report now:`, excludePlayingTime);
                             });
                         } else {
                             resolvedConfig = resolveLiveStatConfig({ configs, game, team: resolvedTeam });
+                            const configId = String(game.statTrackerConfigId ?? '').trim();
+                            // The normalized ID can come from the document body. Period
+                            // evidence requires that ID and the actual snapshot ID to agree.
+                            if (configId && String(resolvedConfig?.id ?? '').trim() === configId
+                                && isFreshReportSnapshot(configDoc)
+                                && configDoc.docs[configs.indexOf(resolvedConfig)]?.id === configId) {
+                                freshPeriodConfig = resolvedConfig;
+                            }
+                            legacyCatalogResolved = true;
                             break;
                         }
                     } catch (err) {
@@ -2923,7 +2946,7 @@ Write the match report now:`, excludePlayingTime);
                     renderTeamStatsSection({ game, teamStats, teamStatFields, teamStatPresentation });
                 }
                 rerenderTeamStats();
-                if (!diamondGame) {
+                if (!diamondGame && legacyCatalogResolved) {
                     setupPostGameTeamStatEditor({
                         teamId,
                         gameId,
@@ -3165,6 +3188,7 @@ Write the match report now:`, excludePlayingTime);
                 // Fetch and render game log (events). Diamond's raw ledger is
                 // server-only; reports consume a complete sanitized replay.
                 let events = [];
+                let freshPeriodEvents = false;
                 let eventsLoadStatus = 'complete';
                 try {
                     if (diamondGame) {
@@ -3189,6 +3213,7 @@ Write the match report now:`, excludePlayingTime);
                             eventsSnapshot = await loadLegacyGameEventsSnapshot();
                         }
                         if (!isCurrentGameLoad(generation, expectedUid)) return;
+                        freshPeriodEvents = isFreshReportSnapshot(eventsSnapshot);
                         events = eventsSnapshot.docs.map(doc => {
                             const data = doc.data();
                             return {
@@ -3204,6 +3229,18 @@ Write the match report now:`, excludePlayingTime);
                 }
                 if (!isCurrentGameLoad(generation, expectedUid)) return;
 
+                const reportSport = String(game.sport ?? '').trim() || String(team?.sport ?? '').trim();
+                const periodScoring = !diamondGame && reportLifecycle.isCompleted
+                    && reportSport.toLowerCase() === 'basketball' && freshPeriodEvents
+                    ? {
+                        teamName: resolvedTeam.name,
+                        opponentName: opponentLabel,
+                        teamFinal: scoreView.teamFinal,
+                        opponentFinal: scoreView.opponentFinal,
+                        configId: game.statTrackerConfigId,
+                        config: freshPeriodConfig
+                    } : null;
+
                 // Render Game Flow & Team Output SVG Visuals
                 const visualsSection = document.getElementById('game-visuals-section');
                 if (visualsSection) {
@@ -3215,7 +3252,8 @@ Write the match report now:`, excludePlayingTime);
                         statsMap: diamondGame ? publicCompleteStatsMap : statsMap,
                         statKeys: filterPlayingTimeStatColumns(statKeys, excludePlayingTime),
                         statLabels,
-                        events
+                        events,
+                        periodScoring
                     });
                     visualsSection.innerHTML = visualsHtml;
                     visualsSection.classList.toggle('hidden', !visualsHtml);

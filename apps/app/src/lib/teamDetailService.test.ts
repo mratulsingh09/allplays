@@ -459,6 +459,45 @@ describe('updateTeamSettingsForApp', () => {
     __resetTeamDetailBaseSnapshotCacheForTests();
   });
 
+  it.each([false, true])('preserves omitted fields and writes edited or cleared descriptions (native: %s)', async (native) => {
+    nativeRuntimeState.isNative = native;
+    const owner = { uid: 'owner-1' } as any;
+    const stored = { id: 'team-1', ownerId: 'owner-1', description: 'Newer legacy text', isPublic: true };
+    dbMocks.getTeam.mockResolvedValue(stored);
+    const payload = () => native
+      ? nativeFirestoreMutationMocks.commitNativeFirestoreWrites.mock.lastCall![0][0].data
+      : dbMocks.updateTeam.mock.lastCall![1];
+
+    await updateTeamSettingsForApp('team-1', owner, { name: 'Bears' });
+    expect(payload()).not.toHaveProperty('description');
+    expect(payload()).not.toHaveProperty('isPublic');
+    expect({ ...stored, ...payload() }).toMatchObject({ description: stored.description, isPublic: true });
+
+    const text = `${'x'.repeat(1050)}\nTail & <b>boots</b>`;
+    await updateTeamSettingsForApp('team-1', owner, { name: 'Bears', description: `  ${text}  ` });
+    expect(payload()).toHaveProperty('description', text);
+    expect(payload()).not.toHaveProperty('isPublic');
+
+    for (const description of ['', '  ']) {
+      await updateTeamSettingsForApp('team-1', owner, { name: 'Bears', description, isPublic: false });
+      expect(payload()).toMatchObject({ description: '', isPublic: false });
+    }
+    await updateTeamSettingsForApp('team-1', owner, { name: 'Bears', isPublic: true });
+    expect(payload()).toHaveProperty('isPublic', true);
+    expect(payload()).not.toHaveProperty('description');
+  });
+
+  it('does not write a description for a non-manager', async () => {
+    const actual = await vi.importActual<typeof import('@legacy/team-access.js')>('@legacy/team-access.js');
+    vi.mocked(hasFullTeamAccess).mockImplementationOnce(actual.hasFullTeamAccess);
+    await expect(updateTeamSettingsForApp('team-1', { uid: 'parent-1' } as any, {
+      name: 'Bears',
+      description: 'Not authorized'
+    })).rejects.toThrow('You do not have permission to edit this team.');
+    expect(dbMocks.updateTeam).not.toHaveBeenCalled();
+    expect(nativeFirestoreMutationMocks.commitNativeFirestoreWrites).not.toHaveBeenCalled();
+  });
+
   it('writes only the normalized link fields when saving team links', async () => {
     await updateTeamSettingsForApp('team-1', { uid: 'owner-1' } as any, {
       name: 'Bears',
@@ -3805,8 +3844,14 @@ describe('canManageTeamAdmins adminEmails parity with legacy js/team-access.js',
     __resetTeamDetailBaseSnapshotCacheForTests();
   });
 
-  it('allows a user listed in team.adminEmails (not owner, not isAdmin) to manage admins', async () => {
+  it('allows a user listed in team.adminEmails (not owner, not isAdmin) to manage admins and invalidates their access scope cache', async () => {
+    const cacheModule = await import('./appDataCache');
+    cacheModule.clearAppDataCache();
     const teamAdminUser = { uid: 'admin-uid', email: 'teamadmin@example.com', roles: [] } as any;
+    const scopeKey = cacheModule.getParentScheduleScopeCacheKey(teamAdminUser.uid);
+    const teamsKey = cacheModule.getTeamsSummaryBootstrapCacheKey(teamAdminUser.uid);
+    await cacheModule.loadCachedAppData(scopeKey, async () => 'cached-scope', { persist: false });
+    await cacheModule.loadCachedAppData(teamsKey, async () => 'cached-teams', { persist: false });
 
     await expect(revokeTeamAdminAccessForApp('team-1', 'someoneelse@example.com', teamAdminUser)).resolves.toBeUndefined();
     expect(firebaseMocks.httpsCallable).toHaveBeenCalledWith(firebaseMocks.functions, 'revokeTeamAdminAccess');
@@ -3815,6 +3860,8 @@ describe('canManageTeamAdmins adminEmails parity with legacy js/team-access.js',
       email: 'someoneelse@example.com'
     });
     expect(dbMocks.updateTeam).not.toHaveBeenCalled();
+    expect(cacheModule.getCachedAppData(scopeKey)).toBeNull();
+    expect(cacheModule.getCachedAppData(teamsKey)).toBeNull();
   });
 
   it('denies a user who is neither owner, adminEmails member, isAdmin, isPlatformAdmin, nor admin-role', async () => {

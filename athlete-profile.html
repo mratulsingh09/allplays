@@ -56,10 +56,17 @@
     <div id="footer-container"></div>
 
     <script type="module">
+<<<<<<< ours normalized
         import { renderHeader, renderFooter, getUrlParams, escapeHtml, shareOrCopy } from './js/utils.js?v=443399';
         import { checkAuth } from './js/auth.js?v=4433228';
-        import { getAthleteProfile } from './js/db.js?v=4433224';
+        import { getAthleteProfile } from './js/db.js?v=4433223';
         import { buildAthleteProfileShareUrl, normalizeAthleteProfileClipUrl } from './js/athlete-profile-utils.js?v=5';
+=======
+        import { renderHeader, renderFooter, getUrlParams, escapeHtml, shareOrCopy } from './js/utils.js?v=443401';
+        import { checkAuth } from './js/auth.js?v=4433230';
+        import { getAthleteProfile } from './js/db.js?v=4433226';
+        import { buildAthleteProfileShareUrl } from './js/athlete-profile-utils.js?v=4';
+>>>>>>> master
         import { createAthleteProfileAuthLoader } from './js/athlete-profile-auth.js?v=136';
 
         const params = getUrlParams();

@@ -1354,9 +1354,8 @@ service cloud.firestore {
       return !request.resource.data.diff(resource.data).affectedKeys().hasAny(assignmentFields);
     }
 
-    function hasRequiredTeamFeeMutationAudit(teamId, batchId, recipientId) {
-      let affectedKeys = request.resource.data.diff(resource.data).affectedKeys();
-      let financialFields = [
+    function teamFeeFinancialFields() {
+      return [
         'status',
         'amountCents',
         'amountDueCents',
@@ -1368,6 +1367,11 @@ service cloud.firestore {
         'amountRefundedCents',
         'refundedAmountCents'
       ];
+    }
+
+    function hasRequiredTeamFeeMutationAudit(teamId, batchId, recipientId) {
+      let affectedKeys = request.resource.data.diff(resource.data).affectedKeys();
+      let financialFields = teamFeeFinancialFields();
       let auditId = request.resource.data.get('latestAuditId', '');
       let auditPath = /databases/$(database)/documents/teams/$(teamId)/feeBatches/$(batchId)/feeRecipients/$(recipientId)/audit/$(auditId);
       return !affectedKeys.hasAny(financialFields) ||
@@ -1385,18 +1389,7 @@ service cloud.firestore {
     }
 
     function isValidTeamFeeAudit(data) {
-      let financialFields = [
-        'status',
-        'amountCents',
-        'amountDueCents',
-        'adjustedAmountCents',
-        'balanceDueCents',
-        'remainingBalanceCents',
-        'amountPaidCents',
-        'paidAmountCents',
-        'amountRefundedCents',
-        'refundedAmountCents'
-      ];
+      let financialFields = teamFeeFinancialFields();
       return data.keys().hasAll([
                'teamId',
                'batchId',
@@ -1433,54 +1426,29 @@ service cloud.firestore {
     }
 
     function teamFeeAuditMatchesParentMutation(teamId, batchId, recipientId, data) {
-      let financialFields = [
-        'status',
-        'amountCents',
-        'amountDueCents',
-        'adjustedAmountCents',
-        'balanceDueCents',
-        'remainingBalanceCents',
-        'amountPaidCents',
-        'paidAmountCents',
-        'amountRefundedCents',
-        'refundedAmountCents'
-      ];
+      let financialFields = teamFeeFinancialFields();
       let recipientPath = /databases/$(database)/documents/teams/$(teamId)/feeBatches/$(batchId)/feeRecipients/$(recipientId);
       let changedFinancialFields = getAfter(recipientPath).data.diff(get(recipientPath).data).affectedKeys().intersection(financialFields.toSet());
       return changedFinancialFields.size() > 0 &&
              data.changedFields.toSet() == changedFinancialFields;
     }
 
+    function privateTeamFeeBillingFields() {
+      return [
+        'stripeCheckoutSessionId', 'checkoutSessionId', 'lastPaidStripeCheckoutSessionId',
+        'stripePaymentIntentId', 'paymentIntentId',
+        'stripeCustomerId', 'customerId',
+        'stripeChargeId', 'chargeId', 'stripeLatestChargeId',
+        'stripeRefundId', 'stripeLastRefundId', 'refundId',
+        'stripeEventId', 'eventId', 'provider',
+        'adminBilling', 'adminBillingEntries', 'receiptMetadata',
+        'receiptEmail', 'refundedBy', 'recordedBy', 'latestAuditActorId',
+        'internalNote', 'adminNote', 'reason'
+      ];
+    }
+
     function hasNoPrivateTeamFeeBillingFields(data) {
-      let privateFields = [
-               'stripeCheckoutSessionId',
-               'checkoutSessionId',
-               'lastPaidStripeCheckoutSessionId',
-               'stripePaymentIntentId',
-               'paymentIntentId',
-               'stripeCustomerId',
-               'customerId',
-               'stripeChargeId',
-               'chargeId',
-               'stripeLatestChargeId',
-               'stripeRefundId',
-               'stripeLastRefundId',
-               'refundId',
-               'stripeEventId',
-               'eventId',
-               'provider',
-               'adminBilling',
-               'adminBillingEntries',
-               'receiptMetadata',
-               'receiptEmail',
-               'refundedBy',
-               'recordedBy',
-               'latestAuditActorId',
-               'internalNote',
-               'adminNote',
-               'reason'
-             ];
-      return !data.keys().hasAny(privateFields);
+      return !data.keys().hasAny(privateTeamFeeBillingFields());
     }
 
     function serverOwnedTeamFeeCheckoutFields() {
@@ -1560,48 +1528,76 @@ service cloud.firestore {
     }
 
     function hasNoIntroducedPrivateTeamFeeBillingFields() {
-      let privateFields = [
-        'stripeCheckoutSessionId', 'checkoutSessionId', 'lastPaidStripeCheckoutSessionId',
-        'stripePaymentIntentId', 'paymentIntentId',
-        'stripeCustomerId', 'customerId',
-        'stripeChargeId', 'chargeId', 'stripeLatestChargeId',
-        'stripeRefundId', 'stripeLastRefundId', 'refundId',
-        'stripeEventId', 'eventId', 'provider',
-        'adminBilling', 'adminBillingEntries', 'receiptMetadata',
-        'receiptEmail', 'refundedBy', 'recordedBy', 'latestAuditActorId',
-        'internalNote', 'adminNote', 'reason'
-      ];
+      let privateFields = privateTeamFeeBillingFields();
       return !request.resource.data.diff(resource.data).affectedKeys().hasAny(privateFields);
     }
 
-    function isClientWritableTeamFeeAdminBilling(data, teamId, batchId, recipientId) {
+    function hasClientTeamFeeAdminBillingShape(data, teamId, batchId, recipientId) {
       let clientFields = [
         'type', 'teamId', 'batchId', 'recipientId', 'updatedAt',
         'amountPaidCents', 'paidAt', 'note', 'recordedBy',
         'amountCents', 'previousAmountDueCents', 'amountDueCents', 'reason', 'adjustedBy',
         'refundAmountCents', 'refundType', 'refundMethod', 'methodLabel', 'canceledBy'
       ];
+      let paidAt = data.get('paidAt', '');
+      let note = data.get('note', '');
+      let reason = data.get('reason', '');
       return data.keys().hasOnly(clientFields) &&
              data.keys().hasAll(['type', 'teamId', 'batchId', 'recipientId']) &&
              data.type in ['offline_payment', 'balance_adjustment', 'offline_refund', 'cancellation'] &&
              data.teamId == teamId &&
              data.batchId == batchId &&
              data.recipientId == recipientId &&
-             (!data.keys().hasAny(['updatedAt']) || data.updatedAt is timestamp) &&
-             (!data.keys().hasAny(['amountPaidCents']) || data.amountPaidCents is number) &&
-             (!data.keys().hasAny(['amountCents']) || data.amountCents is number) &&
-             (!data.keys().hasAny(['previousAmountDueCents']) || data.previousAmountDueCents is number) &&
-             (!data.keys().hasAny(['amountDueCents']) || data.amountDueCents is number) &&
-             (!data.keys().hasAny(['refundAmountCents']) || data.refundAmountCents is number) &&
-             (!data.keys().hasAny(['paidAt']) || data.paidAt is string || data.paidAt is timestamp) &&
-             (!data.keys().hasAny(['note']) || (data.note is string && data.note.size() <= 2000)) &&
-             (!data.keys().hasAny(['reason']) || (data.reason is string && data.reason.size() <= 2000)) &&
-             (!data.keys().hasAny(['refundType']) || data.refundType in ['full', 'partial']) &&
-             (!data.keys().hasAny(['refundMethod']) || data.refundMethod in ['cash', 'check']) &&
-             (!data.keys().hasAny(['methodLabel']) || data.methodLabel in ['Cash', 'Check']) &&
-             (!data.keys().hasAny(['recordedBy']) || data.recordedBy == null || data.recordedBy == request.auth.uid) &&
-             (!data.keys().hasAny(['adjustedBy']) || data.adjustedBy == null || data.adjustedBy == request.auth.uid) &&
-             (!data.keys().hasAny(['canceledBy']) || data.canceledBy == null || data.canceledBy == request.auth.uid);
+             data.get('updatedAt', request.time) is timestamp &&
+             data.get('amountPaidCents', 0) is number &&
+             data.get('amountCents', 0) is number &&
+             data.get('previousAmountDueCents', 0) is number &&
+             data.get('amountDueCents', 0) is number &&
+             data.get('refundAmountCents', 0) is number &&
+             (paidAt is string || paidAt is timestamp) &&
+             note is string && note.size() <= 2000 &&
+             reason is string && reason.size() <= 2000 &&
+             data.get('refundType', 'full') in ['full', 'partial'] &&
+             data.get('refundMethod', 'cash') in ['cash', 'check'] &&
+             data.get('methodLabel', 'Cash') in ['Cash', 'Check'];
+    }
+
+    function isClientWritableTeamFeeAdminBilling(data, teamId, batchId, recipientId) {
+      let actors = [null, request.auth.uid];
+      return hasClientTeamFeeAdminBillingShape(data, teamId, batchId, recipientId) &&
+             data.get('recordedBy', null) in actors &&
+             data.get('adjustedBy', null) in actors &&
+             data.get('canceledBy', null) in actors;
+    }
+
+    function hasTeamFeeAdminBillingActionFields(data) {
+      let base = ['type', 'teamId', 'batchId', 'recipientId', 'updatedAt'];
+      // Each action lists its actor key first.
+      let fields = {
+        'offline_payment': ['recordedBy', 'amountPaidCents', 'paidAt', 'note'],
+        'balance_adjustment': ['adjustedBy', 'amountCents', 'previousAmountDueCents', 'amountDueCents', 'reason'],
+        'offline_refund': ['recordedBy', 'refundAmountCents', 'refundType', 'refundMethod', 'methodLabel', 'note'],
+        'cancellation': ['canceledBy', 'reason']
+      }[data.type];
+      return data.get(fields[0], null) == request.auth.uid &&
+             data.keys().hasOnly(base.concat(fields));
+    }
+
+    function canReplaceLatestTeamFeeAdminBilling(teamId, batchId, recipientId) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let recordedBy = before.get('recordedBy', null);
+      let adjustedBy = before.get('adjustedBy', null);
+      let canceledBy = before.get('canceledBy', null);
+      // Older merge writers may have left fields from multiple actions and actors.
+      // Only discard recognized client data; unknown and provider fields stay protected.
+      return hasClientTeamFeeAdminBillingShape(before, teamId, batchId, recipientId) &&
+             (recordedBy == null || recordedBy is string) &&
+             (adjustedBy == null || adjustedBy is string) &&
+             (canceledBy == null || canceledBy is string) &&
+             isClientWritableTeamFeeAdminBilling(after, teamId, batchId, recipientId) &&
+             after.get('updatedAt', null) == request.time &&
+             hasTeamFeeAdminBillingActionFields(after);
     }
 
     function hasOnlyClientWritableTeamFeeAdminBillingChanges(teamId, batchId, recipientId) {
@@ -3292,6 +3288,16 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Public rollout flag; kept separate from premium and billing state.
+    match /platformConfig/fees {
+      allow get: if true;
+      allow list, delete: if false;
+      allow create, update: if isVerifiedForSensitiveWrite() &&
+                            isGlobalAdmin() &&
+                            request.resource.data.keys().hasOnly(['enabled']) &&
+                            request.resource.data.enabled is bool;
+    }
+
     // Users collection - users should only write their own profile.
     // Global admin status is privileged state: owners may not self-grant,
     // modify, or remove isAdmin. Firestore rules, not dashboard client state,
@@ -4730,7 +4736,8 @@ service cloud.firestore {
             allow create: if isTeamOwnerOrAdmin(teamId) &&
                              isClientWritableTeamFeeAdminBilling(request.resource.data, teamId, batchId, recipientId);
             allow update: if isTeamOwnerOrAdmin(teamId) &&
-                             hasOnlyClientWritableTeamFeeAdminBillingChanges(teamId, batchId, recipientId);
+                             (hasOnlyClientWritableTeamFeeAdminBillingChanges(teamId, batchId, recipientId) ||
+                              (billingId == 'latest' && canReplaceLatestTeamFeeAdminBilling(teamId, batchId, recipientId)));
             allow delete: if isTeamOwnerOrAdmin(teamId) &&
                              isClientWritableTeamFeeAdminBilling(resource.data, teamId, batchId, recipientId);
           }
@@ -4854,6 +4861,11 @@ service cloud.firestore {
       // remains teams/{teamId}/chatMessages for compatibility; targeted threads
       // store messages under their conversation record.
       match /chatConversations/{conversationId} {
+        // Staff can check for absence before creating the canonical conversation.
+        allow get: if resource == null &&
+                      isCanonicalStaffChatConversation(conversationId) &&
+                      exists(/databases/$(database)/documents/teams/$(teamId)) &&
+                      isTeamChatStaff(teamId);
         allow get: if canAccessChatConversation(teamId, conversationId, resource.data) ||
                       canReadCanonicalStaffChatConversationForRepair(teamId, conversationId, resource.data);
         allow list: if canListChatConversation(teamId, conversationId, resource.data);
@@ -4876,39 +4888,44 @@ service cloud.firestore {
         allow delete: if isTeamOwnerOrAdmin(teamId);
 
         match /chatMessages/{messageId} {
-          allow read: if canAccessChatConversation(teamId, conversationId, get(/databases/$(database)/documents/teams/$(teamId)/chatConversations/$(conversationId)).data);
+          function parentConversationData() {
+            return get(/databases/$(database)/documents/teams/$(teamId)/chatConversations/$(conversationId)).data;
+          }
+
+          allow read: if canAccessChatConversation(teamId, conversationId, parentConversationData());
           allow create: if isVerifiedForSensitiveWrite() &&
-                           canAccessChatConversation(teamId, conversationId, get(/databases/$(database)/documents/teams/$(teamId)/chatConversations/$(conversationId)).data) &&
+                           canAccessChatConversation(teamId, conversationId, parentConversationData()) &&
                            isNestedChatMessageCreateValid(
                              teamId,
                              conversationId,
-                             get(/databases/$(database)/documents/teams/$(teamId)/chatConversations/$(conversationId)).data,
+                             parentConversationData(),
                              request.resource.data
                            );
+          // Short-circuit incompatible mutations before the conversation access check.
           allow update: if isVerifiedForSensitiveWrite() &&
-                           canAccessChatConversation(teamId, conversationId, get(/databases/$(database)/documents/teams/$(teamId)/chatConversations/$(conversationId)).data) &&
                            resource.data.senderId == request.auth.uid &&
                            request.resource.data.diff(resource.data).affectedKeys()
                                .hasAll(['text', 'editedAt']) &&
                            request.resource.data.diff(resource.data).affectedKeys()
                                .hasOnly(['text', 'editedAt']) &&
+                           canAccessChatConversation(teamId, conversationId, parentConversationData()) &&
                            isNestedChatMessageEditTargetValid(
                              teamId,
                              conversationId,
-                             get(/databases/$(database)/documents/teams/$(teamId)/chatConversations/$(conversationId)).data,
+                             parentConversationData(),
                              request.resource.data
                            ) &&
                            isNestedChatMessageEditValid(request.resource.data);
           allow update: if isVerifiedForSensitiveWrite() &&
-                           canAccessChatConversation(teamId, conversationId, get(/databases/$(database)/documents/teams/$(teamId)/chatConversations/$(conversationId)).data) &&
                            request.resource.data.diff(resource.data).affectedKeys()
                                .hasOnly(['deleted']) &&
                            request.resource.data.deleted == true &&
+                           canAccessChatConversation(teamId, conversationId, parentConversationData()) &&
                            (resource.data.senderId == request.auth.uid ||
                             isTeamOwnerOrAdmin(teamId));
           allow update: if isVerifiedForSensitiveWrite() &&
-                           canAccessChatConversation(teamId, conversationId, get(/databases/$(database)/documents/teams/$(teamId)/chatConversations/$(conversationId)).data) &&
-                           isSelfChatReactionUpdate();
+                           isSelfChatReactionUpdate() &&
+                           canAccessChatConversation(teamId, conversationId, parentConversationData());
         }
       }
 

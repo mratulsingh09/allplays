@@ -7,6 +7,7 @@ import {
   deleteChatMessage,
   deleteUploadedChatAttachments,
   editChatMessage,
+  getChatConversationById,
   getChatConversations,
   getChatMessages,
   getParentTeams,
@@ -58,6 +59,7 @@ import { validateChatAttachmentCount } from './adapters/legacyChatService';
 import { canMessageAcceptedFriend, sendAuthorizedDirectMessage } from './friendMessageService';
 import { callNativeFirebaseFunction } from './nativeCallable';
 import {
+  mapChatConversationRecord,
   mapChatConversationRecords,
   mapChatMessageRecord,
   mapChatMessageRecords,
@@ -1555,14 +1557,12 @@ export async function loadChatConversationById(
     const conversations = await loadChatConversations(teamId, user, team, canModerate);
     return conversations.find((conversation) => conversation.id === requestedConversationId) || null;
   }
-  let conversations: ChatConversation[];
   try {
-    conversations = await withTimeout(Promise.resolve(getChatConversations(teamId, user, {
-      team,
-      canModerate,
-      includeConversationId: requestedConversationId,
-      strictIncludeConversationId: true
-    })), 'Direct chat conversation lookup') as ChatConversation[];
+    const conversation = await withTimeout(
+      getChatConversationById(teamId, requestedConversationId, user, canModerate),
+      'Direct chat conversation lookup'
+    );
+    return mapChatConversationRecord(conversation);
   } catch (error) {
     const code = compactString((error as { code?: unknown } | null)?.code).toLowerCase().replace(/^firestore\//, '');
     // Rules that inspect resource data deny missing-document reads for non-moderators.
@@ -1570,8 +1570,6 @@ export async function loadChatConversationById(
     if (code === 'permission-denied' || code === 'not-found') return null;
     throw error;
   }
-  return mapChatConversationRecords(conversations)
-    .find((conversation) => conversation.id === requestedConversationId) || null;
 }
 
 function canReuseStaffChatConversation(conversation: ChatConversation | null | undefined) {

@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 
 function readRepoFile(relativePath) {
@@ -17,6 +17,44 @@ describe('parent membership request wiring', () => {
         expect(html).toContain('listMyParentMembershipRequests');
         expect(html).toContain('Failed to load parent membership requests');
         expect(html).toContain('Unable to load your access requests right now.');
+    });
+
+    it.each(['roster', 'existing request'])('stops before writing when the account changes during the %s read', async (stage) => {
+        const db = readRepoFile('js/db.js');
+        const start = db.indexOf('export async function createParentMembershipRequest(');
+        const end = db.indexOf('export async function listMyParentMembershipRequests(', start);
+        const auth = { currentUser: { uid: 'parent-1' } };
+        let active = true;
+        let finishRead;
+        const pendingRead = new Promise(resolve => { finishRead = resolve; });
+        const players = [{ id: 'player-1' }];
+        const snapshot = { exists: () => false };
+        const getDoc = vi.fn(() => stage === 'existing request' ? pendingRead : snapshot);
+        const setDoc = vi.fn();
+        const deps = {
+            auth,
+            getCurrentUserIdentity: () => ({ userId: auth.currentUser.uid }),
+            getTeam: () => ({ name: 'Team' }),
+            getPlayers: () => stage === 'roster' ? pendingRead : players,
+            getUserProfile: () => ({}),
+            buildParentMembershipRequestId: () => 'parent-1__player-1',
+            db: {},
+            doc: () => ({}),
+            getDoc,
+            setDoc,
+            Timestamp: { now: () => 0 }
+        };
+        const createRequest = new Function(...Object.keys(deps), `
+            ${db.slice(start, end).replace('export ', '')}
+            return createParentMembershipRequest;
+        `)(...Object.values(deps));
+        const request = createRequest('team-1', 'player-1', 'Parent', { active: () => active });
+        if (stage === 'existing request') await vi.waitFor(() => expect(getDoc).toHaveBeenCalledOnce());
+        active = false; // Same-account re-entry must also invalidate an earlier Dashboard generation.
+        finishRead(stage === 'roster' ? players : snapshot);
+        await expect(request).rejects.toThrow('signed-in account changed');
+        expect(setDoc).not.toHaveBeenCalled();
+        if (stage === 'roster') expect(getDoc).not.toHaveBeenCalled();
     });
 
     it('adds roster approval controls for pending parent membership requests', () => {

@@ -64,6 +64,10 @@ describe('shared schedule sync helpers', () => {
         homeScore: 3,
         awayScore: 1,
         status: 'completed',
+        summary: 'Source recap.',
+        summaryUpdatedAt: '2026-03-12T19:00:00Z',
+        summaryUpdatedBy: 'source-coach',
+        practiceFeedItems: [{ weakness: 'Source focus' }],
         competitionType: 'tournament',
         seasonLabel: '2026 Spring',
         countsTowardSeasonRecord: false,
@@ -97,6 +101,9 @@ describe('shared schedule sync helpers', () => {
     expect(payload.date).toBe('2026-03-12T18:00:00Z');
     expect(payload.arrivalTime).toBe('2026-03-12T17:15:00Z');
     expect(payload).not.toHaveProperty('statTrackerConfigId');
+    for (const key of ['summary', 'summaryUpdatedAt', 'summaryUpdatedBy', 'practiceFeedItems']) {
+      expect(payload).not.toHaveProperty(key);
+    }
     expect(payload.tournament).toEqual(tournament);
     expect(payload.tournament).not.toBe(tournament);
     expect(payload.tournament.slotAssignments).not.toBe(tournament.slotAssignments);

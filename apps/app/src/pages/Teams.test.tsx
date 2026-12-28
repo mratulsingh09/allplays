@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { StrictMode } from 'react';
-import { MemoryRouter, Route, Routes, useLocation, useParams } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { clearAppDataCache } from '../lib/appDataCache';
 import { Teams } from './Teams';
 import type { ParentHomeModel } from '../lib/homeLogic';
 import type { AuthState } from '../lib/types';
@@ -14,7 +15,15 @@ const countMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../lib/teamDetailService', () => ({ loadTeamRosterCount: countMocks.loadTeamRosterCount }));
-vi.mock('../lib/scheduleService', () => ({ loadTeamUpcomingCount: countMocks.loadTeamUpcomingCount }));
+const transports = vi.hoisted(() => ({
+  loadParentScheduleScope: vi.fn(),
+  loadParentSchedule: vi.fn(),
+  loadChatInbox: vi.fn()
+}));
+vi.mock('../lib/scheduleService', () => ({ ...transports, loadTeamUpcomingCount: countMocks.loadTeamUpcomingCount }));
+vi.mock('../lib/chatService', () => ({ loadChatInbox: transports.loadChatInbox }));
+vi.mock('../lib/adapters/legacyHomeFees', () => ({}));
+vi.mock('../lib/parentFeeRecipientsService', () => ({}));
 
 const homeServiceMocks = vi.hoisted(() => ({
   loadParentHomeSummary: vi.fn(),
@@ -118,19 +127,39 @@ function TeamHubRoute() {
 
 function TeamsLocation() {
   const location = useLocation();
-  return <div data-testid="teams-location">{location.pathname}{location.search}</div>;
+  const navigate = useNavigate();
+  return <>
+    <div data-testid="teams-location">{location.pathname}{location.search}</div>
+    {['fees', 'roster', 'plain', 'selected'].map((query) => (
+      <button key={query} onClick={() => navigate(query === 'plain' ? '/teams' :
+        query === 'selected' ? '/teams?workflow=fees&selectedTeamId=team-solo' : `/teams?workflow=${query}`)}>{query}</button>
+    ))}
+  </>;
 }
 
-function renderTeamsWithNav(initialEntry = '/teams') {
-  return render(
-    <MemoryRouter initialEntries={[initialEntry]}>
+function TeamFeesRoute() {
+  const { teamId } = useParams();
+  return <div data-testid="team-fees-route">Team fees: {teamId}</div>;
+}
+
+function renderTeamsWithNav(initialEntry = '/teams', initialAuth = auth) {
+  const tree = (viewer: AuthState) => (
+    <MemoryRouter initialEntries={['/previous', initialEntry]} initialIndex={1}>
       <Routes>
-        <Route path="/teams" element={<><Teams auth={auth} /><TeamsLocation /></>} />
-        <Route path="/teams/:teamId" element={<TeamHubRoute />} />
-        <Route path="/teams/:teamId/fees" element={<div data-testid="team-fees-route">Team fees route</div>} />
+        <Route path="/previous" element={<div>Previous plain page</div>} />
+        <Route path="/teams" element={<><Teams auth={viewer} /><TeamsLocation /></>} />
+        <Route path="/teams/:teamId" element={<><TeamHubRoute /><Back /></>} />
+        <Route path="/teams/:teamId/fees" element={<><TeamFeesRoute /><Back /></>} />
       </Routes>
     </MemoryRouter>
   );
+  const view = render(tree(initialAuth));
+  return { ...view, setViewer: (viewer: AuthState) => view.rerender(tree(viewer)) };
+}
+
+function Back() {
+  const navigate = useNavigate();
+  return <button onClick={() => navigate(-1)}>Test back</button>;
 }
 
 function deferred<T>() {
@@ -473,7 +502,7 @@ describe('Teams empty state', () => {
     expect(await screen.findByRole('heading', { name: '1 team ready' })).toBeTruthy();
     await waitFor(() => {
       expect(homeServiceMocks.loadParentHomeSummary).toHaveBeenCalledWith(auth.user, {
-        force: false,
+        force: true,
         scheduleScope
       });
     });
@@ -709,6 +738,293 @@ describe('Teams single-team navigation', () => {
     cleanup();
   });
 
+  const otherTeam: ParentHomeModel['teams'][number] = { ...singleTeam, teamId: 'team-new', teamName: 'New team with a long name', players: [] };
+  const otherHome = { ...emptyHome, teams: [otherTeam] };
+  const bothHome = { ...emptyHome, teams: [singleTeam, otherTeam] };
+  const refresh = () => screen.getByRole('button', { name: 'Refresh teams' });
+  const choose = (query: string) => fireEvent.click(screen.getByRole('button', { name: query }));
+  const link = (team: ParentHomeModel['teams'][number] = singleTeam) => screen.getByRole('link', { name: `Open ${team.teamName}` });
+  const chooser = (workflow: string) => expect(screen.getByTestId('teams-location')).toHaveTextContent(`/teams?workflow=${workflow}`);
+  const opened = async (workflow: string, team = otherTeam) => {
+    if (workflow === 'fees') expect(await screen.findByTestId('team-fees-route')).toHaveTextContent(`Team fees: ${team.teamId}`);
+    else expect(await screen.findByTestId('team-hub')).toHaveTextContent(`Team hub: ${team.teamId}?tab=roster`);
+  };
+  const workflows = ['fees', 'roster'];
+  const incomplete = 'Could not confirm the full team list. Refresh teams to try again.';
+
+  it.each(workflows.flatMap((workflow) => ['multiple', 'replacement', 'unchanged', 'empty'].map((result) => [workflow, result])))(
+    '%s waits for streamed and fast cards before using a complete %s result', async (workflow, result) => {
+      renderTeamsWithNav();
+      await act(async () => {});
+      const discovery = deferred<ReturnType<typeof makeTeamSummaryBootstrap>>();
+      const enrichment = deferred<ParentHomeModel>();
+      homeServiceMocks.loadParentTeamsSummaryBootstrap.mockReturnValueOnce(discovery.promise);
+      homeServiceMocks.loadParentHomeSummary.mockReturnValueOnce(enrichment.promise);
+      fireEvent.click(refresh());
+      choose(workflow);
+      chooser(workflow);
+      expect(link()).toBeVisible();
+
+      const { onPartial } = homeServiceMocks.loadParentTeamsSummaryBootstrap.mock.lastCall![1];
+      await act(async () => onPartial(singleTeamHome));
+      chooser(workflow);
+      const fast = result === 'empty' ? emptyHome : result === 'replacement' ? otherHome :
+        workflow === 'roster' && result === 'multiple' ? bothHome : singleTeamHome;
+      await act(async () => discovery.resolve(makeTeamSummaryBootstrap(fast)));
+      chooser(workflow);
+      const final = result === 'multiple' ? (workflow === 'roster' ? singleTeamHome : bothHome) : fast;
+      await act(async () => enrichment.resolve(final));
+
+      if (result === 'empty') {
+        expect(screen.getByText('No teams linked yet')).toBeVisible();
+        expect(screen.queryByRole('link', { name: 'Open Solo Bears' })).toBeNull();
+      } else if (result === 'multiple') {
+        const suffix = workflow === 'fees' ? '/fees' : '?tab=roster';
+        expect(link()).toHaveAttribute('href', `/teams/team-solo${suffix}`);
+        expect(link(otherTeam)).toHaveAttribute('href', `/teams/team-new${suffix}`);
+        fireEvent.change(screen.getByLabelText('Filter teams'), { target: { value: 'New team' } });
+        expect(screen.queryByRole('link', { name: 'Open Solo Bears' })).toBeNull();
+        chooser(workflow);
+        fireEvent.click(link(otherTeam));
+        await opened(workflow);
+      } else {
+        await opened(workflow, result === 'unchanged' ? singleTeam : otherTeam);
+        fireEvent.click(screen.getByRole('button', { name: 'Test back' }));
+        expect(screen.getByTestId('teams-location')).toHaveTextContent(/^\/teams$/);
+      }
+    }
+  );
+
+  it.each(['discovery', 'enrichment'])('keeps manual links and blocks workflow switches after %s failure', async (stage) => {
+    renderTeamsWithNav();
+    await act(async () => {});
+    const load = deferred<never>();
+    (stage === 'discovery' ? homeServiceMocks.loadParentTeamsSummaryBootstrap :
+      homeServiceMocks.loadParentHomeSummary).mockReturnValueOnce(load.promise);
+    fireEvent.click(refresh());
+    choose('fees');
+    await act(async () => load.reject(new Error('network error')));
+    if (stage === 'discovery') {
+      const { onPartial } = homeServiceMocks.loadParentTeamsSummaryBootstrap.mock.lastCall![1];
+      await act(async () => onPartial(otherHome));
+      expect(screen.queryByRole('link', { name: `Open ${otherTeam.teamName}` })).toBeNull();
+    }
+    choose('roster');
+    chooser('roster');
+    expect(link()).toHaveAttribute('href', '/teams/team-solo?tab=roster');
+    expect(screen.getByText('Unable to refresh teams while offline. Showing the last loaded teams.')).toBeVisible();
+    homeServiceMocks.loadParentTeamsSummaryBootstrap.mockResolvedValueOnce(makeTeamSummaryBootstrap(otherHome));
+    homeServiceMocks.loadParentHomeSummary.mockResolvedValueOnce(otherHome);
+    fireEvent.click(refresh());
+    await opened('roster');
+  });
+
+  it.each(['scope', 'staff', 'home', 'enrichment'])('does not confirm a partial %s result', async (flag) => {
+    const bootstrap = makeTeamSummaryBootstrap({ ...singleTeamHome, isPartial: flag === 'home' });
+    homeServiceMocks.loadParentTeamsSummaryBootstrap.mockResolvedValueOnce({
+      ...bootstrap,
+      scheduleScope: { ...bootstrap.scheduleScope, isPartial: flag === 'scope', staffTeamsPartial: flag === 'staff' }
+    });
+    homeServiceMocks.loadParentHomeSummary.mockResolvedValueOnce({ ...singleTeamHome, isPartial: flag === 'enrichment' });
+    renderTeamsWithNav('/teams?workflow=fees');
+    expect(await screen.findByText(incomplete)).toBeVisible();
+    chooser('fees');
+    choose('roster');
+    chooser('roster');
+    expect(link()).toHaveAttribute('href', '/teams/team-solo?tab=roster');
+    homeServiceMocks.loadParentTeamsSummaryBootstrap.mockResolvedValueOnce(makeTeamSummaryBootstrap(bothHome));
+    fireEvent.click(refresh());
+    expect(await screen.findByRole('link', { name: `Open ${otherTeam.teamName}` })).toBeVisible();
+    expect(screen.queryByText(incomplete)).toBeNull();
+    chooser('roster');
+    homeServiceMocks.loadParentTeamsSummaryBootstrap.mockResolvedValueOnce(makeTeamSummaryBootstrap(otherHome));
+    homeServiceMocks.loadParentHomeSummary.mockResolvedValueOnce(otherHome);
+    fireEvent.click(refresh());
+    await opened('roster');
+  });
+
+  describe('with the real bootstrap and app cache', () => {
+    const scope = { profile: {}, children: [], staffTeams: [singleTeam] as ParentHomeModel['teams'] };
+    beforeEach(async () => {
+      clearAppDataCache();
+      const service = await vi.importActual<typeof import('../lib/homeService')>('../lib/homeService');
+      homeServiceMocks.loadParentTeamsSummaryBootstrap.mockImplementation(service.loadParentTeamsSummaryBootstrap);
+      homeServiceMocks.loadParentHomeSummary.mockImplementation(service.loadParentHomeSummary);
+      transports.loadParentScheduleScope.mockReset().mockResolvedValue(scope);
+      transports.loadParentSchedule.mockReset().mockResolvedValue({ ...scope, events: [] });
+      transports.loadChatInbox.mockReset().mockResolvedValue({ teams: [] });
+    });
+
+    afterEach(() => {
+      clearAppDataCache();
+      vi.restoreAllMocks();
+    });
+
+    const entries = ['initial', 'resume'].flatMap((entry) => [true, false].map((empty) => ({ entry, empty })));
+    it.each(workflows.flatMap((workflow) => entries.map((options) => ({ workflow, ...options }))))(
+      'waits for fresh $entry discovery for $workflow despite a warm cache (empty: $empty)', async ({ workflow, entry, empty }) => {
+        if (entry === 'resume') {
+          renderTeamsWithNav();
+          await act(async () => {});
+          vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 360_000);
+          fireEvent.click(refresh());
+          await act(async () => {});
+        } else {
+          await homeServiceMocks.loadParentTeamsSummaryBootstrap(auth.user, { force: true });
+        }
+        const calls = transports.loadParentScheduleScope.mock.calls.length;
+        const cached = await homeServiceMocks.loadParentTeamsSummaryBootstrap(auth.user);
+        expect(cached.home.teams[0].teamId).toBe(singleTeam.teamId);
+        expect(transports.loadParentScheduleScope).toHaveBeenCalledTimes(calls);
+        const fresh = deferred<typeof scope>();
+        const details = deferred<typeof scope & { events: never[] }>();
+        transports.loadParentScheduleScope.mockReturnValueOnce(fresh.promise);
+        transports.loadParentSchedule.mockReturnValueOnce(details.promise);
+        if (entry === 'resume') {
+          await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+          choose(workflow);
+        } else renderTeamsWithNav('/teams?workflow=' + workflow);
+        expect(transports.loadParentScheduleScope).toHaveBeenCalledTimes(calls + 1);
+        chooser(workflow);
+        const next = { ...scope, staffTeams: empty ? [] : [otherTeam] };
+        await act(async () => fresh.resolve(next));
+        chooser(workflow);
+        await act(async () => details.resolve({ ...next, events: [] }));
+        if (empty) expect(screen.getByText('No teams linked yet')).toBeVisible();
+        else await opened(workflow);
+      }
+    );
+
+    it.each(['partial', 'rejected'])('keeps %s chat fallback manual until complete discovery', async (failure) => {
+      if (failure === 'partial') transports.loadChatInbox.mockResolvedValueOnce({ teams: [], isPartial: true });
+      else transports.loadChatInbox.mockRejectedValueOnce(new Error('network error'));
+      renderTeamsWithNav('/teams?workflow=roster');
+      expect(await screen.findByText(incomplete)).toBeVisible();
+      expect(screen.getByRole('status')).toHaveTextContent(incomplete);
+      chooser('roster');
+      choose('fees');
+      chooser('fees');
+      expect(link()).toHaveAttribute('href', '/teams/team-solo/fees');
+      if (failure === 'partial') {
+        transports.loadChatInbox.mockResolvedValueOnce({ teams: [{ id: otherTeam.teamId, name: otherTeam.teamName }] });
+      }
+      fireEvent.click(refresh());
+      await act(async () => {});
+      expect(screen.queryByText(incomplete)).toBeNull();
+      if (failure === 'partial') {
+        expect(link(otherTeam)).toBeVisible();
+        expect(link()).toBeVisible();
+      } else await opened('fees', singleTeam);
+    });
+  });
+
+  it.each(['plain', 'selected', 'manual', 'switch'])('honors %s while a refresh is pending', async (action) => {
+    renderTeamsWithNav();
+    await act(async () => {});
+    const discovery = deferred<ReturnType<typeof makeTeamSummaryBootstrap>>();
+    homeServiceMocks.loadParentTeamsSummaryBootstrap.mockReturnValueOnce(discovery.promise);
+    fireEvent.click(refresh());
+    choose('fees');
+    chooser('fees');
+    if (action === 'manual') {
+      fireEvent.click(link());
+      await opened('fees', singleTeam);
+      await act(async () => discovery.resolve(makeTeamSummaryBootstrap(otherHome)));
+      await opened('fees', singleTeam);
+      return;
+    }
+    choose(action === 'switch' ? 'roster' : action);
+    homeServiceMocks.loadParentHomeSummary.mockResolvedValueOnce(otherHome);
+    await act(async () => discovery.resolve(makeTeamSummaryBootstrap(otherHome)));
+    if (action === 'switch') await opened('roster');
+    else expect(link(otherTeam)).toBeVisible();
+  });
+
+  async function resume() {
+    const dateNow = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * 60 * 1000);
+    try {
+      await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+    } finally {
+      dateNow.mockRestore();
+    }
+  }
+
+  it.each(workflows.flatMap((workflow) => [false, true].map((reject) => ({ workflow, reject }))))(
+    'keeps $workflow on the chooser while resume enrichment is pending (reject: $reject)', async ({ workflow, reject }) => {
+      renderTeamsWithNav();
+      await act(async () => {});
+      const live = deferred<ParentHomeModel>();
+      homeServiceMocks.loadParentHomeSummary.mockReturnValueOnce(live.promise);
+      await resume();
+      choose(workflow);
+      chooser(workflow);
+      await act(async () => reject ? live.reject(new Error('network error')) : live.resolve(bothHome));
+      chooser(workflow);
+      if (reject) expect(screen.getByText(/Unable to refresh teams while offline/)).toBeVisible();
+      else expect(link(otherTeam)).toBeVisible();
+      expect(link()).toBeVisible();
+    }
+  );
+
+  it.each([false, true])('retires held enrichment when newer discovery fails (old rejects: %s)', async (reject) => {
+    renderTeamsWithNav();
+    await act(async () => {});
+    const old = deferred<ParentHomeModel>();
+    homeServiceMocks.loadParentHomeSummary.mockReturnValueOnce(old.promise);
+    fireEvent.click(refresh());
+    await act(async () => {});
+    homeServiceMocks.loadParentTeamsSummaryBootstrap.mockRejectedValueOnce(new Error('network error'));
+    await resume();
+    expect(refresh()).toBeEnabled();
+    expect(screen.getByText(/Unable to refresh teams while offline/)).toBeVisible();
+    await act(async () => reject ? old.reject(new Error('old failure')) : old.resolve(otherHome));
+    expect(refresh()).toBeEnabled();
+    expect(screen.getByText(/Unable to refresh teams while offline/)).toBeVisible();
+    choose('fees');
+    chooser('fees');
+    expect(link()).toBeVisible();
+  });
+
+  it.each([
+    { reverse: false, reject: false, late: false },
+    { reverse: true, reject: true, late: false },
+    { reverse: false, reject: true, late: true },
+    { reverse: true, reject: false, late: true }
+  ])('isolates a previous account load: $reverse/$reject/$late', async ({ reverse, reject, late }) => {
+    const second = { ...auth, user: { ...auth.user!, uid: 'second-account' } };
+    const old = deferred<ReturnType<typeof makeTeamSummaryBootstrap>>();
+    const current = deferred<ReturnType<typeof makeTeamSummaryBootstrap>>();
+    const { setViewer } = renderTeamsWithNav('/teams', reverse ? second : auth);
+    await act(async () => {});
+    expect(link()).toBeVisible();
+    homeServiceMocks.loadParentTeamsSummaryBootstrap
+      .mockReturnValueOnce(old.promise)
+      .mockReturnValueOnce(current.promise);
+    fireEvent.click(refresh());
+    const { onPartial } = homeServiceMocks.loadParentTeamsSummaryBootstrap.mock.lastCall![1];
+    setViewer(reverse ? auth : second);
+    const stream = homeServiceMocks.loadParentTeamsSummaryBootstrap.mock.lastCall![1].onPartial;
+    await act(async () => stream(otherHome));
+    expect(link(otherTeam)).toBeVisible();
+    expect(screen.queryByRole('link', { name: 'Open Solo Bears' })).toBeNull();
+    const settleOld = () => act(async () => {
+      onPartial(singleTeamHome);
+      if (reject) old.reject(new Error('old failure'));
+      else old.resolve(makeTeamSummaryBootstrap(singleTeamHome));
+    });
+    if (!late) {
+      choose('selected');
+      await settleOld();
+      expect(screen.queryByRole('link', { name: 'Open Solo Bears' })).toBeNull();
+    }
+    homeServiceMocks.loadParentHomeSummary.mockResolvedValueOnce(otherHome);
+    await act(async () => current.resolve(makeTeamSummaryBootstrap(otherHome)));
+    if (late) await settleOld();
+    expect(link(otherTeam)).toBeVisible();
+    choose('roster');
+    await opened('roster');
+  });
+
   it('keeps the My Teams chooser open when the initial load contains one linked team', async () => {
     renderTeamsWithNav();
 
@@ -764,5 +1080,76 @@ describe('Teams single-team navigation', () => {
     expect(screen.getByText('Choose a team')).toBeTruthy();
     expect(screen.getByRole('link', { name: 'Open Solo Bears' })).toHaveAttribute('href', '/teams/team-solo');
     expect(screen.queryByTestId('team-hub')).toBeNull();
+  });
+
+  it('forces fresh discovery and enrichment on foreground resume and manual Refresh', async () => {
+    renderTeamsWithNav();
+
+    await waitFor(() => {
+      expect(homeServiceMocks.loadParentTeamsSummaryBootstrap).toHaveBeenCalledTimes(1);
+      expect(homeServiceMocks.loadParentHomeSummary).toHaveBeenCalledTimes(1);
+    });
+    expect(homeServiceMocks.loadParentTeamsSummaryBootstrap).toHaveBeenLastCalledWith(
+      auth.user,
+      expect.objectContaining({ force: true })
+    );
+
+    const resumeAt = Date.now() + (6 * 60 * 1000);
+    const dateNow = vi.spyOn(Date, 'now').mockReturnValue(resumeAt);
+    try {
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+    } finally {
+      dateNow.mockRestore();
+    }
+
+    await waitFor(() => {
+      expect(homeServiceMocks.loadParentTeamsSummaryBootstrap).toHaveBeenCalledTimes(2);
+      expect(homeServiceMocks.loadParentHomeSummary).toHaveBeenCalledTimes(2);
+    });
+    expect(homeServiceMocks.loadParentTeamsSummaryBootstrap).toHaveBeenLastCalledWith(
+      auth.user,
+      expect.objectContaining({ force: true })
+    );
+    expect(homeServiceMocks.loadParentHomeSummary).toHaveBeenLastCalledWith(
+      auth.user,
+      expect.objectContaining({ force: true })
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh teams' }));
+
+    await waitFor(() => {
+      expect(homeServiceMocks.loadParentTeamsSummaryBootstrap).toHaveBeenCalledTimes(3);
+      expect(homeServiceMocks.loadParentHomeSummary).toHaveBeenCalledTimes(3);
+    });
+    expect(homeServiceMocks.loadParentTeamsSummaryBootstrap).toHaveBeenLastCalledWith(
+      auth.user,
+      expect.objectContaining({ force: true })
+    );
+    expect(homeServiceMocks.loadParentHomeSummary).toHaveBeenLastCalledWith(
+      auth.user,
+      expect.objectContaining({ force: true })
+    );
+  });
+
+  it('forces fresh discovery when Retry team load is clicked after an initial load failure', async () => {
+    homeServiceMocks.loadParentTeamsSummaryBootstrap
+      .mockRejectedValueOnce(new Error('network error'))
+      .mockResolvedValueOnce(makeTeamSummaryBootstrap(singleTeamHome));
+
+    renderTeamsWithNav();
+
+    const retryButton = await screen.findByRole('button', { name: 'Retry team load' });
+    fireEvent.click(retryButton);
+
+    await waitFor(() => {
+      expect(homeServiceMocks.loadParentTeamsSummaryBootstrap).toHaveBeenCalledTimes(2);
+    });
+    expect(homeServiceMocks.loadParentTeamsSummaryBootstrap).toHaveBeenLastCalledWith(
+      auth.user,
+      expect.objectContaining({ force: true })
+    );
+    expect(await screen.findByRole('link', { name: 'Open Solo Bears' })).toBeTruthy();
   });
 });

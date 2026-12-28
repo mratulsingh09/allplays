@@ -142,7 +142,13 @@
         <div class="text-xs text-slate-600">Clock: <span id="finish-clock">00:00</span></div>
       </div>
 
+      <label for="notes-final" class="block text-sm font-medium">Game Summary</label>
       <textarea id="notes-final" class="w-full px-3 py-2 rounded-lg border border-slate/10 text-sm" rows="3" placeholder="Key moments, rotations, hustle stats..."></textarea>
+      <label class="flex items-start gap-2 text-sm mt-2">
+          <input id="update-report-summary" type="checkbox" aria-describedby="report-summary-hint" class="mt-1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2">
+          <span>Update Match Report summary</span>
+      </label>
+      <p id="report-summary-hint" class="text-xs mt-1">Leave unchecked to keep the latest saved summary. Check with an empty box to clear it.</p>
 
       <div class="grid grid-cols-2 gap-2 text-xs">
         <button id="finish-ai" class="pill px-3 py-2 bg-slate text-white font-semibold">📝 AI Summary</button>
@@ -252,6 +258,6 @@
     </div>
   </div>
 
-  <script type="module" src="js/track-basketball.js?v=443345"></script>
+  <script type="module" src="js/track-basketball.js?v=443349"></script>
 </body>
 </html>

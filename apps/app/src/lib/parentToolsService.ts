@@ -258,6 +258,7 @@ export type TeamMediaFolder = Record<string, any> & {
   itemCount: number;
   items: TeamMediaItem[];
   itemsLoaded?: boolean;
+  itemsComplete?: boolean;
   itemsHasMore?: boolean;
   itemsNextCursor?: any;
 };
@@ -857,7 +858,7 @@ export async function loadTeamMediaForApp(
 
   const itemSets = new Map<string, TeamMediaItem[]>();
   const fallbackCounts = new Map<string, number>();
-  const pageStateByFolderId = new Map<string, { hasMore: boolean; nextCursor: any }>();
+  const pageStateByFolderId = new Map<string, { complete: boolean; hasMore: boolean; nextCursor: any }>();
   await Promise.all(visibleFolders.map(async (folder: any) => {
     const folderId = compactString(folder?.id);
     if (!folderId) return;
@@ -870,13 +871,16 @@ export async function loadTeamMediaForApp(
     const page = await Promise.resolve(getTeamMediaItemsPage(teamId, folderId, {
       pageSize: options.pageSize || 24,
       cursor: options.cursorsByFolderId?.[folderId] || null
-    })).catch(() => ({ items: [], hasMore: false, nextCursor: null }));
+    })).catch(() => null);
     const pageItems = Array.isArray(page?.items) ? page.items : [];
     const items = sortByMediaOrder(pageItems)
       .map(toTeamMediaItem)
       .filter((item: TeamMediaItem) => item.url && isSafeTeamMediaUrl(item.url));
     fallbackCounts.set(folderId, storedCount !== null ? Math.max(storedCount, items.length) : items.length);
     pageStateByFolderId.set(folderId, {
+      // A failed read, unresolved URL or partial page is not evidence of an empty album.
+      complete: Array.isArray(page?.items) && page.hasMore === false && !options.cursorsByFolderId?.[folderId] &&
+        pageItems.length === items.length,
       hasMore: page?.hasMore === true,
       nextCursor: page?.nextCursor || page?.lastDoc || null
     });
@@ -893,6 +897,7 @@ export async function loadTeamMediaForApp(
       itemCount: Number.isFinite(fallbackCount) ? fallbackCount : loadedItems ? loadedItems.length : 0,
       items: loadedItems || [],
       itemsLoaded: Boolean(loadedItems),
+      itemsComplete: pageStateByFolderId.get(folderId)?.complete === true,
       itemsHasMore: pageStateByFolderId.get(folderId)?.hasMore || false,
       itemsNextCursor: pageStateByFolderId.get(folderId)?.nextCursor || null
     };

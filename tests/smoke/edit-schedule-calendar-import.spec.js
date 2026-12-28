@@ -810,6 +810,8 @@ test.describe('edit schedule season record fields', () => {
         }));
 
         await page.goto(`${serverOrigin}/edit-schedule.html#teamId=team-1`, { waitUntil: 'domcontentloaded' });
+        await expect(page.locator('#schedule-list')).toContainText('No events scheduled.');
+        await page.getByRole('button', { name: 'Past Events', exact: true }).click();
         await expect(page.locator('#schedule-list')).toContainText('Tigers');
 
         await expect(page.getByRole('link', { name: 'Recording', exact: true })).toHaveAttribute('href', 'game.html?editReplay=1#teamId=team-1&gameId=game-tournament-1');

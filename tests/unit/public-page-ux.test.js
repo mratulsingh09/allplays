@@ -334,3 +334,91 @@ describe('public pages banner and layout contracts', () => {
     });
 });
 
+
+describe('basketball scoring by period', () => {
+    const stat = (period, value, isOpponent = false, statKey = 'PTS') => ({
+        period, value, isOpponent, statKey, type: 'stat', timestamp: 2000
+    });
+    const plays = [
+        ...[3, 3].map(points => stat('Q1', points)), stat('Q1', 2, true), stat('Q1', 3, true),
+        stat('Q1', 1, false, 'REB'),
+        stat('Q2', 2), stat('Q2', 3), stat('Q2', 2, true), stat('Q2', 1, true),
+        stat('Q3', 3), stat('Q3', 3, true),
+        stat('Q4', 2), stat('Q4', 2), stat('Q4', 2, true), stat('Q4', 1, true)
+    ];
+    const render = (events = plays, options = {}) => renderGameVisualsMarkup({
+        events, teamScore: 18, opponentScore: 14,
+        periodScoring: { teamName: '<Team>', opponentName: 'Other & Team', teamFinal: 18, opponentFinal: 14, ...options }
+    });
+    const table = markup => markup.match(/<table[\s\S]*?<\/table>/)?.[0] ?? '';
+    const rows = markup => [...table(markup).matchAll(/<td[^>]*>(\d+)<\/td>/g)].map(match => +match[1]);
+
+    it('renders exact totals below the chart, with scoped and escaped team labels', () => {
+        const html = render();
+        expect(html.indexOf('Scoring by period')).toBeGreaterThan(html.indexOf('Scoring Progression'));
+        expect(table(html)).toContain('&lt;Team&gt;');
+        expect(table(html)).toContain('Other &amp; Team');
+        expect(table(html).match(/scope="row"/g)).toHaveLength(2);
+        expect(rows(html)).toEqual([6, 5, 3, 4, 18, 5, 3, 3, 3, 14]);
+        expect(table(renderGameVisualsMarkup({ events: plays }))).toBe('');
+    });
+
+    it('counts signed corrections and only evidenced scoreless quarters and overtime', () => {
+        const q2 = { period: ' q2 ', text: 'Period changed: Q1 → Q2' };
+        const ot = { period: 'OT', text: 'Period changed: Q4 → OT' };
+        const events = [stat(' q1 ', 2), stat('Q1', 1, true), q2,
+            stat('Q3', 3), stat('Q3', -1), stat('Q3', 2, true), stat('Q4', 1),
+            stat('Q4', 1, true), ot, stat('OT', 1)];
+        const finals = { teamFinal: 6, opponentFinal: 4 };
+        expect(rows(render(events, finals))).toEqual([2, 0, 2, 1, 1, 6, 1, 0, 2, 1, 0, 4]);
+        expect(rows(render(events.slice(0, -1), { ...finals, teamFinal: 5 })))
+            .toEqual([2, 0, 2, 1, 0, 5, 1, 0, 2, 1, 0, 4]);
+        expect(table(render(events.filter(event => event !== q2), finals))).toBe('');
+        expect(table(render(events.map(event => event === q2 ? { ...q2, text: 'A note' } : event), finals))).toBe('');
+    });
+
+    it('uses only the referenced scoring column, even without a chart, and rejects in-place edits', () => {
+        const baskets = plays.filter(event => event.statKey === 'PTS').map(event => ({ ...event, statKey: 'Baskets' }));
+        const config = { id: 'cfg', scoringColumn: ' baskets ', columns: ['PTS', 'Baskets'], updatedAt: { seconds: 1 } };
+        const options = { configId: ' cfg ', config };
+        expect(render(baskets, options)).not.toContain('Scoring Progression');
+        expect(rows(render(baskets, options))).toEqual([6, 5, 3, 4, 18, 5, 3, 3, 3, 14]);
+        expect(rows(render([...baskets, ...plays], options))).toEqual(rows(render(baskets, options)));
+        expect(table(render(baskets, { ...options, configId: 'missing' }))).toBe('');
+        const alternate = [...baskets, ...plays.map(event => ({
+            ...event, period: event.period === 'Q1' ? 'Q2' : event.period === 'Q2' ? 'Q1' : event.period
+        }))];
+        expect(table(render(alternate, { ...options, config: { ...config, scoringColumn: 'PTS', updatedAt: 2000 } }))).toBe('');
+        expect(table(render([...baskets, { ...plays[0], timestamp: undefined }], options))).toBe('');
+    });
+
+    it.each([undefined, null, '', '  ', false, 14.5, 13])('rejects an invalid or mismatched opponent final (%s)', opponentFinal => {
+        expect(table(render(plays, { opponentFinal }))).toBe('');
+    });
+
+    it('accepts explicit zero, digit strings and the two legacy signed formats', () => {
+        const events = ['+2 PTS', 'PTS +2', '+2 Points', 'GOALS +2'].map((text, index) => ({ text, period: 'Q' + (index + 1) }));
+        expect(rows(render(events, { teamFinal: ' 8 ', opponentFinal: 0 }))).toEqual([2, 2, 2, 2, 8, 0, 0, 0, 0, 0]);
+        events[1].text = '(Opp) PTS +2';
+        expect(rows(render(events, { teamFinal: 6, opponentFinal: '2' }))).toEqual([2, 0, 2, 2, 6, 0, 2, 0, 0, 2]);
+        expect(table(render(plays, { teamFinal: 17 }))).toBe('');
+    });
+
+    it.each([
+        { period: '' }, { period: 'H1' }, { value: null }, { value: 'bad' }, { value: 0 },
+        { value: 1.5 }, { text: 'PTS +2' }, { side: 'opponent' }, { side: 'unknown' },
+        { text: '(Opp) +3 PTS' }, { isOpponent: 'false' }
+    ])('rejects a malformed or ambiguous scoring play (%j)', edit => {
+        expect(table(render([{ ...plays[0], ...edit }, ...plays.slice(1)]))).toBe('');
+    });
+
+    it('rejects empty logs, non-scoring-only logs and a negative period net', () => {
+        const zero = { teamFinal: 0, opponentFinal: 0 };
+        expect(table(render([], zero))).toBe('');
+        expect(table(render(['Q1', 'Q2', 'Q3', 'Q4'].map(period => stat(period, 1, false, 'REB')), zero))).toBe('');
+        expect(table(render([...plays, stat('Q1', -7), stat('Q2', 7)]))).toBe('');
+        expect(table(render([...plays, { period: 'Q1', text: 'PTS +1.5' }]))).toBe('');
+        expect(rows(render([...plays, { type: 'REB', period: 'Q1', value: 2, text: 'PTS +2' }])))
+            .toEqual(rows(render()));
+    });
+});

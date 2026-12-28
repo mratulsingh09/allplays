@@ -25,7 +25,9 @@ days, finishes it, and marks it ready.
 
 The required `owner-only` status fails for any pull request that was not opened by
 the repository owner or the PaulBot App from a branch in this repository. It is
-posted when `pr-fast` starts, and checked again when `pr-fast` ends. PaulBot
+posted when `pr-fast` starts, and checked again when `pr-fast` ends, when a pull
+request closes, and every half hour. A pass is taken back when the pull request
+it was for closes without merging. PaulBot
 never merges a change to `.github/workflows/`; the owner does.
 
 Do not push additional commits after handing a pull request to the landing

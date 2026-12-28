@@ -1,15 +1,16 @@
+import { createFinishSummaryDraft } from './track-finish-summary.js?v=1';
 import { getTeamScorePair } from './season-record.js';
 // Mobile-first basketball tracker, now backed by Firebase like track.html.
-import { getGameDayTeamContext, getGame, getPlayers, getConfigs, updateGame, getMyRsvp, collection, getDocs, deleteDoc, query } from './db.js?v=4433224';
+import { getGameDayTeamContext, getGame, getPlayers, getConfigs, updateGame, getMyRsvp, collection, getDocs, deleteDoc, query } from './db.js?v=4433226';
 import { db } from './firebase.js?v=4433197';
-import { getUrlParams, escapeHtml } from './utils.js?v=443399';
-import { checkAuth } from './auth.js?v=4433228';
-import { writeBatch, runTransaction, doc, setDoc, addDoc } from './firebase.js?v=4433197';
+import { getUrlParams, escapeHtml } from './utils.js?v=443401';
+import { checkAuth } from './auth.js?v=4433230';
+import { writeBatch, runTransaction, serverTimestamp, doc, setDoc, addDoc } from './firebase.js?v=4433197';
 import { getAI, getGenerativeModel, GoogleAIBackend } from './firebase-ai.js?v=1';
 import { getApp } from './vendor/firebase-app.js';
 import { canApplySubstitution, applySubstitution, canApplySubstitutionQueue, canApplyQueuedSubstitution, resolveFinalScoreForCompletion } from './live-tracker-integrity.js?v=5';
 import { resolveFinalScore, resolveSummaryRecipient } from './live-tracker-email.js?v=2';
-import { commitStandardTrackerFinishData, resetStandardTrackerData } from './track-finish.js?v=7';
+import { commitStandardTrackerFinishData, resetStandardTrackerData } from './track-finish.js?v=9';
 import { getLiveStatsEpoch, readLiveStatsForWrite, liveStatsMatchEpoch } from './live-aggregate-stats.js?v=2';
 import { getPrivatePlayerStatIds } from './stat-leaderboards.js?v=4';
 import { hasScorekeepingTeamAccess } from './team-access.js?v=44339';
@@ -131,6 +132,8 @@ const els = {
   clearLog: q('#clear-log-mobile'),
   clearLineup: q('#clear-lineup-mobile')
 };
+
+const finishSummaryDraft = createFinishSummaryDraft(els.notesFinal, q('#update-report-summary'));
 
 function q(sel) { return document.querySelector(sel); }
 
@@ -406,6 +409,7 @@ function revertLogEntry(logEntry) {
 }
 
 function removeLogEntry(index) {
+  if (trackerBusy) return;
   if (isNaN(index) || index < 0 || index >= state.log.length) {
     return;
   }
@@ -463,6 +467,7 @@ function saveHistory(action) {
 }
 
 function undo() {
+  if (trackerBusy) return;
   if (!state.history.length) {
     addLog('Nothing to undo');
     return;
@@ -544,6 +549,9 @@ function renderFinish() {
 }
 
 async function generateAISummary() {
+  const request = finishSummaryDraft.startAI((cancelled) => {
+    if (cancelled) els.aiSummaryOutput.classList.add('hidden');
+  });
   els.aiSummaryText.textContent = 'Generating AI summary…';
   els.aiSummaryOutput.classList.remove('hidden');
 
@@ -614,12 +622,15 @@ Write the match report now:`, excludePlayingTime);
     const result = await model.generateContent(prompt);
     const text = result.response.text();
 
+    if (!request.accept(text)) return;
     els.aiSummaryText.textContent = text;
-    els.notesFinal.value = text;
     addLog('AI summary generated');
   } catch (error) {
+    if (!request.isCurrent()) return;
     console.error('AI summary error:', error);
     els.aiSummaryText.textContent = `Error generating AI summary: ${error.message}`;
+  } finally {
+    request.finish();
   }
 }
 
@@ -699,28 +710,33 @@ function generateEmailRecap() {
 }
 
 async function saveAndComplete() {
-  const rawFinalHome = parseInt(els.homeFinal.value, 10);
-  const rawFinalAway = parseInt(els.awayFinal.value, 10);
-  const requestedHome = Number.isNaN(rawFinalHome) ? state.home : rawFinalHome;
-  const requestedAway = Number.isNaN(rawFinalAway) ? state.away : rawFinalAway;
-  const resolvedFinalScore = resolveFinalScoreForCompletion({
-    requestedHome,
-    requestedAway,
-    liveHome: state.home,
-    liveAway: state.away,
-    log: state.log,
-    scoreLogIsComplete: state.scoreLogIsComplete
-  });
-  let finalHome = resolvedFinalScore.home;
-  let finalAway = resolvedFinalScore.away;
-
-  if (resolvedFinalScore.reconciled && resolvedFinalScore.mismatch) {
-    addLog(`Score reconciled from ${requestedHome}-${requestedAway} to ${resolvedFinalScore.home}-${resolvedFinalScore.away} based on scoring events`);
-  }
-  const summary = els.notesFinal.value.trim();
-  const sendEmail = els.finishSendEmail?.checked;
+  if (trackerBusy || trackerNeedsReload || isFinishing || els.finishSave.disabled) return;
+  setTrackerBusy(true);
+  els.finishSave.disabled = true;
 
   try {
+    const rawFinalHome = parseInt(els.homeFinal.value, 10);
+    const rawFinalAway = parseInt(els.awayFinal.value, 10);
+    const requestedHome = Number.isNaN(rawFinalHome) ? state.home : rawFinalHome;
+    const requestedAway = Number.isNaN(rawFinalAway) ? state.away : rawFinalAway;
+    const resolvedFinalScore = resolveFinalScoreForCompletion({
+      requestedHome,
+      requestedAway,
+      liveHome: state.home,
+      liveAway: state.away,
+      log: state.log,
+      scoreLogIsComplete: state.scoreLogIsComplete
+    });
+    let finalHome = resolvedFinalScore.home;
+    let finalAway = resolvedFinalScore.away;
+
+    if (resolvedFinalScore.reconciled && resolvedFinalScore.mismatch) {
+      addLog(`Score reconciled from ${requestedHome}-${requestedAway} to ${resolvedFinalScore.home}-${resolvedFinalScore.away} based on scoring events`);
+    }
+    const summary = els.notesFinal.value.trim();
+    const submittedSummary = finishSummaryDraft.submit();
+    const sendEmail = els.finishSendEmail?.checked;
+
     const latestGame = await getGame(currentTeamId, currentGameId);
     if (isCancelledGame(latestGame || currentGame)) {
       alert('Cancelled games cannot be completed. Restore or reschedule the game before saving stats.');
@@ -753,6 +769,7 @@ async function saveAndComplete() {
       teamId: currentTeamId,
       gameId: currentGameId,
       currentUserUid: currentUser.uid,
+      serverTimestamp,
       gameLog: state.log,
       players: roster,
       playerStatsByPlayerId: state.stats,
@@ -760,10 +777,11 @@ async function saveAndComplete() {
       statTrackerConfig: currentConfig,
       finalHome,
       finalAway,
-      summary,
+      summary: submittedSummary.summary,
       opponentStats,
       includeTimeMs: true
     });
+    finishSummaryDraft.consume(submittedSummary);
     isFinishing = true;
 
     if (sendEmail) {
@@ -784,6 +802,11 @@ async function saveAndComplete() {
   } catch (error) {
     console.error('Error finishing game:', error);
     alert('Error finishing game: ' + error.message);
+  } finally {
+    if (!isFinishing) {
+      els.finishSave.disabled = false;
+      setTrackerBusy(false);
+    }
   }
 }
 
@@ -834,12 +857,43 @@ function pauseTimer() {
   clearInterval(state.tick);
 }
 
+let trackerBusy = false;
+let trackerNeedsReload = false;
+
+function setTrackerBusy(active) {
+  trackerBusy = active;
+  q('main').inert = active;
+  els.subModal.inert = active;
+}
+
+function applyFreshStart() {
+  finishSummaryDraft.reset();
+  state.opp.forEach(opp => { opp.stats = statDefaults(currentConfig.columns); });
+  state.stats = Object.fromEntries(roster.map(({ id }) => [id, statDefaults(currentConfig.columns)]));
+  Object.assign(state, {
+    clock: 0, home: 0, away: 0, log: [], subs: [], history: [], subQueue: [], scoreLogIsComplete: true
+  });
+  closeSubModal();
+  setSubMode('quick');
+  renderQueue();
+  updateSubsButton();
+  els.finishSendEmail.checked = false;
+  els.aiSummaryOutput.classList.add('hidden');
+  els.emailOutput.classList.add('hidden');
+  renderFinish();
+  renderAll();
+}
+
 async function startStop() {
+  if (trackerBusy || trackerNeedsReload) return;
   if (state.running) {
     pauseTimer();
-  } else {
+    return;
+  }
+  setTrackerBusy(true);
+  try {
     // If no local activity yet, check for existing tracked data and offer to clear
-    const hasLocalActivity = state.clock > 0 || state.home > 0 || state.away > 0 || (state.log && state.log.length > 0);
+    const hasLocalActivity = state.clock > 0 || state.home > 0 || state.away > 0 || state.log.length > 0;
     if (!hasLocalActivity && currentTeamId && currentGameId) {
       const eventsSnap = await getDocs(collection(db, `teams/${currentTeamId}/games/${currentGameId}/events`));
       if (eventsSnap.size > 0) {
@@ -849,7 +903,7 @@ async function startStop() {
         const resetPatch = await resetStandardTrackerData({ db, runTransaction, doc, collection, getDocs,
           teamId: currentTeamId, gameId: currentGameId, expectedEpoch: getLiveStatsEpoch(currentGame) });
         Object.assign(currentGame, resetPatch);
-
+        applyFreshStart();
       }
     }
 
@@ -859,6 +913,11 @@ async function startStop() {
     els.startStop.classList.add('bg-red-600', 'border-red-700');
     state.lastTick = performance.now();
     state.tick = setInterval(tick, 500);
+  } catch (error) {
+    trackerNeedsReload = true;
+    alert('Error resetting game: ' + error.message + ' Reload before trying again.');
+  } finally {
+    setTrackerBusy(false);
   }
 }
 
@@ -898,6 +957,7 @@ function setPeriod(p) {
 }
 
 function addStat(id, key, delta) {
+  if (trackerBusy) return;
   // Prevent stat tracking before game starts
   if (!state.running && state.clock === 0) {
     alert('Please start the game timer before recording stats.');
@@ -918,6 +978,7 @@ function addStat(id, key, delta) {
 }
 
 function addOppStat(id, key, delta) {
+  if (trackerBusy) return;
   const opp = state.opp.find(o => o.id === id);
   if (!opp) return;
   if (!state.running && state.clock === 0) {
@@ -1424,6 +1485,7 @@ async function init() {
     window.location.href = 'dashboard.html';
     return;
   }
+  if (currentTeamId !== teamId || currentGameId !== gameId) finishSummaryDraft.reset();
   currentTeamId = teamId;
   currentGameId = gameId;
 

@@ -139,6 +139,7 @@ describe('parent dashboard rideshare controls', () => {
             selectedRideChildByOffer,
             requestRideSpot,
             cancelRideRequest: vi.fn(),
+            captureAccount: () => () => true,
             refreshRideshareForEvent,
             renderScheduleFromControls,
             rerenderActiveDayModal,
@@ -159,10 +160,11 @@ describe('parent dashboard rideshare controls', () => {
 
         expect(requestRideSpot).toHaveBeenCalledWith('team-1', 'offer-game-1', 'offer-1', {
             childId: 'child-b',
-            childName: 'Child B'
+            childName: 'Child B',
+            active: expect.any(Function)
         });
         expect(selectedRideChildByOffer.get('team-1::event-1::offer-1')).toBe('child-b');
-        expect(refreshRideshareForEvent).toHaveBeenCalledWith('team-1', 'event-1', '');
+        expect(refreshRideshareForEvent).toHaveBeenCalledWith('team-1', 'event-1', '', expect.any(Function));
         expect(renderScheduleFromControls).toHaveBeenCalledTimes(1);
         expect(rerenderActiveDayModal).toHaveBeenCalledTimes(1);
     });
@@ -179,6 +181,7 @@ describe('parent dashboard rideshare controls', () => {
             selectedRideChildByOffer: new Map(),
             requestRideSpot: vi.fn(),
             cancelRideRequest,
+            captureAccount: () => () => true,
             refreshRideshareForEvent,
             renderScheduleFromControls,
             rerenderActiveDayModal,
@@ -186,10 +189,10 @@ describe('parent dashboard rideshare controls', () => {
             consoleRef: { error: vi.fn() }
         });
 
-        await handlers.cancelMyRideRequest('team-1', 'event-1', 'legacy-1', 'offer-game-1', 'offer-1', 'req-1');
+        await handlers.cancelMyRideRequest('team-1', 'event-1', 'legacy-1', 'offer-game-1', 'offer-1', 'req-1', { active: expect.any(Function) });
 
-        expect(cancelRideRequest).toHaveBeenCalledWith('team-1', 'offer-game-1', 'offer-1', 'req-1');
-        expect(refreshRideshareForEvent).toHaveBeenCalledWith('team-1', 'event-1', 'legacy-1');
+        expect(cancelRideRequest).toHaveBeenCalledWith('team-1', 'offer-game-1', 'offer-1', 'req-1', { active: expect.any(Function) });
+        expect(refreshRideshareForEvent).toHaveBeenCalledWith('team-1', 'event-1', 'legacy-1', expect.any(Function));
         expect(renderScheduleFromControls).toHaveBeenCalledTimes(1);
         expect(rerenderActiveDayModal).toHaveBeenCalledTimes(1);
     });

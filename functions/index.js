@@ -24,6 +24,7 @@ const {
 } = require('./team-discovery-core.cjs');
 const { createInMemoryRateLimiter, getRequestIp } = require('./rate-limit.cjs');
 const { hasTeamAdminAccess } = require('./team-admin-access-core.cjs');
+const { createFinalGameCorrection } = require('./final-game-correction.cjs');
 const checkPublicOpportunityBrowseRateLimit = createInMemoryRateLimiter({
   windowMs: 60_000,
   maxRequests: 120,
@@ -367,6 +368,9 @@ const {
   isAcceptedHouseholdAccessCode
 } = require('./household-access-core.cjs');
 const {
+  createCreateHouseholdInviteHandler
+} = require('./household-invite-creation-core.cjs');
+const {
   createSendFriendRequestHandler
 } = require('./friend-request-core.cjs');
 const {
@@ -491,6 +495,12 @@ const {
   getEventTitle,
   formatScheduleUpdateDate
 } = require('./schedule-notification-utils.cjs');
+const {
+  detectGameNotificationCategory,
+  normalizeScheduleStatus,
+  toNumericScore,
+  valuesDiffer
+} = require('./game-notification-core.cjs');
 const {
   normalizeOpenOfficiatingSlotClaimInput,
   normalizeOfficiatingAssignmentResponseInput,
@@ -709,6 +719,19 @@ const assertSensitiveEmailVerified = createVerifiedEmailSensitiveActionGuard({
     functions.config()?.security?.verified_email_mode ||
     'observe'
 });
+// Activation is a separate rollout after client and history checks.
+const FINAL_GAME_CORRECTIONS_ENABLED = false;
+const finalGameCorrection = createFinalGameCorrection({
+  enabled: FINAL_GAME_CORRECTIONS_ENABLED,
+  getSigningKey: () => process.env.FINAL_GAME_CORRECTION_SIGNING_KEY,
+  getAuth: () => admin.auth(),
+  firestore,
+  HttpsError: functions.https.HttpsError,
+  assertSensitiveEmailVerified
+});
+exports.beginFinalGameCorrection = functions.https.onCall(finalGameCorrection.begin);
+exports.saveFinalGameCorrection = functions.https.onCall(finalGameCorrection.save);
+
 const createNativeWebAuthToken = createNativeWebAuthTokenHandler({
   getAuth: () => admin.auth(),
   HttpsError: functions.https.HttpsError
@@ -5602,6 +5625,17 @@ exports.redeemHouseholdInvite = functions.https.onCall(async (data, context) => 
   });
 
   return responsePayload;
+});
+
+const handleCreateHouseholdInvite = createCreateHouseholdInviteHandler({
+  firestore,
+  HttpsError: functions.https.HttpsError,
+  assertEmailVerified: assertSensitiveEmailVerified,
+  Timestamp: admin.firestore.Timestamp
+});
+
+exports.createHouseholdInvite = functions.https.onCall(async (data, context) => {
+  return handleCreateHouseholdInvite(data, context);
 });
 
 const handleSendFriendRequest = createSendFriendRequestHandler({
@@ -11628,62 +11662,6 @@ exports.syncTeamNotificationTargetsOnDeviceWrite = functions
     return null;
   });
 
-function toNumericScore(value) {
-  const num = Number(value);
-  return Number.isFinite(num) ? num : 0;
-}
-
-function normalizeComparableValue(value) {
-  if (value == null) {
-    return null;
-  }
-
-  if (typeof value?.toMillis === 'function') {
-    const millis = value.toMillis();
-    if (Number.isFinite(millis)) {
-      return { __type: 'timestamp', value: millis };
-    }
-  }
-
-  if (value instanceof Date) {
-    return { __type: 'date', value: value.getTime() };
-  }
-
-  if (Array.isArray(value)) {
-    return value.map((entry) => normalizeComparableValue(entry));
-  }
-
-  if (typeof value === 'object') {
-    return Object.keys(value)
-      .sort()
-      .reduce((normalized, key) => {
-        normalized[key] = normalizeComparableValue(value[key]);
-        return normalized;
-      }, {});
-  }
-
-  return value;
-}
-
-function valuesDiffer(beforeValue, afterValue) {
-  return JSON.stringify(normalizeComparableValue(beforeValue)) !== JSON.stringify(normalizeComparableValue(afterValue));
-}
-
-function detectGameNotificationCategory(beforeGame, afterGame) {
-  const beforeHome = toNumericScore(beforeGame?.homeScore);
-  const beforeAway = toNumericScore(beforeGame?.awayScore);
-  const afterHome = toNumericScore(afterGame?.homeScore);
-  const afterAway = toNumericScore(afterGame?.awayScore);
-  if (beforeHome !== afterHome || beforeAway !== afterAway) {
-    return 'liveScore';
-  }
-
-  const scheduleFields = ['date', 'location', 'status', 'opponent', 'title'];
-  const scheduleChanged = scheduleFields.some((field) => valuesDiffer(beforeGame?.[field] ?? null, afterGame?.[field] ?? null));
-
-  return scheduleChanged ? 'schedule' : null;
-}
-
 function buildStaffFeeNotificationDestination({ teamId, batchId = null, recipientId = null }) {
   const encodedTeamId = encodeURIComponent(teamId);
   const encodedBatchId = batchId ? encodeURIComponent(batchId) : '';
@@ -15034,10 +15012,6 @@ exports.markAllNotificationInboxRead = functions.https.onCall(async (_data, cont
 
   return { status: 'success', updatedCount: unreadSnap.size };
 });
-
-function normalizeScheduleStatus(value) {
-  return String(value || '').trim().toLowerCase();
-}
 
 function truncateNotificationBody(text, maxLength = 120) {
   const normalized = String(text || '').replace(/\s+/g, ' ').trim();

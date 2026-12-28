@@ -128,7 +128,7 @@ describe('notification delivery metadata', () => {
         );
         const secondSendPath = functionsSource.slice(
             functionsSource.indexOf('async function sendDirectTargetsNotification'),
-            functionsSource.indexOf('function normalizeScheduleStatus')
+            functionsSource.indexOf('function truncateNotificationBody')
         );
 
         expect(WEB_PUSH_NOTIFICATION_ASSETS).toEqual({
