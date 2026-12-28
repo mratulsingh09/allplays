@@ -15,7 +15,7 @@ describe('player profile cache delivery', () => {
             'live-tracker.html': 'js/live-tracker.js?v=443351',
             'team-fees.html': 'js/team-fees-admin.js?v=443389',
             'team-media.html': 'js/team-media.js?v=44557',
-            'track-basketball.html': 'js/track-basketball.js?v=443347',
+            'track-basketball.html': 'js/track-basketball.js?v=443348',
             'tracking-items.html': 'js/tracking-items-admin.js?v=443387'
         };
 

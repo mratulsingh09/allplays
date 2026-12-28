@@ -94,7 +94,7 @@
 <body class="bg-gray-50 text-gray-900">
     <div id="header-container"></div>
 
-    <div class="p-2">
+    <div id="standard-tracker" class="p-2">
         <!-- Game Tracking Header -->
         <div class="bg-blue-600 text-white p-3 rounded-lg mb-3 shadow-md">
             <div class="flex justify-between items-center gap-2 mb-2">
@@ -699,10 +699,12 @@
         }
 
         window.updatePlayerNote = function (playerId, note) {
+            if (trackerBusy) return;
             gameState.playerNotes[playerId] = note;
         };
 
         window.logPlayerNote = function (playerId) {
+            if (trackerBusy) return;
             const player = players.find(p => p.id === playerId);
             const notes = gameState.playerNotes[playerId];
             if (notes && notes.trim()) {
@@ -711,6 +713,7 @@
         };
 
         window.updateOpponentName = function (oppId, name) {
+            if (trackerBusy) return;
             const opp = opponentPlayers.find(o => o.id === oppId);
             if (opp) opp.name = name;
             if (gameState.opponentStats[oppId]) {
@@ -719,11 +722,13 @@
         };
 
         window.updateOpponentNote = function (oppId, note) {
+            if (trackerBusy) return;
             const opp = opponentPlayers.find(o => o.id === oppId);
             if (opp) opp.notes = note;
         };
 
         window.logOpponentNote = function (oppId) {
+            if (trackerBusy) return;
             const opp = opponentPlayers.find(o => o.id === oppId);
             const notes = opp.notes;
             if (notes && notes.trim()) {
@@ -733,6 +738,7 @@
         };
 
         window.incrementStat = async function (playerId, statKey, value, isOpponent) {
+            if (trackerBusy) return;
             // Prevent stat tracking before game starts
             if (!gameState.isRunning && gameState.elapsed === 0) {
                 alert('Please start the game timer before recording stats.');
@@ -791,6 +797,7 @@
         };
 
         window.decrementStat = async function (playerId, statKey, isOpponent) {
+            if (trackerBusy) return;
             const statEl = document.getElementById(`stat-${playerId}-${statKey}`);
             const currentVal = parseInt(statEl.textContent);
             if (currentVal === 0) return;
@@ -834,6 +841,7 @@
 
         // Add opponent player
         document.getElementById('addOpponentBtn').addEventListener('click', () => {
+            if (trackerBusy) return;
             const newOpp = {
                 id: 'opp' + Date.now(),
                 name: '',
@@ -847,34 +855,66 @@
             renderOpponentTable();
         });
 
-        // Timer functions
+        let trackerBusy = false;
+        let trackerNeedsReload = false;
+
+        function setTrackerBusy(active) {
+            trackerBusy = active;
+            document.getElementById('standard-tracker').inert = active;
+        }
+
+        async function clearTrackedGame() {
+            const resetPatch = await resetStandardTrackerData({ db, runTransaction, doc, collection, getDocs,
+                teamId: currentTeamId, gameId: currentGameId, expectedEpoch: getLiveStatsEpoch(currentGame) });
+            Object.assign(currentGame, resetPatch);
+            finishSummaryDraft.reset();
+            gameState.startTime = null;
+            gameState.elapsed = 0;
+            gameState.isRunning = false;
+            gameState.gameLog = [];
+            gameState.playerStats = {};
+            gameState.playerParticipationByPlayerId = {};
+            const zeroCounts = Object.fromEntries(currentConfig.columns.map(col => [col.toLowerCase(), 0]));
+            gameState.opponentStats = Object.fromEntries(opponentPlayers.map(({ id, name }) => [id, {
+                ...zeroCounts, name, number: gameState.opponentStats[id]?.number ?? ''
+            }]));
+            homeScore = 0;
+            awayScore = 0;
+
+            document.getElementById('startBtn').disabled = false;
+            document.getElementById('stopBtn').disabled = true;
+            document.querySelectorAll('[id^="stat-"]').forEach(el => { el.textContent = '0'; });
+
+            updateScoreDisplay();
+            renderGameLog();
+            updateTimer();
+            document.getElementById('finalHomeScore').value = 0;
+            document.getElementById('finalAwayScore').value = 0;
+            document.getElementById('sendEmailCheckbox').checked = false;
+            if (!modal.classList.contains('hidden')) updateEmailPreview();
+        }
+
+        function showResetError(error) {
+            // Cleanup can fail after the new epoch was published. Never retry from this tab.
+            trackerNeedsReload = true;
+            alert('Error resetting game: ' + error.message + ' Reload before trying again.');
+        }
+
         async function startTimer() {
-            if (!gameState.isRunning) {
-                // Only consider clearing DB if we have no local activity yet
-                const hasLocalActivity = gameState.elapsed > 0 ||
-                    homeScore > 0 ||
-                    awayScore > 0 ||
-                    (gameState.gameLog && gameState.gameLog.length > 0);
+            if (trackerBusy || trackerNeedsReload || gameState.isRunning) return;
+            setTrackerBusy(true);
+            try {
+                const hasLocalActivity = gameState.elapsed > 0 || homeScore > 0 ||
+                    awayScore > 0 || gameState.gameLog.length > 0;
 
                 if (!hasLocalActivity) {
                     const eventsSnap = await getDocs(collection(db, `teams/${currentTeamId}/games/${currentGameId}/events`));
-
                     if (eventsSnap.size > 0) {
                         const msg = currentGame?.status === 'completed'
                             ? `This game was previously finished and has ${eventsSnap.size} event(s). Starting will clear that data. Continue?`
                             : `This game already has ${eventsSnap.size} tracked event(s). Starting fresh will clear them. Continue?`;
-
-                        const confirmClear = confirm(msg);
-                        if (!confirmClear) {
-                            return; // User cancelled
-                        }
-
-                        const resetPatch = await resetStandardTrackerData({ db, runTransaction, doc, collection, getDocs,
-                            teamId: currentTeamId, gameId: currentGameId, expectedEpoch: getLiveStatsEpoch(currentGame) });
-                        Object.assign(currentGame, resetPatch);
-                        finishSummaryDraft.reset();
-
-                        console.log('Cleared existing data. Starting fresh...');
+                        if (!confirm(msg)) return;
+                        await clearTrackedGame();
                     }
                 }
 
@@ -884,11 +924,15 @@
                 document.getElementById('stopBtn').disabled = false;
                 addLogEntry('Game started');
                 addLogEntry(`Period: ${gameState.currentPeriod}`);
+            } catch (error) {
+                showResetError(error);
+            } finally {
+                setTrackerBusy(false);
             }
         }
 
         function stopTimer() {
-            if (gameState.isRunning) {
+            if (!trackerBusy && gameState.isRunning) {
                 gameState.isRunning = false;
                 document.getElementById('startBtn').disabled = false;
                 document.getElementById('stopBtn').disabled = true;
@@ -897,44 +941,26 @@
         }
 
         async function resetTimer() {
-            if (confirm('Reset timer and clear all stats? This will also clear saved stats in the database.')) {
-                try {
-                    const resetPatch = await resetStandardTrackerData({ db, runTransaction, doc, collection, getDocs,
-                        teamId: currentTeamId, gameId: currentGameId, expectedEpoch: getLiveStatsEpoch(currentGame) });
-                    Object.assign(currentGame, resetPatch);
-                    finishSummaryDraft.reset();
-                } catch (error) {
-                    alert('Error resetting game: ' + error.message);
-                    return;
-                }
-                gameState.startTime = null;
-                gameState.elapsed = 0;
-                gameState.isRunning = false;
-                gameState.gameLog = [];
-                gameState.playerStats = {}; // Clear in-memory player stats
-                gameState.playerParticipationByPlayerId = {};
-                homeScore = 0;
-                awayScore = 0;
-
-                document.getElementById('startBtn').disabled = false;
-                document.getElementById('stopBtn').disabled = true;
-
-                document.querySelectorAll('[id^="stat-"]').forEach(el => {
-                    el.textContent = '0';
-                });
-
-                updateScoreDisplay();
-                renderGameLog();
-                updateTimer();
+            if (trackerBusy || trackerNeedsReload ||
+                !confirm('Reset timer and clear all stats? This will also clear saved stats in the database.')) return;
+            setTrackerBusy(true);
+            try {
+                await clearTrackedGame();
+            } catch (error) {
+                showResetError(error);
+            } finally {
+                setTrackerBusy(false);
             }
         }
 
         async function cancelGame() {
+            if (trackerBusy || trackerNeedsReload) return;
             const confirmMsg = 'Are you sure you want to cancel this game? All tracked data will be permanently deleted.';
             if (!confirm(confirmMsg)) {
                 return;
             }
 
+            setTrackerBusy(true);
             try {
                 // Delete all events
                 const eventsSnap = await getDocs(collection(db, `teams/${currentTeamId}/games/${currentGameId}/events`));
@@ -966,6 +992,8 @@
             } catch (error) {
                 console.error('Error cancelling game:', error);
                 alert('Error cancelling game: ' + error.message);
+            } finally {
+                setTrackerBusy(false);
             }
         }
 
@@ -1020,6 +1048,7 @@
         }
 
         window.undoLogEntry = function (index) {
+            if (trackerBusy) return;
             const entry = gameState.gameLog[index];
 
             // Only undo stat changes, not notes
@@ -1276,6 +1305,7 @@ Write the match report now:`;
 
         function setFinishSubmissionActive(active) {
             finishSubmissionActive = active;
+            setTrackerBusy(active);
             saveFinishBtn.disabled = active;
             cancelBtn.disabled = active;
         }
@@ -1290,7 +1320,7 @@ Write the match report now:`;
         });
 
         finishBtn.addEventListener('click', () => {
-            if (finishSubmissionActive) return;
+            if (trackerBusy || trackerNeedsReload || finishSubmissionActive) return;
             document.getElementById('sendEmailCheckbox').checked = false;
             document.getElementById('finalHomeScore').value = homeScore;
             document.getElementById('finalAwayScore').value = awayScore;
@@ -1321,13 +1351,13 @@ Write the match report now:`;
         }
 
         cancelBtn.addEventListener('click', () => {
-            if (finishSubmissionActive) return;
+            if (trackerBusy || finishSubmissionActive) return;
             modal.classList.add('hidden');
         });
 
         finishForm.addEventListener('submit', async (e) => {
             e.preventDefault();
-            if (finishSubmissionActive) return;
+            if (trackerBusy || trackerNeedsReload || finishSubmissionActive) return;
             const finalHome = parseInt(document.getElementById('finalHomeScore').value);
             const finalAway = parseInt(document.getElementById('finalAwayScore').value);
             const summary = document.getElementById('gameSummary').value;

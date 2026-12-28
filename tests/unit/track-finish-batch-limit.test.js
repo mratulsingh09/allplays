@@ -685,6 +685,9 @@ describe('standard tracker finish batch limits', () => {
             generateEmailBody: vi.fn(() => 'Email body'),
             getGame: vi.fn().mockResolvedValue({ status: 'scheduled' }),
             isCancelledGame: vi.fn(() => false),
+            trackerBusy: false,
+            trackerNeedsReload: false,
+            setTrackerBusy: vi.fn(),
             isFinishing: false,
             parseInt,
             resolveFinalScoreForCompletion: vi.fn(({ requestedHome, requestedAway }) => ({
@@ -780,6 +783,7 @@ async function setupFinishDialog({ notificationEmail = 'team@example.test', summ
         'finish-modal': { classList: { add: classes.add.bind(classes), remove: classes.delete.bind(classes) } },
         'finish-btn': element(),
         'cancel-finish': cancelButton,
+        'standard-tracker': element(),
         'finish-form': element({ querySelector: () => saveButton }),
         finalHomeScore: element(),
         finalAwayScore: element(),
@@ -802,6 +806,8 @@ async function setupFinishDialog({ notificationEmail = 'team@example.test', summ
     const start = source.indexOf('// Finish Game Logic');
     const end = source.indexOf("document.getElementById('startBtn').addEventListener", start);
     const { manualEmail, isFinishing } = await runBodyWithContext(`
+        let trackerBusy = false, trackerNeedsReload = false;
+        ${source.slice(source.indexOf('        function setTrackerBusy('), source.indexOf('        async function clearTrackedGame('))}
         let isFinishing = false;
         const finishSummaryDraft = createFinishSummaryDraft(
             document.getElementById('gameSummary'), document.getElementById('update-report-summary'));

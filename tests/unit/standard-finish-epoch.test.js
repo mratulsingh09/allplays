@@ -1,8 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { commitStandardTrackerFinishData, resetStandardTrackerData } from '../../js/track-finish.js';
+import { createFinishSummaryDraft } from '../../js/track-finish-summary.js';
 import { persistLiveEpochWrites, resetLiveTrackerData } from '../../js/live-aggregate-persistence.js';
-import { applyLiveAggregateTotals, readLiveStatsForWrite, liveStatsMetadata } from '../../js/live-aggregate-stats.js';
+import { applyLiveAggregateTotals, getLiveStatsEpoch, readLiveStatsForWrite, liveStatsMetadata } from '../../js/live-aggregate-stats.js';
 
 const gamePath = 'teams/t/games/g';
 const playerPath = `${gamePath}/aggregatedStats/p`;
@@ -317,4 +318,241 @@ describe('standard/Beta reset publication', () => {
         expect(resetCall).toBeGreaterThan(0);
         expect(source.indexOf('Object.assign(currentGame, resetPatch)', resetCall)).toBeGreaterThan(resetCall);
     });
+});
+
+// Run the shipped handlers against the same synthetic store as the epoch tests.
+function trackerFixture(beta, { existing = true, confirmClear = true, before, opponentStats = {
+    opp1: { name: 'Opponent A', number: '7', shots: 2, retired: 9, ...(beta ? { fouls: 3 } : {}) },
+    opp2: { name: 'Opponent B', number: '12', shots: 4 }
+} } = {}) {
+    const f = fixture({ before, game: { status: 'completed', liveResetAt: 1000, opponentStats } });
+    const game = structuredClone(f.documents.get(gamePath));
+    if (existing) {
+        f.documents.set(`${gamePath}/events/old`, {});
+        f.documents.set(playerPath, { stats: { shots: 5 }, ...liveStatsMetadata(game) });
+        f.documents.set(privatePlayerPath, { stats: { effort: 3 }, ...liveStatsMetadata(game) });
+    }
+    const source = readFileSync(new URL(beta ? '../../js/track-basketball.js' : '../../track.html', import.meta.url), 'utf8');
+    const slice = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+    const nodes = {};
+    const node = (key) => nodes[key] ??= {
+        textContent: '0', value: '0', disabled: false, inert: false,
+        classList: { add() {}, remove() {}, contains: () => true },
+        addEventListener(event, fn) { this[event] = fn; }
+    };
+    const playerStats = { p: { shots: 5, time: 72000 } };
+    const standard = { elapsed: 0, playerStats, opponentStats: structuredClone(opponentStats),
+        playerParticipationByPlayerId: { p: ['Q1'] }, gameLog: [] };
+    const basketball = { clock: 0, stats: playerStats, home: 0, away: 0, log: [], subs: ['old'],
+        onCourt: ['p'], history: ['old'], subQueue: ['old'], pendingOut: 'p', pendingIn: 'q',
+        opp: Object.entries(opponentStats).map(([id, { name, number, ...stats }]) => ({ id, name, number, stats }))
+    };
+    const alerts = [];
+    const getDocs = async ({ path }) => {
+        const docs = [...f.documents.keys()].filter(key => key.startsWith(path + '/')).map(path => ({ ref: { path } }));
+        return { docs, size: docs.length };
+    };
+    const io = { getDocs, getGame: async () => f.documents.get(gamePath) };
+    const context = {
+        ...f.payload, currentTeamId: 't', currentGameId: 'g', currentUser: { uid: 'coach' },
+        currentGame: game, currentConfig: { columns: ['SHOTS'] }, roster: f.payload.players,
+        collection: (_db, path) => ({ path }), getDocs: ref => io.getDocs(ref), getGame: () => io.getGame(),
+        getLiveStatsEpoch, resetStandardTrackerData, commitStandardTrackerFinishData,
+        isCancelledGame: () => false, confirm: () => confirmClear, alert: message => alerts.push(message),
+        document: { getElementById: node, querySelector: node, querySelectorAll: () => [] },
+        q: node, els: new Proxy({}, { get: (_, key) => node(key) }),
+        gameState: standard, state: basketball, opponentPlayers: basketball.opp.map(({ id, name }) => ({ id, name })),
+        finishSummaryDraft: createFinishSummaryDraft(node(beta ? 'notesFinal' : 'gameSummary'), node('summaryCheck')),
+        deleteDoc: () => { throw new Error('Unexpected Cancel'); }, window: { location: {} }, renderOpponentTable() {}, renderGameLog() {}, renderAll() {}, renderFinish() {},
+        updateScoreDisplay() {}, updateTimer() {}, renderQueue() {}, updateSubsButton() {}, setSubMode() {},
+        closeSubModal() { basketball.pendingIn = basketball.pendingOut = null; },
+        isScoringStatKey: () => false,
+        addLogEntry: (text, undoData) => standard.gameLog.unshift({ text, undoData }), setInterval: () => 0, tick() {},
+        pauseTimer() { basketball.running = false; }, updateEmailPreview() {},
+        resolveFinalScoreForCompletion: ({ requestedHome, requestedAway }) => ({ home: requestedHome, away: requestedAway })
+    };
+    const code = beta
+        ? slice('function statDefaults(', 'let subSequence') +
+          slice('let trackerBusy', 'function tick()') +
+          slice('async function saveAndComplete()', 'function copyEmailToClipboard') +
+          'return { start: startStop, pause: startStop, finish: saveAndComplete };'
+        : slice('window.updateOpponentName =', 'let trackerBusy') +
+          slice('let trackerBusy', 'function updateTimer()') +
+          slice('window.undoLogEntry =', 'function generateEmailBody(') +
+          slice("finishForm.addEventListener('submit'", "document.getElementById('startBtn').addEventListener") +
+          'return { start: startTimer, pause: stopTimer, reset: resetTimer, cancel: cancelGame, edit: window.updateOpponentName, shot: window.incrementStat, undo: window.undoLogEntry, finish: () => finishForm.submit({ preventDefault() {} }) };';
+    const handlers = new Function(...Object.keys(context), `
+        let homeScore = 0, awayScore = 0, isFinishing = false, finishSubmissionActive = false;
+        const finishForm = document.getElementById('finish-form'), modal = document.getElementById('finish-modal');
+        function setFinishSubmissionActive(active) { finishSubmissionActive = active; setTrackerBusy(active); }
+        ${code}
+    `)(...Object.values(context));
+    return { ...f, ...handlers, game, standard, basketball, alerts, io, node, draft: context.finishSummaryDraft };
+}
+
+describe('tracker clear and same-tab completion', () => {
+    it.each(['reset', 'standard', 'beta'])('%s saves only the new baseline, including editable opponent identities', async mode => {
+        const f = trackerFixture(mode === 'beta');
+        const lateSummary = f.draft.startAI(() => {});
+        f.node(mode === 'beta' ? 'notesFinal' : 'gameSummary').value = 'Old draft';
+        await (mode === 'reset' ? f.reset() : f.start());
+        if (mode === 'reset') await f.start();
+        expect(lateSummary.accept('Old AI result')).toBe(false);
+        expect(f.node(mode === 'beta' ? 'notesFinal' : 'gameSummary').value).toBe('');
+        await f.finish();
+
+        expect(f.documents.get(gamePath).opponentStats).toEqual({
+            opp1: { name: 'Opponent A', number: '7', shots: 0, ...(mode === 'beta' ? { fouls: 0 } : {}) },
+            opp2: { name: 'Opponent B', number: '12', shots: 0, ...(mode === 'beta' ? { fouls: 0 } : {}) }
+        });
+        expect(f.documents.has(privatePlayerPath)).toBe(false);
+        expect(f.documents.get(playerPath)?.stats.shots || 0).toBe(0);
+        if (mode === 'beta') {
+            expect(f.documents.get(playerPath).timeMs).toBe(0);
+            expect(f.basketball).toMatchObject({ onCourt: ['p'], history: [], subs: [], subQueue: [],
+                pendingIn: null, pendingOut: null, scoreLogIsComplete: true });
+        }
+    });
+});
+
+describe.each(['standard', 'beta'])('%s tracker operations', mode => {
+    const beta = mode === 'beta';
+    const create = options => trackerFixture(beta, options);
+    const running = f => beta ? f.basketball.running : f.standard.isRunning;
+    const controls = f => f.node(beta ? 'main' : 'standard-tracker');
+
+    it.each(['ordinary', 'declined', 'reopened'])('preserves saved totals on %s completion', async scenario => {
+        const f = create({ existing: scenario !== 'ordinary', confirmClear: false });
+        if (scenario !== 'reopened') await f.start();
+        if (scenario === 'ordinary') {
+            expect(running(f)).toBe(true);
+            await f.pause();
+            await f.start();
+            expect(running(f)).toBe(true);
+        } else {
+            expect(running(f)).toBeFalsy();
+        }
+        expect(f.committed).toHaveLength(0);
+        expect(controls(f).inert).toBe(false);
+        await f.finish();
+        expect(f.alerts).toEqual([]);
+        expect(f.committed.length).toBeGreaterThan(0);
+        expect(f.documents.get(gamePath)).toMatchObject({
+            liveResetAt: 1000, opponentStats: { opp1: { shots: 2 }, opp2: { shots: 4 } }
+        });
+        if (beta) {
+            expect(f.documents.get(gamePath).opponentStats.opp1.fouls).toBe(3);
+            expect(f.documents.get(playerPath).timeMs).toBe(72000);
+        }
+    });
+
+    it.each(['read', 'cleanup'])('blocks overlapping actions during %s and applies success once', async phase => {
+        const f = create();
+        const getDocs = f.io.getDocs;
+        let release;
+        const pending = new Promise(resolve => { release = resolve; });
+        let enter;
+        const entered = new Promise(resolve => { enter = resolve; });
+        f.io.getDocs = async ref => {
+            const isCleanup = !!f.documents.get(gamePath).liveResetEventId;
+            if (ref.path.endsWith('/events') && isCleanup === (phase === 'cleanup')) {
+                enter();
+                await pending;
+            }
+            return getDocs(ref);
+        };
+        const start = f.start();
+        await entered;
+
+        expect(controls(f).inert).toBe(true);
+        expect(running(f)).toBeFalsy();
+        await f.start();
+        await f.reset?.();
+        await f.cancel?.();
+        await f.finish();
+        expect(f.committed).toHaveLength(phase === 'cleanup' ? 1 : 0);
+        expect(f.game.liveResetEventId).toBeUndefined();
+
+        release();
+        await start;
+        expect(running(f)).toBe(true);
+        expect(controls(f).inert).toBe(false);
+        expect(f.game.liveResetEventId).toBe(f.documents.get(gamePath).liveResetEventId);
+        expect(f.committed).toHaveLength(3); // Publish epoch, delete captured rows, finalize.
+    });
+
+    it('blocks Start, Reset and Cancel while Finish reads the game', async () => {
+        const f = create();
+        let release;
+        f.io.getGame = () => new Promise(resolve => { release = resolve; });
+        const finish = f.finish();
+        expect(controls(f).inert).toBe(true);
+        await f.start();
+        await f.reset?.();
+        await f.cancel?.();
+        expect(f.committed).toHaveLength(0);
+        expect(running(f)).toBeFalsy();
+        release(f.documents.get(gamePath));
+        await finish;
+        expect(f.alerts).toEqual([]);
+        expect(f.committed.length).toBeGreaterThan(0);
+        expect(f.documents.get(gamePath).opponentStats.opp1.shots).toBe(2);
+    });
+
+    it.each(['read', 'cleanup'])('keeps the old data and requires reload after failed %s', async phase => {
+        const f = create();
+        const getDocs = f.io.getDocs;
+        f.io.getDocs = async ref => {
+            if (phase === 'read' || f.documents.get(gamePath).liveResetEventId) throw Error('Offline');
+            return getDocs(ref);
+        };
+        await f.start();
+        expect(f.alerts).toEqual(['Error resetting game: Offline Reload before trying again.']);
+        expect(running(f)).toBeFalsy();
+        expect(f.game.liveResetEventId).toBeUndefined();
+        expect(beta ? f.basketball.opp[0].stats.shots : f.standard.opponentStats.opp1.shots).toBe(2);
+        await f.start();
+        await f.finish();
+        expect(f.committed).toHaveLength(phase === 'cleanup' ? 1 : 0);
+        if (phase === 'cleanup') {
+            await expect(commitStandardTrackerFinishData(f.payload)).rejects.toThrow('reset changed');
+            expect(f.documents.get(gamePath).opponentStats).toEqual({});
+        }
+    });
+});
+
+it('declining Standard Reset does not change the game or its draft', async () => {
+    const f = trackerFixture(false, { confirmClear: false });
+    f.node('gameSummary').value = 'Draft';
+    await f.reset();
+    expect(f.committed).toHaveLength(0);
+    expect(f.node('gameSummary').value).toBe('Draft');
+    expect(f.standard.opponentStats.opp1.shots).toBe(2);
+});
+
+it('does not clear Standard local state when the reset write is refused', async () => {
+    const f = trackerFixture(false, { before: () => { throw Error('Permission denied'); } });
+    f.node('gameSummary').value = 'Draft';
+    await f.reset();
+    expect(f.alerts).toEqual(['Error resetting game: Permission denied Reload before trying again.']);
+    expect(f.committed).toHaveLength(0);
+    expect(f.game.liveResetEventId).toBeUndefined();
+    expect(f.node('gameSummary').value).toBe('Draft');
+    expect(f.standard.opponentStats.opp1.shots).toBe(2);
+});
+
+it.each([false, true])('saves only the new Standard shot after adding a row (undo=%s)', async undo => {
+    const f = trackerFixture(false);
+    await f.reset();
+    await f.start();
+    f.node('addOpponentBtn').click();
+    f.edit('opp1', 'Renamed synthetic opponent');
+    await f.shot('opp1', 'shots', 1, true);
+    if (undo) f.undo(0);
+    await f.finish();
+
+    const { opp1, opp2, ...added } = f.documents.get(gamePath).opponentStats;
+    expect(opp1).toEqual({ name: 'Renamed synthetic opponent', number: '7', shots: undo ? 0 : 1 });
+    expect(opp2).toEqual({ name: 'Opponent B', number: '12', shots: 0 });
+    expect(Object.values(added)).toEqual([{ name: '', number: '', shots: 0 }]);
 });
