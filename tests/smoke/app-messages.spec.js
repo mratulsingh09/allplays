@@ -368,7 +368,7 @@ async function mockMessagesModules(page, options = {}) {
 
                 export async function loadChatTeamContext() {
                     return {
-                        team: { id: 'team-1', name: ${JSON.stringify(options.teamName || 'Bears')}, sport: 'Basketball' },
+                        team: { id: 'team-1', name: ${JSON.stringify(options.teamName || 'Bears')}, sport: 'Basketball', ownerId: ${options.canModerate !== false ? "'user-1'" : 'undefined'} },
                         profile: { fullName: 'Pat Parent', photoUrl: '' },
                         canModerate: ${options.canModerate !== false}
                     };
@@ -389,6 +389,10 @@ async function mockMessagesModules(page, options = {}) {
                 }
 
                 export async function ensureStaffChatConversation() {
+                    if (${Boolean(options.deferStaffOpen)}) {
+                        const allowed = await new Promise((resolve) => { window.__finishStaffOpen = resolve; });
+                        if (!allowed) throw new Error('Simulated opening failure');
+                    }
                     return { id: 'group_role%3Astaff', type: 'group', name: 'Staff only', participantIds: ['user-1'], participantRoles: ['staff'] };
                 }
 
@@ -405,6 +409,10 @@ async function mockMessagesModules(page, options = {}) {
                 }
 
                 export function subscribeToTeamChatMessages(teamId, conversationId, onMessages, onError) {
+                    if (${Boolean(options.deferStaffOpen)} && conversationId === 'group_role%3Astaff') {
+                        onMessages([], null);
+                        return { unsubscribe() {} };
+                    }
                     window.__chatCalls.subscriptions.push({ teamId, conversationId });
                     if (${Boolean(options.failFirstThreadLoad)}) {
                         window.__threadSubscriptionAttempts = (window.__threadSubscriptionAttempts || 0) + 1;
@@ -727,6 +735,37 @@ test('@visual messages inbox and team chat exercise real migrated chat UX', asyn
         conversationId: 'team'
     });
 });
+
+for (const width of [320, 1440]) {
+    test(`Staff only opening is retryable and keeps the team draft at ${width}px`, async ({ page, baseURL }) => {
+        await page.setViewportSize({ width, height: 900 });
+        const url = appUrl(baseURL, '/messages/team-1');
+        await page.route('**/*', (route) => new URL(route.request().url()).origin === new URL(url).origin
+            ? route.fallback() : route.abort());
+        await mockMessagesModules(page, { deferStaffOpen: true });
+        await page.goto(url, { waitUntil: 'domcontentloaded' });
+        const pane = page.locator('.chat-window');
+        const staff = pane.getByRole('button', { name: 'Switch to Staff only' });
+        const team = pane.getByRole('button', { name: 'Switch to Bears Team Chat' });
+        const composer = pane.getByPlaceholder('Message Bears');
+        const activate = (key) => width === 320 ? staff.tap() : staff.press(key);
+        await activate('Enter');
+        await expect(staff).toBeDisabled();
+        await expect(team).toHaveAttribute('aria-pressed', 'true');
+        await composer.fill('Latest team draft');
+        await page.evaluate(() => window.__finishStaffOpen(false));
+        await expect(pane.getByRole('alert')).toHaveText('Unable to open staff chat. Please try again.');
+        await activate('Space');
+        await expect(staff).toBeDisabled();
+        await page.evaluate(() => window.__finishStaffOpen(true));
+        await expect(staff).toHaveAttribute('aria-pressed', 'true');
+        await expect(pane.getByText('No messages yet')).toBeVisible();
+        await expect(composer).toHaveValue('');
+        await expect.poll(() => page.evaluate(() => window.__chatCalls.sends)).toEqual([]);
+        await team.click();
+        await expect(composer).toHaveValue('Latest team draft');
+    });
+}
 
 test('messages team thread renders before deferred conversation hydration finishes', async ({ page, baseURL }) => {
     await mockMessagesModules(page, { conversationDelayMs: 1500 });

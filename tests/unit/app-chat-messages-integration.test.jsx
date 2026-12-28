@@ -2056,6 +2056,11 @@ describe('React app messages integration', () => {
     }, 10000);
 
     it('keeps staff conversation targeting contextual and sends the selected audience metadata', async () => {
+        chatMocks.loadChatTeamContext.mockResolvedValueOnce({
+            team: { id: 'team-1', name: 'Bears', sport: 'Basketball', ownerId: 'user-1' },
+            profile: {},
+            canModerate: true
+        });
         chatMocks.loadChatConversations.mockResolvedValueOnce([
             { id: 'team', type: 'team', name: 'Bears Team Chat', participantIds: [], participantRoles: ['team'] },
             { id: 'group_role%3Astaff', type: 'group', name: 'Staff only', participantIds: ['user-1'], participantRoles: ['staff', 'coach'] }

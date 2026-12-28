@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import * as React from 'react';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ensureStaffChatConversation, loadChatRecipientOptions, sendTeamChatMessage, type ChatConversation, type ChatMessage } from '../../../lib/chatService';
@@ -31,6 +31,7 @@ const getMessageAttachmentsSpy = vi.fn();
 const mockShellLayoutState = { isDesktopWeb: false };
 type MockActiveChatSheet = 'conversation' | 'audience' | 'media' | 'attach' | 'link' | 'email' | null;
 let useStatefulChatSheets = false;
+const mockMessageSubscription = vi.fn();
 let mockThreadLoadScenario: 'normal' | 'retrySuccess' = 'normal';
 const mockChatSheetsState = {
   showConversationSheet: false,
@@ -53,7 +54,7 @@ const mockChatSheetsState = {
   closeEmailSheet: vi.fn()
 };
 const mockChatTeamState: {
-  team: { id: string; name: string };
+  team: { id: string; name: string; adminEmails?: string[]; ownerId?: string; ownerEmail?: string };
   profile: { fullName: string };
   canModerate: boolean;
   conversations: ChatConversation[];
@@ -149,7 +150,7 @@ vi.mock('react-router-dom', async () => {
   return {
     ...actual,
     useNavigate: () => mockRouter.navigate,
-    Link: ({ children, ...props }: any) => <a {...props}>{children}</a>
+    Link: ({ children, to, ...props }: any) => <a href={to} {...props}>{children}</a>
   };
 });
 
@@ -249,14 +250,11 @@ vi.mock('../hooks/useChatTeam', () => ({
 
 vi.mock('../hooks/useChatMessages', async () => {
   const React = await import('react');
+  const { getChatMessagesErrorMessage } = await vi.importActual<typeof import('../hooks/useChatMessages')>('../hooks/useChatMessages');
   return {
-    getChatMessagesErrorMessage: (error: unknown) => {
-      const message = error instanceof Error ? error.message : '';
-      return /missing or insufficient permissions/i.test(message)
-        ? "We couldn't open this conversation. Your team access may have changed."
-        : (message || 'Unable to load chat messages.');
-    },
-    useChatMessages: () => {
+    getChatMessagesErrorMessage,
+    useChatMessages: ({ enabled, selectedConversationId }: { enabled: boolean; selectedConversationId: string }) => {
+      mockMessageSubscription(enabled, selectedConversationId);
       const [phase, setPhase] = React.useState<'error' | 'loading' | 'ready'>('error');
       const [olderMessages, setOlderMessages] = React.useState<ChatMessage[]>([]);
       const [loadingOlder, setLoadingOlder] = React.useState(false);
@@ -312,6 +310,7 @@ vi.mock('./ChatComposer', async () => {
       audienceSummary,
       onTextChange,
       onSubmit,
+      onRemoveFile,
       onAudience,
       onTeamEmail
     }: any) => {
@@ -320,7 +319,12 @@ vi.mock('./ChatComposer', async () => {
         <form className="chat-composer" onSubmit={onSubmit}>
           Composer
           <textarea placeholder={`Message ${teamName}`} value={text} onChange={(event) => onTextChange(event.target.value)} />
-          {filePreviews.map((preview: any) => <img key={preview.url} src={preview.url} alt={preview.file.name} />)}
+          {filePreviews.map((preview: any, index: number) => (
+            <div key={preview.url}>
+              <img src={preview.url} alt={preview.file.name} />
+              <button type="button" onClick={() => onRemoveFile(index)}>Remove attachment</button>
+            </div>
+          ))}
           <button type="submit" aria-label="Send message">Send</button>
           {canSendTeamEmail ? (
             <>
@@ -343,6 +347,7 @@ const auth: AuthState = {
   user: {
     uid: 'user-1',
     email: 'parent@example.com',
+    emailVerified: true,
     displayName: 'Pat Parent'
   } as any,
   profile: {},
@@ -365,6 +370,7 @@ class MockResizeObserver {
 beforeEach(() => {
   useStatefulChatSheets = false;
   mockThreadLoadScenario = 'normal';
+  mockMessageSubscription.mockClear();
   olderLoadGate = null;
   mockRouter.navigate.mockReset();
   mockShellLayoutState.isDesktopWeb = false;
@@ -379,7 +385,8 @@ beforeEach(() => {
       value.mockReset();
     }
   });
-  mockChatTeamState.team = { id: 'team-1', name: 'Bears' };
+  Object.defineProperty(window.HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
+  mockChatTeamState.team = { id: 'team-1', name: 'Bears', adminEmails: [auth.user!.email] };
   mockChatTeamState.profile = { fullName: 'Pat Parent' };
   mockChatTeamState.canModerate = true;
   mockChatTeamState.conversations = [{ id: 'team', type: 'team', name: 'Team chat', participantIds: [], participantRoles: ['team'] }];
@@ -776,7 +783,7 @@ describe('ChatWindow virtualization', () => {
     expect(mockChatTeamState.retryContext).toHaveBeenCalledTimes(1);
   });
 
-  it('returns an errored staff conversation to the team thread in place', () => {
+  it('returns an errored staff conversation to the team thread in place', async () => {
     mockThreadLoadScenario = 'retrySuccess';
     mockChatTeamState.selectedConversationId = 'group_role%3Astaff';
     mockChatTeamState.conversations = [
@@ -789,7 +796,7 @@ describe('ChatWindow virtualization', () => {
       </MemoryRouter>
     );
 
-    fireEvent.click(screen.getByRole('button', { name: 'Back to messages' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Back to messages' }));
 
     expect(mockChatTeamState.switchConversation).toHaveBeenCalledWith('team');
     expect(mockRouter.navigate).not.toHaveBeenCalled();
@@ -1010,6 +1017,227 @@ describe('ChatWindow conversation switching', () => {
     expect(sendTeamChatMessage).toHaveBeenCalledTimes(1);
   }, 10_000);
 
+  describe('Staff only opening', () => {
+    const staff: ChatConversation = { id: 'group_role%3Astaff', type: 'group', name: 'Staff only', participantIds: [], participantRoles: ['staff'] };
+    const openStaff = () => screen.getByRole('button', { name: 'Switch to Staff only' });
+    const deferredStaff = () => {
+      let resolve!: (value: ChatConversation) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<ChatConversation>((yes, no) => { resolve = yes; reject = no; });
+      vi.mocked(ensureStaffChatConversation).mockReturnValueOnce(promise);
+      return { resolve: () => act(() => resolve(staff)), reject: (reason?: unknown) => act(() => reject(reason)) };
+    };
+    const mount = (props: Partial<React.ComponentProps<typeof ChatWindow>> = {}) => (
+      <MemoryRouter><ChatWindow auth={auth} teamId="team-1" {...props} /></MemoryRouter>
+    );
+
+    beforeEach(() => {
+      mockChatTeamState.conversations.push(staff);
+      mockChatTeamState.switchConversation.mockImplementation((id) => {
+        mockChatTeamState.selectedConversationId = id;
+        return true;
+      });
+      mockChatTeamState.setConversations.mockImplementation((update) => {
+        mockChatTeamState.conversations = update(mockChatTeamState.conversations);
+      });
+    });
+
+    it.each([false, true])('single-flights quick switches and preserves the updated draft (desktop: %s)', async (desktop) => {
+      mockShellLayoutState.isDesktopWeb = desktop;
+      useStatefulChatSheets = true;
+      const attempt = deferredStaff();
+      const view = render(mount());
+      vi.mocked(loadChatRecipientOptions).mockResolvedValue([{ id: 'player-fixture', name: 'Fixture recipient', detail: 'Player' }]);
+      const photoInput = view.container.querySelector('input[accept="image/*"]')!;
+      const attach = (name: string) => {
+        Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: () => `blob:${name}` });
+        fireEvent.change(photoInput, { target: { files: [new File(['photo'], name, { type: 'image/png' })] } });
+      };
+      Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
+      attach('old-photo.png');
+      const source = screen.getByRole('button', { name: 'Switch to Team chat' });
+      const button = openStaff();
+      act(() => { button.click(); button.click(); });
+      expect(ensureStaffChatConversation).toHaveBeenCalledTimes(1);
+      expect(button).toBeDisabled();
+      expect(button).toHaveAttribute('aria-busy', 'true');
+      expect(source).toHaveAttribute('aria-pressed', 'true');
+      expect(sendTeamChatMessage).not.toHaveBeenCalled();
+      fireEvent.change(screen.getByPlaceholderText('Message Bears'), { target: { value: 'Latest team draft' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Remove attachment' }));
+      attach('latest-photo.png');
+      fireEvent.click(screen.getByRole('button', { name: 'Open staff actions' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: /Message audience/ }));
+      fireEvent.click(screen.getByRole('button', { name: /Selected members/ }));
+      fireEvent.click(await screen.findByRole('checkbox', { name: /Fixture recipient/ }));
+      fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+      await attempt.resolve();
+      expect(openStaff()).toHaveAttribute('aria-pressed', 'true');
+      const composer = screen.getByPlaceholderText('Message Bears');
+      expect(composer).toHaveValue('');
+      expect(screen.queryByAltText('latest-photo.png')).toBeNull();
+      vi.mocked(sendTeamChatMessage).mockResolvedValueOnce({ conversationId: staff.id, wantsAi: false } as any);
+      fireEvent.change(composer, { target: { value: 'Staff update' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+      await waitFor(() => expect(sendTeamChatMessage).toHaveBeenCalledTimes(1));
+      expect(sendTeamChatMessage).toHaveBeenCalledWith(expect.objectContaining({
+        selectedConversationId: staff.id, selectedConversation: staff, text: 'Staff update', files: [], selectedRecipientIds: []
+      }));
+      fireEvent.click(source);
+      expect(screen.getByPlaceholderText('Message Bears')).toHaveValue('Latest team draft');
+      expect(screen.getByAltText('latest-photo.png')).toBeVisible();
+      expect(screen.queryByAltText('old-photo.png')).toBeNull();
+      expect(screen.getByRole('menuitem', { name: /Current:.*Fixture recipient/ })).toBeVisible();
+    });
+
+    it.each([
+      [{ code: 'permission-denied' }, "We couldn't open this conversation. Your team access may have changed."],
+      [new Error('Missing or insufficient permissions.'), "We couldn't open this conversation. Your team access may have changed."],
+      [new Error('Timed out'), 'Unable to open staff chat. Please try again.'],
+      ['unexpected detail', 'Unable to open staff chat. Please try again.'],
+      [undefined, 'Unable to open staff chat. Please try again.']
+    ])('keeps the picker and selection on failure and accepts a retry (%s)', async (failure, copy) => {
+      useStatefulChatSheets = true;
+      const first = deferredStaff();
+      render(mount());
+      fireEvent.click(screen.getByRole('button', { name: 'Team chat' }));
+      const picker = screen.getByRole('dialog', { name: 'Conversations' });
+      const row = within(picker).getByRole('button', { name: /Staff only.*Group conversation/ });
+      fireEvent.click(row);
+      expect(row).toBeDisabled();
+      expect(within(screen.getByTestId('mobile-conversation-chips')).getByText('Staff only')).toBeDisabled();
+      await first.reject(failure);
+      expect(within(picker).getByRole('alert')).toHaveTextContent(copy);
+      expect(mockChatTeamState.switchConversation).not.toHaveBeenCalled();
+      const retry = deferredStaff();
+      fireEvent.click(row);
+      expect(within(picker).queryByRole('alert')).toBeNull();
+      await retry.resolve();
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(openStaff()).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    it.each([false, true])('keeps Staff only scoped to the committed selection after a direct send (moved: %s)', async (moved) => {
+      type SendResult = Awaited<ReturnType<typeof sendTeamChatMessage>>;
+      const direct: ChatConversation = { id: 'new-direct', type: 'direct', participantIds: ['coach-1', 'parent-1'] };
+      let finishSend!: (result: SendResult) => void;
+      vi.mocked(sendTeamChatMessage).mockReturnValueOnce(new Promise((resolve) => { finishSend = resolve; }));
+      mockChatTeamState.setSelectedConversationId.mockImplementation((update) => {
+        mockChatTeamState.selectedConversationId = update(mockChatTeamState.selectedConversationId);
+      });
+      const view = render(mount());
+      fireEvent.change(screen.getByPlaceholderText('Message Bears'), { target: { value: 'Message already in flight' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+      await waitFor(() => expect(sendTeamChatMessage).toHaveBeenCalledTimes(1));
+      if (moved) {
+        mockChatTeamState.selectedConversationId = 'another-thread';
+        view.rerender(mount());
+      }
+
+      const attempt = deferredStaff();
+      fireEvent.click(openStaff());
+      await act(() => finishSend({ conversationId: direct.id, createdConversation: direct, wantsAi: false }));
+      view.rerender(mount());
+
+      expect(mockChatTeamState.selectedConversationId).toBe(moved ? 'another-thread' : direct.id);
+      expect(openStaff()).toHaveProperty('disabled', moved);
+      await attempt.resolve();
+      expect(mockChatTeamState.selectedConversationId).toBe(moved ? staff.id : direct.id);
+      expect(mockChatTeamState.switchConversation).toHaveBeenCalledTimes(moved ? 1 : 0);
+    });
+
+    it('gates a preferred thread through effect replay, failed opening and one retry', async () => {
+      mockChatTeamState.selectedConversationId = staff.id;
+      const first = deferredStaff();
+      render(<React.StrictMode>{mount({ preferredConversationId: staff.id })}</React.StrictMode>);
+      await waitFor(() => expect(openStaff()).toBeDisabled());
+      fireEvent.change(screen.getByPlaceholderText('Message Bears'), { target: { value: 'Not ready' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+      expect(sendTeamChatMessage).not.toHaveBeenCalled();
+      expect(ensureStaffChatConversation).toHaveBeenCalledTimes(1);
+      await first.reject();
+      expect(mockMessageSubscription).not.toHaveBeenCalledWith(true, staff.id);
+      const second = deferredStaff();
+      const retry = screen.getByRole('button', { name: 'Retry' });
+      act(() => { retry.click(); retry.click(); });
+      expect(retry).toBeDisabled();
+      expect(retry).toHaveAttribute('aria-busy', 'true');
+      expect(screen.getByRole('button', { name: 'Back to messages' })).toBeEnabled();
+      expect(ensureStaffChatConversation).toHaveBeenCalledTimes(2);
+      await second.resolve();
+      expect(mockMessageSubscription).toHaveBeenCalledWith(true, staff.id);
+      expect(ensureStaffChatConversation).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(['back', 'picker', 'unmount', 'user', 'team', 'preferred ID', 'selection', 'permission'])(
+      'ignores a rejected open after changing %s', async (exit) => {
+        useStatefulChatSheets = true;
+        const attempt = deferredStaff();
+        const view = render(mount());
+        if (exit === 'picker') {
+          fireEvent.click(screen.getByRole('button', { name: 'Team chat' }));
+          fireEvent.click(screen.getByRole('button', { name: /Staff only.*Group conversation/ }));
+          fireEvent.click(screen.getByRole('button', { name: 'Close Conversations' }));
+        } else {
+          fireEvent.click(openStaff());
+          if (exit === 'back') {
+            const back = screen.getByRole('link', { name: 'Back to messages' });
+            back.addEventListener('click', (event) => event.preventDefault(), { once: true });
+            fireEvent.click(back);
+          }
+          if (exit === 'unmount') view.unmount();
+          if (exit === 'team') view.rerender(mount({ teamId: 'another-team' }));
+          if (exit === 'preferred ID') view.rerender(mount({ preferredConversationId: 'another-thread' }));
+          if (exit === 'selection') {
+            mockChatTeamState.selectedConversationId = 'another-thread';
+            view.rerender(mount());
+          }
+          if (exit === 'permission' || exit === 'user') view.rerender(mount({
+            auth: { ...auth, user: { ...auth.user!, uid: exit === 'user' ? 'another-user' : auth.user!.uid, emailVerified: exit !== 'permission' } }
+          }));
+        }
+        await attempt.reject(new Error('Late failure'));
+        expect(screen.queryByRole('alert')).toBeNull();
+        expect(mockChatTeamState.switchConversation).not.toHaveBeenCalled();
+        expect(mockChatTeamState.setConversations).not.toHaveBeenCalled();
+      }
+    );
+
+    it.each(['regular member', 'unverified assistant'])('fails closed for a %s with a stale preferred thread', (role) => {
+      mockChatTeamState.canModerate = role !== 'regular member';
+      const viewer = { ...auth, user: { ...auth.user!, emailVerified: role === 'regular member' } };
+      const view = render(mount({ auth: viewer }));
+      expect(screen.queryByRole('button', { name: 'Switch to Staff only' })).toBeNull();
+      mockChatTeamState.selectedConversationId = staff.id;
+      view.rerender(mount({ auth: viewer, preferredConversationId: staff.id }));
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+      expect(ensureStaffChatConversation).not.toHaveBeenCalled();
+      expect(mockMessageSubscription).not.toHaveBeenCalledWith(true, staff.id);
+      fireEvent.click(screen.getByRole('button', { name: 'Back to messages' }));
+      expect(mockChatTeamState.selectedConversationId).toBe('team');
+    });
+
+    it('discards a hidden pane completion even after returning and starting again', async () => {
+      const first = deferredStaff();
+      const view = render(mount());
+      fireEvent.click(openStaff());
+      view.rerender(mount({ isPaneVisible: false }));
+      view.rerender(mount());
+      const second = deferredStaff();
+      fireEvent.click(openStaff());
+      await first.resolve();
+      expect(mockChatTeamState.setConversations).not.toHaveBeenCalled();
+      expect(mockChatTeamState.switchConversation).not.toHaveBeenCalled();
+      expect(openStaff()).toBeDisabled();
+      const refreshed = { ...staff, participantIds: ['current-staff'] };
+      mockChatTeamState.conversations = [mockChatTeamState.conversations[0], refreshed];
+      view.rerender(mount());
+      await second.resolve();
+      expect(mockChatTeamState.conversations[1]).toBe(refreshed);
+      expect(openStaff()).toHaveAttribute('aria-pressed', 'true');
+    });
+  });
+
   it('repairs an existing staff conversation before quick-switching to it', async () => {
     mockChatTeamState.conversations = [
       { id: 'team', type: 'team', name: 'Team chat', participantIds: [], participantRoles: ['team'] },
@@ -1086,7 +1314,7 @@ describe('ChatWindow conversation switching', () => {
     );
 
     await waitFor(() => expect(ensureStaffChatConversation).toHaveBeenCalledTimes(1));
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
 
     await waitFor(() => expect(ensureStaffChatConversation).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(screen.getByText('Message recovered-message')).toBeVisible());
