@@ -2689,7 +2689,7 @@
                     <div class="bg-white rounded-2xl ap-card-shadow hover:shadow-lg transition p-5 border border-gray-200/90">
                         <div class="flex items-center justify-between mb-3">
                             <div class="flex flex-col gap-1">
-                                <h3 id="season-record-title" class="text-xs font-bold text-gray-500 uppercase tracking-wider">Season Record (${seasonFilterLabel})</h3>
+                                <h3 id="season-record-title" class="text-xs font-bold text-gray-500 uppercase tracking-wider">Season Record (${escapeHtml(seasonFilterLabel)})</h3>
                                 <select id="season-record-filter" class="text-xs border border-gray-200 rounded-lg px-2 py-0.5 text-gray-700 bg-gray-50">
                                     ${seasonLabels.map((label) => `<option value="${escapeHtml(label)}" ${label === seasonFilterLabel ? 'selected' : ''}>${escapeHtml(label)}</option>`).join('')}
                                 </select>
