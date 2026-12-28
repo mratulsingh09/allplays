@@ -570,12 +570,15 @@ export function selectOverlayFinalScore(doc, state) {
     return legacy ? { homeScore: doc.homeScore, awayScore: doc.awayScore } : null;
 }
 
+function managedTeamUsesAwaySlot(game) {
+    return getTeamScorePair({ ...game, homeScore: 0, awayScore: 1 }).teamScore === 1;
+}
+
 function scoreboardNames(team, game) {
     const gameManagedName = game.isHome === false ? game.awayTeamName : game.homeTeamName;
     const managed = toText(team.name) || toText(gameManagedName, '–');
     const opponent = toText(game.opponent || game.opponentTeamName || (game.isHome === false ? game.homeTeamName : game.awayTeamName), 'Opponent');
-    const venueAway = getTeamScorePair({ ...game, homeScore: 0, awayScore: 1 }).teamScore === 1;
-    return venueAway
+    return managedTeamUsesAwaySlot(game)
         ? { homeName: opponent, awayName: managed, homePhoto: game.opponentTeamPhoto, awayPhoto: team.photoUrl }
         : { homeName: managed, awayName: opponent, homePhoto: team.photoUrl, awayPhoto: game.opponentTeamPhoto };
 }
@@ -630,12 +633,21 @@ export function createOverlayState({ team = {}, game = {}, players = [], events 
 
 export function applyOverlayGame(state, game = {}, { preserveEventState = false } = {}) {
     if (!state) return state;
-    const previousBaseline = state.liveBaseline || createLiveBaseline(state.game || {}, state);
-    state.game = { ...state.game, ...game };
+    const previousGame = state.game || {};
+    const mergedGame = { ...previousGame, ...game };
+    const orderChanged = managedTeamUsesAwaySlot(previousGame) !== managedTeamUsesAwaySlot(mergedGame);
+    const savedBaseline = state.liveBaseline || createLiveBaseline(previousGame, state);
+    const crossedResetBoundary = game.liveResetAt !== undefined &&
+        getTimestampMs(game.liveResetAt) > toFiniteNumber(savedBaseline.lastResetAt);
+    const transposeScores = orderChanged && (preserveEventState || !crossedResetBoundary);
+    // Retained scores belong to teams, not slots. Incoming totals and raw
+    // events already have their own orientation and must not be transposed here.
+    const previousBaseline = transposeScores
+        ? { ...savedBaseline, homeScore: savedBaseline.awayScore, awayScore: savedBaseline.homeScore }
+        : savedBaseline;
+    state.game = mergedGame;
     const refreshedBaseline = createLiveBaseline(game, previousBaseline);
-    if (game.liveResetAt !== undefined &&
-        refreshedBaseline.lastResetAt > toFiniteNumber(previousBaseline.lastResetAt) &&
-        game.liveResetEventId === undefined) {
+    if (crossedResetBoundary && game.liveResetEventId === undefined) {
         // Older public projections do not expose reset identity. Do not carry a
         // prior epoch's identity onto a newer timestamp while enrichment retries.
         refreshedBaseline.resetEventId = '';
@@ -670,9 +682,17 @@ export function applyOverlayGame(state, game = {}, { preserveEventState = false 
     }
 
     Object.assign(state, scoreboardNames(state.team || {}, state.game));
+    if (preserveEventState && transposeScores) {
+        [state.homeScore, state.awayScore] = [state.awayScore, state.homeScore];
+    }
     if (!preserveEventState) {
-        if (game.homeScore !== undefined) state.homeScore = toFiniteNumber(game.homeScore, state.homeScore);
-        if (game.awayScore !== undefined) state.awayScore = toFiniteNumber(game.awayScore, state.awayScore);
+        if (transposeScores) {
+            state.homeScore = refreshedBaseline.homeScore;
+            state.awayScore = refreshedBaseline.awayScore;
+        } else {
+            if (game.homeScore !== undefined) state.homeScore = toFiniteNumber(game.homeScore, state.homeScore);
+            if (game.awayScore !== undefined) state.awayScore = toFiniteNumber(game.awayScore, state.awayScore);
+        }
         if (game.period) state.period = toText(game.period, state.period);
         if (!state.documentClock && (game.liveClockMs !== undefined || game.gameClockMs !== undefined)) {
             state.gameClockMs = Math.max(0, toFiniteNumber(game.liveClockMs ?? game.gameClockMs, state.gameClockMs));

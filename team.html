@@ -2788,7 +2788,7 @@
                         if (!isCurrentLoad() || !body.isConnected) return;
                         try {
                             const [{ teamScorePreviews }, { renderVideoCards }, { inferSeasonLabelFromGame }] = await Promise.all([
-                                import('./js/player-replay.js?v=16'), import('./js/video-gallery.js?v=12'),
+                                import('./js/player-replay.js?v=17'), import('./js/video-gallery.js?v=13'),
                                 import('./js/season-record.js')
                             ]);
                             await ensureInitialConfigLoaded();
