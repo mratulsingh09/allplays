@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { resolveSafeProfilePhotoWriteUrl } from '../../js/safe-image-url.js';
 import { readFileSync } from 'node:fs';
+import publicUserProfileProjection from '../../functions/public-user-profile-projection-core.cjs';
+import parentLinkRemoval from '../../functions/parent-link-removal-core.cjs';
 
 const source = readFileSync(new URL('../../js/db.js', import.meta.url), 'utf8');
 const functionsSource = readFileSync(new URL('../../functions/index.js', import.meta.url), 'utf8');
@@ -93,9 +95,36 @@ describe('public user profile sync', () => {
         expect(source).not.toContain('syncTrustedPublicUserProfileProjection');
     });
 
-    it('refreshes the public presentation projection when parent-team links change', () => {
-        expect(source).toContain('await syncPublicUserProfile(parentUserId);');
+    it('refreshes the public projection through the user-write trigger after parent-team removal', async () => {
         expect(source.match(/await syncPublicUserProfile\(userId\);/g)?.length || 0).toBeGreaterThanOrEqual(4);
+        const before = {
+            parentOf: [{ teamId: 'team-1', playerId: 'player-1' }],
+            parentTeamIds: ['team-1'],
+            parentPlayerKeys: ['team-1::player-1']
+        };
+        const { changed, ...grants } = parentLinkRemoval.buildUpdatedUserParentGrants(before, 'team-1', 'player-1');
+        expect(changed).toBe(true);
+        const after = { exists: true, data: () => ({ ...before, ...grants }) };
+        const start = functionsSource.indexOf('exports.syncPublicUserProfileOnUserWrite =');
+        const end = functionsSource.indexOf('exports.syncAdminUserSearchIndexOnUserWrite =', start);
+        const exported = {};
+        const sync = vi.fn();
+        const document = vi.fn(() => ({ onWrite: (handler) => handler }));
+        const register = new Function(
+            'exports', 'functions', 'publicUserProfileProjection', 'syncPublicUserProfileProjectionForUser',
+            functionsSource.slice(start, end)
+        );
+        register(exported, { runWith: () => ({ firestore: { document } }) }, publicUserProfileProjection, sync);
+        expect(document).toHaveBeenCalledWith('users/{uid}');
+        await exported.syncPublicUserProfileOnUserWrite({
+            before: { exists: true, data: () => before },
+            after
+        }, { params: { uid: 'parent-1' } });
+        expect(sync).toHaveBeenCalledExactlyOnceWith('parent-1', {
+            userSnap: after,
+            useIndexedStaffMemberships: true,
+            skipProjectionWriteIfIdentityCurrent: false
+        });
     });
 
     it('reconciles an email change from Admin Auth even while the callable token is stale', () => {

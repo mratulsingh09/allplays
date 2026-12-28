@@ -11,7 +11,8 @@ describe('roster first render', () => {
         const pending = () => new Promise(() => {});
         const context = vm.createContext({
             document: { getElementById: () => tbody, querySelectorAll: () => [] },
-            currentTeamId: 'team', rosterLoadGeneration: 0,
+            currentTeamId: 'team', rosterLoadGeneration: 0, inviteAuthRevision: 0,
+            auth: { currentUser: { uid: 'coach' } },
             currentTeam: {}, currentUser: { uid: 'coach', isAdmin: false },
             buildRosterStaffEntries: () => [], renderRosterStaffSection: () => {},
             collectRosterParentContacts: () => [], getPlayerImportSourceType: () => '',
