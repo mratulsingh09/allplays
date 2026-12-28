@@ -919,3 +919,28 @@ test('Dashboard keeps current team options and request history when earlier load
     await expect(team.locator('option[value=parent-3]')).toHaveCount(1);
     await expect(team.locator('option[value=previous]')).toHaveCount(0);
 });
+
+test('parent calendar keeps a posted final out of upcoming day details', async ({ page, baseURL }) => {
+    await page.clock.setFixedTime(new Date('2026-12-15T12:00:00Z'));
+    await mockParentDashboardModules(page);
+    await page.addInitScript(() => {
+        window.__PARENT_GAMES__ = [
+            { id: 'early', type: 'game', opponent: 'Final fixture', date: '2026-12-15T14:00:00Z',
+                status: 'completed', liveStatus: 'completed', homeScore: 0, awayScore: 2 },
+            { id: 'next', type: 'game', opponent: 'Next fixture', date: '2026-12-15T15:00:00Z', status: 'scheduled' }
+        ];
+    });
+    await page.goto(`${baseURL}/parent-dashboard.html`, { waitUntil: 'domcontentloaded' });
+    const list = page.locator('#schedule-list');
+    await expect(list).toContainText('Next fixture');
+    await expect(list).not.toContainText('Final fixture');
+    await page.locator('#schedule-filter-past-all').press('Enter');
+    await expect(list).toContainText('Final fixture');
+    await page.locator('#schedule-view-calendar').click();
+    await page.locator('#schedule-calendar-grid [onclick]').filter({ hasText: 'Final fixture' }).click();
+    const detail = page.locator('#schedule-day-modal-content');
+    await expect(detail).toContainText('Final fixture');
+    await page.evaluate(() => window.setScheduleFilter('upcoming-games'));
+    await expect(detail).toContainText('Next fixture');
+    await expect(detail).not.toContainText('Final fixture');
+});

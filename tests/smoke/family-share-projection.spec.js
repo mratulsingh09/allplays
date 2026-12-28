@@ -8,6 +8,7 @@ function captureUnexpectedPageErrors(page) {
 
 test('legacy family page boots from the server projection without requesting raw token data', async ({ page, baseURL }) => {
   const pageErrors = captureUnexpectedPageErrors(page);
+  await page.clock.setFixedTime(new Date('2100-07-20T16:00:00Z'));
   await page.addInitScript(() => {
     window.__familyShareProjectionSmoke = { projectionCalls: 0, rawTokenCalls: 0, payloads: [] };
   });
@@ -44,7 +45,7 @@ test('legacy family page boots from the server projection without requesting raw
           projectionVersion: 2,
           presentation: { label: 'Projected Family', expiresAt: '2100-08-01T00:00:00.000Z' },
           children: [{ teamId: 'team-1', teamName: 'Bears', playerId: 'player-1', playerName: 'Pat Star' }],
-          teams: [{ teamId: 'team-1', teamName: 'Bears', games: [{ id: 'game-1', type: 'game', date: '2100-07-20T18:00:00.000Z', opponent: 'Comets', location: 'Court 1' }] }],
+          teams: [{ teamId: 'team-1', teamName: 'Bears', games: [{ id: 'game-1', type: 'game', date: '2100-07-20T18:00:00.000Z', opponent: 'Comets', location: 'Court 1', status: 'scheduled', liveStatus: 'final' }] }],
           externalEvents: [],
           calendarWarnings: []
         };
@@ -67,7 +68,15 @@ test('legacy family page boots from the server projection without requesting raw
   expect(pageErrors).toEqual([]);
   await expect(page.getByRole('heading', { name: 'Projected Family' })).toBeVisible();
   await expect(page.getByText('Pat Star').first()).toBeVisible();
+  await expect(page.getByText('vs. Comets')).toBeHidden();
+  await page.locator('#schedule-filter-past-all').press('Enter');
   await expect(page.getByText('vs. Comets')).toBeVisible();
+  await page.locator('#schedule-view-calendar').click();
+  await page.locator('#schedule-calendar-grid [onclick]').filter({ hasText: 'Comets' }).click();
+  const detail = page.locator('#schedule-day-modal-content');
+  await expect(detail).toContainText('Comets');
+  await page.evaluate(() => window.setScheduleFilter('upcoming-games'));
+  await expect(detail).toContainText('No events on this day.');
   const evidence = await page.evaluate(() => window.__familyShareProjectionSmoke);
   expect(evidence.projectionCalls).toBe(1);
   expect(evidence.rawTokenCalls).toBe(0);

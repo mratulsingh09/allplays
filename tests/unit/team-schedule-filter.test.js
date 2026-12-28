@@ -1,3 +1,4 @@
+import { teamScheduleHelpers } from './team-schedule-extract.js';
 import { boundedMap } from '../../js/bounded-map.js';
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -17,6 +18,7 @@ function loadGetFilteredScheduleEvents() {
         let allScheduleEvents = context.allScheduleEvents;
         let showPractices = context.showPractices;
         let scheduleViewFilter = context.scheduleViewFilter;
+        ${teamScheduleHelpers(source)}
         ${functionSource}
         return getFilteredScheduleEvents();
     `);
@@ -418,4 +420,18 @@ describe('team schedule filtering', () => {
         expect(source).toContain('getRsvpSummaries');
         expect(source).toContain('no response');
     });
+});
+
+it('caps distinct team results and excludes even an uncapped final identity from combined Upcoming', () => {
+    const select = loadGetFilteredScheduleEvents();
+    const finals = Array.from({ length: 6 }, (_, index) => ({
+        type: 'db', gameId: `final-${index}`, date: hoursFromNow(index + 1), liveStatus: 'Final'
+    }));
+    const rows = [...finals, { ...finals[5] },
+        { ...finals[0], liveStatus: 'scheduled' },
+        { id: 'next', type: 'db', date: hoursFromNow(8) }];
+    const ids = (scheduleViewFilter) => select({ allScheduleEvents: rows, showPractices: true, scheduleViewFilter })
+        .map(row => row.id || row.gameId);
+    expect(ids('recent-and-upcoming')).toEqual(['final-5', 'final-4', 'final-3', 'next']);
+    expect(ids('recent-results')).toEqual(['final-5', 'final-4', 'final-3', 'final-2', 'final-1']);
 });
