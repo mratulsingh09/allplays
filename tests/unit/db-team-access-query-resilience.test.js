@@ -105,7 +105,7 @@ const {
   getTeams,
   getUserTeamsWithAccess,
   getUserProfile
-} = await import('../../js/db.js?v=4433237');
+} = await import('../../js/db.js?v=4433238');
 
 describe('team access query resilience', () => {
   beforeEach(() => {
