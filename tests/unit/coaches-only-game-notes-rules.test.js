@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     assertFails,
     assertSucceeds,
@@ -340,4 +340,95 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('coaches-only game note Fi
         await assertFails(setDoc(directNoteRef(unverifiedOwnerDb), validPayload('owner-1')));
         await assertFails(setDoc(sharedNoteRef(unverifiedOwnerDb), validPayload('owner-1')));
     });
+
+    // Team, first/second player, games, practices, home, away. Keep partial grants visible.
+    const all = '1111111', none = '0000000', teams = ['team-1', 'team-2'], childIds = ['player-1', 'player-2'];
+    // [principal, first team, second team, verified]; missing permissions default to none.
+    const roles = [
+        ['owner-1', all], ['other-owner', none, all], ['team-admin', all], ['team-admin', none, none, false],
+        ['platform-admin-1', all, all], ['parent-1', all], ['guardian', all, all], ['guardian', all, all, false],
+        ['streamer-1', all], ['team-only', '1001111'], ['key-only', '0100000'], ['partial', '1101111'],
+        ['legacy-coach-1'], ['player'], ['scorekeeper-1'], ['videographer-1'], ['volunteer'], ['unrelated-1'], ['new'], [null]
+    ];
+
+    async function seedInventory() {
+        await testEnv.withSecurityRulesDisabled(async context => {
+            const db = context.firestore(), date = new Timestamp(-1, 123456789);
+            const put = (path, data) => setDoc(doc(db, path), data, { merge: true });
+            const keys = teams.flatMap(t => childIds.map(p => t + '::' + p));
+            for (const team of teams) {
+                await put('teams/' + team, { isPublic: false });
+                for (const id of childIds) await put('teams/' + team + '/players/' + id, { active: true });
+                await put('teams/' + team + '/games/game-1', { date });
+                await put('teams/' + team + '/practiceSessions/p', { date, eventId: null });
+            }
+            await put('teams/team-1/games/game-2', { date, active: false });
+            for (const path of ['organizations/org-1/sharedGames/shared-game-1', 'tournaments/tournament-1/sharedGames/shared-game-2']) {
+                await put(path, { date });
+            }
+            for (const parent of ['organizations/a', 'tournaments/b']) {
+                await put(parent + '/sharedGames/s', { date, homeTeamId: teams[1], awayTeamId: teams[0] });
+            }
+            for (const uid of ['guardian', 'parent-1', 'streamer-1', 'team-only', 'key-only', 'partial']) {
+                const both = uid === 'guardian';
+                const count = both ? 4 : uid === 'team-only' ? 0 : ['partial', 'key-only'].includes(uid) ? 1 : 2;
+                await put('users/' + uid, { isAdmin: false, parentTeamIds: both ? teams : uid === 'key-only' ? [] : [teams[0]],
+                    parentPlayerKeys: keys.slice(0, count) });
+            }
+            await put('users/player', { playerKeys: [keys[0]] });
+            await put('users/volunteer', { isAdmin: false });
+            await put('teams/team-1', { teamPermissions: { streaming: { memberIds: ['streamer-1', 'volunteer'] } } });
+        });
+    }
+
+    it('checks each private inventory source independently and stops the real SDK batch at first refusal', async () => {
+        await seedInventory();
+        let db;
+        const auth = { currentUser: null }, write = vi.fn(), starts = vi.fn();
+        const bind = fn => (_, ...args) => fn(db, ...args);
+        const observe = fn => ref => { starts(ref); return fn(ref); };
+        const boundary = {
+            db: {}, auth, Timestamp, query, where, doc: bind(doc), collection: bind(collection), collectionGroup: bind(collectionGroup),
+            getDoc: observe(getDoc), getDocs: observe(getDocs), setDoc: write, updateDoc: write, deleteDoc: write, runTransaction: write,
+            increment: vi.fn(), serverTimestamp, deleteField: vi.fn()
+        };
+        vi.doMock('@legacy/firebase.js', () => boundary);
+        vi.doMock('@legacy/firebase.js?v=4433199', () => boundary);
+        vi.doMock('@legacy/vendor/firebase-firestore.js', () => ({ waitForPendingWrites: write }));
+        vi.doMock('@legacy/db.js', () => ({ upsertPracticePacketCompletion: write }));
+        vi.doMock('../../apps/app/src/lib/firebaseAuthRuntime', () => ({ auth, onAuthStateChanged: vi.fn() }));
+        vi.doMock('../../apps/app/src/lib/adapters/legacyFirebaseAppCheck', () => ({}));
+        const { readPacketInventory } = await import('../../apps/app/src/lib/parentPacketTransport');
+        const { capturePacketSession } = await import('../../apps/app/src/lib/authService');
+        for (const [uid, first = none, second = none, verified = true] of roles) {
+            auth.currentUser = uid ? { uid } : null;
+            db = uid ? authedDb(uid, undefined, verified) : testEnv.unauthenticatedContext().firestore();
+            for (const [index, teamId] of teams.entries()) {
+                const expected = index ? second : first, root = 'teams/' + teamId;
+                const reads = [
+                    () => getDoc(doc(db, root)), ...childIds.map(id => () => getDoc(doc(db, root + '/players/' + id))),
+                    ...['games', 'practiceSessions'].map(key => () => getDocs(collection(db, root + '/' + key))),
+                    ...['homeTeamId', 'awayTeamId'].map(key => () => getDocs(query(collectionGroup(db, 'sharedGames'), where(key, '==', teamId))))
+                ];
+                const raw = [];
+                for (const [i, read] of reads.entries()) {
+                    raw.push(await (expected[i] === '1' ? assertSucceeds : assertFails)(read()));
+                }
+                starts.mockClear();
+                const caller = { signal: new AbortController().signal, deadline: Date.now() + 15000, check() {} };
+                if (!uid) expect(() => capturePacketSession('visitor')).toThrow();
+                const result = readPacketInventory(uid ? capturePacketSession(uid) : null, caller, 'sdk', { teamId, childIds });
+                if (expected === all) {
+                    const batch = await result;
+                    expect(batch.players.map(p => p.id)).toEqual(childIds);
+                    for (const [i, key] of ['games', 'sessions', 'home', 'away'].entries()) {
+                        expect(batch[key]).toEqual(raw[3 + i].docs.map(d => ({ path: d.ref.path, id: d.id, data: d.data() })));
+                    }
+                    expect(batch.sessions[0].data.date).toBeInstanceOf(Timestamp);
+                } else await expect(result).rejects.toThrow('Practice packet unavailable.');
+                expect(starts).toHaveBeenCalledTimes(!uid ? 0 : expected === all ? reads.length : expected.indexOf('0') + 1);
+                expect(write).not.toHaveBeenCalled();
+            }
+        }
+    }, 60000);
 });
