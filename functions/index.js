@@ -551,6 +551,7 @@ const { createStatConfigManagementHandlers } = require('./stat-config-management
 const {
   createDelegatedTeamContextHandler,
   createListGameDayCandidatesHandler,
+  createGameDayEntryContextHandler,
   resolveDelegatedAccess
 } = require('./delegated-team-context-core.cjs');
 const { createDiamondScorebookHandlers } = require('./diamond-scorebook-handlers.cjs');
@@ -21371,6 +21372,24 @@ exports.resetTeamStatConfigs = functions.https.onCall(statConfigManagementHandle
 
 exports.getDelegatedTeamContext = functions.https.onCall(delegatedTeamContextHandler);
 exports.getGameScoringPlayers = require('./game-scoring-players-callable.cjs').registerGameScoringPlayers(functions.https, firestore);
+exports.getGameDayEntryContext = functions.https.onCall(createGameDayEntryContextHandler({
+  withSnapshot: (teamId, read) => firestore.runTransaction(async (transaction) => {
+    const teamRef = firestore.doc(`teams/${teamId}`);
+    const gameRef = gameId => teamRef.collection('games').doc(gameId);
+    const loadMasked = async (ref, fieldMask) => {
+      const [snapshot] = await transaction.getAll(ref, { fieldMask });
+      return snapshot.exists ? snapshot.data() : null;
+    };
+    return read({
+      loadTeam: async () => (await transaction.get(teamRef)).data(),
+      loadUser: uid => loadMasked(firestore.doc(`users/${uid}`), ['isAdmin', 'isPlatformAdmin', 'parentTeamIds']),
+      loadGame: gameId => loadMasked(gameRef(gameId), ['type', 'status', 'liveStatus']),
+      loadRsvp: (gameId, uid) => loadMasked(gameRef(gameId).collection('rsvps').doc(uid), ['response', 'status'])
+    });
+  }, { readOnly: true }),
+  makeError: (code, message) => new functions.https.HttpsError(code, message)
+}));
+
 exports.listGameDayCandidates = functions.https.onCall(createListGameDayCandidatesHandler({
   withSnapshot: (teamId, read) => firestore.runTransaction(async (transaction) => {
     const teamRef = firestore.doc(`teams/${teamId}`);

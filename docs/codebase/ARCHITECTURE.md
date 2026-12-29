@@ -177,6 +177,8 @@ Legacy Standard, Standard Basketball and multi-sport Live treat finish summaries
 
 Game Day candidate inventory uses a read-only snapshot and returns only ordinary team-local games supported by both the delegated resolver and the scoped Firestore read policy. Inventory is not authority for subsequent actions; check the specific game separately.
 
+`getGameDayEntryContext` returns the bounded delegated team projection from a fresh read-only snapshot. Its workspace grants are per-role and independent of schedule visibility: unscoped requests report team-wide authority, while an eligible ordinary game may add confirmed scoring or streaming from the caller's base RSVP. It does not replace general team context or candidate inventory.
+
 App Edit team loads the full description from the managed team document, not a capped public projection. The editor omits unchanged description and visibility fields from web and native updates so concurrent edits survive.
 
 In the React/Capacitor chat, Team Email uses the current chat audience only as
