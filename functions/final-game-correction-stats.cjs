@@ -58,7 +58,7 @@ function variations(column) {
 }
 
 function publicTargets(config, docs) {
-  if (!config) return new Map(groups.flatMap((keys) => keys.map((id) => [id, keys])));
+  if (!config) return new Map(groups.flatMap((keys) => keys.map((id) => [id, { winner: id, aliases: keys }])));
   const raw = new Set();
   const projected = new Set();
   for (const doc of docs) {
@@ -67,6 +67,7 @@ function publicTargets(config, docs) {
       if (scalar(value)) projected.add(key.toLowerCase());
     }
   }
+  // Use slugs for policy and collisions, not to substitute an unselected public key.
   const choices = new Map();
   const allowed = (id) => {
     const def = config.definitions.get(id);
@@ -78,9 +79,9 @@ function publicTargets(config, docs) {
     const id = slug(winner);
     const agreed = winner === (keys.find((key) => projected.has(key)) ?? keys[0]);
     choices.set(id, !choices.has(id) && agreed && safeKey(winner) &&
-      safeKey(column) && allowed(slug(column)) && allowed(id) ? keys : null);
+      safeKey(column) && allowed(slug(column)) && allowed(id) ? { winner, aliases: keys } : null);
   }
-  if (!choices.has('fouls') && allowed('fouls')) choices.set('fouls', groups[4]);
+  if (!choices.has('fouls') && allowed('fouls')) choices.set('fouls', { winner: 'fouls', aliases: groups[4] });
   return choices;
 }
 
@@ -123,7 +124,7 @@ function selectStatTargets(game, team, [catalog, publicRows, privateRows, teamDo
     const colliding = new Set();
     for (const leaf of leaves) {
       if (leaf.kind !== 'public') continue;
-      const aliases = publicKeys.get(leaf.id);
+      const aliases = publicKeys.get(leaf.id)?.aliases;
       if (!aliases) continue;
       for (const other of leaves) {
         if (other !== leaf && aliases.some((alias) => slug(alias) === other.id)) {
@@ -134,10 +135,10 @@ function selectStatTargets(game, team, [catalog, publicRows, privateRows, teamDo
     }
     for (const { kind, doc, key, value, eligible, id } of leaves) {
       const def = config?.definitions.get(id);
-      const aliases = kind === 'public' && publicKeys.get(id);
+      const selectedPublic = publicKeys.get(id)?.winner === key.toLowerCase();
       if (!safeKey(key) || !count(value) || !eligible || colliding.has(id) ||
           config?.duplicates.has(id) || def?.derived || frequencies.get(family(id)) !== 1) continue;
-      if (kind === 'public' ? !!aliases : def && (kind === 'team' ? def.team : !def.team && def.private)) {
+      if (kind === 'public' ? selectedPublic : def && (kind === 'team' ? def.team : !def.team && def.private)) {
         targets.set(key, { ref: doc.ref, value });
       }
     }

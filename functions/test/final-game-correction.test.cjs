@@ -610,6 +610,34 @@ test('D2: drafts honor the ordered report catalog and distinguish explicit empty
   await assert.rejects(h.begin(), { code: 'unavailable' });
 });
 
+test('D3: public count targets require the report-selected spelling', async () => {
+  const { resolveReportStatColumns } = await import('../../js/game-report-stats.js');
+  for (const { columns, stats, statKeys, expected } of [
+    { columns: ['PTS', 'REB'], stats: { 'P-TS': 8, reb: 2, 'fou-ls': 3 },
+      statKeys: ['pts', 'reb'], expected: { reb: 2 } },
+    { columns: ['PTS', 'REB'], stats: { points: 8, reb: 2, fouls: 3 },
+      statKeys: ['points', 'reb', 'fouls'], expected: { points: 8, reb: 2, fouls: 3 } },
+    { columns: ['P-TS', 'REB'], stats: { 'P-TS': 8, reb: 2 },
+      statKeys: ['p-ts', 'reb'], expected: { 'P-TS': 8, reb: 2 } },
+    { columns: ['PTS', 'REB'], stats: { pts: 8, 'P-TS': null, reb: 2 },
+      statKeys: ['pts', 'reb'], expected: { reb: 2 } },
+    { columns: null, stats: { 'P-TS': 8, reb: 2 }, expected: { reb: 2 } }
+  ]) {
+    const h = harness();
+    if (columns) {
+      h.records.set(catalog + '/a', [{ name: 'Config', columns }, h.version]);
+      assert.deepEqual(resolveReportStatColumns({
+        statsMap: { a: stats }, resolvedConfig: { columns }
+      }).statKeys, statKeys);
+    }
+    h.records.set(publicStats + '/a', [{ stats }, h.version]);
+    assert.deepEqual((await h.begin()).players, [
+      { playerId: 'a', stats: expected, didNotPlay: false, timeMs: null }
+    ]);
+    assert.deepEqual(h.writes, []);
+  }
+});
+
 test('D3/D4: preserve exact private and team keys, respect both epochs and count invalid collisions', async () => {
   const h = harness();
   Object.assign(h.game, { liveResetEventId: ' reset ', liveResetAt: 1234, statTrackerConfigId: ' override ' });
