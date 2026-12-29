@@ -274,11 +274,20 @@ describe("Diamond Scorebook v2 Firestore boundary", () => {
             setDoc(doc(db, "teams/team-a/players/p1"), { parentUserIds: ["parent", "second-parent"], userId: "player" }),
             setDoc(doc(db, "teams/team-a/games/legacy-game/volunteers/volunteer"), { userId: "volunteer" }),
             setDoc(doc(db, "teams/other"), { ownerId: "other-coach" }),
+            ...Object.entries({
+              "owner-a": {}, admin: {}, selected: {}, confirmed: {}, unverified: {}, newcomer: {}, volunteer: {}, player: {},
+              assistant: { coachOf: ["team-a"] },
+              "other-coach": { coachOf: ["other"] },
+              parent: { parentTeamIds: ["team-a"], parentPlayerKeys: ["team-a::p1"] },
+              "second-parent": { parentTeamIds: ["team-a"], parentPlayerKeys: ["team-a::p1"] },
+            }).map(([uid, profile]) => setDoc(doc(db, `users/${uid}`), { isAdmin: false, ...profile })),
           ]);
         });
 
         const read = (uid, target = classic, token = {}) => getDoc(doc(
-          (uid ? testEnv.authenticatedContext(uid, token) : testEnv.unauthenticatedContext()).firestore(),
+          (uid ? testEnv.authenticatedContext(uid, {
+            email: `${uid}@example.invalid`, email_verified: true, ...token,
+          }) : testEnv.unauthenticatedContext()).firestore(),
           target,
         ));
         const admin = { email: "admin@example.invalid", email_verified: true };
