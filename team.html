@@ -366,6 +366,7 @@
         import { renderTeamStaffPermissionsSection } from './js/team-staff-permissions.js?v=443383';
         import { getDefaultSchedulePrintOptions, printSchedule, promptSchedulePrintOptions } from './js/schedule-print.js?v=2';
         import { getGameReplayLifecycle } from './js/game-replay-video.js?v=3';
+        import { mapLink } from './js/schedule-map.js';
         import { hasReplayVideoEvidence } from './js/schedule-watch-cta.js?v=4';
         import { aggregateCoverageAwareSeasonStats, aggregateCoverageAwareTeamStats, getActivationPinnedDiamondStatCatalog, getCoverageAwareStatValue, getDiamondPublicPlayerStatsCollectionPath, hasMixedActivationPinnedDiamondStatIds, isDiamondV2Game, prepareDiamondStatDocumentForSeason, resolveDiamondManagerStatDocuments, resolveDiamondManagerTeamStatDocument, resolveDiamondPublicStatDocuments, resolveDiamondPublicTeamStatDocument, resolveDiamondStatConfigsForGames } from './js/diamond-stat-presentation.js?v=7';
         import { buildDiamondReportPlayers, loadCompleteDiamondManagerStats } from './js/diamond-manager-stats.js?v=5';
@@ -1542,11 +1543,6 @@
                 updateCountdown();
                 ensureCountdownTimer();
             }
-        }
-
-        function mapLink(locationText) {
-            if (!locationText) return null;
-            return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(locationText)}`;
         }
 
         function streamLinkHtml(team) {
@@ -3760,6 +3756,7 @@
         }
 
         function renderCalendarEvent(event) {
+            const locationHref = mapLink(event.location);
             const isPractice = event.isPractice;
             const isCancelled = event.isCancelled;
             const isUpcoming = !isCancelled && event.date > new Date(Date.now() - 3 * 60 * 60 * 1000);
@@ -3787,8 +3784,8 @@
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z"></path>
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z"></path>
                                     </svg>
-                                    ${mapLink(event.location)
-                    ? `<a class="hover:text-primary-600 transition truncate" target="_blank" rel="noopener noreferrer" href="${mapLink(event.location)}">${escapeHtml(event.location)}</a>`
+                                    ${locationHref
+                    ? `<a class="hover:text-primary-600 transition truncate" target="_blank" rel="noopener noreferrer" href="${escapeHtml(locationHref)}">${escapeHtml(event.location)}</a>`
                     : `<span class="truncate">${escapeHtml(event.location)}</span>`
                 }
                                 </div>
@@ -3800,6 +3797,7 @@
         }
 
         function renderDbGame(game) {
+            const locationHref = mapLink(game.location);
             const isPractice = !!game.isPractice;
             const normalizedLiveStatus = String(game.liveStatus || '').trim().toLowerCase();
             const isCancelled = isDbScheduleCancelled(game) || game.deleted === true || game.isDeleted === true;
@@ -3854,8 +3852,8 @@
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z"></path>
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z"></path>
                                     </svg>
-                                    ${mapLink(game.location)
-                    ? `<a class="hover:text-primary-600 transition truncate" target="_blank" rel="noopener noreferrer" href="${mapLink(game.location)}">${escapeHtml(game.location)}</a>`
+                                    ${locationHref
+                    ? `<a class="hover:text-primary-600 transition truncate" target="_blank" rel="noopener noreferrer" href="${escapeHtml(locationHref)}">${escapeHtml(game.location)}</a>`
                     : `<span class="truncate">${escapeHtml(game.location)}</span>`
                 }
                                 </div>

@@ -188,7 +188,7 @@ export async function getPlayerTrackingStatuses() {
 	`;
 }
 
-function buildUtilsStub({ calendarEvents, teamId = 'team-a', rejectCalendar = false, realSeasons = false }) {
+function buildUtilsStub({ calendarEvents, teamId = 'team-a', rejectCalendar = false, realSeasons = false, localIcs = false }) {
     return `
 const calendarEvents = ${JSON.stringify(calendarEvents)};
 
@@ -222,7 +222,13 @@ export function formatTime(value) {
     });
 }
 
-export async function fetchAndParseCalendar() {
+export async function fetchAndParseCalendar(url) {
+    if (${JSON.stringify(localIcs)}) {
+        const { parseICS } = await import('./utils.js');
+        const response = await fetch(url);
+        if (!response.ok) throw new Error('Calendar unavailable');
+        return parseICS(await response.text());
+    }
     if (${JSON.stringify(rejectCalendar)}) throw new Error('Calendar unavailable');
     return calendarEvents.map((event) => ({
         ...event,
@@ -1564,6 +1570,97 @@ for (const first of ['previous', 'current']) {
             await expect(gallery.getByRole('link')).toHaveAttribute('href', /gameId=loss.*action=score-1/);
         }
         await expectSeason(page, '2020', '0-1');
+        expect(errors).toEqual([]);
+    });
+}
+
+for (const width of [390, 1280]) {
+    test(`team schedule links only likely venues at ${width}px`, async ({ page, context, baseURL }, testInfo) => {
+        await page.setViewportSize({ width, height: 844 });
+        const errors = [];
+        page.on('pageerror', error => errors.push(error.message));
+        const origin = new URL(baseURL).origin;
+        const calendarUrl = origin + '/test-schedule.ics';
+        const dateAt = index => addDays(new Date(), 2 + index);
+        const household = `Household's ${'A'.repeat(100)}`;
+        const labels = ["Dad's", 'Dad’s', 'TBD', 'Main Gym', '123 Main St', household];
+        const saved = [], calendar = [];
+
+        for (const [index, location] of labels.entries()) {
+            for (const [kind, type] of ['practice', 'game'].entries()) {
+                const key = `${type} ${index + 1}`;
+                const date = dateAt(index * 4 + kind * 2);
+                saved.push({ id: `saved-${index}-${type}`, title: `Saved ${key}`,
+                    opponent: `Saved ${key}`, type, status: 'scheduled', date: makeIso(date), location });
+                const start = makeIso(dateAt(index * 4 + kind * 2 + 1)).replace(/[-:]|\.\d+/g, '');
+                calendar.push('BEGIN:VEVENT', `UID:import-${index}-${type}`, `DTSTART:${start}`,
+                    `SUMMARY:Imported ${key}`, `LOCATION:${location}`, 'END:VEVENT');
+            }
+        }
+
+        await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+        await page.route(calendarUrl, route => route.fulfill({ contentType: 'text/calendar',
+            body: ['BEGIN:VCALENDAR', 'VERSION:2.0', ...calendar, 'END:VCALENDAR'].join('\r\n') }));
+        let mapsRequests = 0;
+        await context.route('https://www.google.com/maps/search/**', route => {
+            mapsRequests++;
+            return route.fulfill({ body: 'Local Maps fixture' });
+        });
+        await mockTeamPageModules(page, {
+            team: { name: 'Fixture Team', sport: 'Soccer', calendarUrls: [calendarUrl] },
+            games: saved, calendarEvents: [], trackedUids: [], authenticatedManager: true,
+            realSeasons: true, localIcs: true
+        });
+        await page.goto(buildUrl(baseURL, '/team.html#teamId=team-a'));
+        const list = page.locator('#schedule-list');
+        const check = async (type) => {
+            for (const [index, location] of labels.entries()) {
+                for (const source of ['Saved', 'Imported']) {
+                    const row = list.locator(':scope > div.group').filter({ hasText: `${source} ${type} ${index + 1}` });
+                    const links = row.locator('a[href^="https://www.google.com/maps/"]');
+                    if (index < 3 || location === household) {
+                        const text = row.getByText(location, { exact: true });
+                        await expect(text).toBeVisible();
+                        expect(await text.evaluate(node => node.tabIndex)).toBe(-1);
+                        await expect(links).toHaveCount(0);
+                    } else {
+                        await expect(links).toHaveAccessibleName(location);
+                        await expect(links).toHaveAttribute('rel', 'noopener noreferrer');
+                        expect(new URL(await links.getAttribute('href')).searchParams.get('query')).toBe(location);
+                    }
+                }
+            }
+        };
+        await page.locator('#schedule-filter-upcoming-practices').click();
+        await check('practice');
+        await page.screenshot({ path: testInfo.outputPath('team-practices.png') });
+        expect(mapsRequests).toBe(0);
+        const venue = list.getByRole('link', { name: 'Main Gym', exact: true }).first();
+        await venue.focus();
+        const popupPromise = page.waitForEvent('popup');
+        await venue.press('Enter');
+        const popup = await popupPromise;
+        await expect(popup.getByText('Local Maps fixture')).toBeVisible();
+        expect(await popup.evaluate(() => window.opener)).toBeNull();
+        await popup.close();
+
+        await context.setOffline(true);
+        await page.locator('#schedule-filter-upcoming-games').click();
+        await check('game');
+        await page.locator('#schedule-filter-upcoming-practices').click();
+        await check('practice');
+        expect(mapsRequests).toBe(1);
+
+        await context.setOffline(false);
+        await page.locator('#schedule-filter-recent-results').click();
+        await expect(list).toContainText('No recent completed games right now.');
+        await page.route(calendarUrl, route => route.fulfill({ status: 503 }));
+        const calendarFailed = page.waitForEvent('console', msg => msg.text().includes('Calendar import unavailable:'));
+        await page.reload();
+        await calendarFailed;
+        await page.locator('#schedule-filter-upcoming-practices').click();
+        await expect(list.getByText('Saved practice 1', { exact: false })).toBeVisible();
+        await expect(list.getByText('Imported practice 1', { exact: false })).toHaveCount(0);
         expect(errors).toEqual([]);
     });
 }
