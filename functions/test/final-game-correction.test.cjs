@@ -618,7 +618,14 @@ test('D3: public count targets require the report-selected spelling', async () =
     { columns: ['PTS', 'REB'], stats: { points: 8, reb: 2, fouls: 3 },
       statKeys: ['points', 'reb', 'fouls'], expected: { points: 8, reb: 2, fouls: 3 } },
     { columns: ['P-TS', 'REB'], stats: { 'P-TS': 8, reb: 2 },
-      statKeys: ['p-ts', 'reb'], expected: { 'P-TS': 8, reb: 2 } },
+      statKeys: ['p-ts', 'reb'], expected: { reb: 2 } },
+    { columns: ['P-TS', 'REB'], stats: { 'p-ts': 8, reb: 2 },
+      statKeys: ['p-ts', 'reb'], expected: { 'p-ts': 8, reb: 2 } },
+    { columns: ['PTS', 'REB'], stats: { Points: 8, reb: 2 },
+      statKeys: ['points', 'reb'], expected: { reb: 2 } },
+    { columns: ['PTS', 'REB'], stats: { PTS: 8, pts: 1, reb: 2 },
+      statKeys: ['pts', 'reb'], expected: { reb: 2 } },
+    { columns: null, stats: { Points: 8, reb: 2 }, expected: { Points: 8, reb: 2 } },
     { columns: ['PTS', 'REB'], stats: { pts: 8, 'P-TS': null, reb: 2 },
       statKeys: ['pts', 'reb'], expected: { reb: 2 } },
     { columns: null, stats: { 'P-TS': 8, reb: 2 }, expected: { reb: 2 } }
@@ -685,7 +692,8 @@ test('D3: implicit fouls requires the literal key in both report projections', a
     [false, { Fouls: 2, reb: 3 }, {}, false],
     [false, { Fouls: 2, reb: 3 }, { fouls: {} }, false],
     [false, { fouls: 2, reb: 3 }, {}, true],
-    [true, { Fouls: 2, reb: 3 }, {}, true]
+    [true, { Fouls: 2, reb: 3 }, {}, true],
+    [true, { fouls: 2, reb: 3 }, {}, true]
   ]) {
     const h = harness();
     const config = { name: 'Config', columns: explicit ? ['PTS', 'REB', 'Fouls'] : ['PTS', 'REB'] };
@@ -698,7 +706,7 @@ test('D3: implicit fouls requires the literal key in both report projections', a
     assert.equal(reportsFouls(other), selected || Object.hasOwn(other, 'fouls'));
     assert.equal(reportsFouls({}), selected); // The React projection drops the object-valued leaf.
     assert.deepEqual((await h.begin()).players, [
-      { playerId: 'a', stats: selected ? stats : { reb: 3 }, didNotPlay: false, timeMs: null }
+      { playerId: 'a', stats: selected && Object.hasOwn(stats, 'fouls') ? stats : { reb: 3 }, didNotPlay: false, timeMs: null }
     ]);
   }
 });
@@ -725,14 +733,43 @@ test('D3: implicit fouls selects only literal player keys even when another row 
   const { statKeys } = resolveReportStatColumns({ statsMap, resolvedConfig: config });
   assert.deepEqual(statKeys, ['pts', 'reb', 'fouls']);
   assert.deepEqual(Object.values(statsMap).map((stats) => stats[statKeys[2]]), [undefined, 2, undefined]);
-  assert.deepEqual((await h.begin()).players, [
+  const expected = [
     { playerId: 'b', stats: { fouls: 2 }, didNotPlay: false, timeMs: null },
     { playerId: 'c', stats: { reb: 0 }, didNotPlay: false, timeMs: null }
-  ]);
-
+  ];
+  assert.deepEqual((await h.begin()).players, expected);
   h.records.set(catalog + '/a', [{ ...config, columns: [...config.columns, 'Fouls'] }, h.version]);
-  assert.deepEqual((await h.begin()).players, Object.entries(statsMap).map(([playerId, stats]) =>
-    ({ playerId, stats, didNotPlay: false, timeMs: null })));
+  assert.deepEqual((await h.begin()).players, expected);
+  assert.deepEqual(h.writes, []);
+});
+
+test('D3/D6: configured public counts must come from the exact report cell on each player', async () => {
+  const { resolveReportStatColumns } = await import('../../js/game-report-stats.js');
+  const h = harness();
+  const config = { name: 'Config', columns: ['REB', 'Fouls'] };
+  const statsMap = { a: { Fouls: 7, reb: 3 }, b: { fouls: 2, reb: 4 } };
+  const { statKeys } = resolveReportStatColumns({ statsMap, resolvedConfig: config });
+  assert.deepEqual(statKeys, ['reb', 'fouls']);
+  assert.deepEqual(Object.values(statsMap).map((stats) => statKeys.map((key) => stats[key])), [[3, undefined], [4, 2]]);
+  h.records.set(catalog + '/a', [config, h.version]);
+  h.records.set(publicStats + '/a', [{ stats: statsMap.a }, h.version]);
+  h.records.set(publicStats + '/b', [{ stats: statsMap.b }, h.version]);
+  assert.deepEqual((await h.begin()).players, [
+    { playerId: 'a', stats: { reb: 3 }, didNotPlay: false, timeMs: null },
+    { playerId: 'b', stats: { fouls: 2, reb: 4 }, didNotPlay: false, timeMs: null }
+  ]);
+  // A case-folded winner still displaces a lower-priority alias on another player.
+  h.records.set(catalog + '/a', [{ name: 'Config', columns: ['PTS', 'REB'] }, h.version]);
+  h.records.set(publicStats + '/a', [{ stats: { PTS: 7 } }, h.version]);
+  h.records.set(publicStats + '/b', [{ stats: { points: 2, reb: 4 } }, h.version]);
+  assert.deepEqual((await h.begin()).players, [
+    { playerId: 'b', stats: { reb: 4 }, didNotPlay: false, timeMs: null }
+  ]);
+  h.game.teamScore = 99;
+  h.records.set(catalog + '/a', [config, h.version]);
+  h.records.delete(publicStats + '/b');
+  h.records.set(publicStats + '/a', [{ stats: { Fouls: 7 } }, h.version]);
+  await assert.rejects(h.begin(), { code: 'failed-precondition' });
   assert.deepEqual(h.writes, []);
 });
 
@@ -778,6 +815,11 @@ test('D3: clock and revision metadata are not counts in any store', async () => 
       { playerId: 'a', stats: { reb: 2 }, didNotPlay: false, timeMs: null }
     ]);
     assert.deepEqual(draft.teamStats, path === singleton ? { reb: 2 } : {});
+    if (path === publicStats + '/a') {
+      const lowercase = Object.fromEntries(columns.map((key) => [key.toLowerCase(), stats[key]]));
+      h.records.set(path, [{ stats: lowercase }, h.version]);
+      assert.deepEqual((await h.begin()).players, draft.players);
+    }
   }
 });
 
@@ -793,7 +835,7 @@ test('D3/D4: preserve exact private and team keys, respect both epochs and count
       { id: 'duplicate', visibility: 'private' }, { id: 'Duplicate', visibility: 'private' }
     ] });
   put(catalog + '/other', { name: 'Other', columns: ['AST'] });
-  put(publicStats + '/a', { ...stamp, timeMs: 0, stats: { Points: 8, reb: 0, stl: 1, TimeMs: 5 } });
+  put(publicStats + '/a', { ...stamp, timeMs: 0, stats: { points: 8, reb: 0, stl: 1, TimeMs: 5 } });
   put(privateStats + '/a', { liveStatsVersion: 1, stats: { pts: null, Coach_Note: 2 } });
   put(privateStats + '/b', { ...stamp, stats: { Coach_Note: 0, coachnote: 2, duplicate: 9 } });
   put(singleton, { ...stamp, stats: { Turnovers: 3, reb: 4, 'turn.overs': 5 } });

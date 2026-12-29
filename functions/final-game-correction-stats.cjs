@@ -102,7 +102,7 @@ function publicTargets(config, docs) {
     }
   }
   if (implicitFouls && !rawCounts.has('fouls') && !projectedCounts.has('fouls') && allowed('fouls')) {
-    choices.set('fouls', { winner: 'fouls', aliases: groups[4], exact: true });
+    choices.set('fouls', { winner: 'fouls', aliases: groups[4] });
   }
   return choices;
 }
@@ -157,8 +157,9 @@ function selectStatTargets(game, team, [catalog, publicRows, privateRows, teamDo
     }
     for (const { kind, doc, key, value, eligible, id } of leaves) {
       const def = config?.definitions.get(id);
-      const choice = publicKeys.get(id);
-      const selectedPublic = choice?.winner === (choice?.exact ? key : key.toLowerCase());
+      // Configured reports fold case to choose a column, then read stats[winner] literally.
+      // Without a config the reports discover the stored keys with their original case.
+      const selectedPublic = publicKeys.get(id)?.winner === (config ? key : key.toLowerCase());
       if (!safeKey(key) || !count(value) || !eligible || colliding.has(id) ||
           config?.duplicates.has(id) || def?.derived || frequencies.get(family(id)) !== 1) continue;
       if (kind === 'public' ? selectedPublic : def && (kind === 'team' ? def.team : !def.team && def.private)) {
