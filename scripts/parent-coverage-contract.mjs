@@ -367,12 +367,13 @@ const workflowCoverageRequirements = new Map(Object.entries({
         { action: 'restoreHouseholdAccess', phase: 'cleanup', actor: 'primary' }
     ],
     P28: [
+        { action: 'goto', actor: 'primary', route: /^\/parent-tools\/share$/ },
         { action: 'fill', actor: 'primary', target: /^Label, like Grandma or babysitter$/, value: /\{RUN_MARKER\}/ },
-        { action: 'click', actor: 'primary', target: /create share/i },
+        { action: 'click', actor: 'primary', role: 'button', target: /^Create share link$/ },
         { action: 'openRunScopedShareLink', actor: 'anonymous', option: 'primary' },
         { actions: ['expectVisible', 'expectText'], actor: 'anonymous', target: /family|shared|privacy/i },
         { actions: ['expectHidden', 'expectNoText'], actor: 'anonymous', target: /private|email|phone|edit/i },
-        { action: 'click', phase: 'cleanup', actor: 'primary', target: /revoke share/i }
+        { action: 'click', phase: 'cleanup', actor: 'primary', role: 'button', target: /^Revoke$/, scope: '{RUN_MARKER}' }
     ],
     P29: [
         { action: 'clickAndExpectDownload', actor: 'primary', target: /^Download \.ics$/ },
@@ -454,7 +455,7 @@ const reversibleClickInversePairs = new Map(Object.entries({
     P24: [['send', 'delete message'], ['upload', 'remove attachment']],
     P25: [['send message', 'delete message']],
     P26: [['send message', 'delete']],
-    P28: [['create share', 'revoke share']],
+    P28: [['create share link', 'revoke']],
     P33: [['upload', 'delete {run_marker}.png']], P34: [
         ['upload', 'remove image'], ['publish', 'delete post'], ['send', 'delete comment'], ['like', 'unlike'],
         ['reaction', 'unlike'], ['moderate', 'unhide post'], ['hide post', 'unhide post']
@@ -504,7 +505,7 @@ const mutationTargetCapabilities = new Map(Object.entries({
         primary: /^(?:household|invite|email|relation|create invite|send invite|revoke (?:invite|access) for \{LIFECYCLE_EMAIL\})$/i,
         lifecycle: /^(?:invite code|accept invite|continue)$/i
     },
-    P28: { primary: /^(?:label, like grandma or babysitter|create share|revoke share)$/i },
+    P28: { primary: /^(?:label, like grandma or babysitter|create share link|revoke)$/i },
     P33: { primary: /^(?:upload photos|delete \{RUN_MARKER\}\.png)$/i },
     P34: {
         primary: /^(?:social|post|write one short note|image|photo|upload|reaction|like|unlike|comment|moderate|hide post|unhide post|delete post|delete comment|remove image|send|publish)$/i,
@@ -628,7 +629,7 @@ function parentCoverageActionConstraint(workflowId, capability, action) {
     };
     if (fields.includes('target')) {
         if (exactSemanticTargetActions.has(action)) {
-            constraint.target = { kinds: ['role'], roles: ['P21', 'P22'].includes(workflowId) ? ['button'] : ['button', 'link'], exact: true };
+            constraint.target = { kinds: ['role'], roles: ['P21', 'P22', 'P28'].includes(workflowId) ? ['button'] : ['button', 'link'], exact: true };
         } else if (
             exactControlTargetActions.has(action) &&
             (capability.mode !== 'readOnly' || workflowId === 'P16')
@@ -698,8 +699,8 @@ export function parentCoverageAuthoringContext(workflowId) {
     const capability = workflowCapabilities.get(workflowId);
     if (!capability) throw new Error(`unknown parent coverage workflow ${workflowId}`);
 
-    const allowedActions = ['P22', 'P33'].includes(workflowId)
-        ? [...new Set(workflowCoverageRequirements.get(workflowId).map(({ action }) => action))]
+    const allowedActions = ['P22', 'P28', 'P33'].includes(workflowId)
+        ? [...new Set(workflowCoverageRequirements.get(workflowId).flatMap(({ action, actions }) => actions || [action]))]
         : [...new Set([...baseWorkflowActions, ...capability.actions])];
     const mutationTargets = mutationTargetCapabilities.get(workflowId) || {};
     const interactionTargets = readOnlyInteractionTargetCapabilities.get(workflowId) || {};
@@ -981,6 +982,16 @@ export function assertParentCoverageStepCapability(workflowId, step, phase = 'ex
         (step.actor || defaultActor) !== 'lifecycle' || step.option !== 'primary'
     )) {
         throw new Error('run-scoped household invite redemption is restricted to P27 lifecycle from primary');
+    }
+    if (workflowId === 'P28' && ['goto', 'click'].includes(step.action)) {
+        const rule = workflowCoverageRequirements.get('P28').find((requirement) =>
+            requirement.action === step.action && (requirement.phase || 'execution') === phase);
+        if (!rule || rule.actor !== (step.actor || defaultActor) || rule.scope !== step.scope ||
+            (rule.route && !rule.route.test(step.route)) ||
+            (rule.target && (step.target?.kind !== 'role' || step.target.role !== rule.role ||
+                step.target.exact !== true || !rule.target.test(step.target.name)))) {
+            throw new Error('P28 requires the exact primary Family share route and marker-scoped revoke');
+        }
     }
     if (workflowId === 'P33') {
         const allowed = workflowCoverageRequirements.get('P33').some((rule) =>
@@ -1554,6 +1565,9 @@ export function validateContract(contract, catalog, expectedWorkflowId = '') {
         if (requirement.scope && step.scope !== requirement.scope) return false;
         return true;
     };
+    if (contract.workflowId === 'P28' && phasedSteps.length !== workflowCoverageRequirements.get('P28').length) {
+        throw new Error('P28 requires exactly one family share sequence and scoped revoke');
+    }
     // P33 has no optional actions. Reload and reconciliation belong to the trusted runner.
     if (contract.workflowId === 'P33' && phasedSteps.length !== workflowCoverageRequirements.get('P33').length) {
         throw new Error('P33 requires exactly one team media upload and cleanup sequence');

@@ -862,3 +862,37 @@ it('blocks P22 at setup before opening a browser context or signing in', async (
     expect(browser.newContext).not.toHaveBeenCalled();
     expect(signInToApp).not.toHaveBeenCalled();
 });
+
+it.each([
+    ['missing fixture', '', '', '', {}],
+    ['partial fixture', 'qa-team', '', 'qa-run', {}],
+    ['extra child', 'qa-team', 'qa-player', 'qa-run', { children: ['qa-player', 'other-player'] }],
+    ['wrong owner', 'qa-team', 'qa-player', 'qa-run', { owner: 'other-owner' }],
+    ['duplicate marker', 'qa-team', 'qa-player', 'qa-run', { existingMarkers: ['qa-run'] }],
+    ['plausible configured IDs', 'qa-team', 'qa-player', 'qa-run', {}]
+])('blocks P28 at setup with %s', async (_case, teamId, playerId, marker, untrustedFixture) => {
+    vi.stubEnv('PARENT_CENSUS_TEAM_ID', teamId);
+    vi.stubEnv('PARENT_CENSUS_PLAYER_ID', playerId);
+    vi.stubEnv('PARENT_CENSUS_RUN_MARKER', marker);
+    const browser = { newContext: vi.fn(() => { throw new Error('unexpected browser context'); }) };
+    const fetch = vi.fn(() => { throw new Error('unexpected network request'); });
+    vi.stubGlobal('fetch', fetch);
+    signInToApp.mockClear();
+    try {
+        const result = createParentCoverageRuntime(browser, {
+            workflowId: 'P28', actors: ['primary', 'anonymous'], cleanupRequired: true,
+            steps: [], cleanupSteps: [], untrustedFixture
+        }, 'https://fixture.invalid/app/');
+        await expect(result).rejects.toThrow(/P28 QA fixture.*attempt-bound cleanup/);
+        const setupSummary = classifyParentCoverageError(await result.catch((error) => error));
+        expect(setupSummary).toBe('fixture-setup-failed');
+        expect(buildParentCoverageOutcome({ workflowId: 'P28', setupSummary, cleanupRequired: true }))
+            .toMatchObject({ status: 'failed', phase: 'setup', failureClass: 'fixture-setup', cleanup: 'not-started' });
+        expect(browser.newContext).not.toHaveBeenCalled();
+        expect(signInToApp).not.toHaveBeenCalled();
+        expect(fetch).not.toHaveBeenCalled();
+    } finally {
+        vi.unstubAllEnvs();
+        vi.unstubAllGlobals();
+    }
+});

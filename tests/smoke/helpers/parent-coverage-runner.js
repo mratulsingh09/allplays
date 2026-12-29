@@ -438,6 +438,12 @@ export async function createParentCoverageRuntime(browser, contract, appBaseUrl)
         // then compare persisted attempt identity and version on decision and cleanup.
         throw new Error('P22 QA fixture blocked pending verified offer and attempt-bound cleanup');
     }
+    if (contract.workflowId === 'P28') {
+        // A configured child is not proof that every child is dedicated to QA.
+        // Keep setup closed until exclusive ownership and token identity are
+        // verified for creation and attempt-bound cleanup.
+        throw new Error('P28 QA fixture blocked pending verified owner and attempt-bound cleanup');
+    }
     const actors = new Map();
     const rememberedControls = new Map();
     const pendingControlRestorations = new Map();

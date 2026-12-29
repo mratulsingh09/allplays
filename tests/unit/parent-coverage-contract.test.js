@@ -136,10 +136,11 @@ function validP23Contract() {
 }
 
 function validP28Contract() {
-    return validContract({
+    const contract = validContract({
         workflowId: 'P28', title: catalog.workflows[27].title, actors: ['primary', 'anonymous'],
         mutatesProduction: true, cleanupRequired: true,
         steps: [
+            { action: 'goto', actor: 'primary', route: '/parent-tools/share' },
             {
                 action: 'fill', actor: 'primary',
                 target: { kind: 'placeholder', name: 'Label, like Grandma or babysitter', exact: true },
@@ -147,7 +148,7 @@ function validP28Contract() {
             },
             {
                 action: 'click', actor: 'primary',
-                target: { kind: 'role', role: 'button', name: 'Create share', exact: true },
+                target: { kind: 'role', role: 'button', name: 'Create share link', exact: true },
                 mutationId: 'family-share', commitMutation: true
             },
             { action: 'openRunScopedShareLink', actor: 'anonymous', option: 'primary' },
@@ -162,10 +163,12 @@ function validP28Contract() {
         ],
         cleanupSteps: [{
             action: 'click', actor: 'primary',
-            target: { kind: 'role', role: 'button', name: 'Revoke share', exact: true },
+            target: { kind: 'role', role: 'button', name: 'Revoke', exact: true },
             mutationId: 'family-share', scope: '{RUN_MARKER}'
         }]
     });
+    contract.steps.pop(); // Use the two P28-specific assertions, not the generic outcome.
+    return contract;
 }
 
 function validP13Contract() {
@@ -305,6 +308,17 @@ describe('parent coverage contract boundary', () => {
             kinds: ['placeholder'],
             exact: true,
             name: 'Label, like Grandma or babysitter'
+        });
+
+        expect(familyShare.orderedEvidence[0]).toMatchObject({
+            action: 'goto', actor: 'primary', route: { pattern: /^\/parent-tools\/share$/.source, flags: '' }
+        });
+        expect(familyShare.orderedEvidence[2]).toMatchObject({
+            action: 'click', role: 'button', target: { pattern: '^Create share link$', flags: '' }
+        });
+        expect(familyShare.orderedEvidence.at(-1)).toMatchObject({
+            action: 'click', phase: 'cleanup', actor: 'primary', role: 'button',
+            target: { pattern: '^Revoke$', flags: '' }, scope: '{RUN_MARKER}'
         });
 
         const socialPost = parentCoverageAuthoringContext('P34');
@@ -470,6 +484,29 @@ describe('parent coverage contract boundary', () => {
                 ? { ...step, target: { kind: 'label', name: 'Share', exact: true } }
                 : step)
         }, catalog, 'P28')).toThrow(/trusted P28\/fill exact locator/);
+    });
+
+    it.each([
+        ['missing navigation', (c) => c.steps.shift()],
+        ['late navigation', (c) => c.steps.push(c.steps.shift())],
+        ['route suffix', (c) => { c.steps[0].route += '/extra'; }],
+        ['route query', (c) => { c.steps[0].route += '?extra=1'; }],
+        ['wrong navigation actor', (c) => { c.steps[0].actor = 'anonymous'; }],
+        ['wrong create actor', (c) => { c.steps[2].actor = 'anonymous'; }],
+        ['wrong handoff actor', (c) => { c.steps[3].actor = 'primary'; }],
+        ['missing privacy assertion', (c) => c.steps.pop()],
+        ['stale create label', (c) => { c.steps[2].target.name = 'Create share'; }],
+        ['create link instead of button', (c) => { c.steps[2].target.role = 'link'; }],
+        ['stale revoke label', (c) => { c.cleanupSteps[0].target.name = 'Revoke share'; }],
+        ['standalone modal confirmation', (c) => { c.cleanupSteps[0].target.name = 'Revoke link'; }],
+        ['unscoped cleanup', (c) => { delete c.cleanupSteps[0].scope; }],
+        ['wrong cleanup actor', (c) => { c.cleanupSteps[0].actor = 'anonymous'; }],
+        ['wrong cleanup mutation', (c) => { c.cleanupSteps[0].mutationId = 'another-share'; }],
+        ['duplicate create', (c) => c.steps.splice(3, 0, structuredClone(c.steps[2]))]
+    ])('rejects P28 with %s', (_name, change) => {
+        const contract = validP28Contract();
+        change(contract);
+        expect(() => validateContract(contract, catalog, 'P28')).toThrow();
     });
 
     it('requires P35 to fill the exact production composer placeholder', () => {
