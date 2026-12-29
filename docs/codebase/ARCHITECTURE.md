@@ -190,6 +190,8 @@ Staff only opening shares one view-scoped attempt across shortcuts, the picker,
 automatic repair and Retry. Only the current attempt can hand off the composer
 draft or make the canonical thread ready for history and sends.
 
+Basketball Live stores explicit Match Report publication separately from the email recap. Replaying a queued finish without a strict publication marker and a string summary omits the summary field from the final write, even for legacy queues.
+
 React/Capacitor game wrap-up includes summary and practice focus in its completion patch only when this run successfully generates both. The optional email recap uses only the generated summary from that successful save, not the open screen’s snapshot.
 
 My Teams may render streamed cards or the previous list while loading, but Fees and Add player only auto-open after the current load completes fresh discovery and enrichment with no incomplete source.

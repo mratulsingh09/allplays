@@ -1,7 +1,8 @@
 import { getLiveStatsEpoch } from './live-aggregate-stats.js?v=2';
 import { acquireSingleFlightLock, releaseSingleFlightLock } from './live-tracker-integrity.js?v=5';
 import { resolveSummaryRecipient } from './live-tracker-email.js?v=2';
-import { buildFinishCompletionPlan, executeFinishNavigationPlan } from './live-tracker-finish.js?v=8';
+import { buildFinishCompletionPlan, executeFinishNavigationPlan } from './live-tracker-finish.js?v=9';
+import { normalizeLiveTrackerFinishPlan } from './live-tracker-queue.js?v=2';
 
 
 const TRANSIENT_FINALIZATION_ERROR_CODES = new Set([
@@ -85,7 +86,7 @@ export function addFinishPlanWritesToBatch({
   });
 
   const gameRef = createDocRef(db, `teams/${currentTeamId}/games`, currentGameId);
-  batch.update(gameRef, finishPlan.gameUpdate);
+  batch.update(gameRef, normalizeLiveTrackerFinishPlan(finishPlan).gameUpdate);
 }
 
 export function addEventWritesToBatch({
@@ -157,7 +158,8 @@ export async function commitFinishPlan({
   beforePrimaryCommit = null
 } = {}) {
   if (persistStats && !persistFinishWrites) throw new Error('Missing epoch-checked finish writer.');
-  const eventWrites = finishPlan?.eventWrites || [];
+  finishPlan = normalizeLiveTrackerFinishPlan(finishPlan);
+  const eventWrites = finishPlan.eventWrites || [];
   const aggregatedStatsWrites = finishPlan?.aggregatedStatsWrites || [];
   const legacyPrimaryBatchWriteCount = eventWrites.length + 1;
 
@@ -241,6 +243,7 @@ export async function runSaveAndCompleteWorkflow({
   homeFinalInput,
   awayFinalInput,
   notesFinalInput,
+  finishSummaryDraft,
   finishSendEmailInput,
   state,
   currentTeam,
@@ -283,6 +286,7 @@ export async function runSaveAndCompleteWorkflow({
     finishButton.disabled = true;
   }
 
+  const submitted = finishSummaryDraft?.submit();
   const rawFinalHome = parseInt(homeFinalInput?.value, 10);
   const rawFinalAway = parseInt(awayFinalInput?.value, 10);
   const requestedHome = Number.isNaN(rawFinalHome) ? state.home : rawFinalHome;
@@ -303,6 +307,7 @@ export async function runSaveAndCompleteWorkflow({
     currentPeriod: state.period,
     currentClock: formatClock(state.clock),
     summary,
+    reportSummary: submitted?.summary,
     sendEmail,
     teamId: currentTeamId,
     gameId: currentGameId,
@@ -360,6 +365,7 @@ export async function runSaveAndCompleteWorkflow({
       persistFinishWrites,
       beforePrimaryCommit: beforeFinalizationCommit
     });
+    if (submitted) finishSummaryDraft.consume(submitted);
     await endLiveBroadcast();
     onFinishStateChange(true);
 
@@ -374,7 +380,7 @@ export async function runSaveAndCompleteWorkflow({
   } catch (error) {
     if (typeof onCommitFailure === 'function') {
       try {
-        const failureResult = await onCommitFailure({ error, finishPlan });
+        const failureResult = await onCommitFailure({ error, finishPlan, submitted });
         if (failureResult?.pending) {
           releaseLock(finishSubmissionLock);
           onFinishStateChange(false);
