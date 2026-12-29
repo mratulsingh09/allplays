@@ -1,3 +1,4 @@
+import { createMockUserToken } from '@firebase/util';
 import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -381,10 +382,13 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('coaches-only game note Fi
         });
     }
 
-    it('checks each private inventory source independently and stops the real SDK batch at first refusal', async () => {
+    it('checks each private inventory source independently and stops both SDK and REST batches at first refusal', async () => {
         await seedInventory();
         let db;
-        const auth = { currentUser: null }, write = vi.fn(), starts = vi.fn();
+        const { projectId } = testEnv, host = process.env.FIRESTORE_EMULATOR_HOST, send = globalThis.fetch;
+        expect(host).toMatch(/^(127\.0\.0\.1|localhost):\d+$/);
+        const origin = 'https://firestore.googleapis.com', base = origin + '/v1/projects/' + projectId + '/databases/(default)/documents';
+        const auth = { currentUser: null, app: { options: { projectId } } }, write = vi.fn(), starts = vi.fn();
         const bind = fn => (_, ...args) => fn(db, ...args);
         const observe = fn => ref => { starts(ref); return fn(ref); };
         const boundary = {
@@ -397,11 +401,12 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('coaches-only game note Fi
         vi.doMock('@legacy/vendor/firebase-firestore.js', () => ({ waitForPendingWrites: write }));
         vi.doMock('@legacy/db.js', () => ({ upsertPracticePacketCompletion: write }));
         vi.doMock('../../apps/app/src/lib/firebaseAuthRuntime', () => ({ auth, onAuthStateChanged: vi.fn() }));
-        vi.doMock('../../apps/app/src/lib/adapters/legacyFirebaseAppCheck', () => ({}));
+        vi.doMock('../../apps/app/src/lib/adapters/legacyFirebaseAppCheck', () => ({ getGuardedPrimaryAppCheckHeaders: h => h }));
         const { readPacketInventory } = await import('../../apps/app/src/lib/parentPacketTransport');
         const { capturePacketSession } = await import('../../apps/app/src/lib/authService');
         for (const [uid, first = none, second = none, verified = true] of roles) {
-            auth.currentUser = uid ? { uid } : null;
+            const token = uid && createMockUserToken({ sub: uid, email: uid + '@example.com', email_verified: verified }, projectId);
+            auth.currentUser = uid ? { uid, getIdToken: async () => token } : null;
             db = uid ? authedDb(uid, undefined, verified) : testEnv.unauthenticatedContext().firestore();
             for (const [index, teamId] of teams.entries()) {
                 const expected = index ? second : first, root = 'teams/' + teamId;
@@ -410,16 +415,39 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('coaches-only game note Fi
                     ...['games', 'practiceSessions'].map(key => () => getDocs(collection(db, root + '/' + key))),
                     ...['homeTeamId', 'awayTeamId'].map(key => () => getDocs(query(collectionGroup(db, 'sharedGames'), where(key, '==', teamId))))
                 ];
+                const paths = [root, ...childIds.map(id => root + '/players/' + id), root + '/games?pageSize=100',
+                    root + '/practiceSessions?pageSize=100'];
+                const probes = paths.map(path => [base + '/' + path, 'GET', undefined]);
+                for (const fieldPath of ['homeTeamId', 'awayTeamId']) {
+                    probes.push([base + ':runQuery', 'POST', { structuredQuery: {
+                        from: [{ collectionId: 'sharedGames', allDescendants: true }],
+                        where: { fieldFilter: { field: { fieldPath }, op: 'EQUAL', value: { stringValue: teamId } } }
+                    } }]);
+                }
+                const headers = token ? { Authorization: 'Bearer ' + token } : {};
+                const bridge = async (url, init, i) => {
+                    expect([url, init.method, init.body && JSON.parse(init.body)]).toEqual(probes[i]);
+                    expect(init.headers.Authorization === headers.Authorization).toBe(true);
+                    const response = await send('http://' + host + url.slice(origin.length), init);
+                    return Object.defineProperty(response, 'url', { value: url });
+                };
                 const raw = [];
                 for (const [i, read] of reads.entries()) {
+                    const [url, method, body] = probes[i];
+                    const response = await bridge(url, { method, body: JSON.stringify(body), headers: {
+                        ...headers, 'Content-Type': 'application/json'
+                    } }, i);
+                    expect(response.status).toBe(expected[i] === '1' ? 200 : 403);
+                    await response.json();
                     raw.push(await (expected[i] === '1' ? assertSucceeds : assertFails)(read()));
                 }
                 starts.mockClear();
                 const caller = { signal: new AbortController().signal, deadline: Date.now() + 15000, check() {} };
                 if (!uid) expect(() => capturePacketSession('visitor')).toThrow();
                 const result = readPacketInventory(uid ? capturePacketSession(uid) : null, caller, 'sdk', { teamId, childIds });
+                let batch;
                 if (expected === all) {
-                    const batch = await result;
+                    batch = await result;
                     expect(batch.players.map(p => p.id)).toEqual(childIds);
                     for (const [i, key] of ['games', 'sessions', 'home', 'away'].entries()) {
                         expect(batch[key]).toEqual(raw[3 + i].docs.map(d => ({ path: d.ref.path, id: d.id, data: d.data() })));
@@ -427,6 +455,24 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('coaches-only game note Fi
                     expect(batch.sessions[0].data.date).toBeInstanceOf(Timestamp);
                 } else await expect(result).rejects.toThrow('Practice packet unavailable.');
                 expect(starts).toHaveBeenCalledTimes(!uid ? 0 : expected === all ? reads.length : expected.indexOf('0') + 1);
+                const statuses = [], dispatch = vi.fn(async (url, init) => {
+                    const response = await bridge(url, init, statuses.length);
+                    statuses.push(response.status);
+                    return response;
+                });
+                vi.stubGlobal('fetch', dispatch);
+                try {
+                    const rest = readPacketInventory(uid ? capturePacketSession(uid) : null, caller, 'rest', { teamId, childIds });
+                    if (batch) {
+                        const rows = await rest;
+                        const byPath = list => [...list].sort((a, b) => a.path.localeCompare(b.path));
+                        expect(rows.team).toStrictEqual(batch.team);
+                        for (const key of ['players', 'games', 'sessions', 'home', 'away'])
+                            expect(byPath(rows[key])).toStrictEqual(byPath(batch[key]));
+                    } else await expect(rest).rejects.toThrow('Practice packet unavailable.');
+                    expect(dispatch).toHaveBeenCalledTimes(starts.mock.calls.length);
+                    expect(statuses).toEqual([...expected.slice(0, starts.mock.calls.length)].map(bit => bit === '1' ? 200 : 403));
+                } finally { vi.unstubAllGlobals(); }
                 expect(write).not.toHaveBeenCalled();
             }
         }
