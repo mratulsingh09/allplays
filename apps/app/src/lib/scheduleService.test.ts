@@ -4677,12 +4677,12 @@ describe('live score publishing', () => {
     vi.setSystemTime(new Date('2026-06-10T18:00:00.000Z'));
     mocks.transactionGet.mockReset().mockResolvedValueOnce({
       exists: () => true,
-      data: () => ({ date, status: 'scheduled' })
+      data: () => ({ date, status: 'scheduled', liveClockRunning: true })
     });
     try {
       const publish = publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 5, awayScore: 3 }, user);
       if (eligible) {
-        await expect(publish).resolves.toMatchObject({ committedLifecycle: { liveStatus: 'live' } });
+        await expect(publish).resolves.toMatchObject({ committedLifecycle: date && date !== 'not a date' ? { liveStatus: 'live' } : null });
         expect(mocks.transactionSet).toHaveBeenCalledTimes(2);
       } else {
         await expect(publish).rejects.toThrow(LiveScorePublishingClosedError);
@@ -4729,6 +4729,7 @@ describe('live status flip gate (#5321)', () => {
   }
 
   beforeEach(() => {
+    packetIO.auth.currentUser = { uid: user.uid };
     (globalThis as any).window = { location: { protocol: 'https:' }, setTimeout, clearTimeout } as any;
     vi.clearAllMocks();
     capacitorCoreMock.isNativePlatform.mockReturnValue(false);
@@ -4838,6 +4839,16 @@ describe('live status flip gate (#5321)', () => {
     expect(getGameDocWrite()).toBeUndefined();
   });
 
+  it('does not repair if the account changes while reading the game', async () => {
+    mocks.transactionGet.mockReset().mockImplementationOnce(async () => {
+      packetIO.epoch++;
+      return { exists: () => true, data: () => early };
+    });
+    await expect(repairStuckLiveGameStatusForApp('team-1', 'game-1', early, user))
+      .rejects.toThrow('Packet session changed');
+    expect(getGameDocWrite()).toBeUndefined();
+  });
+
   it('does not repair as a delegated scorer', async () => {
     expect(await repairStuckLiveGameStatusForApp('team-1', 'game-1', { ...early, isTeamAdmin: false }, user)).toBe(false);
     expect(mocks.transactionGet).not.toHaveBeenCalled();
@@ -4855,6 +4866,7 @@ describe('native live publishing fallbacks', () => {
   let localStorageState: Record<string, string>;
 
   beforeEach(() => {
+    packetIO.auth.currentUser = { uid: user.uid };
     vi.clearAllMocks();
     localStorageState = {};
     (globalThis as any).window = {

@@ -1128,18 +1128,20 @@ async function getNativeHeaders(requestUrl: string, forceRefresh = false) {
   }, requestUrl);
 }
 
-async function nativeFirestoreRequest(path: string, init: RequestInit = {}) {
+async function nativeFirestoreRequest(path: string, init: RequestInit = {}, assertCurrent?: () => void) {
   const url = `${getFirestoreBaseUrl()}${path}`;
   const runRequest = async () => {
     const method = String(init.method || 'GET').toUpperCase();
     const isReadOnly = method === 'GET' || path.includes(':runQuery');
-    const execute = async (forceRefresh: boolean) => withTimeout(fetch(url, {
-      ...init,
-      headers: {
-        ...(await getNativeHeaders(url, forceRefresh)),
-        ...(init.headers || {})
-      }
-    }), 'Firestore REST request');
+    const execute = async (forceRefresh: boolean) => {
+      assertCurrent?.();
+      const headers = await getNativeHeaders(url, forceRefresh);
+      assertCurrent?.();
+      return withTimeout(fetch(url, {
+        ...init,
+        headers: { ...headers, ...(init.headers || {}) }
+      }), 'Firestore REST request');
+    };
     let response = await execute(!isReadOnly);
     if (response.status === 401) {
       response = await execute(true);
@@ -1151,7 +1153,7 @@ async function nativeFirestoreRequest(path: string, init: RequestInit = {}) {
     }
     return payload;
   };
-  return shouldDedupNativeRestRequest(path, init)
+  return !assertCurrent && shouldDedupNativeRestRequest(path, init)
     ? loadDedupedNativeRestRequest(getNativeRestDedupKey(url, init), runRequest)
     : runRequest();
 }
@@ -1610,16 +1612,16 @@ function buildFirestoreFields(data: Record<string, unknown>) {
   }, {});
 }
 
-async function nativeCommitWrites(writes: Record<string, unknown>[]) {
+async function nativeCommitWrites(writes: Record<string, unknown>[], assertCurrent?: () => void) {
   return nativeFirestoreRequest(':commit', {
     method: 'POST',
     body: JSON.stringify({ writes })
-  });
+  }, assertCurrent);
 }
 
-async function nativeGetDocumentSnapshot(path: string): Promise<NativeDocumentSnapshot> {
+async function nativeGetDocumentSnapshot(path: string, assertCurrent?: () => void): Promise<NativeDocumentSnapshot> {
   try {
-    const payload = await nativeFirestoreRequest(`/${path}`) as NativeFirestoreDocument & { updateTime?: string };
+    const payload = await nativeFirestoreRequest(`/${path}`, {}, assertCurrent) as NativeFirestoreDocument & { updateTime?: string };
     return {
       exists: true,
       updateTime: typeof payload?.updateTime === 'string' ? payload.updateTime : null,
@@ -6935,17 +6937,22 @@ export function isGameLiveStatusStuck(game: Record<string, any> | null | undefin
 
 export async function repairStuckLiveGameStatusForApp(teamId: string, gameId: string, game: Record<string, any> | null | undefined, user: AuthUser): Promise<boolean> {
   if (!teamId || !gameId || !user?.uid || !game?.isTeamAdmin || !isGameLiveStatusStuck(game)) return false;
+  const session = capturePacketSession(user.uid);
+  const assertCurrent = () => assertPacketSession(session);
+  assertCurrent();
   const path = `teams/${teamId}/games/${gameId}`;
   const patch = { liveStatus: 'scheduled', liveStartedAt: null };
   if (isNativeRuntime()) {
-    const snapshot = await nativeGetDocumentSnapshot(`teams/${encodeURIComponent(teamId)}/games/${encodeURIComponent(gameId)}`);
+    const snapshot = await nativeGetDocumentSnapshot(`teams/${encodeURIComponent(teamId)}/games/${encodeURIComponent(gameId)}`, assertCurrent);
+    assertCurrent();
     if (!snapshot.updateTime || !isGameLiveStatusStuck(snapshot.document)) return false;
     try {
       await nativeCommitWrites([{
         update: { name: getFirestoreDocumentName(path), fields: buildFirestoreFields(patch) },
         updateMask: { fieldPaths: Object.keys(patch) },
         currentDocument: { updateTime: snapshot.updateTime }
-      }]);
+      }], assertCurrent);
+      assertCurrent();
       return true;
     } catch (error) {
       if (isNativeConflictError(error)) return false;
@@ -6953,8 +6960,10 @@ export async function repairStuckLiveGameStatusForApp(teamId: string, gameId: st
     }
   }
   return withTimeout(runTransaction(db, async (transaction: any) => {
+    assertCurrent();
     const ref = doc(db, path);
     const snapshot = await transaction.get(ref);
+    assertCurrent();
     if (!snapshot.exists() || !isGameLiveStatusStuck(snapshot.data())) return false;
     transaction.set(ref, patch, { merge: true });
     return true;

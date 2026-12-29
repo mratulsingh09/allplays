@@ -1823,7 +1823,7 @@ for (const { width, blockPopup } of [
                 .then(() => route.fulfill({ contentType: 'text/html', body: '<h1>Local overlay fixture</h1>' }));
         });
         await page.setViewportSize({ width, height: 844 });
-        await mockScheduleModules(page, { isCoach: true, staffManageable: true, blockPopup });
+        await mockScheduleModules(page, { isCoach: true, staffManageable: true, blockPopup, gameDate: '2026-05-20T12:00:00Z' });
         await page.goto(hubUrl, { waitUntil: 'domcontentloaded' });
         const startClock = page.getByRole('button', { name: 'Start clock', exact: true });
         await waitForScheduleRoute(page, startClock);

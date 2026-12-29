@@ -1612,6 +1612,7 @@ export function ScheduleGameHubSection({ auth, event, childEvents, requestedPane
           ) : null}
           {canUseLegacyScoring ? (
             <LiveScoreEditor
+              key={JSON.stringify([auth.user?.uid, event.teamId, event.id])}
               auth={auth}
               event={event}
               homePlayers={homeScoringPlayers}
@@ -3422,6 +3423,11 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
   const pendingLocalSaveRef = useRef<ScoreSnapshot | null>(null);
   const autosaveTimeoutRef = useRef<number | null>(null);
   const lastAutosaveFailureRef = useRef<ScoreSnapshot | null>(null);
+  const mountedRef = useRef(false);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   useEffect(() => {
     const pendingLocalSave = pendingLocalSaveRef.current;
@@ -3477,7 +3483,7 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
   // 700ms autosave cleared dirty state before it could be clicked. Scores save
   // automatically; only a Retry button appears, after a failed autosave.
   const saveScore = useCallback(async (scoreOverride?: ScoreSnapshot) => {
-    if (!auth.user) return;
+    if (!auth.user || !mountedRef.current) return;
     const nextScore = scoreOverride || { homeScore, awayScore };
     if (nextScore.homeScore === savedHomeScore && nextScore.awayScore === savedAwayScore) return;
     if (autosaveTimeoutRef.current !== null) {
@@ -3490,6 +3496,7 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
     setStatus(null);
     try {
       const payload = await updateGameScore(event.teamId, event.id, nextScore, auth.user);
+      if (!mountedRef.current) return;
       const nextHomeScore = Number(payload.homeScore ?? nextScore.homeScore);
       const nextAwayScore = Number(payload.awayScore ?? nextScore.awayScore);
       pendingLocalSaveRef.current = { homeScore: nextHomeScore, awayScore: nextAwayScore };
@@ -3498,11 +3505,14 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
       if ((nextHomeScore !== previousScore.homeScore || nextAwayScore !== previousScore.awayScore) && !getLiveScoreBlockReason({ date, status: gameStatus, liveStatus })) {
         try {
           const { publishLiveScoreUpdateEvent } = await loadScheduleGameDayService();
+          if (!mountedRef.current) return;
           const published = await publishLiveScoreUpdateEvent(event.teamId, event.id, { homeScore: nextHomeScore, awayScore: nextAwayScore }, auth.user, previousScore);
+          if (!mountedRef.current) return;
           if (published?.committedLifecycle?.liveStatus === 'live') onLiveStatusUpdated();
           setStatus({ tone: 'success', message: published?.committedLifecycle ? 'Score autosaved and posted to live play-by-play.' : 'Score autosaved.' });
           return;
         } catch (publishError) {
+          if (!mountedRef.current) return;
           if (!(publishError instanceof LiveScorePublishingClosedError)) {
             logger.warn('Score saved but live play-by-play posting failed.', { error: publishError });
             setStatus({ tone: 'warning', message: 'Score autosaved. Live play-by-play post failed.' });
@@ -3512,10 +3522,11 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
       }
       setStatus({ tone: 'success', message: 'Score autosaved.' });
     } catch (error: any) {
+      if (!mountedRef.current) return;
       lastAutosaveFailureRef.current = nextScore;
       setStatus({ tone: 'error', message: error?.message || 'Unable to autosave score.' });
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   }, [auth.user, awayScore, date, event.id, event.teamId, gameStatus, homeScore, liveStatus, onLiveStatusUpdated, onScoreUpdated, savedAwayScore, savedHomeScore]);
 
@@ -3554,11 +3565,12 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
       : dirty ? 'Unsaved score changes.' : 'Score saved.');
 
   const recordPlayerTwo = async (player: ScheduleHomeScoringPlayer) => {
-    if (!auth.user || saving || playerScoringId || dirty) return;
+    if (!auth.user || !mountedRef.current || saving || playerScoringId || dirty) return;
     setPlayerScoringId(player.id);
     setStatus(null);
     try {
       const { recordPlayerScoringStat } = await loadScheduleGameDayService();
+      if (!mountedRef.current) return;
       const result = await recordPlayerScoringStat(event.teamId, event.id, player.id, {
         statKey: 'pts',
         value: 2,
@@ -3566,6 +3578,7 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
         playerNumber: player.number,
         teamSide: event.isHome === false ? 'away' : 'home'
       }, auth.user);
+      if (!mountedRef.current) return;
       setHomeScore(result.homeScore);
       setAwayScore(result.awayScore);
       pendingLocalSaveRef.current = { homeScore: result.homeScore, awayScore: result.awayScore };
@@ -3577,9 +3590,9 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
       setPreviousScoreSnapshots([]);
       setStatus({ tone: 'success', message: result.committedLifecycle ? `${player.name} +2 recorded and posted to live play-by-play.` : `${player.name} +2 recorded.` });
     } catch (error: any) {
-      setStatus({ tone: 'error', message: error?.message || 'Unable to record player scoring.' });
+      if (mountedRef.current) setStatus({ tone: 'error', message: error?.message || 'Unable to record player scoring.' });
     } finally {
-      setPlayerScoringId(null);
+      if (mountedRef.current) setPlayerScoringId(null);
     }
   };
 
