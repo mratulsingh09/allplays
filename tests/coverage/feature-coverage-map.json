@@ -674,6 +674,7 @@
                 "getDiamondRecapSource",
                 "getDiamondState",
                 "getGameReplayPlayback",
+                "getGameScoringPlayers",
                 "getPublicDiamondGame",
                 "getReplayPrivacyMigrationStatus",
                 "listDiamondScorerCandidates",
@@ -698,6 +699,7 @@
                 "syncGameReplayTiming"
             ],
             "unitTests": [
+                "functions/test/delegated-team-context.test.cjs",
                 "functions/test/account-deletion-diamond-private-notes.test.cjs",
                 "functions/test/athlete-profile-projection-core.test.cjs",
                 "functions/test/diamond-private-note-core.test.cjs",
@@ -744,6 +746,7 @@
                 "tests/unit/track-basketball-opponent-hydration.test.js"
             ],
             "integrationTests": [
+                "functions/test/game-scoring-players.emulator.cjs",
                 "tests/unit/game-day-candidates-rules-emulator.test.js",
                 "apps/app/src/pages/DiamondScorebook.test.tsx",
                 "apps/app/src/pages/DiamondScorebookRoute.test.tsx",
