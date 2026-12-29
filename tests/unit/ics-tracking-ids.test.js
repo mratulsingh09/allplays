@@ -88,12 +88,12 @@ describe('ICS recurring tracking ids', () => {
     });
 
     it('bumps utils cache tokens anywhere the new tracking exports are imported', () => {
-        expect(readEditSchedule()).toContain("./js/utils.js?v=443408");
-        expect(readParentDashboard()).toContain("./js/utils.js?v=443408");
-        expect(readFamilyPage()).toContain("./js/utils.js?v=443408");
-        expect(readTeamPage()).toContain("./js/utils.js?v=443408");
-        expect(readGamePlan()).toContain("./js/utils.js?v=443408");
-        expect(readCalendarPage()).toContain("./js/utils.js?v=443408");
+        expect(readEditSchedule()).toContain("./js/utils.js?v=443409");
+        expect(readParentDashboard()).toContain("./js/utils.js?v=443409");
+        expect(readFamilyPage()).toContain("./js/utils.js?v=443409");
+        expect(readTeamPage()).toContain("./js/utils.js?v=443409");
+        expect(readGamePlan()).toContain("./js/utils.js?v=443409");
+        expect(readCalendarPage()).toContain("./js/utils.js?v=443409");
     });
 
     it('declares each calendar tracking helper only once in utils before the ICS event mapper', () => {

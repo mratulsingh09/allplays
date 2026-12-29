@@ -3,10 +3,10 @@ import { resolveGameReplayPlaybackSource } from './game-replay-video.js?v=3';
 import { buildReplayActionUrl, createOverlayReplayActions, isTrackedReplayScore } from './live-game-overlay-actions.js?v=7';
 import { createOverlayState, filterOverlayReplayStreams, formatOverlayClock, reconcileOverlayLiveEvents } from './live-game-overlay-model.js?v=39';
 import { buildReplaySessionState } from './live-game-replay.js?v=3';
-import * as stateTools from './live-game-state.js?v=80';
+import * as stateTools from './live-game-state.js?v=81';
 import { loadReplayActionSource } from './replay-action-source.js?v=8';
 import { replayVideoKey, syncReplayTiming } from './replay-tap-timing.js?v=3';
-import { shareOrCopy } from './utils.js?v=443408';
+import { shareOrCopy } from './utils.js?v=443409';
 
 export async function sharePlayerClip(url) {
     const { status } = await shareOrCopy({ title: 'Game clip', url, clipboardText: url });

@@ -119,7 +119,7 @@ import {
     collectAthleteProfileMediaCleanupPaths,
     summarizeAthleteProfileCareer,
     collectAthleteGameClipsForPlayer
-} from './athlete-profile-utils.js?v=8';
+} from './athlete-profile-utils.js?v=9';
 import { loadCompleteAthleteProfileSeasonStats } from './diamond-legacy-game-context.js?v=5';
 import {
     DIAMOND_PLAYER_STAT_CATALOG,
@@ -849,7 +849,7 @@ export async function uploadStatSheetPhoto(teamId, gameId, file, options = {}) {
         : downloadURL;
 }
 
-import { resolveZip } from './utils.js?v=443408'; // Import resolveZip
+import { resolveZip } from './utils.js?v=443409'; // Import resolveZip
 
 function normalizePublicTeamSearchValue(value, { uppercase = false } = {}) {
     const normalized = String(value || '').trim();
@@ -4772,10 +4772,15 @@ export async function getAggregatedStatsForGames(teamId, gameIds) {
     return totalsByPlayer;
 }
 
+// Keep the SDK snapshot intact so callers can distinguish missing data from an unverified read.
+export async function getTeamStatsForGameSnapshot(teamId, gameId) {
+    const docRef = doc(db, `${getGameDocRef(teamId, gameId).path}/teamStats`, 'team');
+    return getDoc(docRef);
+}
+
 export async function getTeamStatsForGame(teamId, gameId) {
     try {
-        const docRef = doc(db, `${getGameDocRef(teamId, gameId).path}/teamStats`, 'team');
-        const docSnap = await getDoc(docRef);
+        const docSnap = await getTeamStatsForGameSnapshot(teamId, gameId);
         if (!docSnap.exists()) return {};
         const data = docSnap.data() || {};
         return data.stats || {};
