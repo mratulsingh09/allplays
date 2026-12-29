@@ -678,6 +678,7 @@
                 "getReplayPrivacyMigrationStatus",
                 "listDiamondScorerCandidates",
                 "listDiamondEvents",
+                "listGameDayCandidates",
                 "liveGameSharePreview",
                 "manageGameReplayArchive",
                 "moderateDiamondLiveChat",
@@ -711,6 +712,7 @@
                 "functions/test/diamond-stat-config.test.cjs",
                 "functions/test/coaches-only-game-note-cleanup.test.cjs",
                 "functions/test/final-game-correction.test.cjs",
+                "functions/test/game-day-candidates.test.cjs",
                 "functions/test/live-game-share-preview-core.test.cjs",
                 "functions/test/replay-private-archive-callables.test.cjs",
                 "functions/test/replay-private-archive-core.test.cjs",
@@ -742,6 +744,7 @@
                 "tests/unit/track-basketball-opponent-hydration.test.js"
             ],
             "integrationTests": [
+                "tests/unit/game-day-candidates-rules-emulator.test.js",
                 "apps/app/src/pages/DiamondScorebook.test.tsx",
                 "apps/app/src/pages/DiamondScorebookRoute.test.tsx",
                 "apps/app/src/lib/diamondSubstitutionTargets.test.ts",

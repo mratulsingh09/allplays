@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { DIAMOND_ENGINE, buildDiamondViewerUrl } from '../../js/diamond-scorebook-routing.js';
 import { isViewerChatEnabled } from '../../js/live-game-chat.js';
+import { isRecordedReplayTeamPassGateEnabled, resolveTeamEntitlementSeasonId } from '../../js/team-entitlements-core.js';
 import * as playingTimeVisibility from '../../js/playing-time-visibility.js';
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
@@ -386,6 +387,9 @@ async function bootReplayPage({
     classic,
     team: teamOverrides = {},
     teamContextError = null,
+    waitForTeamContext,
+    gameNotFound = false,
+    useRealTeamEntitlementChecks = false,
     configsError = null,
     playersError = null,
     videoOptions = null,
@@ -451,10 +455,12 @@ async function bootReplayPage({
         db: {
             subscribeAggregatedStats: () => () => {},
             getGameDayTeamContext: async () => {
+                await waitForTeamContext;
                 if (teamContextError) throw teamContextError;
+                if (teamOverrides === null) return null;
                 return { id: 'T1', name: 'Raptors', sport: 'basketball', ...teamOverrides };
             },
-            getGame: async () => game,
+            getGame: async () => gameNotFound ? null : game,
             getPlayers: async () => {
                 if (playersError) throw playersError;
                 return [];
@@ -662,8 +668,12 @@ async function bootReplayPage({
             TEAM_PASS_FEATURES: { RECORDED_REPLAY: 'recorded-replay' },
             canAccessPremiumFanFeature: () => videoUnlocked,
             getTeamEntitlementStatus: () => ({ active: videoUnlocked, isActive: videoUnlocked }),
-            isRecordedReplayTeamPassGateEnabled: () => teamPassGateEnabled,
-            resolveTeamEntitlementSeasonId: () => null
+            isRecordedReplayTeamPassGateEnabled: useRealTeamEntitlementChecks
+                ? isRecordedReplayTeamPassGateEnabled
+                : () => teamPassGateEnabled,
+            resolveTeamEntitlementSeasonId: useRealTeamEntitlementChecks
+                ? resolveTeamEntitlementSeasonId
+                : () => null
         },
         firebaseAi: {
             getAI: () => ({}),
@@ -934,13 +944,15 @@ describe('live game replay initialization', () => {
     it('boots a sanitized public replay when private-team enrichment is unavailable', async () => {
         const page = await bootReplayPage({
             replay: true,
-            teamContextError: Object.assign(new Error('private team'), { code: 'functions/not-found' }),
+            team: null,
+            useRealTeamEntitlementChecks: true,
             configsError: Object.assign(new Error('private configs'), { code: 'permission-denied' }),
             playersError: Object.assign(new Error('roster temporarily unavailable'), { code: 'unavailable' }),
             game: {
                 status: 'completed',
                 liveStatus: 'scheduled',
                 isPublicProjection: true,
+                season: 'legacy-season',
                 teamName: 'Private Raptors'
             },
             videoOptions: {
@@ -955,6 +967,7 @@ describe('live game replay initialization', () => {
 
         expect(page.state.team).toMatchObject({ id: 'T1', name: 'Private Raptors' });
         expect(page.state.game.isPublicProjection).toBe(true);
+        expect(page.state.teamEntitlement).toMatchObject({ seasonId: 'legacy-season', reason: 'feature-disabled' });
         expect(page.videoIframe.classList.contains('hidden')).toBe(false);
         expect(page.videoIframe.src).toBe('https://www.youtube.com/embed/PK1HyC37doc');
     });
@@ -993,6 +1006,59 @@ describe('live game replay initialization', () => {
         expect(page.state.game.isPublicProjection).toBe(true);
         expect(page.videoIframe.classList.contains('hidden')).toBe(false);
         expect(page.videoIframe.src).toBe('https://www.youtube.com/embed/PK1HyC37doc?autoplay=1&mute=1');
+    });
+
+    it('renders public baseball scores and plays after a delayed private-team lookup failure', async () => {
+        let finishTeamLookup;
+        const waitForTeamContext = new Promise(resolve => { finishTeamLookup = resolve; });
+        const denied = Object.assign(new Error('permission denied'), { code: 'permission-denied' });
+        const boot = bootReplayPage({
+            replay: false,
+            useLiveState: true,
+            useRealTeamEntitlementChecks: true,
+            waitForTeamContext,
+            teamContextError: denied,
+            playersError: denied,
+            configsError: denied,
+            game: {
+                status: 'live', liveStatus: 'live', sport: 'baseball', period: 'Top 1',
+                isPublicProjection: true, isHome: true, teamName: 'Public Team',
+                homeScore: 1, awayScore: 0
+            }
+        });
+        await Promise.resolve();
+        finishTeamLookup();
+        const page = await boot;
+        const feed = page.element('plays-feed');
+
+        expect([page.homeScore.textContent, page.awayScore.textContent]).toEqual(['1', '0']);
+        expect(page.state.team).toEqual({ id: 'T1', name: 'Public Team', sport: 'baseball', photoUrl: null });
+        expect(page.state.teamEntitlement).toMatchObject({ seasonId: '2026', reason: 'feature-disabled' });
+        expect(page.state.players).toEqual([]);
+        expect(page.engagementSubscriptions.trackViewerPresence).not.toHaveBeenCalled();
+        expect(feed.textContent).not.toContain('Something went wrong loading the game');
+        page.subscriptions.events.next([{
+            id: 'home-run', type: 'stat', statKey: 'hr', value: 1,
+            description: 'Home run', homeScore: 1, awayScore: 0, createdAt: { toMillis: () => 1000 }
+        }]);
+        const cards = feed.children.filter(card => card.dataset.eventId);
+        expect(cards).toHaveLength(1);
+        expect(cards[0].textContent).toContain('Home run');
+    });
+
+    it('keeps a private game without a public projection unavailable to signed-out viewers', async () => {
+        const page = await bootReplayPage({
+            replay: false,
+            team: null,
+            gameNotFound: true,
+            useRealTeamEntitlementChecks: true
+        });
+
+        expect(page.element('plays-feed').textContent).toBe('Game not found.');
+        expect(page.homeScore.textContent).toBe('');
+        expect(page.awayScore.textContent).toBe('');
+        expect(page.subscriptions.events).toBeUndefined();
+        expect(page.engagementSubscriptions.trackViewerPresence).not.toHaveBeenCalled();
     });
 
     it('keeps a scoped private viewer available when roster access is denied', async () => {
