@@ -1,16 +1,16 @@
 import { test, expect } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { initializeTestEnvironment, assertFails } from '@firebase/rules-unit-testing';
-import { collection, deleteDoc, doc, getDoc, getDocs, limit, orderBy, query, setDoc, updateDoc } from 'firebase/firestore';
+import { collection, deleteDoc, disableNetwork, doc, getDoc, getDocs, limit, orderBy, query, setDoc, Timestamp, updateDoc } from 'firebase/firestore';
+import { createServer } from 'node:http';
+import { configPath, createUrl, emulatorPort, freshConfigs, loopback, nativeCreate, projectId } from './stat-config-loopback.js';
 import contextCore from '../../functions/delegated-team-context-core.cjs';
 
 // Never point this harness at a real project or silently omit the rules engine.
-const projectId = 'demo-allplays-classic-contract';
-const address = process.env.FIRESTORE_EMULATOR_HOST || '';
-if (!/^127\.0\.0\.1:\d+$/.test(address)) {
-    throw new Error('Set FIRESTORE_EMULATOR_HOST=127.0.0.1:<port> for this demo-only contract.');
-}
-const port = Number(address.split(':')[1]);
+const address = process.env.FIRESTORE_EMULATOR_HOST;
+const port = emulatorPort(address);
+const editorUrl = '/edit-config.html#teamId=team-1';
+const staticOrigin = 'http://127.0.0.1:4177';
 const gamePath = 'teams/team-1/games/game-1';
 const trackerUrl = '/track-live.html#teamId=team-1&gameId=game-1';
 let env;
@@ -78,9 +78,10 @@ async function seed(count = 41, { reset = false, legacy = false } = {}) {
     });
 }
 
-async function boot(page, uid = 'owner', { revokeAfterPage = false, acceptConfirm = false } = {}) {
+async function boot(page, uid = 'owner', { revokeAfterPage = false, acceptConfirm = false, url = trackerUrl } = {}) {
     const user = uid ? { uid, email: `${uid}@example.com`, emailVerified: true, displayName: uid } : null;
-    await page.addInitScript(() => {
+    const editor = url === editorUrl;
+    if (!editor) await page.addInitScript(() => {
         const add = EventTarget.prototype.addEventListener;
         EventTarget.prototype.addEventListener = function (type, callback, options) {
             if (this.id === 'startBtn' && type === 'click') {
@@ -100,23 +101,30 @@ async function boot(page, uid = 'owner', { revokeAfterPage = false, acceptConfir
         await dialog.dismiss();
     });
     page.on('pageerror', error => { errors.push(error.message); console.error('Browser fatal:', error.message); });
-    page.on('console', message => { if (message.type() === 'error') console.error('Browser console:', message.text()); });
+    page.on('console', message => {
+        if (message.type() !== 'error') return;
+        if (editor) errors.push('Browser console error');
+        else console.error('Browser console:', message.text());
+    });
     await page.exposeFunction('__contractCallable', async (name, data) => {
         try {
             if (name !== 'getDelegatedTeamContext') throw Object.assign(new Error('Unsupported callable'), { code: 'permission-denied' });
             return { data: await callable(data, { auth: user ? { uid, token: { email: user.email } } : null }) };
         } catch (error) { return { error: { code: `functions/${error.code}`, message: error.message } }; }
     });
-    await page.exposeFunction('__afterLivePage', async () => {
+    if (!editor) await page.exposeFunction('__afterLivePage', async () => {
         if (revokeAfterPage) await privileged(db => updateDoc(doc(db, 'teams/team-1'), {
             ownerId: 'another-owner', adminEmails: [], 'teamPermissions.scorekeeping.memberIds': []
         }));
     });
     // The actual page, db.js and vendored SDK run unchanged. Only environment,
     // identity, callable transport and unrelated chrome are adapted for local QA.
-    await page.route('**/*', async route => {
+    await page.context().routeWebSocket('**/*', socket => socket.close());
+    await page.context().route('**/*', async route => {
         const url = new URL(route.request().url());
-        if (url.hostname !== '127.0.0.1') {
+        if (url.origin === 'http://' + address) return route.continue();
+        if (url.origin !== staticOrigin) {
+            if (url.origin === 'https://www.googletagmanager.com') return route.fulfill({ contentType: 'text/javascript', body: '' });
             if (url.hostname === 'cdn.tailwindcss.com') return route.fulfill({ contentType: 'text/javascript', body: 'window.tailwind = {};' });
             return route.abort();
         }
@@ -136,7 +144,7 @@ async function boot(page, uid = 'owner', { revokeAfterPage = false, acceptConfir
                 if (result.error) throw Object.assign(new Error(result.error.message), result.error);
                 return result;
             };
-            window.__livePages = [];
+            ${editor ? '' : `window.__livePages = [];
             export async function getDocs(q) {
                 const snapshot = await sdkGetDocs(q);
                 if (snapshot.docs[0]?.ref.path.includes('/liveEvents/')) {
@@ -144,7 +152,7 @@ async function boot(page, uid = 'owner', { revokeAfterPage = false, acceptConfir
                     if (window.__livePages.length === 1) await window.__afterLivePage();
                 }
                 return snapshot;
-            }
+            }`}
         ` });
         if (url.pathname === '/js/auth.js') return route.fulfill({ contentType: 'text/javascript', body: `export function checkAuth(callback) { callback(${JSON.stringify(user)}); }` });
         if (url.pathname === '/js/firebase-images.js') return route.fulfill({ contentType: 'text/javascript', body: 'export const imageStorage = null; export async function ensureImageAuth() {} export async function requireImageAuth() {}' });
@@ -158,7 +166,7 @@ async function boot(page, uid = 'owner', { revokeAfterPage = false, acceptConfir
         if (url.pathname === '/app/') return route.fulfill({ body: 'Local authentication destination' });
         return route.continue();
     });
-    await page.goto(trackerUrl);
+    await page.goto(url);
     return { alerts, errors };
 }
 
@@ -351,3 +359,158 @@ for (const uid of ['owner', 'staff']) {
         expect(diagnostics.errors).toEqual([]);
     });
 }
+
+const input = JSON.parse(readFileSync('tests/fixtures/player-stat-visibility.json', 'utf8')).create.config;
+const control = { name: 'Original', columns: ['REB'], baseType: 'Basketball' };
+const readConfigs = () => privileged(freshConfigs);
+
+async function seedEditor() {
+    await env.clearFirestore();
+    await privileged(async db => {
+        await setDoc(doc(db, 'teams/team-1'), { ownerId: 'owner', name: 'Contract Comets', active: true });
+        await setDoc(doc(db, 'users/owner'), { isAdmin: false });
+        await setDoc(doc(db, configPath, 'original'), control);
+    });
+    expect(await readConfigs()).toEqual({ original: control });
+}
+
+async function verifyCreate(id, start, readBack = readConfigs) {
+    expect(id).toMatch(/^[A-Za-z0-9]{20}$/);
+    const records = await readBack();
+    const createdAt = records[id].createdAt;
+    expect(createdAt).toBeInstanceOf(Timestamp);
+    expect(createdAt.toMillis()).toBeGreaterThanOrEqual(start);
+    expect(createdAt.toMillis()).toBeLessThanOrEqual(Date.now());
+    expect(records).toEqual({ original: control, [id]: {
+        name: 'Contract Points', baseType: 'Custom', columns: ['PTS'], createdAt,
+        statDefinitions: [{ id: 'pts', label: 'PTS', acronym: 'PTS', scope: 'player', visibility: 'public',
+            type: 'base', formula: null, group: 'General', format: 'number', precision: 0, rankingOrder: 'desc', topStat: false }]
+    } });
+}
+
+test.describe('settings editor', () => {
+    test.use({ serviceWorkers: 'block' });
+    test.beforeEach(seedEditor);
+
+    test('signed out exits without initializing the editor', async ({ page }) => {
+        const diagnostics = await boot(page, null, { url: editorUrl });
+        await expect(page).toHaveURL(staticOrigin + '/app/#/auth');
+        await expect(page.locator('body')).toHaveText('Local authentication destination');
+        expect(diagnostics).toEqual({ alerts: [], errors: [] });
+        expect(await readConfigs()).toEqual({ original: control });
+    });
+
+    test('a failed module load cannot establish readiness', async ({ page }) => {
+        await page.route('**/js/db.js?*', route => route.abort());
+        const { errors } = await boot(page, 'owner', { url: editorUrl });
+        await expect.poll(() => errors).toContain('Browser console error');
+        await expect(page.locator('#team-name-display')).toBeEmpty();
+        await expect(page.locator('#config-list h3')).toHaveCount(0);
+        expect(await readConfigs()).toEqual({ original: control });
+    });
+
+    for (const width of [390, 1280]) test(`owner creates once at width ${width}`, async ({ page }) => {
+        await page.setViewportSize({ width, height: 850 });
+        const diagnostics = await boot(page, 'owner', { url: editorUrl });
+        await expect(page.locator('#team-name-display')).toHaveText('Contract Comets');
+        await expect(page.locator('#config-list h3')).toHaveText(control.name);
+        await expect(page.locator('#import-config-select option[value="team-1::original"]')).toContainText(control.name);
+        await page.fill('#configName', input.name);
+        await page.selectOption('#baseType', input.baseType);
+        await page.fill('#columns', input.columns.join(','));
+        await page.fill('#advancedStatDefinitions', 'PTS|precision=0');
+        const start = Date.now();
+        await page.click('#save-config-btn');
+        const edit = page.locator('#config-list > div').filter({ has: page.getByRole('heading', { name: input.name, exact: true }) }).locator('.edit-btn');
+        await expect(edit).toBeVisible();
+        await expect(page.locator('#configName')).toHaveValue('');
+        const id = await edit.getAttribute('data-id');
+        const imported = page.locator(`#import-config-select option[value="team-1::${id}"]`);
+        await expect(imported).toContainText(input.name);
+        await verifyCreate(id, start);
+        await page.reload();
+        await expect(edit).toHaveAttribute('data-id', id);
+        await expect(imported).toContainText(input.name);
+        await expect(page).toHaveURL(staticOrigin + editorUrl);
+        expect(diagnostics).toEqual({ alerts: [], errors: [] });
+    });
+});
+
+test('native settings: permission change before SDK settlement, then clean recovery', async () => {
+    for (const revoked of [true, false]) {
+        await seedEditor();
+        const bridge = loopback(address);
+        const entered = Promise.withResolvers();
+        const release = Promise.withResolvers();
+        let attempts = 0;
+        const create = nativeCreate(bridge, async () => {
+            attempts++;
+            entered.resolve();
+            await release.promise;
+            throw new Error('SDK stopped before dispatch');
+        });
+        const start = Date.now();
+        const pending = create('team-1', { uid: 'owner' }, input);
+        try {
+            await Promise.race([entered.promise, pending]);
+            expect(bridge.calls).toHaveLength(0);
+            if (revoked) await privileged(db => updateDoc(doc(db, 'teams/team-1'), { ownerId: 'other' }));
+        } finally {
+            release.resolve();
+            await pending.catch(() => {});
+        }
+        expect(attempts).toBe(1);
+        expect(bridge.calls).toHaveLength(1);
+        const [{ status, fields }] = bridge.calls;
+        if (revoked) {
+            expect(status).toBe(403);
+            await expect(pending).rejects.toMatchObject({ status: 403 });
+            expect(await readConfigs()).toEqual({ original: control });
+        } else {
+            expect(status).toBe(200);
+            expect(fields.columns.arrayValue.values).toEqual([{ stringValue: 'PTS' }]);
+            expect(fields.statDefinitions.arrayValue.values[0].mapValue.fields).toMatchObject({
+                precision: { integerValue: '0' }, formula: { nullValue: 'NULL_VALUE' }, topStat: { booleanValue: false }
+            });
+            expect(Date.parse(fields.createdAt.timestampValue)).toBeGreaterThanOrEqual(start);
+            const id = await pending;
+            const offlineRead = () => privileged(async db => {
+                await disableNetwork(db);
+                return freshConfigs(db);
+            });
+            await expect(verifyCreate(id, start, offlineRead)).rejects.toMatchObject({ code: 'unavailable' });
+            await verifyCreate(id, start);
+            expect(bridge.calls).toHaveLength(1);
+        }
+    }
+});
+
+test('settings transport rejects invalid destinations, redirects and unavailable hosts', async () => {
+    for (const bad of [undefined, '', 'localhost:8080', '127.0.0.1:0', '127.0.0.1:65536', '127.0.0.1:8080/']) {
+        expect(() => loopback(bad)).toThrow(/FIRESTORE_EMULATOR_HOST/);
+    }
+    let hits = 0;
+    const server = createServer((_, res) => {
+        hits++;
+        res.writeHead(307, { Location: '/unexpected' }).end();
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const bridge = loopback('127.0.0.1:' + server.address().port);
+    const init = { method: 'POST', headers: { Authorization: 'Bearer ' + bridge.token }, body: '{}' };
+    try {
+        for (const url of [createUrl + '/extra', createUrl.replace(projectId, 'other'), createUrl.replace('team-1', 'other')]) {
+            await expect(bridge.fetch(url, init)).rejects.toThrow('destination');
+        }
+        await expect(bridge.fetch(createUrl.replace('(default)', 'other'), init)).rejects.toThrow('destination');
+        await expect(bridge.fetch(createUrl, { ...init, method: 'PATCH' })).rejects.toThrow('destination');
+        await expect(bridge.fetch(createUrl, { ...init, headers: {} })).rejects.toThrow('identity');
+        expect(hits).toBe(0);
+        await expect(bridge.fetch(createUrl, init)).rejects.toThrow();
+        expect(hits).toBe(1);
+    } finally {
+        await new Promise(resolve => server.close(resolve));
+    }
+    await expect(bridge.fetch(createUrl, init)).rejects.toThrow();
+    const create = nativeCreate(bridge, async () => { throw new Error('No SDK dispatch'); });
+    await expect(create('team-1', { uid: 'owner' }, input)).rejects.toThrow('fetch failed');
+});
