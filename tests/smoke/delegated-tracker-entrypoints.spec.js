@@ -563,3 +563,105 @@ async function runTransaction(_db, callback) {
         });
     }
 }
+
+// Exercise the real pages with local persistence and intercept the mail assignment
+// itself: an external protocol launch is not necessarily a network request.
+for (const [file, sport, title, sendEmail = false] of [
+    ['track-live', 'Soccer', '#game-title'],
+    ['track-live', 'Soccer', '#game-title', true],
+    ['track-basketball', 'Basketball', '#game-subtitle'],
+    ['live-tracker', 'Basketball', '#game-subtitle']
+]) {
+    for (const width of [390, 1280]) {
+        test(`${file} Finish drafts are opt-in at ${width}px (${sendEmail ? 'checked' : 'unchecked'} save)`, async ({ page }) => {
+            const modal = file === 'track-live';
+            await page.setViewportSize({ width, height: 800 });
+            await page.addInitScript(() => {
+                window.finishDrafts = [];
+                window.finishWrites = [];
+                window.denyFinishWrite = true;
+            });
+            await installScenario(page, { scorekeeping: true, sport });
+            await page.route(/\/js\/firebase\.js\?v=\d+$/, route => route.fulfill({
+                contentType: 'application/javascript',
+                body: FIREBASE_STUB.replace(
+                    /export async function runTransaction[^\n]+/,
+                    `export async function runTransaction(_db, callback) {
+                        if (window.denyFinishWrite) {
+                            throw Object.assign(new Error('Fixture write denied'), { code: 'permission-denied' });
+                        }
+                        return callback({
+                            get: async () => ({ exists: () => true, data: () => ({ status: 'scheduled' }) }),
+                            set() {}, delete() {},
+                            update: (_ref, patch) => window.finishWrites.push(patch)
+                        });
+                    }`
+                )
+            }));
+            const interceptDraft = modal
+                ? /\/track-live\.html$/
+                : file === 'track-basketball' ? /\/js\/track-basketball\.js\?v=\d+$/ : /\/js\/live-tracker-finish\.js\?v=\d+$/;
+            await page.route(interceptDraft, async route => {
+                const response = await route.fetch();
+                const original = await response.text();
+                const assignment = file === 'live-tracker' ? 'window.location.href = href;' : 'window.location.href = mailto;';
+                expect(original).toContain(assignment);
+                const body = original.replaceAll(assignment, file === 'live-tracker'
+                    ? "if (href.startsWith('mailto:')) window.finishDrafts.push(href); else window.location.href = href;"
+                    : 'window.finishDrafts.push(mailto);');
+                await route.fulfill({ response, body });
+            });
+
+            const dialogs = [];
+            page.on('dialog', async dialog => {
+                dialogs.push(dialog.message());
+                await dialog.accept();
+            });
+            await page.goto(`/${file}.html#teamId=team-1&gameId=game-1`, { waitUntil: 'domcontentloaded' });
+            await expect(page.locator(title)).toContainText('vs. Rockets');
+            const finish = page.getByRole('button', { name: 'Finish', exact: true });
+            const email = page.getByRole('checkbox', {
+                name: modal ? 'Send game summary email' : 'Send game summary email on save', exact: true
+            });
+            const leave = modal ? page.locator('#cancel-finish') : page.locator('#live-tab');
+            const save = page.getByRole('button', { name: 'Save & Complete' });
+
+            await finish.click();
+            await expect(email).not.toBeChecked();
+            await email.press('Space');
+            await expect(email).toBeChecked();
+            await leave.click();
+            await finish.click();
+            await expect(email).not.toBeChecked();
+            await email.press('Space');
+            await save.click();
+            await expect.poll(() => dialogs.join(' ')).toContain('Fixture write denied');
+            await expect(page).toHaveURL(new RegExp('/' + file + '\\.html#'));
+            await expect(email).toBeChecked();
+            expect(await page.evaluate(() => window.finishDrafts)).toEqual([]);
+
+            await leave.click();
+            await finish.click();
+            await expect(email).not.toBeChecked();
+            if (sendEmail) await email.check();
+            await page.locator(modal ? '#finalHomeScore' : '#home-final').fill('3');
+            await page.evaluate(() => { window.denyFinishWrite = false; });
+            await page.route('**/game.html', route => route.fulfill({
+                contentType: 'text/html',
+                body: '<!doctype html><title>Saved game</title><h1>Saved game</h1>'
+            }));
+            await page.evaluate(() => window.addEventListener('pagehide', () => {
+                // Same-origin redirect: use sessionStorage to retain the evidence.
+                sessionStorage.setItem('finish-email-proof', JSON.stringify({ drafts: window.finishDrafts, writes: window.finishWrites }));
+            }));
+            await save.click();
+            await expect(page.getByRole('heading', { name: 'Saved game' })).toBeVisible();
+            await expect(page).toHaveURL(/\/game\.html#teamId=team-1&gameId=game-1$/);
+            const saved = await page.evaluate(() => JSON.parse(sessionStorage.getItem('finish-email-proof')));
+            expect(saved.drafts).toEqual(sendEmail
+                ? [expect.stringMatching(/^mailto:helper@example\.com\?subject=/)]
+                : []);
+            expect(saved.writes).toEqual([expect.objectContaining({ status: 'completed', homeScore: 3, awayScore: 0 })]);
+        });
+    }
+}

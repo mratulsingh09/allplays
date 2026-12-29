@@ -545,6 +545,7 @@ const { createRedeemAdminInviteHandler } = require('./admin-invite-redemption-co
 const { createRedeemParentInviteHandler } = require('./parent-invite-redemption-core.cjs');
 const { createRemoveParentFromPlayerHandler } = require('./parent-link-removal-core.cjs');
 const { serializeManagedTeamDocument, serializeManagedTeamProfile } = require('./managed-team-projection-core.cjs');
+const { createListParentPracticeSessionsHandler } = require('./parent-practice-sessions-callable.cjs');
 const { createOfficialTeamDiscoveryHandler } = require('./official-team-discovery-core.cjs');
 const { createStatConfigManagementHandlers } = require('./stat-config-management-core.cjs');
 const {
@@ -747,6 +748,12 @@ const listOfficialLinkedTeamIdsHandler = createOfficialTeamDiscoveryHandler({
   auth: admin.auth(),
   HttpsError: functions.https.HttpsError
 });
+const listParentPracticeSessionsHandler = (data, context) => createListParentPracticeSessionsHandler({
+  firestore,
+  FirestoreTimestamp: admin.firestore.Timestamp,
+  documentId: admin.firestore.FieldPath.documentId,
+  HttpsError: functions.https.HttpsError
+})(data, context);
 const statConfigManagementHandlers = createStatConfigManagementHandlers({
   firestore,
   auth: admin.auth(),
@@ -21358,6 +21365,7 @@ exports.removeParentFromPlayer = functions.https.onCall(createRemoveParentFromPl
   HttpsError: functions.https.HttpsError,
   nowProvider: () => admin.firestore.FieldValue.serverTimestamp()
 }));
+exports.listParentPracticeSessions = functions.https.onCall(listParentPracticeSessionsHandler);
 exports.deleteStatConfig = functions.https.onCall(statConfigManagementHandlers.deleteStatConfig);
 exports.resetTeamStatConfigs = functions.https.onCall(statConfigManagementHandlers.resetTeamStatConfigs);
 

@@ -6,6 +6,7 @@ const { test } = require('node:test');
 const { initializeApp, deleteApp } = require('firebase-admin/app');
 const { getFirestore, Timestamp, FieldPath } = require('firebase-admin/firestore');
 const { HttpsError } = require('firebase-functions/v1/https');
+const { makePracticeData } = require('./parent-practice-fixtures.cjs');
 const { readPracticeTimePage } = require('../parent-practice-time-page.cjs');
 const { readPracticePage } = require('../parent-practice-pages.cjs');
 const { projectParentPracticeSession: project } = require('../parent-practice-session-projection-core.cjs');
@@ -31,11 +32,17 @@ async function withPracticeFixture(run) {
     }
     await batch.commit();
   };
+  const seedProfile = async (uid, data) => {
+    const ref = db.doc('users/' + uid);
+    owned.add(ref);
+    await ref.set(data);
+    return ref;
+  };
   const read = input => readPracticeTimePage({
     firestore: db, FirestoreTimestamp: Timestamp, documentId: FieldPath.documentId, HttpsError
   }, { teamId, ...input });
   try {
-    return await run({ db, teamId, sessions, seed, read, mixed: (input, firestore = db) =>
+    return await run({ db, teamId, sessions, seed, seedProfile, read, mixed: (input, firestore = db) =>
       readPracticePage({ firestore, FirestoreTimestamp: Timestamp, documentId: FieldPath.documentId, HttpsError },
         { teamId, ...input }) });
   } finally {
@@ -360,4 +367,96 @@ test('T1a/T1b: replay installed timeline create, linked update and event upsert 
     assert.deepEqual(before.slice(0, 2).map(doc => project(doc).date), [leap, '2024-02-29T22:30:00.000Z']);
     for (let i = 0; i < 2; i++) await drainMixed(mixed, { limit: 1 }, refs.map(ref => ref.path));
     assert.deepEqual((await db.getAll(...refs)).map(doc => doc.data()), before.map(doc => doc.data()));
+  }));
+
+// Last: the real index holds the default Firestore instance from this fixture.
+test('T1–T7/T11: registered callable preserves mixed pages, exact parity and current household access', () =>
+  withPracticeFixture(async ({ db, teamId, sessions, seed, seedProfile }) => {
+    const { listParentPracticeSessions } = require('../index.js');
+    const other = teamId + '-other';
+    const context = (uid, provider = 'password') =>
+      ({ auth: { uid, token: { firebase: { sign_in_provider: provider }, email_verified: false } } });
+    const [first, second, unrelated, inconsistent] = Array.from({ length: 4 }, () => randomUUID());
+    const link = { teamId, playerId: 'player-a' };
+    const profile = { parentTeamIds: [teamId], parentOf: [link] };
+    const profiles = await Promise.all([
+      seedProfile(first, profile),
+      seedProfile(second, { role: 'coach', parentTeamIds: [teamId, other],
+        parentOf: [{ teamId, playerId: 'player-b' }, { teamId: other, playerId: 'player-c' }] }),
+      seedProfile(unrelated, { parentTeamIds: [other], parentOf: [{ teamId: other, playerId: 'player-d' }] }),
+      seedProfile(inconsistent, { ...profile, parentOf: [{ teamId, childId: 'player-e' }] })
+    ]);
+    const base = makePracticeData();
+    const onePresent = { rosterSize: '09 seats', players: [{ status: 'present', note: '   ' }] };
+    const rows = [
+      ['a-draft', { ...base, eventId: null }],
+      ['b-text', { date: textAt('17'), eventId: 'one-off', attendance: onePresent,
+        homePacketGenerated: false, homePacketContent: base.homePacketContent }],
+      ['c-skip', { date: 'invalid', attendance: { checkedInCount: 7 } }],
+      ['d-cancelled', { date: '1901-01-01T00:00:00Z', eventId: base.eventId, status: 'cancelled',
+        attendance: { ...onePresent, editedAt: 'edited' } }],
+      ['e-millis', { date: 1, eventId: 'numeric', attendance: { checkedInCount: 9 } }],
+      ['f-undated', { eventId: 'duplicate' }],
+      ['g-duplicate', { eventId: 'duplicate', title: 'Second match' }]
+    ];
+    await seed(teamId, rows);
+    await seed(other, [['a', { eventId: 'duplicate', title: 'Other team' }]]);
+    const refs = [...profiles, ...rows.map(([id]) => sessions(teamId).doc(id)), sessions(other).doc('a')];
+    const state = async () => (await db.getAll(...refs)).map(doc => [doc.data(), doc.updateTime]);
+    const before = await state();
+    const run = (input, uid = first) => listParentPracticeSessions.run(input, context(uid));
+    const blank = (id, fields) => ({ id, teamId, eventId: null, title: 'Practice', date: null, endDate: null,
+      location: '', status: 'draft', homePacketGenerated: false, homePacketContent: null, attendance: null, ...fields });
+    const one = { hasRecordedAttendance: true, legacyVisible: false, recordedCount: 1, rosterSize: 9,
+      presentCount: 1, lateCount: 0, absentCount: 0 };
+    const draft = blank('a-draft', { title: 'Passing practice', location: 'Gym',
+      date: '2024-02-29T23:30:00.000Z', endDate: '2024-03-01T00:30:00.000Z', homePacketGenerated: true,
+      homePacketContent: { totalMinutes: 8, blocks: [{ type: 'drill', drillTitle: 'Passing', title: 'Pairs',
+        description: '  Pass and move  ', duration: 6 }] },
+      attendance: { ...one, legacyVisible: true, recordedCount: 4, rosterSize: 7,
+        presentCount: 2, lateCount: 1, absentCount: 1 } });
+    const text = blank('b-text', { date: '2024-02-29T23:30:00.000Z', eventId: 'one-off', attendance: one });
+    const cancelled = blank('d-cancelled', { date: '1901-01-01T00:00:00.000Z', status: 'cancelled',
+      eventId: base.eventId, attendance: { ...one, legacyVisible: true } });
+    const millis = blank('e-millis', { date: '1970-01-01T00:00:00.001Z', eventId: 'numeric' });
+    const req = { teamId, limit: 1 }, pages = [], items = [];
+    let cursor;
+    do {
+      const input = { ...req, ...(cursor && { cursor }) };
+      const page = await run(input);
+      assert.equal(JSON.stringify(page), JSON.stringify(await run(input, second)));
+      assert.deepEqual(Object.keys(page).sort(), ['items', 'limit', 'nextCursor', 'teamId']);
+      assert.equal(page.teamId, teamId);
+      assert.equal(page.limit, 1);
+      assert.notEqual(JSON.stringify(page.nextCursor), JSON.stringify(cursor));
+      pages.push(page);
+      items.push(...page.items);
+      cursor = roundTrip(page.nextCursor);
+      assert(pages.length < 15);
+    } while (cursor !== null);
+    assert.deepEqual(items, [draft, text, cancelled, millis]);
+    assert(pages.some(page => !page.items.length && page.nextCursor !== null));
+    const startDate = '2024-02-29T23:30:00.000Z';
+    const bounded = { ...req, startDate, endDate: startDate };
+    assert.deepEqual((await run(bounded)).items, [draft]);
+    for (const item of [text, cancelled, millis, blank('f-undated', { eventId: 'duplicate' }), null]) {
+      for (const uid of [first, second]) {
+        const input = { teamId, eventId: item?.eventId ?? 'missing', ...(uid === second && { limit: 1 }) };
+        assert.deepEqual(await run(input, uid), { teamId, items: item ? [item] : [], limit: 1, nextCursor: null });
+      }
+    }
+    assert.equal((await run({ teamId: other, eventId: 'duplicate' }, second)).items[0].title, 'Other team');
+    const exact = { teamId, eventId: 'duplicate' };
+    for (const input of [req, { ...req, cursor: pages[0].nextCursor }, exact]) {
+      await assert.rejects(listParentPracticeSessions.run(input), { code: 'unauthenticated' });
+      await assert.rejects(listParentPracticeSessions.run(input, context(first, 'anonymous')), { code: 'unauthenticated' });
+      for (const uid of [unrelated, inconsistent]) await assert.rejects(run(input, uid), { code: 'permission-denied' });
+    }
+    assert.deepEqual(await state(), before);
+    const resume = { ...req, cursor: pages[0].nextCursor };
+    await profiles[0].update({ parentOf: [] });
+    for (const input of [resume, exact]) await assert.rejects(run(input), { code: 'permission-denied' });
+    await profiles[0].set(profile);
+    assert.deepEqual(await run(resume), pages[1]);
+    assert.deepEqual((await run(exact)).items, [blank('f-undated', { eventId: 'duplicate' })]);
   }));
