@@ -842,7 +842,10 @@ for (const width of [390, 1280]) {
         test(`preserves Wrap-Up draft at ${width}px with ${historyFirst ? 'early' : 'late'} history`, async ({ page, baseURL }) => {
             await page.setViewportSize({ width, height: 900 });
             const scenario = createScenario();
-            Object.assign(scenario.game, { status: 'scheduled', liveStatus: 'scheduled', homeScore: 0, awayScore: 0 });
+            Object.assign(scenario.game, {
+                status: 'scheduled', liveStatus: 'scheduled', homeScore: 0, awayScore: 0,
+                gameDayChatMode: 'ask', gameDayChatHistory: []
+            });
             await seedScenario(page, baseURL, scenario);
             const editor = buildUrl(baseURL, '/game-day.html?teamId=team-1&gameId=game-1');
             await page.goto(editor);
@@ -895,7 +898,8 @@ test('refreshes clean Wrap-Up fields, retains a refused draft, and does not reop
     const scenario = createScenario();
     Object.assign(scenario.game, {
         status: 'completed', liveStatus: 'completed', isHome: false,
-        scoreOrientation: 'venue', homeScore: 4, awayScore: 7, postGameNotes: 'old'
+        scoreOrientation: 'venue', homeScore: 4, awayScore: 7, postGameNotes: 'old',
+        gameDayChatMode: 'ask', gameDayChatHistory: []
     });
     await seedScenario(page, baseURL, scenario);
     await page.goto(buildUrl(baseURL, '/game-day.html?teamId=team-1&gameId=game-1'));
@@ -937,4 +941,11 @@ test('refreshes clean Wrap-Up fields, retains a refused draft, and does not reop
     await expect(home).toHaveValue('9');
     await expect(away).toHaveValue('2');
     await expect(notes).toHaveValue('latest');
+
+    await notes.fill('Unsaved on this visit');
+    await page.route('**/fixture-away-from-wrapup', route => route.fulfill({ body: 'Another page' }));
+    await page.goto(buildUrl(baseURL, '/fixture-away-from-wrapup'));
+    await page.goBack();
+    await expect(panel).toBeVisible();
+    await expect(notes).toHaveValue('old');
 });

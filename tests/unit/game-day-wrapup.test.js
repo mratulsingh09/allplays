@@ -321,6 +321,17 @@ describe('game-day wrap-up page wiring', () => {
     }
   );
 
+  it('keeps a multiline notes-only draft while lineup refresh updates both scores', async () => {
+    const h = createGameDaySubscriptionHarness();
+    const notes = '  First drill\n' + 'Second drill\n'.repeat(30) + '  ';
+    h.setMode('wrapup');
+    h.edit(2, notes);
+    h.snapshot({ awayScore: 6, homeScore: 2, postGameNotes: 'remote', rotationActual: { H1: {} } });
+    expect(h.values()).toEqual(['6', '2', notes]);
+    await h.window.finishGame();
+    expect(h.read()).toMatchObject({ homeScore: 6, awayScore: 2, postGameNotes: notes.trim() });
+  });
+
   it.each([[false, false], [true, false], [false, true], [true, true]])(
     'captures Done once: save rejects=%s, history settles after save=%s', async (rejects, historyLast) => {
       const history = Promise.withResolvers();
