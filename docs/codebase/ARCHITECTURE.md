@@ -83,7 +83,9 @@ event without `createdAt` and bind it to the initiating scorer, active game
 session and epoch. An exact match acknowledges the immutable row without a
 write; this helper is not wired into the tracker yet.
 
-The default-off Final correction callables support direct team games. If a save
+The default-off Final correction callables support direct team games. Count edits update
+only exact leaves selected by the current draft, in the same transaction as any
+requested score correction. A count-only save does not update the linked game. If a save
 result is uncertain, begin again to read committed values instead of replaying the save.
 
 The React game hub saves score corrections separately from optional live posts.

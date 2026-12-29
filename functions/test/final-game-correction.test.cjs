@@ -1,7 +1,9 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
 const { test } = require('node:test');
+const { FieldPath, FieldValue } = require('firebase-admin/firestore');
 const { createVerifiedEmailSensitiveActionGuard } = require('../verified-email-policy.cjs');
 const { loadNotificationInternals } = require('./send-category-notification-test-helpers.cjs');
 
@@ -35,6 +37,8 @@ function harness(options = {}) {
   };
   h.records = new Map();
   h.writePaths = [];
+  h.staged = [];
+  h.transactions = 0;
   h.record = (path) => h.records.get(path) ?? (path === gamePath ? [h.game, h.version] :
     path === teamPath ? [h.team, h.teamVersion] : [null, null]);
   const snapshot = (path) => {
@@ -49,6 +53,7 @@ function harness(options = {}) {
       return { exists: true, data: () => h.policy };
     } }),
     async runTransaction(run) {
+      h.transactions++;
       for (;;) {
         const proposed = new Map();
         const seen = new Map();
@@ -64,16 +69,18 @@ function harness(options = {}) {
                 ? (await import('../../tests/fixtures/report-stat-catalog.js')).catalogEntries(records.map(
                   ([key, [value]]) => [key, value]), constraints)
                 : records).map(([key]) => snapshot(key));
+              for (const doc of docs) seen.set(doc.ref.path, JSON.stringify(doc.updateTime));
               return { docs, size: docs.length };
             }
             const snap = snapshot(path);
             seen.set(path, snap.updateTime && JSON.stringify(snap.updateTime));
             return snap;
           },
-          update({ path }, patch) {
-            assert.ok(seen.has(path) && !proposed.has(path));
+          update({ path }, ...args) {
+            assert.ok(seen.has(path) && h.record(path)[0] && !proposed.has(path));
+            h.staged.push([path, args]);
             if (h.updateError === path) throw new Error('update failed');
-            proposed.set(path, patch);
+            proposed.set(path, args);
           }
         });
         if (h.retry) {
@@ -83,13 +90,34 @@ function harness(options = {}) {
           continue;
         }
         if (!proposed.size) return result;
+        if (h.beforeCommit) await h.beforeCommit();
         if ([...seen].some(([path, v]) => v !== (h.record(path)[1] && JSON.stringify(h.record(path)[1])))) continue;
         if (h.commitError) throw new Error('commit failed');
-        for (const [path, patch] of proposed) {
+        const committed = [...proposed].map(([path, [first, ...rest]]) => {
           const local = path === gamePath && !h.records.has(path);
           const [game, version] = h.record(path);
+          const patch = first instanceof FieldPath ? { stats: { ...game.stats } } : first;
+          if (first instanceof FieldPath) {
+            const args = [first, ...rest];
+            for (let i = 0; i < args.length; i += 2) {
+              const [field, value] = args.slice(i, i + 2);
+              assert.ok(field instanceof FieldPath);
+              if (field.isEqual(new FieldPath('updatedAt'))) {
+                assert.ok(path.endsWith('/teamStats/team'));
+                assert.ok(value.isEqual(FieldValue.serverTimestamp()));
+                patch.updatedAt = 'committed-server-time';
+              } else {
+                const key = Object.keys(game.stats).find((key) => field.isEqual(new FieldPath('stats', key)));
+                assert.notEqual(key, undefined);
+                patch.stats[key] = value;
+              }
+            }
+          }
           const next = { ...game, ...patch };
           const bumped = { ...version, nanoseconds: version.nanoseconds + 1000 };
+          return { path, patch, local, next, bumped };
+        });
+        for (const { path, patch, local, next, bumped } of committed) {
           if (local) Object.assign(h, { game: next, version: bumped });
           else h.records.set(path, [next, bumped]);
           h.writes.push(patch);
@@ -110,7 +138,7 @@ function harness(options = {}) {
       if (!h.user) throw Object.assign(new Error('missing'), { code: 'auth/user-not-found' });
       return h.user;
     } }),
-    assertSensitiveEmailVerified: guard, now: () => h.now
+    assertSensitiveEmailVerified: guard, now: () => h.clock ? h.clock() : h.now
   });
   return Object.assign(h, { begin: (data = ids, ctx = context) => begin(data, ctx),
     save: (revision, patch = { homeScore: 0 }, data = ids, ctx = context) => save({ ...data, revision, patch }, ctx) });
@@ -169,12 +197,14 @@ test('T2: canonical and verified email grants only, with no game read on denial'
     const ctx = { auth: { ...context.auth, token: { ...context.auth.token, ...token } } };
     if (allowed) {
       assert.deepEqual(await h.begin(ids, ctx), draft);
-      assert.deepEqual(await h.save(draft.revision, undefined, ids, ctx), { saved: true });
+      assert.deepEqual(await h.save(draft.revision, countPatch(), ids, ctx), { saved: true });
+      assert.deepEqual((await h.begin(ids, ctx)).players[0].stats, { points: 0 });
     } else {
       const denial = { code: 'permission-denied', message: 'Team management required.' };
       await assert.rejects(h.begin(ids, ctx), denial);
-      await assert.rejects(h.save(draft.revision, undefined, ids, ctx), denial);
+      await assert.rejects(h.save(draft.revision, countPatch(), ids, ctx), denial);
       assert.equal(h.reads.some((path) => path === gamePath || statReads.includes(path)), false);
+      assert.deepEqual(h.staged, []);
       assert.deepEqual(h.writes, []);
     }
   }
@@ -183,7 +213,7 @@ test('T2: canonical and verified email grants only, with no game read on denial'
   await assert.rejects(h.begin(), (e) => e.details?.reason === 'email-unverified');
   for (const ctx of [{}, { auth: { ...context.auth, token: { firebase: { sign_in_provider: 'anonymous' } } } }]) {
     await assert.rejects(h.begin(ids, ctx), { code: 'unauthenticated' });
-    await assert.rejects(h.save('unused', undefined, ids, ctx), { code: 'unauthenticated' });
+    await assert.rejects(h.save('unused', countPatch(), ids, ctx), { code: 'unauthenticated' });
   }
 });
 
@@ -523,31 +553,33 @@ test('T10: pair writes commit together; failed reads, staging, commits and lost 
 });
 
 test('T11: committed linked scores and existing open slots do not send notifications', async () => {
-  const h = await linked();
-  const before = [h.game, h.record(peerGame)[0]];
-  for (const game of before) {
-    game.liveStatus = game.status === 'completed' ? 'live' : game.liveStatus;
-    game.officiatingSelfAssignmentEnabled = true;
-    game.officiatingSlots = [{ id: 'slot', position: 'Official', status: 'open' }];
-  }
-  await h.save((await h.begin()).revision, { awayScore: 43 });
-  const { moduleExports, env, cleanup } = loadNotificationInternals({
-    teamDoc: { ownerId: 'owner' }, parentUserIds: ['parent'],
-    indexedTargets: [{ uid: 'parent', deviceId: 'device', token: 'test-token',
-      categories: { schedule: true, liveScore: true, officiating: true } }]
-  });
-  try {
-    for (const [i, [params, path, after]] of [[ids, gamePath, h.game], [peer, peerGame, h.record(peerGame)[0]]].entries()) {
-      const ref = env.firestoreState.doc(path);
-      const snapshot = (data) => ({ ref, exists: true, data: () => data });
-      const change = { before: snapshot(before[i]), after: snapshot(after) };
-      assert.equal(after.countsTowardSeasonRecord, false);
-      assert.equal(await moduleExports.notifyGameUpdated(change, { params }), null);
-      assert.equal(await moduleExports.notifyOpenOfficiatingSlots(change, { params }), null);
+  for (const mixed of [false, true]) {
+    const h = seedCounts(await linked());
+    const before = [h.game, h.record(peerGame)[0]];
+    for (const game of before) {
+      game.liveStatus = game.status === 'completed' ? 'live' : game.liveStatus;
+      game.officiatingSelfAssignmentEnabled = true;
+      game.officiatingSlots = [{ id: 'slot', position: 'Official', status: 'open' }];
     }
-    assert.deepEqual([env.messagingCalls, env.inboxWrites, env.auditWrites], [[], [], []]);
-    assert.equal(env.counts.dedupTransactions, 0);
-  } finally { cleanup(); }
+    await h.save((await h.begin()).revision, { ...countPatch(), ...(mixed ? { awayScore: 43 } : {}) });
+    const { moduleExports, env, cleanup } = loadNotificationInternals({
+      teamDoc: { ownerId: 'owner' }, parentUserIds: ['parent'],
+      indexedTargets: [{ uid: 'parent', deviceId: 'device', token: 'test-token',
+        categories: { schedule: true, liveScore: true, officiating: true } }]
+    });
+    try {
+      for (const [i, [params, path, after]] of [[ids, gamePath, h.game], [peer, peerGame, h.record(peerGame)[0]]].entries()) {
+        const ref = env.firestoreState.doc(path);
+        const snapshot = (data) => ({ ref, exists: true, data: () => data });
+        const change = { before: snapshot(before[i]), after: snapshot(after) };
+        assert.equal(after.countsTowardSeasonRecord, false);
+        assert.equal(await moduleExports.notifyGameUpdated(change, { params }), null);
+        assert.equal(await moduleExports.notifyOpenOfficiatingSlots(change, { params }), null);
+      }
+      assert.deepEqual([env.messagingCalls, env.inboxWrites, env.auditWrites], [[], [], []]);
+      assert.equal(env.counts.dedupTransactions, 0);
+    } finally { cleanup(); }
+  }
 });
 
 test('D1/D5: opening a populated draft is read-only and score saves preserve counts', async () => {
@@ -1007,4 +1039,294 @@ test('D8: membership, including explicit singleton absence and newly named confi
     h.records.set(path, [data, null]);
     await assert.rejects(h.begin(), { code: 'aborted' });
   }
+});
+
+const countPatch = (stats = { points: 0 }, playerId = 'a') => ({ players: [{ playerId, stats }] });
+const put = (h, path, data) => h.records.set(path, [data, h.version]);
+const store = (h) => structuredClone(Object.fromEntries([[teamPath, h.team], [gamePath, h.game],
+  ...[...h.records].map(([path, [row]]) => [path, row])]));
+const invalidPatch = { code: 'invalid-argument', message: 'Invalid score correction.' };
+
+function seedCounts(h, path = gamePath, team = teamPath) {
+  put(h, team + '/statTrackerConfigs/main', { name: 'Config', columns: ['PTS', 'REB', 'STL'],
+    statDefinitions: [{ id: 'Coach_Note', visibility: 'private' },
+      { id: 'Turnovers!', scope: 'team', visibility: 'public' }, { id: 'STL', formula: 'reb + 1' }] });
+  put(h, path + '/aggregatedStats/a', { playerId: 'stored-id', timeMs: 0, stats: { points: 8, reb: 0, stl: 1 } });
+  put(h, path + '/aggregatedStats/b', { stats: { points: 4, Fouls: 7 } });
+  put(h, path + '/privatePlayerStats/a', { stats: { Coach_Note: 2, reb: 9 } });
+  put(h, path + '/teamStats/team', { updatedAt: 'old', stats: { 'Turnovers!': 3, points: 9 } });
+  put(h, path + '/events/untouched', { value: 1 });
+  return h;
+}
+
+test('C2: exact leaf updates preserve storage scope, siblings and prior edits', async () => {
+  const h = seedCounts(harness());
+  const expected = store(h);
+  const save = async (patch, paths) => {
+    h.staged.length = 0;
+    assert.deepEqual(await h.save((await h.begin()).revision, patch), { saved: true });
+    assert.deepEqual(h.staged.map(([path]) => path).sort(), paths.sort());
+    assert.deepEqual(store(h), expected);
+  };
+  Object.assign(expected[gamePath], markers, { homeScore: 0 });
+  await save({ homeScore: 0 }, [gamePath]);
+  // Open up the previously colliding rebound leaf.
+  put(h, privateStats + '/a', { stats: { Coach_Note: 2 } });
+  expected[privateStats + '/a'].stats = { Coach_Note: 0 };
+  Object.assign(expected[publicStats + '/a'].stats, { points: 0, reb: Number.MAX_SAFE_INTEGER });
+  expected[publicStats + '/b'].stats.points = 5;
+  await save({ players: [{ playerId: 'a', stats: { points: 0, reb: Number.MAX_SAFE_INTEGER, Coach_Note: 0 } },
+    { playerId: 'b', stats: { points: 5 } }] }, [gamePath, publicStats + '/a', publicStats + '/b', privateStats + '/a']);
+  expected[singleton].stats['Turnovers!'] = 0;
+  expected[singleton].updatedAt = 'committed-server-time';
+  await save({ teamStats: { 'Turnovers!': 0 } }, [gamePath, singleton]);
+  const reopened = await h.begin();
+  assert.deepEqual(reopened.players.map(({ stats, timeMs }) => [stats, timeMs]),
+    [[{ points: 0, reb: Number.MAX_SAFE_INTEGER, Coach_Note: 0 }, 0], [{ points: 5 }, null]]);
+  assert.deepEqual(reopened.teamStats, { 'Turnovers!': 0 });
+});
+
+test('C3: malformed or unoffered leaves reject the whole patch before staging', async () => {
+  const h = seedCounts(harness());
+  const before = store(h);
+  const draft = await h.begin();
+  const a = { playerId: 'a', stats: { points: 0 } };
+  const invalid = [
+    { players: [, a] }, { players: [a, a] }, { players: [a, { ...a, visibility: 'public' }] },
+    { players: [a, { ...a, playerId: 'stored-id' }] }, { players: [a, { ...a, playerId: 'bad/id' }] },
+    { players: [a, { playerId: 'b', stats: {} }] }, { ...countPatch(), teamStats: [] },
+    { ...countPatch(), teamStats: Object.create({ 'Turnovers!': 0 }) }, { ...countPatch(), peer: {} },
+    ...['Points', 'CoachNote', 'reb', 'stl', 'stats.points', 'stats/points', '__proto__', '__key__', 'prototype', 'constructor']
+      .map((key) => countPatch({ points: 0, [key]: 1 })),
+    ...[-1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1, '3', true, null, {}, 2]
+      .map((value) => countPatch({ points: 0, Coach_Note: value })),
+    { ...countPatch(), teamStats: { 'Turnovers!': 0, points: 7 } },
+    { players: [a, { playerId: 'b', stats: { Fouls: 1 } }] }
+  ];
+  for (const patch of invalid) await assert.rejects(h.save(draft.revision, patch), invalidPatch);
+  assert.deepEqual(h.staged, []);
+  assert.deepEqual(store(h), before);
+  assert.deepEqual(await h.begin(), draft);
+});
+
+test('C3: unavailable due to DNP, epoch, or absent row is not a writable leaf', async () => {
+  for (const change of [
+    (h) => put(h, publicStats + '/a', { didNotPlay: true, stats: { points: 8 } }),
+    (h) => put(h, privateStats + '/a', { didNotPlay: true, stats: { Coach_Note: 2 } }),
+    (h) => put(h, publicStats + '/a', { liveStatsVersion: 1, stats: { points: 8 } }),
+    (h) => h.records.delete(publicStats + '/a'),
+    (h) => { h.game.liveResetEventId = 'reset'; }
+  ]) {
+    const h = seedCounts(harness());
+    change(h);
+    const before = store(h);
+    await assert.rejects(h.save((await h.begin()).revision, { ...countPatch(), homeScore: 0 }), invalidPatch);
+    assert.deepEqual(h.staged, []);
+    assert.deepEqual(store(h), before);
+  }
+  const h = harness();
+  const long = 'exact_' + 'count'.repeat(30);
+  put(h, publicStats + '/a', { stats: { Points: 8 } });
+  await h.save((await h.begin()).revision, countPatch({ Points: 0 }));
+  assert.deepEqual((await h.begin()).players[0].stats, { Points: 0 });
+  put(h, catalog + '/a', { name: 'Config', columns: ['Fouls', long] });
+  put(h, publicStats + '/a', { stats: { fouls: 2, [long]: 6 } });
+  await h.save((await h.begin()).revision, countPatch({ fouls: 0, [long]: 0 }));
+  assert.deepEqual((await h.begin()).players[0].stats, { fouls: 0, [long]: 0 });
+});
+
+test('C4: count-only is local; fresh mixed saves mirror the score from either end', async () => {
+  const { getTeamScorePair } = await import('../../js/season-record.js');
+  const report = readFileSync(require.resolve('../../game.html'), 'utf8');
+  const header = new Function('getTeamScorePair', report.slice(
+    report.indexOf('        function resolveGameReportScoreView('),
+    report.indexOf('        function formatMMSS(')
+  ) + 'return resolveGameReportScoreView;')(getTeamScorePair);
+  for (const options of [{}, { legacy: true }, { tie: true }]) {
+    for (const [from, other, local, remote] of [[ids, peer, gamePath, peerGame], [peer, ids, peerGame, gamePath]]) {
+      const h = seedCounts(seedCounts(await linked()), peerGame, peerTeam);
+      const path = local + '/aggregatedStats/a';
+      const expected = store(h);
+      expected[path].stats.points = 0;
+      Object.assign(expected[local], markers);
+      await h.save((await h.begin(from)).revision, countPatch(), from);
+      assert.deepEqual(h.writePaths, [path, local]);
+      assert.deepEqual(store(h), expected);
+      const draft = await h.begin(from);
+      const counterpart = await h.begin(other);
+      const changedRole = from === ids ? 'teamScore' : 'opponentScore';
+      const remoteRole = from === ids ? 'opponentScore' : 'teamScore';
+      const field = draft[changedRole + 'Field'];
+      const otherField = counterpart[remoteRole + 'Field'];
+      for (const [game, alias, raw] of [[expected[local], changedRole, field], [expected[remote], remoteRole, otherField]]) {
+        Object.assign(game, markers, { [raw]: 0 });
+        if (game[alias] != null) game[alias] = 0;
+      }
+      expected[path].stats.points = 1;
+      await h.save(draft.revision, { ...countPatch({ points: 1 }), [field]: 0 }, from);
+      assert.deepEqual(store(h), expected);
+      assert.deepEqual(h.writePaths.slice(2), [path, local, remote]);
+      assert.equal((await h.begin(from)).players[0].stats.points, 1);
+      assert.equal((await h.begin(other)).players[0].stats.points, 8);
+      assert.equal((await h.begin(from))[field], 0);
+      assert.equal((await h.begin(other))[otherField], 0);
+      assert.equal(header(h.record(local)[0])[changedRole], 0);
+      assert.equal(header(h.record(remote)[0])[remoteRole], 0);
+    }
+  }
+});
+
+test('C5: definitive score vetoes permit local counts but reject fresh mixed saves', async () => {
+  for (const mutate of [
+    (h) => { h.game.teamScore = 0; },
+    (h) => put(h, peerGame, { ...h.record(peerGame)[0], opponentScore: 0 }),
+    (h) => put(h, peerGame, { ...h.record(peerGame)[0], sharedScheduleId: 'broken' }),
+    (h) => put(h, peerGame, { ...h.record(peerGame)[0], isPublicProjection: true }),
+    (h) => h.records.delete(peerGame),
+    (h) => put(h, peerTeam, { ownerId: 'other' })
+  ]) {
+    const h = seedCounts(await linked());
+    mutate(h);
+    const draft = await h.begin();
+    assert.deepEqual([draft.scoreEditable, draft.teamScoreField, draft.opponentScoreField], [false, null, null]);
+    await h.save(draft.revision, countPatch());
+    assert.deepEqual(h.writePaths, [publicStats + '/a', gamePath]);
+    const current = await h.begin();
+    const before = store(h);
+    h.staged.length = 0;
+    await assert.rejects(h.save(current.revision, { ...countPatch({ points: 1 }), awayScore: 0 }),
+      { code: 'failed-precondition' });
+    assert.deepEqual(h.staged, []);
+    assert.deepEqual(store(h), before);
+  }
+  const h = seedCounts(await linked());
+  const draft = await h.begin();
+  const peerAccess = h.record(peerTeam);
+  put(h, peerTeam, { ownerId: 'other' });
+  await assert.rejects(h.save(draft.revision, mixedPatch), { code: 'aborted' });
+  const localOnly = await h.begin();
+  h.records.set(peerTeam, peerAccess);
+  await assert.rejects(h.save(localOnly.revision, mixedPatch), { code: 'aborted' });
+  h.readError = peerGame;
+  await assert.rejects(h.save(draft.revision, countPatch()), unavailable);
+  assert.deepEqual(h.staged, []);
+  const single = seedCounts(harness());
+  single.game.teamScore = 0;
+  assert.equal((await single.begin()).scoreEditable, false);
+  await single.save((await single.begin()).revision, countPatch());
+  assert.equal(single.game.teamScore, 0);
+});
+
+const mixedPatch = { ...countPatch(), awayScore: 0 };
+const unavailable = { code: 'unavailable', message: 'Score corrections are unavailable.' };
+
+test('C6: held local, peer and stat reads never acknowledge early or overwrite a newer reset', async () => {
+  for (const path of [teamPath, gamePath, peerTeam, peerGame, ...statReads]) {
+    for (const fail of [false, true]) {
+      const h = seedCounts(await linked());
+      const draft = await h.begin();
+      const barrier = Promise.withResolvers();
+      h.holds = new Map([[path, barrier.promise]]);
+      let done = false;
+      const pending = h.save(draft.revision, mixedPatch).finally(() => { done = true; });
+      await new Promise(setImmediate);
+      assert.equal(done, false);
+      assert.deepEqual(h.staged, []);
+      h.holds.clear();
+      put(h, gamePath, { ...h.game, liveResetEventId: 'reset' });
+      await h.save((await h.begin()).revision, { awayScore: 44 });
+      const before = store(h);
+      if (fail) barrier.reject(new Error('read failed'));
+      else barrier.resolve();
+      await assert.rejects(pending, fail ? unavailable : { code: 'aborted' });
+      assert.deepEqual(store(h), before);
+      assert.deepEqual((await h.begin()).players, []);
+    }
+  }
+});
+
+test('C6: every mixed retry rechecks versions, authority, mode and exact expiry', async () => {
+  const mutations = [publicStats, privateStats, catalog, singleton, teamPath, gamePath, peerTeam, peerGame]
+    .flatMap((base) => {
+      const path = base === catalog ? base + '/main' :
+        [publicStats, privateStats].includes(base) ? base + '/a' : base;
+      return [(h) => {
+        const [row, version] = h.record(path);
+        h.records.set(path, [row, { ...version, nanoseconds: version.nanoseconds + 1 }]);
+      }, ...(statReads.includes(base) ? [(h) => h.records.delete(path)] : [])];
+    }).map((mutate) => [mutate, 'aborted']);
+  mutations.push(
+    [(h) => put(h, publicStats + '/unused', { stats: {} }), 'aborted'],
+    [(h) => put(h, privateStats + '/unused', { stats: {} }), 'aborted'],
+    [(h) => put(h, catalog + '/earlier', { name: 'A', columns: [] }), 'aborted'],
+    [(h) => h.records.set(privateStats + '/a', [h.record(privateStats + '/a')[0], null]), 'aborted'],
+    [(h) => h.records.set(gamePath, [{ ...h.game, liveResetEventId: 'reset' }, { ...h.version, nanoseconds: 9999 }]), 'aborted'],
+    [(h) => put(h, peerTeam, { ownerId: 'other' }), 'aborted'],
+    [(h) => put(h, teamPath, { ownerId: 'other' }), 'permission-denied'],
+    [(h) => { h.user.disabled = true; }, 'permission-denied'],
+    [(h, draft) => { h.now = draft.expiresAt; }, 'aborted']
+  );
+  for (const [mutate, code] of mutations) {
+    const h = seedCounts(await linked());
+    const draft = await h.begin();
+    let expected;
+    h.retry = () => { mutate(h, draft); expected = store(h); };
+    await assert.rejects(h.save(draft.revision, mixedPatch), { code });
+    assert.equal(h.transactions, 2);
+    assert.deepEqual(h.writes, []);
+    assert.deepEqual(store(h), expected);
+  }
+  const h = seedCounts(await linked());
+  const draft = await h.begin();
+  let checks = 0;
+  h.clock = () => ++checks === 1 ? draft.expiresAt - 1 : draft.expiresAt;
+  await assert.rejects(h.save(draft.revision, mixedPatch), { code: 'aborted' });
+  assert.deepEqual(h.staged, []);
+});
+
+test('C7: mixed commits are atomic, acknowledge after commit, and never replay an uncertain result', async () => {
+  for (const sameSide of [true, false]) {
+    for (const winner of [0, 1]) {
+      const h = seedCounts(seedCounts(await linked()), peerGame, peerTeam);
+      const sides = [ids, sameSide ? ids : peer];
+      const drafts = await Promise.all(sides.map((side) => h.begin(side)));
+      const barriers = sides.map(() => Promise.withResolvers());
+      let arrived = 0;
+      h.beforeCommit = () => barriers[arrived++].promise;
+      const before = store(h);
+      const pending = sides.map((side, i) => h.save(drafts[i].revision, { ...mixedPatch, awayScore: 44 + i }, side));
+      await new Promise(setImmediate);
+      assert.equal(arrived, 2);
+      assert.deepEqual(store(h), before);
+      barriers[winner].resolve();
+      assert.deepEqual(await pending[winner], { saved: true });
+      barriers[1 - winner].resolve();
+      await assert.rejects(pending[1 - winner], { code: 'aborted' });
+      assert.equal(h.transactions, 4);
+      assert.equal(h.writes.length, 3);
+      assert.equal(h.game.awayScore, 44 + winner);
+      assert.equal(h.record(peerGame)[0].awayScore, 44 + winner);
+      assert.equal(h.record((sides[winner] === ids ? gamePath : peerGame) + '/aggregatedStats/a')[0].stats.points, 0);
+    }
+  }
+  const h = seedCounts(await linked());
+  const draft = await h.begin();
+  const before = store(h);
+  for (const fault of [{ updateError: peerGame }, { commitError: true }]) {
+    Object.assign(h, fault);
+    await assert.rejects(h.save(draft.revision, mixedPatch), unavailable);
+    assert.deepEqual(store(h), before);
+    for (const key of Object.keys(fault)) delete h[key];
+  }
+  h.lostReply = true;
+  await assert.rejects(h.save(draft.revision, mixedPatch), unavailable);
+  assert.equal(h.transactions, 4);
+  assert.deepEqual(h.writePaths, [publicStats + '/a', gamePath, peerGame]);
+  await assert.rejects(h.save(draft.revision, mixedPatch), { code: 'aborted' });
+  h.lostReply = false;
+  const fresh = await h.begin();
+  assert.deepEqual([fresh.awayScore, fresh.players[0].stats.points], [0, 0]);
+  await h.save(fresh.revision, { teamStats: { 'Turnovers!': 0 } });
+  assert.deepEqual((await h.begin()).players, fresh.players);
+  assert.equal((await h.begin(peer)).awayScore, 0);
 });

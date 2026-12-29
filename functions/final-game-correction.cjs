@@ -5,7 +5,7 @@ const { hasTeamAdminAccess } = require('./team-admin-access-core.cjs');
 const { getTeamScorePair } = require('./score-orientation-core.cjs');
 const { getGameNotificationLifecycle } = require('./game-notification-core.cjs');
 
-const { selectStatTargets } = require('./final-game-correction-stats.cjs');
+const { selectStatTargets, patchKeys, parseCountEdits, prepareCountUpdates } = require('./final-game-correction-stats.cjs');
 
 const DRAFT_TTL_MS = 15 * 60 * 1000;
 const SCORES = ['homeScore', 'awayScore'];
@@ -128,10 +128,12 @@ function createFinalGameCorrection({
       throw invalid();
     }
     const { teamId, gameId, patch } = data;
-    const fields = isObject(patch) ? Object.keys(patch) : [];
-    if (saving && (!fields.length || fields.some((field) => !SCORES.includes(field) || !isScore(patch[field])))) {
-      throw invalid();
-    }
+    const fields = saving ? patchKeys(patch) : [];
+    const scores = fields.filter((field) => SCORES.includes(field));
+    if (saving && (!fields.length ||
+        fields.some((field) => !SCORES.includes(field) && field !== 'players' && field !== 'teamStats') ||
+        scores.some((field) => !isScore(patch[field])))) throw invalid();
+    const edits = saving ? parseCountEdits(patch, fields, validId, invalid) : null;
     const revision = saving ? parseRevision(data.revision) : null;
     const teamRef = firestore.doc(`teams/${teamId}`);
     const gameRef = firestore.doc(`teams/${teamId}/games/${gameId}`);
@@ -250,11 +252,12 @@ function createFinalGameCorrection({
 
       if (!revision || !timingSafeEqual(revision.mac, revisionMac(key, binding, revision.expiry))) throw stale();
       if (now() >= revision.expiry) throw stale();
-      if (!pair) throw unsupported();
+      if (scores.length && !pair) throw unsupported();
+      const countUpdates = prepareCountUpdates(edits, targets, invalid);
       const markers = { status: 'completed', liveStatus: 'completed' };
       const updates = { ...markers };
       const peerUpdates = { ...markers };
-      for (const field of fields) {
+      for (const field of scores) {
         if (patch[field] === game[field]) throw invalid();
         const index = field === pair.teamScore ? 0 : 1;
         const role = SCORE_ROLES[index];
@@ -262,13 +265,14 @@ function createFinalGameCorrection({
         if (peer) setScore(peerUpdates, peer.game, peer.mapping, SCORE_ROLES[1 - index], patch[field]);
       }
       if (now() >= revision.expiry) throw stale();
+      for (const { ref, args } of countUpdates) tx.update(ref, ...args);
       tx.update(gameRef, updates);
-      if (peer) tx.update(peer.ref, peerUpdates);
+      if (scores.length && peer) tx.update(peer.ref, peerUpdates);
       return { saved: true };
     };
 
     try {
-      // The callable returns success only after both writes have committed.
+      // The callable returns success only after all writes have committed.
       return await firestore.runTransaction(run);
     } catch (error) {
       if (error instanceof HttpsError) throw error;
