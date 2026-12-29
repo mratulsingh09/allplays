@@ -1,3 +1,4 @@
+import { recordingOwnerCases } from './game-recording-owner-rules.js';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import {
@@ -228,51 +229,58 @@ describe('certificate defaults Firestore rules', () => {
             });
         }, 30000);
 
-        beforeEach(async () => {
-            await compatibilityEnv.clearFirestore();
-            await compatibilityEnv.withSecurityRulesDisabled(async (context) => {
-                await setDoc(doc(context.firestore(), 'teams/team-a'), {
-                    ownerId: 'owner-a',
-                    adminEmails: []
-                });
-            });
-        });
-
         afterAll(async () => {
             await compatibilityEnv?.cleanup();
         });
 
-        it('keeps only authorized legacy defaults writes open during caller rollout', async () => {
-            const ownerDb = compatibilityEnv.authenticatedContext('owner-a').firestore();
-            const outsiderDb = compatibilityEnv.authenticatedContext('outsider').firestore();
-            const defaultsPath = 'teams/team-a/settings/certificateDefaults';
-
-            await assertSucceeds(setDoc(doc(ownerDb, defaultsPath), { signers: [] }));
-            await assertFails(setDoc(doc(outsiderDb, defaultsPath), { signers: [] }));
+        // Compile the identical deployed rules once; each suite clears and seeds its own data.
+        describe('owner recording lifecycle with deployed-compatible Rules', () => {
+            recordingOwnerCases(() => compatibilityEnv);
         });
 
-        it('keeps the server retirement deny-list immutable for legacy callers', async () => {
-            await compatibilityEnv.withSecurityRulesDisabled(async (context) => {
-                await setDoc(doc(context.firestore(), 'teams/team-a/settings/certificateDefaults'), {
-                    signers: [],
-                    retiredSignatureImageObjectKeys: ['bucket\nretired.png\n1700000000000000'],
-                    retiredSignatureImagePaths: ['certificate-signatures/teams/team-a/retired.png']
+        describe('legacy defaults', () => {
+            beforeEach(async () => {
+                await compatibilityEnv.clearFirestore();
+                await compatibilityEnv.withSecurityRulesDisabled(async (context) => {
+                    await setDoc(doc(context.firestore(), 'teams/team-a'), {
+                        ownerId: 'owner-a',
+                        adminEmails: []
+                    });
                 });
             });
-            const ownerDb = compatibilityEnv.authenticatedContext('owner-a').firestore();
-            const defaultsRef = doc(ownerDb, 'teams/team-a/settings/certificateDefaults');
 
-            await assertSucceeds(updateDoc(defaultsRef, { signers: [{ name: 'Coach' }] }));
-            await assertFails(updateDoc(defaultsRef, { retiredSignatureImageObjectKeys: [] }));
-            await assertFails(updateDoc(defaultsRef, { retiredSignatureImagePaths: [] }));
-            await assertFails(updateDoc(defaultsRef, {
-                signers: [{
-                    name: 'Coach',
-                    signatureImageUrl: 'https://images.example.test/new-signature.png',
-                    signatureImagePath: 'certificate-signatures/teams/team-a/new-signature.png'
-                }]
-            }));
-            await assertFails(deleteDoc(defaultsRef));
+            it('keeps only authorized legacy defaults writes open during caller rollout', async () => {
+                const ownerDb = compatibilityEnv.authenticatedContext('owner-a').firestore();
+                const outsiderDb = compatibilityEnv.authenticatedContext('outsider').firestore();
+                const defaultsPath = 'teams/team-a/settings/certificateDefaults';
+
+                await assertSucceeds(setDoc(doc(ownerDb, defaultsPath), { signers: [] }));
+                await assertFails(setDoc(doc(outsiderDb, defaultsPath), { signers: [] }));
+            });
+
+            it('keeps the server retirement deny-list immutable for legacy callers', async () => {
+                await compatibilityEnv.withSecurityRulesDisabled(async (context) => {
+                    await setDoc(doc(context.firestore(), 'teams/team-a/settings/certificateDefaults'), {
+                        signers: [],
+                        retiredSignatureImageObjectKeys: ['bucket\nretired.png\n1700000000000000'],
+                        retiredSignatureImagePaths: ['certificate-signatures/teams/team-a/retired.png']
+                    });
+                });
+                const ownerDb = compatibilityEnv.authenticatedContext('owner-a').firestore();
+                const defaultsRef = doc(ownerDb, 'teams/team-a/settings/certificateDefaults');
+
+                await assertSucceeds(updateDoc(defaultsRef, { signers: [{ name: 'Coach' }] }));
+                await assertFails(updateDoc(defaultsRef, { retiredSignatureImageObjectKeys: [] }));
+                await assertFails(updateDoc(defaultsRef, { retiredSignatureImagePaths: [] }));
+                await assertFails(updateDoc(defaultsRef, {
+                    signers: [{
+                        name: 'Coach',
+                        signatureImageUrl: 'https://images.example.test/new-signature.png',
+                        signatureImagePath: 'certificate-signatures/teams/team-a/new-signature.png'
+                    }]
+                }));
+                await assertFails(deleteDoc(defaultsRef));
+            });
         });
     });
 
