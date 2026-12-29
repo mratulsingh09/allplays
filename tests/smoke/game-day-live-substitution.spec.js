@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 
 import { buildUrl } from './helpers/boot-path.js';
+import { installGameDayControls, holdGameDayNavigation } from './helpers/game-day-controls.js';
 
 const STORE_KEY = '__gameDayLiveSubstitutionStore';
 
@@ -57,7 +58,10 @@ function createScenario(overrides = {}) {
 }
 
 async function installModuleMocks(page) {
+    await installGameDayControls(page, STORE_KEY);
     const dbModule = `
+        import { buildGameDayRsvpBreakdown } from './game-day-rsvp-breakdown.js';
+        const controls = window.gameDayTest;
         const STORE_KEY = ${JSON.stringify(STORE_KEY)};
 
         function loadStore() {
@@ -104,12 +108,17 @@ async function installModuleMocks(page) {
             return null;
         }
 
-        export async function getRsvpBreakdownByPlayer() {
-            return {};
+        export async function getRsvpBreakdownByPlayer(teamId, gameId) {
+            const store = loadStore();
+            store.rsvpReadCount = (store.rsvpReadCount || 0) + 1;
+            saveStore(store);
+            return controls.call('read', [teamId, gameId], buildGameDayRsvpBreakdown({
+                players: store.players, rsvps: Object.values(store.rsvps?.[teamId]?.[gameId] || {})
+            }));
         }
 
         export async function getAggregatedStatsForGames() {
-            return {};
+            return [];
         }
 
         export async function updateGame(teamId, gameId, patch) {
@@ -134,13 +143,11 @@ async function installModuleMocks(page) {
         }
 
         export function subscribeGame(_teamId, _gameId, callback) {
-            callback(clone(loadStore().game));
-            return () => {};
+            return window.gameDayTest.retain('game', callback, clone(loadStore().game));
         }
 
         export function subscribeLiveEvents(_teamId, _gameId, callback) {
-            callback([]);
-            return () => {};
+            return window.gameDayTest.retain('events', callback, []);
         }
 
         export async function getLiveEvents() {
@@ -148,15 +155,28 @@ async function installModuleMocks(page) {
         }
 
         export function subscribeAggregatedStats(_teamId, _gameId, callback) {
-            callback({});
-            return () => {};
+            return window.gameDayTest.retain('stats', callback, []);
         }
 
         export async function setGameLiveStatus() {
             return null;
         }
 
-        export async function submitRsvpForPlayer() {
+        export async function submitRsvpForPlayer(teamId, gameId, uid, payload) {
+            await controls.call('write', [teamId, gameId, uid, payload]);
+            const store = loadStore();
+            const teamGames = ((store.rsvps ||= {})[teamId] ||= {});
+            const records = (teamGames[gameId] ||= {});
+            const id = uid + '__' + payload.playerId;
+            records[id] = {
+                id, userId: uid, playerId: payload.playerId, displayName: payload.displayName,
+                response: payload.response, respondedAt: new Date().toISOString()
+            };
+            saveStore(store);
+            await controls.call('ack', [id]);
+            const afterAck = loadStore();
+            (afterAck.rsvpNotes ||= {})[id] = { response: payload.response, note: null };
+            saveStore(afterAck);
             return null;
         }
 
@@ -197,23 +217,12 @@ async function installModuleMocks(page) {
         }
     `;
 
-    const authModule = `
-        const STORE_KEY = ${JSON.stringify(STORE_KEY)};
-
-        export function checkAuth(callback) {
-            const store = JSON.parse(localStorage.getItem(STORE_KEY) || '{}');
-            callback(store.user || null);
-        }
-    `;
-
     const teamAdminBannerModule = `
         export function renderTeamAdminBanner(container) {
             if (container) container.innerHTML = '<div data-test-id="mock-team-banner"></div>';
         }
 
-        export function getTeamAccessInfo() {
-            return { hasAccess: true, accessLevel: 'full', exitUrl: 'team.html' };
-        }
+        export { getTeamAccessInfo } from './team-access.js';
     `;
 
     const firebaseAppModule = `
@@ -237,6 +246,8 @@ async function installModuleMocks(page) {
     const firebaseModule = `
         const STORE_KEY = ${JSON.stringify(STORE_KEY)};
         export const db = {};
+        export const auth = window.gameDayTest.auth;
+        export const onAuthStateChanged = (_auth, callback) => window.gameDayTest.observeRaw(callback);
 
         function loadStore() {
             return JSON.parse(localStorage.getItem(STORE_KEY) || '{}');
@@ -303,12 +314,6 @@ async function installModuleMocks(page) {
         status: 200,
         contentType: 'application/javascript',
         body: utilsModule
-    }));
-
-    await page.route(/\/js\/auth\.js(?:\?v=\d+)?$/, (route) => route.fulfill({
-        status: 200,
-        contentType: 'application/javascript',
-        body: authModule
     }));
 
     await page.route(/\/js\/firebase\.js(?:\?v=\d+)?$/, (route) => route.fulfill({
@@ -557,4 +562,276 @@ test('preserves the private-note draft when saving fails', async ({ page, baseUR
     const store = await getStore(page);
     expect(store.coachesOnlyNoteWriteCalls).toEqual([]);
     expect(pageErrors).toEqual([]);
+});
+
+const control = (page, method, ...args) => page.evaluate(([method, args]) =>
+    window.gameDayTest[method](...args), [method, args]);
+const calls = (page, kind) => page.evaluate(kind => window.gameDayTest.calls.filter(call => call.kind === kind), kind);
+const waitForHold = (page, name) => page.waitForFunction(name =>
+    window.gameDayTest.holds.get(name)?.resolve !== undefined, name);
+const rsvpButton = (page, playerId, label) => page.locator(`#rsvp-panel button[onclick*="'${playerId}'"]`)
+    .and(page.getByRole('button', { name: label, exact: true }));
+async function startRsvpScenario(page, baseURL, holds = []) {
+    const scenario = createScenario();
+    scenario.players = [{ id: 'p1', name: 'P1' }, { id: 'p2', name: 'P2' }];
+    scenario.team.availabilityPreferences = { cutoffMinutesBeforeStart: 30 };
+    await seedScenario(page, baseURL, scenario);
+    await page.evaluate(([key, holds]) => sessionStorage.setItem(key + ':controls',
+        JSON.stringify({ holds, timerDelays: [1800] })), [STORE_KEY, holds]);
+    await openGameDay(page, baseURL, 'missing-game');
+    await page.locator('#mode-btn-pregame').click();
+}
+
+for (const width of [390, 1280]) {
+    test.describe(`RSVP ordering at ${width}px`, () => {
+        test.use({ viewport: { width, height: 800 }, hasTouch: width === 390 });
+
+        test('keeps only current feedback and renders persisted edits on reload', async ({ page, baseURL }) => {
+            const errors = [];
+            page.on('console', msg => {
+                if (msg.type() === 'error' && /loadRsvps error|setCoachPlayerRsvp error/.test(msg.text())) errors.push(msg.text());
+            });
+            await startRsvpScenario(page, baseURL, [['read', 'boot']]);
+            await waitForHold(page, 'boot');
+            const panel = page.locator('#rsvp-panel');
+            const status = page.locator('#coach-rsvp-status');
+            await expect(panel).toHaveText('Loading…');
+            await expect(status).toHaveAttribute('role', 'status');
+            await expect(status).toHaveAttribute('aria-live', 'polite');
+            await expect(status).toHaveAttribute('aria-atomic', 'true');
+            await status.evaluate(node => { window.savedRsvpNode = node; });
+            await page.evaluate(() => window.setCoachPlayerRsvp('p1', 'going'));
+            await expect(status).toHaveText('Saved');
+            const oldTimer = await page.evaluate(() => [...window.gameDayTest.timers.keys()][0]);
+            await control(page, 'release', 'boot');
+            await expect(panel).toContainText('Going (1)');
+
+            await control(page, 'hold', 'write', 'older-write');
+            const going = rsvpButton(page, 'p1', 'Going');
+            if (width === 390) await going.tap();
+            else await going.press('Enter');
+            await waitForHold(page, 'older-write');
+            await expect(status).toHaveText('Saving availability...');
+            expect(await status.evaluate(node => node === document.activeElement)).toBe(false);
+            await control(page, 'hold', 'read', 'older-read');
+            await rsvpButton(page, 'p2', 'Going').click();
+            await waitForHold(page, 'older-read');
+            await control(page, 'fire', oldTimer, true);
+            await expect(status).toHaveText('Saving availability...');
+            await page.evaluate(() => {
+                const c = window.gameDayTest;
+                c.emit('profile', 0, { ...c.profile, displayName: 'Fixture Coach' });
+            });
+            expect(await calls(page, 'read')).toHaveLength(3);
+
+            await control(page, 'hold', 'read', 'latest-read');
+            await rsvpButton(page, 'p1', 'Maybe').click();
+            await waitForHold(page, 'latest-read');
+            await control(page, 'release', 'older-write', 'Denied synthetic write');
+            await control(page, 'release', 'older-read', 'Obsolete network error');
+            await expect(status).toHaveText('Saving availability...');
+            await control(page, 'release', 'latest-read');
+            await expect(status).toHaveText('Saved');
+            await control(page, 'fire', oldTimer, true);
+            await expect(status).toHaveText('Saved');
+            expect(await status.evaluate(node => node === window.savedRsvpNode)).toBe(true);
+            expect(errors).toEqual([]);
+            expect(await calls(page, 'read')).toHaveLength(4);
+
+            await page.locator('#mode-btn-gameday').click();
+            await page.locator('#gd-stats-btn').click();
+            await expect(page.locator('#stats-player-table')).toContainText('P2');
+            await expect(page.locator('#stats-player-table')).not.toContainText('P1');
+            await page.locator('#mode-btn-pregame').click();
+            await control(page, 'hold', 'ack', 'out-ack');
+            await rsvpButton(page, 'p2', 'Out').click();
+            await waitForHold(page, 'out-ack');
+            await expect(status).toHaveText('Saving availability...');
+            expect((await getStore(page)).rsvps['team-1']['game-1']['coach-1__p2'].response).toBe('not_going');
+            await control(page, 'release', 'out-ack');
+            await expect(status).toHaveText('Saved');
+
+            expect((await calls(page, 'write')).map(call => call.args)).toEqual([
+                ['going', 'p1', null], ['going', 'p1', null], ['going', 'p2', null],
+                ['maybe', 'p1', 'Fixture Coach'], ['not_going', 'p2', 'Fixture Coach']
+            ].map(([response, playerId, displayName]) => ['team-1', 'game-1', 'coach-1', {
+                response, playerId, displayName, skipAvailabilityCutoff: true
+            }]));
+            const committed = (await getStore(page)).rsvps['team-1'];
+            expect(Object.keys(committed)).toEqual(['game-1']);
+            expect(Object.keys(committed['game-1']).sort()).toEqual(['coach-1__p1', 'coach-1__p2']);
+            await page.reload();
+            await page.locator('#mode-btn-pregame').click();
+            await expect(rsvpButton(page, 'p1', 'Maybe')).toHaveClass(/bg-amber-500/);
+            await expect(rsvpButton(page, 'p2', 'Out')).toHaveClass(/bg-red-500/);
+            await expect(panel).toContainText('Maybe (1)');
+            await expect(panel).toContainText('Not Going (1)');
+            await page.locator('#mode-btn-wrapup').click();
+            await expect(panel).toBeVisible();
+            await expect(status).toHaveText('');
+        });
+    });
+}
+
+for (const olderPhase of ['read', 'ack']) {
+    test(`reconciles an earlier committed RSVP held at ${olderPhase} after the latest write fails`, async ({ page, baseURL }) => {
+        await startRsvpScenario(page, baseURL);
+        const panel = page.locator('#rsvp-panel');
+        const status = page.locator('#coach-rsvp-status');
+        await expect(panel).toContainText('No Response (2)');
+
+        await control(page, 'hold', olderPhase, 'older-operation');
+        await rsvpButton(page, 'p1', 'Going').click();
+        await waitForHold(page, 'older-operation');
+        expect((await getStore(page)).rsvps['team-1']['game-1']['coach-1__p1'].response).toBe('going');
+
+        await control(page, 'hold', 'write', 'denied');
+        await rsvpButton(page, 'p2', 'Maybe').click();
+        await waitForHold(page, 'denied');
+        await control(page, 'hold', 'read', 'reconcile');
+        await control(page, 'release', 'denied', 'permission-denied');
+        await expect(status).toHaveText('Save failed');
+
+        await control(page, 'release', 'older-operation');
+        await expect(panel).toContainText('No Response (2)');
+        await waitForHold(page, 'reconcile');
+        await control(page, 'release', 'reconcile');
+        await expect(rsvpButton(page, 'p1', 'Going')).toHaveClass(/bg-green-600/);
+        await expect(panel).toContainText('No Response (1)');
+        await expect(status).toHaveText('Save failed');
+        expect(await calls(page, 'write')).toHaveLength(2);
+        expect(await calls(page, 'read')).toHaveLength(olderPhase === 'read' ? 3 : 2);
+
+        await page.locator('#mode-btn-gameday').click();
+        await page.locator('#gd-stats-btn').click();
+        await expect(page.locator('#stats-player-table')).toContainText('P1');
+        await expect(page.locator('#stats-player-table')).not.toContainText('P2');
+    });
+}
+
+test('shows current write and read failures without retry or rollback', async ({ page, baseURL }) => {
+    await startRsvpScenario(page, baseURL);
+    const panel = page.locator('#rsvp-panel');
+    const status = page.locator('#coach-rsvp-status');
+    await control(page, 'hold', 'write', 'denied');
+    await rsvpButton(page, 'p1', 'Going').click();
+    await waitForHold(page, 'denied');
+    await control(page, 'release', 'denied', 'permission-denied');
+    await expect(status).toHaveText('Save failed');
+    await expect(panel).toContainText('No Response (2)');
+    expect(await calls(page, 'read')).toHaveLength(1);
+
+    await control(page, 'hold', 'ack', 'partial');
+    await rsvpButton(page, 'p2', 'Maybe').click();
+    await waitForHold(page, 'partial');
+    await control(page, 'release', 'partial', 'Companion note denied');
+    await expect(status).toHaveText('Save failed');
+    await expect(panel).toContainText('No Response (2)');
+    expect(await calls(page, 'write')).toHaveLength(2);
+    expect(await calls(page, 'read')).toHaveLength(1);
+    expect(Object.keys((await getStore(page)).rsvps['team-1']['game-1'])).toEqual(['coach-1__p2']);
+
+    expect((await getStore(page)).rsvpNotes).toBeUndefined();
+    await page.reload();
+    await page.locator('#mode-btn-pregame').click();
+    await expect(rsvpButton(page, 'p2', 'Maybe')).toHaveClass(/bg-amber-500/);
+    await expect(panel).toContainText('No Response (1)');
+    await control(page, 'hold', 'read', 'offline');
+    await rsvpButton(page, 'p2', 'Out').click();
+    await waitForHold(page, 'offline');
+    await control(page, 'release', 'offline', 'Simulated connection loss');
+    await expect(panel).toHaveText('Failed to load RSVPs');
+    await expect(status).toHaveText('Save failed');
+    await page.reload();
+    await page.locator('#mode-btn-pregame').click();
+    await expect(rsvpButton(page, 'p2', 'Out')).toHaveClass(/bg-red-500/);
+    await expect(panel).toContainText('No Response (1)');
+    await expect(status).toHaveText('');
+});
+
+test('fixture retains callbacks, isolates auth delivery and can hold a fresh document', async ({ page, baseURL }) => {
+    await page.route('**/fixture-start', route => route.fulfill({ contentType: 'text/html', body: '<title>Fixture</title>' }));
+    await page.goto(new URL('/fixture-start', baseURL).href);
+    await page.evaluate(([key, value]) => localStorage.setItem(key, JSON.stringify(value)), [STORE_KEY, createScenario()]);
+    const outcome = await page.evaluate(async () => {
+        const c = window.gameDayTest;
+        const events = [];
+        const dispose = c.observeRaw(user => events.push(['raw', user?.uid]));
+        c.observeProfile(user => events.push(['profile', user?.displayName]));
+        c.auth.currentUser = { uid: 'fixture-raw' };
+        c.emit('profile', c.listeners.get('profile').length - 1, { displayName: 'Fixture Profile' });
+        dispose();
+        c.emit('raw', 0, c.auth.currentUser);
+        c.hold('probe', 'first');
+        c.hold('probe', 'second');
+        const first = c.call('probe', [], 1);
+        const second = c.call('probe', [], 2).catch(err => err.message);
+        c.release('second', 'second error');
+        c.release('first');
+        c.timerDelays.add(123);
+        const id = setInterval(() => events.push(['interval']), 123);
+        clearInterval(id);
+        c.fire(id);
+        c.fire(id, true);
+        return { events: events.slice(2), results: await Promise.all([first, second]),
+            disposals: c.listeners.get('raw')[0].disposals, holds: c.holds.size };
+    });
+    expect(outcome).toEqual({ events: [['profile', 'Fixture Profile'], ['raw', 'fixture-raw'], ['interval']],
+        results: [1, 'second error'], disposals: 1, holds: 0 });
+
+    const gate = await holdGameDayNavigation(page, /game-day\.html\?teamId=/);
+    const navigation = openGameDay(page, baseURL);
+    try {
+        expect(await gate.arrived).toContain('gameId=game-1');
+        expect(new URL(page.url()).pathname).toBe('/fixture-start');
+    } finally {
+        gate.release();
+    }
+    await navigation;
+    expect(await page.evaluate(() => [window.gameDayTest.auth.currentUser.uid,
+        window.gameDayTest.holds.size, window.gameDayTest.timers.size])).toEqual(['coach-1', 0, 0]);
+});
+
+test('keeps full and limited Game Day entry independent of RSVP refresh', async ({ page, baseURL }) => {
+    test.setTimeout(60000);
+    await seedScenario(page, baseURL);
+    await page.route(/\/(team\.html|app\/)$/, route =>
+        route.fulfill({ contentType: 'text/html', body: '<main>Fixture destination</main>' }));
+    const cases = [
+        ['granted-assistant', { delegatedAccess: { full: true } }, {}, 'full'],
+        ['team-admin', { adminEmails: ['admin@example.test'] }, { email: 'admin@example.test' }, 'full'],
+        ['site-admin', {}, { isAdmin: true }, 'full'],
+        ['assistant', {}, {}, 'team'], ['player', {}, {}, 'team'], ['other-coach', {}, {}, 'team'],
+        ['newcomer', {}, {}, 'team'],
+        ['parent', {}, { parentOf: [{ teamId: 'team-1', playerId: 'p1' }] }, 'team'],
+        ['second-parent', {}, { parentPlayerKeys: ['team-1::p1'] }, 'team'],
+        ['visitor', {}, null, 'app'],
+        ['video', { teamPermissions: { videography: { memberIds: ['video'] } } }, {}, 'video'],
+        ['coach-1', {}, {}, 'diamond']
+    ];
+    for (const [role, teamPatch, userPatch, result] of cases) {
+        const scenario = createScenario();
+        Object.assign(scenario.team, teamPatch);
+        scenario.user = userPatch && { uid: role, ...userPatch };
+        if (result === 'diamond') scenario.game.trackingEngine = 'diamond-v2';
+        await page.evaluate(([key, value]) => localStorage.setItem(key, JSON.stringify(value)), [STORE_KEY, scenario]);
+        await page.goto(buildUrl(baseURL, '/game-day.html?teamId=team-1&gameId=game-1'));
+        if (result === 'full') {
+            await page.locator('#mode-btn-pregame').click();
+            await expect(page.locator('#rsvp-panel').getByRole('button')).toHaveCount(9);
+            expect(await calls(page, 'read')).toHaveLength(1);
+            continue;
+        }
+        if (result === 'team' || result === 'app') {
+            await expect(page).toHaveURL(result === 'team' ? /team\.html#teamId=team-1/ : /\/app\/#\/auth/);
+            await expect(page.getByText('Fixture destination')).toBeVisible();
+        } else if (result === 'video') {
+            await expect(page.getByText('Videographer access', { exact: true })).toBeVisible();
+        } else {
+            await expect(page.getByRole('link', { name: 'Open scorekeeper' }))
+                .toHaveAttribute('href', '/app/#/schedule/team-1/game-1/diamond-v2');
+        }
+        await expect(page.locator('#rsvp-panel button')).toHaveCount(0);
+        expect((await getStore(page)).rsvpReadCount ?? 0).toBe(0);
+    }
 });

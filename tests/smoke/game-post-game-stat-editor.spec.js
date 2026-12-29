@@ -318,14 +318,41 @@ async function installMocks(
     accessLevel = "full",
     directAccess = true,
     realAccess = false,
+    seedOnce = false,
   } = {},
 ) {
   await page.addInitScript(
-    ({ storeKey, value }) => {
+    ({ storeKey, value, seedOnce }) => {
+      if (seedOnce && localStorage.getItem(storeKey)) return;
       localStorage.setItem(storeKey, JSON.stringify(value));
     },
-    { storeKey: STORE_KEY, value: scenario },
+    { storeKey: STORE_KEY, value: scenario, seedOnce },
   );
+
+  await page.addInitScript((key) => {
+    window.__GAME_CLASSIC_RELEASE__ = {};
+    window.__GAME_CLASSIC_READ__ = (source, snapshot) => {
+      const store = JSON.parse(localStorage.getItem(key));
+      const control = store.classicReads?.[source];
+      const calls = store.classicReadCalls ??= [];
+      calls.push({ source, uid: window.__GAME_TEST_AUTH_UID__ || "" });
+      if (control) delete store.classicReads[source];
+      localStorage.setItem(key, JSON.stringify(store));
+      if (source === "teamStats" && !control) snapshot.metadata = { fromCache: false, hasPendingWrites: false };
+      if (!control) return snapshot;
+      snapshot.metadata = control.metadata === "missing" ? undefined
+        : control.metadata ?? { fromCache: false, hasPendingWrites: false };
+      if (control.reject) throw new Error("Synthetic read unavailable");
+      if (!control.hold) return snapshot;
+      return new Promise((resolve, reject) => {
+        window.__GAME_CLASSIC_RELEASE__[source] = (fail = false) => {
+          delete window.__GAME_CLASSIC_RELEASE__[source];
+          if (fail) reject(new Error("Synthetic held read unavailable"));
+          else resolve(snapshot);
+        };
+      });
+    };
+  }, STORE_KEY);
 
   await page.route("https://www.googletagmanager.com/**", (route) =>
     route.fulfill({
@@ -475,8 +502,11 @@ async function installMocks(
             saveStore(store);
         }
 
-        export async function getTeamStatsForGame() {
-            return clone(loadStore().teamStats || {});
+        export async function getTeamStatsForGameSnapshot() {
+            const store = loadStore();
+            const stats = clone(store.classicReads?.teamStats?.data ?? store.teamStats ?? {});
+            const exists = store.classicReads?.teamStats?.missing !== true;
+            return window.__GAME_CLASSIC_READ__('teamStats', { exists: () => exists, data: () => ({ stats }) });
         }
 
         export async function setCompletedGameTeamStats(_teamId, _gameId, payload) {
@@ -638,6 +668,13 @@ async function installMocks(
 
         export async function getDocs(ref) {
             const store = loadStore();
+            const source = ref.path.split('/').at(-1);
+            if (source === 'aggregatedStats' || (source === 'statTrackerConfigs' && !store.holdNextCatalogRead)
+                || (source === 'privatePlayerStats' && store.classicReads?.[source])) {
+                const snapshot = buildSnapshot(ref.path, ref.constraints);
+                const data = store.classicReads?.[source]?.data;
+                return window.__GAME_CLASSIC_READ__(source, data ? createSnapshot(Object.entries(data)) : snapshot);
+            }
             if (ref.path.endsWith('/statTrackerConfigs') && store.holdNextCatalogRead) {
                 store.holdNextCatalogRead = false;
                 saveStore(store);
@@ -2234,7 +2271,7 @@ test("a held legacy private-stat read cannot overwrite the replacement manager r
   );
   await expect(page.locator("#stats-editor-panel")).toBeVisible();
   await expect(page.locator('[data-stat-field="effort"]')).toHaveValue("27");
-  expect((await readStore(page)).eventReadPaths).toHaveLength(1);
+  expect((await readStore(page)).eventReadPaths).toHaveLength(2);
   expect(pageErrors).toEqual([]);
 });
 
@@ -2276,7 +2313,7 @@ test("a held legacy private-stat read cannot repopulate report state after sign-
   await expect(page.locator("#team-insights-body")).toBeEmpty();
   await expect(page.locator("#stats-editor-fields")).toBeEmpty();
   await expect(page.locator("#stats-editor-panel")).toBeHidden();
-  expect((await readStore(page)).eventReadPaths || []).toEqual([]);
+  expect((await readStore(page)).eventReadPaths).toHaveLength(1);
   expect(pageErrors).toEqual([]);
 });
 
@@ -3309,15 +3346,22 @@ for (const fixture of reportCatalogCases) {
     await installMocks(page, scenario);
     await page.goto("/game.html#teamId=team-1&gameId=game-1");
     const expectedLabels = fixture.fields.map(([, label]) => label);
+    const fallback = /missing name|nonmatching ID/.test(fixture.name);
     for (const prefix of ["stats", "opponent-stats"]) {
       const headers = page.locator("#" + prefix + "-header-row th");
-      await expect(headers).toHaveCount(2 + expectedLabels.length);
+      const labels = prefix === "stats" && fallback && !expectedLabels.includes("REB")
+        ? [...expectedLabels, "REB"] : expectedLabels;
+      await expect(headers).toHaveCount(2 + labels.length);
       expect(await headers.evaluateAll((cells) => cells.slice(2).map((cell) => cell.title || cell.textContent.trim())))
-        .toEqual(expectedLabels);
+        .toEqual(labels);
       const recorded = prefix === "stats" ? { points: "23", reb: "4" } : { points: "17", reb: "6" };
       await expect(page.locator("#" + prefix + "-body tr").first().locator("td").nth(2)).toHaveText(recorded[fixture.fields[0][0]]);
     }
     await expect(page.locator("#team-stats-body")).toContainText(fixture.teamLabel);
+    if (fallback) {
+      await expect(page.locator("#edit-team-stats-btn")).toBeHidden();
+      await expect(page.locator("#edit-stats-btn")).toBeHidden();
+    }
     expect((await readStore(page)).configConstraints).toEqual([[{ field: "name", direction: "asc" }]]);
   });
 }
@@ -3338,6 +3382,11 @@ for (const width of [390, 1280]) {
       await expect(page.locator("#" + type + "-editor-panel")).toBeHidden();
     }
     await expect(page.getByRole("button", { name: /^Edit (Team )?Stats$/i })).toHaveCount(0);
+    await page.locator("#summary-edit-btn").click();
+    await page.locator("#summary-generate-btn").click();
+    await expect(page.locator("#summary-textarea")).toHaveValue("Classic generated summary.");
+    await page.locator("#summary-cancel-btn").click();
+    expect((await readStore(page)).aiSummaryModelCalls).toHaveLength(1);
     const before = await readStore(page);
     expect(before.setCompletedGamePlayerStatsCalls).toEqual([]);
     expect(before.setCompletedGameTeamStatsCalls).toBeUndefined();
@@ -3345,6 +3394,7 @@ for (const width of [390, 1280]) {
     await page.evaluate((key) => {
       const store = JSON.parse(localStorage.getItem(key));
       store.rejectCatalog = false;
+      store.configRows = [[store.config.id, store.config]];
       localStorage.setItem(key, JSON.stringify(store));
       window.__GAME_AUTH_CALLBACK__(null);
       window.__GAME_AUTH_CALLBACK__({ uid: "coach-1" });
@@ -3456,4 +3506,305 @@ test("a successful classic catalog keeps stats editors behind full report access
   const store = await readStore(page);
   expect(store.privatePlayerStatsReadCalls.map(({ actorUid }) => actorUid))
     .toEqual(["coach-1", scenario.team.ownerId, "verified-assistant", "global-admin"]);
+  expect(store.classicReadCalls.filter(call => call.source === "teamStats").map(call => call.uid))
+    .toEqual(["coach-1", scenario.team.ownerId, "verified-assistant", "global-admin"]);
+});
+
+test("classic stats reads do not hold the rest of the Final", async ({ page }) => {
+  const scenario = createScenario();
+  scenario.holdNextCatalogRead = true;
+  scenario.game.summary = "Saved report summary";
+  scenario.game.opponentStats = { o1: { name: "Opponent One", pts: 5 } };
+  scenario.periodEvents = [{ text: "Opening basket", period: "Q1" }];
+  await installMocks(page, scenario);
+  await page.goto("/game.html#teamId=team-1&gameId=game-1");
+  await expect(page.locator("#game-summary")).toContainText("Saved report summary");
+  await expect(page.locator("#opponent-stats-body")).toContainText("Opponent One");
+  await expect(page.locator("#game-log")).toContainText("Opening basket");
+  await expect(page.locator("#stats-body")).toContainText("10");
+  await expect(page.locator("#edit-stats-btn")).toBeHidden();
+  await page.evaluate(() => window.__RELEASE_STAT_CATALOG__());
+  await expect(page.locator("#edit-stats-btn")).toBeVisible();
+});
+
+const classicSources = ["statTrackerConfigs", "aggregatedStats", "privatePlayerStats", "teamStats"];
+const classicFinalUrl = "/game.html#teamId=team-1&gameId=game-1";
+const readFailureModes = [
+  ["rejected", { reject: true }],
+  ["cached", { metadata: { fromCache: true, hasPendingWrites: false } }],
+  ["pending writes", { metadata: { fromCache: false, hasPendingWrites: true } }],
+  ["missing metadata", { metadata: "missing" }],
+  ["missing cache flag", { metadata: { hasPendingWrites: false } }],
+  ["missing pending flag", { metadata: { fromCache: false } }],
+];
+
+for (const [index, source] of classicSources.entries()) {
+  for (const [mode, control] of readFailureModes) {
+    test(`classic Final isolates ${mode} ${source}`, async ({ page }) => {
+      await page.setViewportSize({ width: index % 2 ? 390 : 1280, height: 850 });
+      const scenario = createScenario();
+      const playerBlocked = source !== "teamStats";
+      const teamBlocked = ["teamStats", "statTrackerConfigs"].includes(source);
+      scenario.game.opponentStats = { o1: { name: "Opponent #1", pts: 5 } };
+      scenario.periodEvents = [{ text: "Opening basket", period: "Q1" }];
+      const data = source === "aggregatedStats" ? { p1: { stats: { pts: 10 } } }
+        : source === "teamStats" ? { turnovers: 0 } : undefined;
+      scenario.classicReads = { [source]: { ...control, data, hold: control.reject } };
+      if (control.reject) delete scenario.classicReads[source].reject;
+      await installMocks(page, scenario);
+      await page.goto(classicFinalUrl);
+
+      const checkIndependentSections = async () => {
+        await expect(page.locator("#game-summary")).toContainText("Completed game.");
+        await expect(page.locator("#opponent-stats-body")).toContainText("Opponent #1");
+        await expect(page.locator("#game-log")).toContainText("Opening basket");
+        const editors = page.getByRole("button", { name: /^Edit (Team )?Stats$/i });
+        await expect(editors).toHaveCount(Number(!playerBlocked) + Number(!teamBlocked));
+      };
+      await checkIndependentSections();
+      if (control.reject) {
+        if (source === "aggregatedStats") {
+          await expect(page.getByRole("status").filter({ hasText: "Loading player stats" })).toBeVisible();
+        }
+        await page.evaluate(source => window.__GAME_CLASSIC_RELEASE__[source](true), source);
+        await checkIndependentSections();
+      }
+      if (source === "aggregatedStats") {
+        if (control.reject) {
+          await expect(page.locator("#player-stats-status")).toHaveText("Player stats unavailable. Reload to try again.");
+          await expect(page.locator("#stats-body")).toBeEmpty();
+          await expect(page.locator("#stats-header-row")).toBeEmpty();
+        } else {
+          await expect(page.locator("#stats-body tr")).toHaveCount(1);
+          await expect(page.locator("#stats-body")).toContainText("10");
+          await expect(page.locator("#stats-body")).toContainText("—");
+          await expect(page.locator("#playing-time-insights")).toBeHidden();
+        }
+        await page.locator("#summary-generate-btn").dispatchEvent("click");
+      } else {
+        await expect(page.locator("#stats-body tr")).toHaveCount(2);
+      }
+      if (source === "teamStats") {
+        if (control.reject) await expect(page.locator("#team-stats-section")).toBeHidden();
+        else await expect(page.locator("#team-stats-body")).toContainText("0");
+      }
+      if (playerBlocked) {
+        await page.locator("#edit-stats-btn").dispatchEvent("click");
+        await page.locator("#stats-save-btn").dispatchEvent("click");
+        await expect(page.locator("#stats-editor-panel")).toBeHidden();
+      }
+      if (teamBlocked) {
+        await page.locator("#edit-team-stats-btn").dispatchEvent("click");
+        await page.locator("#team-stats-save-btn").dispatchEvent("click");
+        await expect(page.locator("#team-stats-editor-panel")).toBeHidden();
+      }
+      const store = await readStore(page);
+      expect(store.setCompletedGamePlayerStatsCalls).toEqual([]);
+      expect(store.setCompletedGameTeamStatsCalls).toBeUndefined();
+      expect(store.aiSummaryModelCalls).toBeUndefined();
+      expect(store.eventReadPaths).toHaveLength(1);
+      if (["aggregatedStats", "statTrackerConfigs"].includes(source)) {
+        expect(store.privatePlayerStatsReadCalls).toBeUndefined();
+      }
+    });
+  }
+}
+
+test("a fresh reload restores authoritative team fields after a partial team snapshot", async ({ page }) => {
+  const scenario = createScenario();
+  scenario.config.statDefinitions.push({ id: "touches", label: "Touches", scope: "team" });
+  scenario.teamStats = { turnovers: 3, touches: 8, team_touch: 8 };
+  scenario.classicReads = {
+    teamStats: { data: { turnovers: 0, touches: null, other: " " }, metadata: { fromCache: true, hasPendingWrites: false } },
+  };
+  await installMocks(page, scenario, { seedOnce: true });
+  await page.goto(classicFinalUrl);
+  await expect(page.locator("#team-stats-body > div")).toHaveCount(1);
+  await expect(page.locator("#team-stats-body")).toHaveText(/turnovers\s*0/i);
+  await page.locator("#team-stats-save-btn").dispatchEvent("click");
+  await page.reload();
+  await page.locator("#edit-team-stats-btn").click();
+  await expect(page.locator('[data-team-stat-field="touches"]')).toHaveValue("8");
+  await expect(page.locator("#edit-stats-btn")).toBeVisible();
+  const store = await readStore(page);
+  expect(store.teamStats).toEqual(scenario.teamStats);
+  expect(store.setCompletedGameTeamStatsCalls).toBeUndefined();
+});
+
+for (const data of [{}, { other: { stats: { pts: 9 } } }]) {
+  test(`nonfresh public ${Object.keys(data).length ? "unmatched" : "empty"} data is unavailable until a fresh reload`, async ({ page }) => {
+    const scenario = createScenario();
+    scenario.aggregatedStats = {};
+    scenario.privatePlayerStats = {};
+    scenario.classicReads = { aggregatedStats: { data, metadata: "missing" } };
+    await installMocks(page, scenario, { seedOnce: true });
+    await page.goto(classicFinalUrl);
+    await expect(page.locator("#player-stats-status")).toBeVisible();
+    await expect(page.locator("#stats-body")).toBeEmpty();
+    await expect(page.locator("#summary-admin")).toBeHidden();
+    await page.reload();
+    await expect(page.locator("#edit-stats-btn")).toBeVisible();
+    await expect(page.locator("#player-stats-status")).toBeHidden();
+    await expect(page.locator("#stats-body tr")).toHaveCount(2);
+  });
+}
+
+test("classic catalog substitutes keep recorded columns but cannot enable editors", async ({ page }) => {
+  const scenario = createScenario();
+  scenario.aggregatedStats.p1.stats.qa__touch = 9;
+  scenario.configRows = [["substitute", { name: "Substitute", baseType: "Basketball", columns: ["PTS"] }]];
+  await installMocks(page, scenario, { seedOnce: true });
+  for (const [index, configRows] of [
+    scenario.configRows,
+    [["substitute", { ...scenario.configRows[0][1], baseType: "Soccer" }]],
+    [],
+    [[scenario.config.id, scenario.config]],
+    [],
+  ].entries()) {
+    if (!index) await page.goto(classicFinalUrl);
+    else {
+      await page.evaluate(({ key, configRows, discovery }) => {
+        const store = JSON.parse(localStorage.getItem(key));
+        store.configRows = configRows;
+        if (discovery) {
+          store.game.statTrackerConfigId = "  ";
+          store.privatePlayerStats = {};
+        }
+        localStorage.setItem(key, JSON.stringify(store));
+      }, { key: STORE_KEY, configRows, discovery: index === 4 });
+      await page.reload();
+    }
+    await expect(page.locator("#stats-body")).toContainText(index === 3 ? "10" : "9");
+    const editors = page.getByRole("button", { name: /^Edit (Team )?Stats$/i });
+    await expect(editors).toHaveCount(index < 3 ? 0 : 2);
+    expect((await readStore(page)).aggregatedStats.p1.stats.qa__touch).toBe(9);
+  }
+});
+
+for (const source of classicSources) {
+  for (const [nextUid, fail, releaseFirst] of [
+    ["coach-2", false, false], ["coach-2", true, true], [null, true, false], [null, false, true],
+  ]) {
+    test(`stale ${source} ${fail ? "failure" : "success"} stays isolated after ${nextUid ? "replacement" : "sign-out"}`, async ({ page }) => {
+      const scenario = createScenario();
+      scenario.classicReads = { [source]: { hold: true } };
+      scenario.periodEvents = [{ text: "Old opening play" }];
+      await installMocks(page, scenario, { controllableAuth: true });
+      await page.goto(classicFinalUrl);
+      await page.waitForFunction(source => !!window.__GAME_CLASSIC_RELEASE__[source], source);
+      await expect(page.locator("#game-log")).toContainText("Old opening play");
+      const cleared = await page.evaluate(({ key, source, nextUid, fail, releaseFirst }) => {
+        const store = JSON.parse(localStorage.getItem(key));
+        store.game.summary = "Replacement summary";
+        store.periodEvents = [{ text: "Replacement opening play" }];
+        store.aggregatedStats = { p1: { stats: { pts: 31 } } };
+        store.teamStats = { turnovers: 12 };
+        if (releaseFirst) store.holdDataLoads = true;
+        localStorage.setItem(key, JSON.stringify(store));
+        window.__GAME_AUTH_CALLBACK__(nextUid ? { uid: nextUid } : null);
+        if (releaseFirst) window.__GAME_CLASSIC_RELEASE__[source](fail);
+        return ["game-summary", "stats-body", "opponent-stats-body", "game-log", "player-stats-status"]
+          .map(id => document.getElementById(id).textContent);
+      }, { key: STORE_KEY, source, nextUid, fail, releaseFirst });
+      expect(cleared).toEqual(["", "", "", "", ""]);
+      if (!releaseFirst) {
+        await expect(page.locator("#game-log")).toContainText("Replacement opening play");
+        await page.evaluate(({ source, fail }) => window.__GAME_CLASSIC_RELEASE__[source](fail), { source, fail });
+        await expect(page.locator("#game-summary")).toHaveText("Replacement summary");
+        await expect(page.locator("#stats-body")).toContainText("31");
+        await expect(page.locator("#stats-body")).not.toContainText("10");
+        await expect(page.locator("#team-stats-body")).toHaveText(nextUid ? /turnovers\s*12/i : "");
+      } else {
+        await page.evaluate(() => new Promise(requestAnimationFrame));
+        await expect(page.locator("#stats-body")).toBeEmpty();
+        await expect(page.locator("#game-log")).toBeEmpty();
+      }
+      expect((await readStore(page)).eventReadPaths).toHaveLength(releaseFirst ? 1 : 2);
+    });
+  }
+}
+
+test("fresh public data drives one summary handler while catalog columns change", async ({ page }) => {
+  const scenario = createScenario();
+  scenario.holdNextCatalogRead = true;
+  scenario.aggregatedStats.p1.stats.points = 13;
+  await installMocks(page, scenario, { controllableAuth: true });
+  await page.goto(classicFinalUrl);
+  await page.locator("#summary-edit-btn").click();
+  await page.locator("#summary-generate-btn").click();
+  await expect(page.locator("#summary-textarea")).not.toHaveValue(scenario.game.summary);
+  await expect.poll(async () => (await readStore(page)).aiSummaryModelCalls?.length).toBe(1);
+  await page.locator("#summary-textarea").fill("Retained draft");
+  await page.evaluate(() => window.__RELEASE_STAT_CATALOG__());
+  await expect(page.locator("#edit-stats-btn")).toBeVisible();
+  await expect(page.locator("#summary-textarea")).toHaveValue("Retained draft");
+  await page.locator("#summary-generate-btn").click();
+  await expect.poll(async () => (await readStore(page)).aiSummaryModelCalls?.length).toBe(2);
+  const prompts = (await readStore(page)).aiSummaryModelCalls;
+  expect(prompts[0].prompt).toContain("POINTS:13");
+  expect(prompts[1].prompt).toContain("PTS:10");
+  await page.evaluate(key => {
+    const store = JSON.parse(localStorage.getItem(key));
+    store.game.summary = "Replacement saved summary";
+    store.classicReads = { aggregatedStats: { metadata: "missing" } };
+    localStorage.setItem(key, JSON.stringify(store));
+    window.__GAME_AUTH_CALLBACK__({ uid: "coach-2" });
+  }, STORE_KEY);
+  await expect(page.locator("#game-summary")).toBeVisible();
+  await expect(page.locator("#game-summary")).toHaveText("Replacement saved summary");
+  await expect(page.locator("#summary-editor")).toBeHidden();
+  await page.locator("#summary-generate-btn").dispatchEvent("click");
+  await page.locator("#summary-save-btn").dispatchEvent("click");
+  expect((await readStore(page)).aiSummaryModelCalls).toHaveLength(2);
+  expect((await readStore(page)).updateGameCalls || []).toEqual([]);
+});
+
+for (const holdTeam of [true, false]) {
+  test(`a ${holdTeam ? "player" : "team"} draft survives the other stat read`, async ({ page }) => {
+    const scenario = createScenario();
+    const source = holdTeam ? "teamStats" : "privatePlayerStats";
+    scenario.classicReads = { [source]: { hold: true, missing: holdTeam } };
+    await installMocks(page, scenario);
+    await page.goto(classicFinalUrl);
+    const prefix = holdTeam ? "stats" : "team-stats";
+    const field = page.locator(holdTeam ? '[data-stat-field="pts"]' : '[data-team-stat-field="turnovers"]');
+    const edit = page.locator("#edit-" + prefix + "-btn");
+    const save = page.locator("#" + prefix + "-save-btn");
+    await edit.click();
+    if (!holdTeam) await expect(field).toHaveValue("8");
+    await field.fill("17");
+    await page.evaluate(source => window.__GAME_CLASSIC_RELEASE__[source](), source);
+    if (holdTeam) await expect(page.locator("#edit-team-stats-btn")).toBeVisible();
+    else await expect(page.locator("#edit-stats-btn")).toBeVisible();
+    await expect(field).toHaveValue("17");
+    await save.click();
+    await edit.click();
+    await expect(field).toHaveValue("17");
+    await field.fill("19");
+    await save.click();
+    const store = await readStore(page);
+    const calls = holdTeam ? store.setCompletedGamePlayerStatsCalls : store.setCompletedGameTeamStatsCalls;
+    expect(calls.map(({ payload }) => payload.stats[holdTeam ? "pts" : "turnovers"])).toEqual([17, 19]);
+    if (holdTeam) {
+      await page.locator("#edit-team-stats-btn").click();
+      await expect(page.locator('[data-team-stat-field="turnovers"]')).toHaveValue("0");
+    }
+  });
+}
+
+test("events render once when the exact basketball period config arrives last", async ({ page }) => {
+  const scenario = periodScoreScenario();
+  scenario.game.statTrackerConfigId = scenario.config.id;
+  scenario.holdNextCatalogRead = true;
+  await installMocks(page, scenario);
+  await page.goto(classicFinalUrl);
+  const log = page.locator("#game-log > div > div");
+  const table = page.getByRole("table", { name: "Scoring by period" });
+  await expect(log).toHaveCount(15);
+  await expect(table).toHaveCount(0);
+  await page.locator('[data-pbp-filter="Q1"]').click();
+  await page.evaluate(() => window.__RELEASE_STAT_CATALOG__());
+  await expect(table).toBeVisible();
+  await expect(log).toHaveCount(5);
+  expect((await readStore(page)).eventReadPaths).toHaveLength(1);
 });

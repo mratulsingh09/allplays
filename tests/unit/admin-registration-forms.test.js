@@ -42,14 +42,14 @@ const adminAuthMocks = vi.hoisted(() => ({
     })
 }));
 
-vi.mock('../../js/db.js?v=4433234', () => adminDbMocks);
+vi.mock('../../js/db.js?v=4433235', () => adminDbMocks);
 vi.mock('../../js/firebase.js?v=4433199', () => adminFirebaseMocks);
-vi.mock('../../js/utils.js?v=443409', () => ({
+vi.mock('../../js/utils.js?v=443410', () => ({
     renderHeader: vi.fn(),
     renderFooter: vi.fn(),
     escapeHtml: (value) => String(value || '')
 }));
-vi.mock('../../js/auth.js?v=4433238', () => adminAuthMocks);
+vi.mock('../../js/auth.js?v=4433239', () => adminAuthMocks);
 vi.mock('../../js/admin-premium-access-control.js?v=11', () => ({
     createAdminPremiumAccessControl: () => ({ load: vi.fn() })
 }));
@@ -399,7 +399,7 @@ describe('admin registration form setup', () => {
 
         expect(adminPage).toContain('registration-forms-modal');
         expect(adminPage).toContain('registration-forms-load-more');
-        expect(adminPage).toContain('src="js/admin.js?v=443380"');
+        expect(adminPage).toContain('src="js/admin.js?v=443381"');
         expect(adminPage).toContain('registration-advanced-settings');
         expect(adminPage).toContain('Advanced registration settings');
         expect(adminPage).toContain('registration-participant-fields');

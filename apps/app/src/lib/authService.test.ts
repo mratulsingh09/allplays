@@ -159,10 +159,11 @@ vi.mock('./adapters/legacyAuthProfileRest', () => profileRestMocks);
 
 vi.mock('./nativeCallable', () => nativeCallableMocks);
 
+const authWarn = vi.hoisted(() => vi.fn());
 vi.mock('./logger', () => ({
   createLogger: () => ({
     info: vi.fn(),
-    warn: vi.fn(),
+    warn: authWarn,
     error: vi.fn()
   })
 }));
@@ -3158,5 +3159,171 @@ describe('packet session lifecycle', () => {
     else await expect(result).rejects.toThrow();
     if (mode === 'signout') expect(localStorage.getItem(key)).toBeNull();
     else expect(await a.getNativeAuthIdToken()).toBe(mode === 'stable' ? 'new' : 'old');
+  });
+
+  describe('guarded packet credentials', () => {
+    const plugin = nativeAuthenticationMocks, unavailable = 'Practice packet unavailable.';
+    const rest = { uid: 'u', provider: 'rest', idToken: 'old', refreshToken: 'initial', expirationTime: Date.now() + 300000 };
+    const valid = { user_id: 'u', id_token: 'fresh' };
+    const response = (body = valid) => ({ ok: true, json: async () => body });
+    async function fixture() {
+      installTestLocalStorage();
+      vi.doMock('./adapters/legacyScheduleDb', () => ({}));
+      const a = await import('./authService');
+      const { runPacketOperation: run } = await import('./parentPacketTransport');
+      vi.useFakeTimers();
+      const current = () => a.capturePacketSession('u');
+      const ctl = new AbortController();
+      const caller = { signal: ctl.signal, deadline: Date.now() + 1000, check: vi.fn() };
+      const token = (s = current(), force = true, owner = ctl) =>
+        run(s, { ...caller, signal: owner.signal, deadline: Date.now() + 1000 }, op => a.packetToken(s, force, op.check, op));
+      return { a, run, current, ctl, caller, token };
+    }
+    afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.doUnmock('./adapters/legacyScheduleDb'); });
+
+    const stages = ['sdk', 'listener', 'before', 'token', 'after', 'init', 'headers', 'fetch', 'body'];
+    const cases = stages.flatMap((stage, i) => ['abort', 'out', 'same', 'other', 'deadline'].flatMap(mode =>
+      [false, true].flatMap(reject => [false, true].map(late => ({ stage, i, mode, reject, late })))));
+    it.each(cases)('retires $stage: $mode reject=$reject late=$late', async ({ i, mode, reject, late }) => {
+      const { ctl, token } = await fixture();
+      let settle!: () => void;
+      const starts: number[] = [];
+      function hold(index: number, value: unknown) {
+        starts.push(index);
+        return index !== i ? Promise.resolve(value) : new Promise((done, fail) => {
+          settle = () => reject ? fail(Error('offline')) : done(value);
+        });
+      }
+      const sdk = { uid: 'u', getIdToken: () => hold(0, 'old') };
+      authState.currentUser = sdk as never;
+      if (!i) vi.mocked(Capacitor.isNativePlatform).mockReturnValue(false);
+      else store(i < 5 ? {} : rest);
+      plugin.addListener.mockImplementationOnce(() => hold(1, {}));
+      plugin.getCurrentUser.mockImplementationOnce(() => hold(2, { user })).mockImplementationOnce(() => hold(4, { user }));
+      plugin.getIdToken.mockImplementationOnce(() => hold(3, { token: 'old' }));
+      vi.stubGlobal('__allplaysPrimaryFirebaseOptions', authState.app.options);
+      vi.stubGlobal('__allplaysPrimaryAppCheckInitialization', { then: (ok: () => void, no: () => void) => hold(5, {}).then(ok, no) });
+      vi.stubGlobal('__allplaysPrimaryAppCheckTokenGetter', () => hold(6, { token: 'test' }));
+      vi.stubGlobal('fetch', () => hold(7, { ok: true, json: () => hold(8, valid) }));
+      const warn = vi.spyOn(console, 'warn'), deliver = vi.fn();
+      const pending = expect(token().then(deliver)).rejects.toThrow(unavailable);
+      const write = vi.mocked(localStorage.setItem).mockClear();
+      await vi.advanceTimersByTimeAsync(751);
+      const expected = stages.map((_, n) => n).slice(i >= 5 ? 5 : i ? 1 : 0, i + 1);
+      expect(starts).toEqual(expected);
+      if (mode === 'abort') ctl.abort();
+      else if (mode !== 'deadline') authState.currentUser = mode === 'out' ? null : { ...sdk, uid: mode === 'same' ? 'u' : 'v' } as never;
+      await vi.advanceTimersByTimeAsync(mode === 'deadline' ? 249 : mode === 'abort' ? 0 : 100);
+      await pending;
+      if (!late) { settle(); await vi.advanceTimersByTimeAsync(0); }
+      vi.mocked(Capacitor.isNativePlatform).mockReturnValue(false);
+      authState.currentUser = user as never;
+      await expect(token(undefined, false, new AbortController())).resolves.toBe('sdk');
+      if (late) settle();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(starts).toEqual(expected);
+      for (const fn of [write, warn, deliver]) expect(fn).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each(['', '{', '{"uid":"u"}', 'blocked', JSON.stringify(rest)])('observes native metadata quietly: %#', async raw => {
+      const { token, current, run, caller } = await fixture();
+      store(rest);
+      const s = current(), open = vi.fn();
+      vi.stubGlobal('indexedDB', { open });
+      const writes = vi.mocked(localStorage.setItem).mockClear();
+      authWarn.mockClear();
+      const pending = expect(run(s, caller, () => new Promise(() => {}))).rejects.toThrow(unavailable);
+      const get = localStorage.getItem;
+      localStorage.getItem = () => { if (raw === 'blocked') throw Error(); return raw; };
+      await expect(token(s, false)).rejects.toThrow(unavailable);
+      await vi.advanceTimersByTimeAsync(100);
+      await pending;
+      localStorage.getItem = get;
+      for (const fn of [writes, open, authWarn]) expect(fn).not.toHaveBeenCalled();
+      vi.restoreAllMocks();
+      expect(await token(s, false)).toBe('old');
+    });
+
+    it('requires SDK identity, listener readiness and matching plugin users around a nonblank token', async () => {
+      const { run, current, token, caller } = await fixture();
+      store();
+      plugin.addListener.mockRejectedValueOnce(Error());
+      await expect(token()).rejects.toThrow(unavailable);
+      expect(plugin.getCurrentUser).not.toHaveBeenCalled();
+      await expect(run(current(), caller, op => op.step(user.getIdToken, true))).rejects.toThrow(unavailable);
+      plugin.getCurrentUser.mockResolvedValueOnce({ user: null });
+      await expect(token()).rejects.toThrow(unavailable);
+      expect(plugin.getIdToken).not.toHaveBeenCalled();
+      plugin.getCurrentUser.mockResolvedValueOnce({ user }).mockResolvedValueOnce({ user: { uid: 'v' } });
+      await expect(token()).rejects.toThrow(unavailable);
+      plugin.getIdToken.mockResolvedValueOnce({ token: ' ' });
+      await expect(token()).rejects.toThrow(unavailable);
+    });
+
+    it('isolates plugin checks from ordinary verification, reuse and force', async () => {
+      const { token, a, current } = await fixture();
+      store();
+      authState.currentUser = user as never;
+      const s = current(), ctl = new AbortController();
+      let release!: () => void;
+      plugin.getCurrentUser.mockReturnValueOnce(new Promise(resolve => { release = () => resolve({ user }); }));
+      const retired = token(s, false, ctl);
+      await vi.advanceTimersByTimeAsync(0);
+      let done!: () => void;
+      plugin.getCurrentUser.mockReturnValueOnce(new Promise(resolve => { done = () => resolve({ user }); }));
+      const ordinary = a.getNativeAuthIdToken();
+      await vi.advanceTimersByTimeAsync(0);
+      const live = token(s);
+      ctl.abort();
+      await expect(retired).rejects.toThrow(unavailable);
+      expect(await live).toBe('plugin');
+      release();
+      done();
+      expect(await ordinary).toBe('plugin');
+      expect(await a.getNativeAuthIdToken()).toBe('plugin');
+      expect(plugin.getIdToken.mock.calls).toEqual([[{ forceRefresh: true }], [{ forceRefresh: false }]]);
+    });
+
+    it.each([true, false])('keeps the newer ordinary refresh (reject: %s)', async reject => {
+      const { token, a, current } = await fixture();
+      store(rest);
+      const s = current();
+      let finish!: () => void;
+      const fetch = vi.fn().mockImplementationOnce(() => new Promise((ok, no) => {
+        finish = () => reject ? no(Error()) : ok(response());
+      })).mockResolvedValueOnce(response({ ...valid, id_token: 'winner' })).mockResolvedValue(response());
+      vi.stubGlobal('fetch', fetch);
+      const old = expect(token(s)).rejects.toThrow(unavailable);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await a.getNativeAuthIdToken(true)).toBe('winner');
+      finish();
+      await old;
+      expect(await token(s, false)).toBe('winner');
+      expect(await token(s)).toBe('fresh');
+      expect(await a.getNativeAuthIdToken()).toBe('fresh');
+      expect(localStorage.getItem(key)).not.toMatch(/Token|fresh/);
+    });
+
+    it('validates refresh before writing and never extends a short lifetime', async () => {
+      const { a, token, current } = await fixture();
+      store(rest);
+      const s = current(), fetch = vi.fn(), writes = vi.mocked(localStorage.setItem).mockClear();
+      vi.stubGlobal('fetch', fetch);
+      for (const fields of [{ user_id: 'v' }, { id_token: ' ' }, { refresh_token: null }, { refresh_token: '' },
+        ...[0, null, '1.2', '3s', 1e14].map(expires_in => ({ expires_in }))]) {
+        fetch.mockResolvedValueOnce(response({ ...valid, ...fields }));
+        await expect(token(s)).rejects.toThrow(unavailable);
+      }
+      fetch.mockRejectedValueOnce(Error()).mockResolvedValueOnce(new Response('{')).mockResolvedValueOnce({ ...response(), ok: false });
+      for (let i = 0; i < 3; i++) await expect(token(s)).rejects.toThrow(unavailable);
+      expect(writes).not.toHaveBeenCalled();
+      expect(await token(s, false)).toBe('old');
+      fetch.mockResolvedValueOnce({ ...response(), json: async () => ({ ...valid, expires_in: '1', refresh_token: 'next' }) });
+      expect(await token(s)).toBe('fresh');
+      fetch.mockResolvedValueOnce(response({ ...valid, id_token: 'second' }));
+      expect(await a.getNativeAuthIdToken()).toBe('second');
+      expect(fetch.mock.lastCall?.[1].body.get('refresh_token')).toBe('next');
+    });
   });
 });

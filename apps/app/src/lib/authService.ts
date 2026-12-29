@@ -30,7 +30,8 @@ import {
   loadLegacySignupFlow
 } from './adapters/legacyAuth';
 import { createLogger } from './logger';
-import { getPrimaryAppCheckHeaders } from './adapters/legacyFirebaseAppCheck';
+import type { PacketOperation } from './parentPacketTransport';
+import { getGuardedPrimaryAppCheckHeaders, getPrimaryAppCheckHeaders } from './adapters/legacyFirebaseAppCheck';
 import { readMyParentMembershipRequests, readUserProfile, type AuthReadResult } from './adapters/authLinkReads';
 import { loadAuthProfileViaRest } from './adapters/legacyAuthProfileRest';
 import { raceFirstSuccessfulRead } from './adapters/legacyHedgedRead';
@@ -447,12 +448,14 @@ function getFirebaseAuthStorageKey() {
   return `firebase:authUser:${apiKey}:${appName}`;
 }
 
-function readNativeAuthSession(): NativeAuthSession | null {
+function readNativeAuthSession(quiet = false): NativeAuthSession | null {
   try {
     const rawSession = window.localStorage?.getItem(nativeAuthSessionStorageKey);
     if (!rawSession) return null;
     const parsed = JSON.parse(rawSession) as Partial<VolatileNativeRestSession>;
     if (!parsed?.uid) return null;
+    if (quiet && (('idToken' in parsed || 'refreshToken' in parsed) ||
+      (parsed.provider !== 'rest' && parsed.provider !== 'native-plugin'))) return null;
     if (parsed.idToken && parsed.refreshToken) {
       packetEpoch++;
       volatileNativeRestSession = parsed as VolatileNativeRestSession;
@@ -461,7 +464,7 @@ function readNativeAuthSession(): NativeAuthSession | null {
     }
     return sanitizeNativeAuthSession(parsed);
   } catch (error) {
-    logger.warn('Unable to read native auth fallback session.', { error });
+    if (!quiet) logger.warn('Unable to read native auth fallback session.', { error });
     return null;
   }
 }
@@ -555,13 +558,43 @@ function openFirebaseAuthStorage(): Promise<IDBDatabase> {
   });
 }
 
-async function refreshNativeAuthSession(session: VolatileNativeRestSession, check?: () => void) {
+async function guardedRefresh(session: VolatileNativeRestSession, requestUrl: string, op: PacketOperation) {
+  op.pinCredential(() => volatileNativeRestSession === session);
+  op.require(nonblank(session.refreshToken));
+  const headers = await op.step(() => getGuardedPrimaryAppCheckHeaders(
+    { 'Content-Type': 'application/x-www-form-urlencoded' }, requestUrl, op.check));
+  const response = await op.step(() => fetch(requestUrl, {
+    method: 'POST', headers, signal: op.signal, redirect: 'error',
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: session.refreshToken })
+  }));
+  op.check();
+  if (!response.ok) throw Error('Packet refresh failed');
+  const data = await op.step(() => response.json());
+  op.check();
+  const lifetime = data?.expires_in === undefined ? 3600 : data.expires_in;
+  const expiry = Date.now() + Number(lifetime) * 1000;
+  if (data?.user_id !== session.uid || !nonblank(data.id_token) ||
+      (data.refresh_token !== undefined && !nonblank(data.refresh_token)) ||
+      !['string', 'number'].includes(typeof lifetime) || !/^[0-9]+$/.test(String(lifetime)) ||
+      Number(lifetime) <= 0 || !Number.isSafeInteger(expiry)) throw Error('Invalid packet session refresh');
+  const next = { ...session, idToken: data.id_token, refreshToken: data.refresh_token ?? session.refreshToken,
+    expirationTime: expiry - 30000 };
+  op.check();
+  op.require(volatileNativeRestSession === session);
+  volatileNativeRestSession = session = next;
+  writeNativeAuthSession(next);
+  op.check();
+  return next;
+}
+
+async function refreshNativeAuthSession(session: VolatileNativeRestSession, check?: () => void, op?: PacketOperation) {
   const apiKey = session.apiKey || auth.app?.options?.apiKey || '';
   if (!apiKey || !session.refreshToken) {
     throw new Error('Native auth refresh is unavailable.');
   }
 
   const requestUrl = `https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(apiKey)}`;
+  if (op) return guardedRefresh(session, requestUrl, op);
   const headers = await getPrimaryAppCheckHeaders({ 'Content-Type': 'application/x-www-form-urlencoded' }, requestUrl);
   check?.();
   const response = await withTimeout(
@@ -775,9 +808,11 @@ export function capturePacketSession(uid: string) {
 
 export type PacketSession = ReturnType<typeof capturePacketSession>;
 
-export function assertPacketSession(s: PacketSession, requireSdk = false) {
-  const native = isNativeRuntime() ? readNativeAuthSession() : null;
-  trackPacketUser(auth.currentUser);
+export function assertPacketSession(s: PacketSession, requireSdk = false, quiet = false) {
+  const device = isNativeRuntime();
+  const native = device ? readNativeAuthSession(quiet) : null;
+  if (quiet && device && !native) throw Error('Packet session changed');
+  if (!quiet) trackPacketUser(auth.currentUser);
   const retired = (s.sdk && retiredSdk?.has(s.sdk)) || (native && packetNativeRetired);
   if (packetTransitions || activeNativeSignIn || retired || packetEpoch !== s.epoch || nativePluginTokenGeneration !== s.generation ||
       s.sdk !== auth.currentUser || (s.sdk ? s.sdk.uid !== s.uid : requireSdk || !native) ||
@@ -787,7 +822,44 @@ export function assertPacketSession(s: PacketSession, requireSdk = false) {
   }
 }
 
-export async function packetToken(s: PacketSession, force: boolean, deadline: () => void) {
+function nonblank(value: unknown): value is string {
+  return typeof value === 'string' && !!value.trim();
+}
+
+async function guardedToken(s: PacketSession, force: boolean, op: PacketOperation) {
+  op.require(s === op.original);
+  op.check();
+  let token: unknown;
+  if (!s.provider) {
+    token = await op.step(() => s.sdk!.getIdToken!(force), true);
+  } else if (s.provider === 'native-plugin') {
+    const ready = nativePluginAuthStateListenerRegistration;
+    op.pinCredential(() => !!ready && ready === nativePluginAuthStateListenerRegistration &&
+      Capacitor.isPluginAvailable('FirebaseAuthentication'));
+    await op.step(() => ready!);
+    const verify = async () => {
+      const result = await op.step(() => FirebaseAuthentication.getCurrentUser());
+      op.check();
+      op.require(normalizeNativeAuthUid(result?.user?.uid) === s.uid);
+    };
+    await verify();
+    const result = await op.step(() => FirebaseAuthentication.getIdToken({ forceRefresh: force }));
+    await verify();
+    token = result?.token;
+  } else {
+    const current = volatileNativeRestSession!;
+    if (!force && current.expirationTime > Date.now() + 60000) {
+      op.pinCredential(() => volatileNativeRestSession === current);
+      token = current.idToken;
+    } else token = (await refreshNativeAuthSession(current, op.check, op)).idToken;
+  }
+  op.check();
+  if (!nonblank(token)) throw Error('Missing packet token');
+  return token;
+}
+
+export async function packetToken(s: PacketSession, force: boolean, deadline: () => void, op?: PacketOperation) {
+  if (op) return op.step(() => guardedToken(s, force, op));
   const check = () => {
     assertPacketSession(s);
     deadline();
