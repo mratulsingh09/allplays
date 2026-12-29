@@ -151,3 +151,72 @@ function transport(sdk: boolean) {
 
 export const sdkPackets = transport(true);
 export const nativePackets = transport(false);
+
+type Caller = Readonly<{ signal: AbortSignal; deadline: number; check: Check }>;
+export type PacketOperation = Readonly<{
+  original: PacketSession;
+  signal: AbortSignal;
+  deadline: number;
+  check: (requireSdk?: boolean) => void;
+  step: <T>(start: () => Promise<T>, requireSdk?: boolean) => Promise<T>;
+  require: (condition: boolean) => void;
+  pinCredential: (current: () => boolean) => void;
+}>;
+
+// One lifetime across queueing, checked starts and retries. An issued SDK call may
+// outlive the operation, so keep observing both outcomes without delivering them.
+export function runPacketOperation<T>(original: PacketSession, caller: Caller, work: (op: PacketOperation) => Promise<T>) {
+  return new Promise<T>((resolve, reject) => {
+    const entered = Date.now(), owned = new AbortController();
+    const unavailable = Error('Practice packet unavailable.');
+    let ended = false, timer: ReturnType<typeof setTimeout>, poll: ReturnType<typeof setInterval>;
+    let signal: AbortSignal, credentialCurrent = () => true;
+    function finish(deliver?: Check) {
+      if (ended) return;
+      ended = true;
+      signal?.removeEventListener('abort', stop);
+      clearTimeout(timer);
+      clearInterval(poll);
+      owned.abort();
+      if (deliver) deliver(); else reject(unavailable);
+    }
+    function stop() { finish(); }
+    function require(condition: boolean) {
+      if (!condition || ended) {
+        stop();
+        throw unavailable;
+      }
+    }
+    try {
+      const { deadline: cutoff, check: live } = caller;
+      signal = caller.signal;
+      const deadline = Math.min(cutoff, entered + 15000);
+      const fence = () => require(!signal.aborted && Date.now() < deadline);
+      function check(sdk = false) {
+        try {
+          fence();
+          live.call(caller);
+          fence();
+          assertPacketSession(original, sdk, true);
+          require(credentialCurrent());
+          fence();
+        } catch {
+          stop();
+          throw unavailable;
+        }
+      }
+      async function step<R>(start: () => Promise<R>, sdk = false) {
+        check(sdk);
+        try { return await start(); } finally { check(sdk); }
+      }
+      require(Number.isFinite(cutoff));
+      check();
+      signal.addEventListener('abort', stop);
+      timer = setTimeout(stop, deadline - Date.now());
+      poll = setInterval(() => { try { check(); } catch { stop(); } }, 100);
+      const pinCredential = (current: () => boolean) => { check(); credentialCurrent = current; check(); };
+      const op = Object.freeze({ original, check, step, signal: owned.signal, deadline, require, pinCredential });
+      step(() => work(op)).then(value => { check(); finish(() => resolve(value)); }).catch(stop);
+    } catch { stop(); }
+  });
+}

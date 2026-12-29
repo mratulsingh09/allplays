@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { capturePacketSession } from './authService';
-import { sdkPackets as sdk, nativePackets as rest } from './parentPacketTransport';
+import { capturePacketSession, packetToken } from './authService';
+import { runPacketOperation as run, sdkPackets as sdk, nativePackets as rest } from './parentPacketTransport';
 
 const { auth, read, save, check, token } = vi.hoisted(() => ({
   auth: { currentUser: null as unknown, app: { options: { projectId: 'demo-allplays' } } },
@@ -28,8 +28,9 @@ const snapshot = (id: string, data?: unknown) => ({
 });
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>(done => { resolve = done; });
-  return { promise, resolve };
+  let reject!: () => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 const request = vi.fn();
 const replace = () => (auth.currentUser = { uid, getIdToken: token });
@@ -190,4 +191,76 @@ it('never dispatches after a preparation timeout or replays a lost acknowledgmen
   await expect(rest.write(capture(), target, input)).rejects.toThrow('lost');
   expect(await rest.read(capture(), target)).toMatchObject({ id, legacy: 'keep', parentName: 'Parent' });
   expect(request.mock.calls.map(([, init]) => init.method)).toEqual(['PATCH', 'GET']);
+});
+
+const unavailable = 'Practice packet unavailable.';
+const caller = (ms = 30000, controller = new AbortController()) => ({
+  deadline: Date.now() + ms, signal: controller.signal, check: vi.fn()
+});
+
+it('checks admission and permanently retires even when work catches a failed check', async () => {
+  vi.useFakeTimers();
+  const controller = new AbortController(), work = vi.fn(), s = capture();
+  controller.abort();
+  for (const c of [caller(0), caller(NaN), caller(Infinity), caller(10, controller),
+    { ...caller(), check: () => { throw Error('private'); } }]) {
+    await expect(run(s, c, work)).rejects.toThrow(unavailable);
+  }
+  for (const fail of ['abort', 'clock', 'session']) {
+    const ctl = new AbortController(), c = caller(10, ctl);
+    await expect(run(s, c, async op => {
+      c.check.mockImplementationOnce(() => fail === 'abort' ? ctl.abort() : fail === 'clock' ? vi.setSystemTime(c.deadline) : undefined);
+      if (fail === 'session') await packetToken({ ...s }, false, op.check, op).catch(() => null);
+      await op.step(work).catch(() => null);
+      return 'partial';
+    })).rejects.toThrow(unavailable);
+  }
+  expect(work).not.toHaveBeenCalled();
+  expect(token).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each([987, 15000])('bounds queued and retried steps to %i ms including cleanup', async ms => {
+  vi.useFakeTimers();
+  const c = caller(ms === 987 ? ms : 30000), end = Date.now() + ms, queue = deferred<void>();
+  const start = vi.fn(() => new Promise<never>(() => {})), abort = vi.fn();
+  const remove = vi.spyOn(c.signal, 'removeEventListener');
+  const result = run(capture(), c, async op => {
+    op.signal.addEventListener('abort', abort);
+    await queue.promise;
+    const error = Error('retry');
+    await expect(op.step(() => Promise.reject(error))).rejects.toBe(error);
+    expect(op.deadline).toBe(end);
+    return op.step(start);
+  });
+  const rejected = expect(result).rejects.toThrow(unavailable);
+  await vi.advanceTimersByTimeAsync(751);
+  expect(start).not.toHaveBeenCalled();
+  queue.resolve();
+  await vi.advanceTimersByTimeAsync(ms - 752);
+  expect(start).toHaveBeenCalledTimes(1);
+  expect(abort).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  await rejected;
+  expect(abort).toHaveBeenCalledTimes(1);
+  expect(remove).toHaveBeenCalledTimes(1);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each([false, true])('keeps ordinary packet work independent of retired SDK work (reject: %s)', async reject => {
+  vi.useFakeTimers();
+  const s = capture(), held = deferred<string>(), ctl = new AbortController();
+  token.mockReturnValueOnce(held.promise);
+  const old = run(s, caller(5000, ctl), op => packetToken(s, true, op.check, op));
+  ctl.abort();
+  await expect(old).rejects.toThrow(unavailable);
+  read.mockResolvedValue(snapshot(uid, {}));
+  expect(await sdk.profile(s)).toEqual({});
+  expect(await run(s, caller(), op => packetToken(s, false, op.check, op))).toBe('test');
+  if (reject) held.reject(); else held.resolve('old');
+  await vi.advanceTimersByTimeAsync(0);
+  expect(token.mock.calls).toEqual([[true], [false]]);
+  token.mockResolvedValueOnce(' ');
+  await expect(run(s, caller(), op => packetToken(s, true, op.check, op))).rejects.toThrow(unavailable);
+  expect(vi.getTimerCount()).toBe(0);
 });
