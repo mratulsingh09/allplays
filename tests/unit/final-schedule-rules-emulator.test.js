@@ -152,6 +152,31 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('linked Finals under exist
         await readback(fixtures);
     }, 30_000);
 
+    it('allows only team managers to clear a premature live start without changing scores', async () => {
+        const game = 'teams/live-repair/games/future';
+        const before = { type: 'game', status: 'scheduled', liveStatus: 'live',
+            date: Timestamp.fromDate(new Date('2099-01-01T00:00:00Z')), liveStartedAt: new Timestamp(1, 0),
+            homeScore: 3, awayScore: 0, liveHasData: true };
+        const patch = { liveStatus: 'scheduled', liveStartedAt: null };
+        const seedGame = () => env.withSecurityRulesDisabled(context => setDoc(doc(context.firestore(), game), before));
+        await env.withSecurityRulesDisabled(context => setDoc(doc(context.firestore(), 'teams/live-repair'), {
+            ownerId: 'repair-owner', adminEmails: [claim(true).email],
+            teamPermissions: { scorekeeping: { mode: 'selected', memberIds: ['repair-scorer'] } }
+        }));
+        await seedGame();
+        for (const [uid, claims] of [[null, {}], ['repair-outsider', {}], ['repair-scorer', {}],
+            ['repair-unverified-admin', claim(false)]]) {
+            await expect(updateDoc(doc(session(uid, claims).db, game), patch)).rejects.toMatchObject({ code: 'permission-denied' });
+        }
+        for (const [uid, claims] of [['repair-owner', {}], ['repair-admin', claim(true)]]) {
+            await updateDoc(doc(session(uid, claims).db, game), patch);
+            await env.withSecurityRulesDisabled(async context => {
+                expect((await getDoc(doc(context.firestore(), game))).data()).toEqual({ ...before, ...patch });
+            });
+            await seedGame();
+        }
+    }, 30_000);
+
     it('keeps both records when a grant is revoked after open but the read grant remains', async () => {
         await seed(['owner', 'owner'], 'owner', { parentTeamIds: teams });
         const { open, save } = session('owner');

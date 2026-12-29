@@ -147,6 +147,26 @@ async function mockScheduleModules(page, options = {}) {
         }
     }, { blockPopup: options.blockPopup === true });
 
+    // The schedule fixture supplies its own signed-in user rather than Firebase Auth.
+    await page.route(/\/src\/lib\/authService\.ts(\?.*)?$/, async (route) => {
+        const url = new URL(route.request().url());
+        if (url.searchParams.has('schedule-smoke-original')) return route.fallback();
+        url.searchParams.set('schedule-smoke-original', '1');
+        await route.fulfill({
+            contentType: 'application/javascript',
+            body: `
+                export * from ${JSON.stringify(url.pathname + url.search)};
+                export function capturePacketSession(uid) {
+                    if (uid !== 'user-1') throw new Error('Unexpected fixture account');
+                    return { uid };
+                }
+                export function assertPacketSession(session) {
+                    if (session.uid !== 'user-1') throw new Error('Unexpected fixture account');
+                }
+            `
+        });
+    });
+
     await page.route(/\/src\/lib\/useAuth\.ts(\?.*)?$/, async (route) => {
         await route.fulfill({
             status: 200,
@@ -710,6 +730,9 @@ async function mockScheduleModules(page, options = {}) {
                         awayScore: Number(score?.awayScore ?? 0),
                         scoreUpdatedBy: user?.uid || null
                     };
+                    if (${JSON.stringify(options.deferScoreSave === true)}) {
+                        await new Promise(resolve => { window.finishScheduleScoreSave = resolve; });
+                    }
                     window.__scheduleCalls.scoreUpdates = (window.__scheduleCalls.scoreUpdates || []).concat({ teamId, gameId, payload });
                     return payload;
                 }
@@ -723,7 +746,11 @@ async function mockScheduleModules(page, options = {}) {
                     return { homeScore: delta.homeScore, awayScore: delta.awayScore, shared: false };
                 }
 
-                export async function publishLiveScoreUpdateEvent(teamId, gameId, score, user, previousScore) {
+                export function isGameLiveStatusStuck() { return false; }
+                export async function repairStuckLiveGameStatusForApp() { return false; }
+
+                export async function publishLiveScoreUpdateEvent(teamId, gameId, score, user, previousScore, assertCurrent) {
+                    assertCurrent?.();
                     const payload = {
                         homeScore: Number(score?.homeScore ?? 0),
                         awayScore: Number(score?.awayScore ?? 0),
@@ -733,7 +760,7 @@ async function mockScheduleModules(page, options = {}) {
                     };
                     window.__scheduleCalls.liveScoreEvents = (window.__scheduleCalls.liveScoreEvents || []).concat({ teamId, gameId, payload });
                     if (${JSON.stringify(options.scorePublishError || '')}) throw new Error(${JSON.stringify(options.scorePublishError || '')});
-                    return { type: 'score_update', ...payload };
+                    return { type: 'score_update', ...payload, committedLifecycle: ${JSON.stringify(options.committedLifecycle ?? null)} };
                 }
 
                 export function buildLiveGameClockPeriods(game = {}) {
@@ -1820,7 +1847,7 @@ for (const { width, blockPopup } of [
                 .then(() => route.fulfill({ contentType: 'text/html', body: '<h1>Local overlay fixture</h1>' }));
         });
         await page.setViewportSize({ width, height: 844 });
-        await mockScheduleModules(page, { isCoach: true, staffManageable: true, blockPopup });
+        await mockScheduleModules(page, { isCoach: true, staffManageable: true, blockPopup, gameDate: '2026-05-20T12:00:00Z' });
         await page.goto(hubUrl, { waitUntil: 'domcontentloaded' });
         const startClock = page.getByRole('button', { name: 'Start clock', exact: true });
         await waitForScheduleRoute(page, startClock);
@@ -1855,6 +1882,8 @@ test('mobile game-day score tray stays above the bottom nav while deeper panels 
     await mockScheduleModules(page, {
         isCoach: true,
         staffManageable: true,
+        gameDate: '2026-05-20T12:00:00Z',
+        committedLifecycle: { liveStatus: 'live' },
         gameStatus: 'live',
         gameLiveStatus: 'live',
         gameHomeScore: 4,
@@ -1882,12 +1911,44 @@ test('mobile game-day score tray stays above the bottom nav while deeper panels 
     await homeIncrease.click();
 
     await expect(tray.getByText('5-2')).toBeVisible();
-    await expect(tray.getByText('Autosaving manual score change…')).toBeVisible();
+    await expect(page.getByRole('button', { name: /^Save score/ })).toHaveCount(0);
+    await expect(tray.getByText('Autosaving score change…')).toBeVisible();
     await expect(tray.getByText('Score autosaved and posted to live play-by-play.')).toBeVisible({ timeout: 3000 });
     expect(await page.evaluate(() => window.__scheduleCalls.scoreUpdates)).toEqual([
         { teamId: 'team-1', gameId: 'game-1', payload: { homeScore: 5, awayScore: 2, scoreUpdatedBy: 'user-1' } }
     ]);
     expect(await page.evaluate(() => window.__scheduleCalls.liveScoreEvents)).toHaveLength(1);
+});
+
+test('a live score autosave posts once to the original game after leaving the hub', async ({ page, baseURL }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await mockScheduleModules(page, {
+        isCoach: true,
+        staffManageable: true,
+        gameDate: '2026-05-20T12:00:00Z',
+        gameStatus: 'live',
+        gameLiveStatus: 'live',
+        gameHomeScore: 4,
+        gameAwayScore: 2,
+        deferScoreSave: true
+    });
+    await page.goto(appUrl(baseURL, '/schedule/team-1/game-1?childId=player-1&section=game'), { waitUntil: 'domcontentloaded' });
+    const tray = page.getByRole('region', { name: 'Mobile live score controls' });
+    await waitForScheduleRoute(page, tray);
+    await tray.getByRole('button', { name: 'Sticky home score up' }).click();
+    await page.waitForFunction(() => typeof window.finishScheduleScoreSave === 'function');
+
+    await page.evaluate(() => { window.location.hash = '/schedule'; });
+    await expect(page.getByRole('heading', { name: 'Schedule', exact: true })).toBeVisible();
+    await expect(tray).toHaveCount(0);
+    await page.evaluate(() => window.finishScheduleScoreSave());
+
+    await expect.poll(() => page.evaluate(() => window.__scheduleCalls.liveScoreEvents)).toEqual([
+        { teamId: 'team-1', gameId: 'game-1', payload: { homeScore: 5, awayScore: 2, previousHomeScore: 4, previousAwayScore: 2, userId: 'user-1' } }
+    ]);
+    expect(await page.evaluate(() => window.__scheduleCalls.scoreUpdates)).toEqual([
+        { teamId: 'team-1', gameId: 'game-1', payload: { homeScore: 5, awayScore: 2, scoreUpdatedBy: 'user-1' } }
+    ]);
 });
 
 test('substitution live logs survive delayed helper initialization', async ({ page, baseURL }) => {

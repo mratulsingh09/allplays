@@ -160,7 +160,7 @@ import {
   isTeamScheduleGameId,
   parseRecurringPracticeOccurrenceId,
 } from './scheduleLogic';
-import { getLiveScoreBlockReason, LiveScorePublishingClosedError } from './liveScoreEligibility';
+import { getLiveScoreBlockReason, isFinalGame, LiveScorePublishingClosedError } from './liveScoreEligibility';
 export { parseRecurringPracticeOccurrenceId } from './scheduleLogic';
 import type { AutoFilledLineupPlayer, GamePlanPublishPayloadInput, LineupPlayerRsvpStatus } from './gameDayLineupPublish';
 import { DEFAULT_TEAM_CONVERSATION_ID } from './chatLogic';
@@ -172,6 +172,7 @@ import { mapFirestoreDocument, mapScheduleEventDocument, mapScheduleEventDocumen
 import type { FirestoreDecodedDocument, FirestoreDocument as NativeFirestoreDocument, ScheduleEventFirestoreRecord } from './firestore/types';
 import type { AuthUser } from './types';
 import {
+  isLiveGameTimeWindowCurrent, LIVE_STATUS_PRE_START_GRACE_MS, toLiveStatusDate,
   getReplayArchiveState,
   getReplayTimestampComponents,
   hasReplayArchiveEvidence,
@@ -1127,18 +1128,20 @@ async function getNativeHeaders(requestUrl: string, forceRefresh = false) {
   }, requestUrl);
 }
 
-async function nativeFirestoreRequest(path: string, init: RequestInit = {}) {
+async function nativeFirestoreRequest(path: string, init: RequestInit = {}, assertCurrent?: () => void) {
   const url = `${getFirestoreBaseUrl()}${path}`;
   const runRequest = async () => {
     const method = String(init.method || 'GET').toUpperCase();
     const isReadOnly = method === 'GET' || path.includes(':runQuery');
-    const execute = async (forceRefresh: boolean) => withTimeout(fetch(url, {
-      ...init,
-      headers: {
-        ...(await getNativeHeaders(url, forceRefresh)),
-        ...(init.headers || {})
-      }
-    }), 'Firestore REST request');
+    const execute = async (forceRefresh: boolean) => {
+      assertCurrent?.();
+      const headers = await getNativeHeaders(url, forceRefresh);
+      assertCurrent?.();
+      return withTimeout(fetch(url, {
+        ...init,
+        headers: { ...headers, ...(init.headers || {}) }
+      }), 'Firestore REST request');
+    };
     let response = await execute(!isReadOnly);
     if (response.status === 401) {
       response = await execute(true);
@@ -1150,7 +1153,7 @@ async function nativeFirestoreRequest(path: string, init: RequestInit = {}) {
     }
     return payload;
   };
-  return shouldDedupNativeRestRequest(path, init)
+  return !assertCurrent && shouldDedupNativeRestRequest(path, init)
     ? loadDedupedNativeRestRequest(getNativeRestDedupKey(url, init), runRequest)
     : runRequest();
 }
@@ -1609,16 +1612,16 @@ function buildFirestoreFields(data: Record<string, unknown>) {
   }, {});
 }
 
-async function nativeCommitWrites(writes: Record<string, unknown>[]) {
+async function nativeCommitWrites(writes: Record<string, unknown>[], assertCurrent?: () => void) {
   return nativeFirestoreRequest(':commit', {
     method: 'POST',
     body: JSON.stringify({ writes })
-  });
+  }, assertCurrent);
 }
 
-async function nativeGetDocumentSnapshot(path: string): Promise<NativeDocumentSnapshot> {
+async function nativeGetDocumentSnapshot(path: string, assertCurrent?: () => void): Promise<NativeDocumentSnapshot> {
   try {
-    const payload = await nativeFirestoreRequest(`/${path}`) as NativeFirestoreDocument & { updateTime?: string };
+    const payload = await nativeFirestoreRequest(`/${path}`, {}, assertCurrent) as NativeFirestoreDocument & { updateTime?: string };
     return {
       exists: true,
       updateTime: typeof payload?.updateTime === 'string' ? payload.updateTime : null,
@@ -6826,6 +6829,16 @@ export async function updateLiveGameClockState(teamId: string, gameId: string, c
   const periods = buildLiveGameClockPeriods({ ...(clock.currentGame || {}), liveClockPeriod: clock.liveClockPeriod });
   const requestedPeriod = compactString(clock.liveClockPeriod) || compactString(clock.currentGame?.liveClockPeriod) || compactString(clock.currentGame?.period) || periods[0] || 'H1';
   const period = periods.includes(requestedPeriod) ? requestedPeriod : periods[0] || requestedPeriod;
+  // The flip decision sees the incoming clock state (#5321): starting the
+  // clock is the clock-started signal, so a start inside the pre-start grace
+  // window flips the game live, while a start well before the game only
+  // persists the clock state.
+  const effectiveGameForLiveFlip = {
+    ...(clock.currentGame || {}),
+    ...(clock.liveClockMs !== undefined ? { liveClockMs: clock.liveClockMs } : {}),
+    ...(clock.liveClockRunning !== undefined ? { liveClockRunning: clock.liveClockRunning } : {}),
+    ...(clock.liveClockPeriod !== undefined && clock.liveClockPeriod !== null ? { liveClockPeriod: clock.liveClockPeriod } : {})
+  };
   const payload: Record<string, unknown> = {
     liveClockMs: normalizeClockMs(clock.liveClockMs),
     liveClockRunning: clock.liveClockRunning === true,
@@ -6833,7 +6846,7 @@ export async function updateLiveGameClockState(teamId: string, gameId: string, c
     liveClockUpdatedAt: now,
     liveClockUpdatedBy: user.uid,
     period,
-    ...buildLiveTrackingGamePatch(clock.currentGame, user, now)
+    ...buildLiveTrackingGamePatch(effectiveGameForLiveFlip, user, now)
   };
 
   try {
@@ -6860,16 +6873,38 @@ function assertGameAllowsLivePublishing(game: Record<string, any> | null | undef
   const reason = getLiveScoreBlockReason({
     status: game?.status,
     liveStatus: game?.liveStatus,
-    date: game?.date ? toEventDate(game.date) : undefined
+    date: toLiveStatusDate(game?.date) ?? undefined
   });
   if (reason) throw new LiveScorePublishingClosedError(reason);
 }
 
+// Legacy score writes set liveStartedAt even when the clock never ran.
+export function isLiveClockStarted(game: Record<string, any> | null | undefined): boolean {
+  return game?.liveClockRunning === true || normalizeClockMs(game?.liveClockMs ?? game?.gameClockMs) > 0;
+}
+
+export function gameAllowsLiveFlip(game: Record<string, any> | null | undefined, now: Date = new Date()): boolean {
+  return Boolean(game && !isFinalGame(game)
+    && toLiveStatusDate(game.date) && isLiveGameTimeWindowCurrent(game.date, now) && isLiveClockStarted(game));
+}
+
 function buildLiveTrackingGamePatch(game: Record<string, any> | null | undefined, _user: AuthUser, now: Date) {
-  const payload: Record<string, unknown> = {};
-  if (game?.liveStatus !== 'live') {
-    payload.liveStatus = 'live';
+  if (!game || !isLiveGameTimeWindowCurrent(game.date, now)) return {};
+  const storedLive = String(game?.liveStatus || '').trim().toLowerCase() === 'live';
+  if (storedLive) {
+    // Already live: only canonicalize a padded/cased stored status, without
+    // re-stamping liveStartedAt (#5321).
+    const payload: Record<string, unknown> = {};
+    if (game?.liveStatus !== 'live') {
+      payload.liveStatus = 'live';
+    }
+    if (game?.liveHasData !== true) {
+      payload.liveHasData = true;
+    }
+    return payload;
   }
+  if (!gameAllowsLiveFlip(game, now)) return {};
+  const payload: Record<string, unknown> = { liveStatus: 'live' };
   if (game?.liveHasData !== true) {
     payload.liveHasData = true;
   }
@@ -6879,21 +6914,80 @@ function buildLiveTrackingGamePatch(game: Record<string, any> | null | undefined
   return payload;
 }
 
+/**
+ * The live status a publish actually committed (#5321): 'live' when the game
+ * was already live or this publish flipped it, otherwise null so callers do
+ * not treat a deferred flip as a live game.
+ */
+function resolveCommittedLiveStatus(game: Record<string, any> | null | undefined, liveGamePatch: Record<string, unknown>, now: Date): { liveStatus: 'live' } | null {
+  if (!isLiveGameTimeWindowCurrent(game?.date, now)) return null;
+  if (liveGamePatch.liveStatus === 'live') return { liveStatus: 'live' };
+  if (String(game?.liveStatus || '').trim().toLowerCase() === 'live') return { liveStatus: 'live' };
+  return null;
+}
+
+// Only unambiguously premature stamps are safe to clear. Old games may need wrapup.
+export function isGameLiveStatusStuck(game: Record<string, any> | null | undefined, now: Date = new Date()): boolean {
+  if (!game || game.status !== 'scheduled' || String(game.liveStatus).trim().toLowerCase() !== 'live') return false;
+  if ((game.type !== undefined && game.type !== 'game') || game.isCancelled || game.cancelled || game.deleted || game.isDeleted
+    || game.trackingEngine === 'diamond-v2' || game.badgeScoreControl || isLiveClockStarted(game)) return false;
+  const start = toLiveStatusDate(game.date);
+  return Boolean(start && start.getTime() - now.getTime() > LIVE_STATUS_PRE_START_GRACE_MS);
+}
+
+export async function repairStuckLiveGameStatusForApp(teamId: string, gameId: string, game: Record<string, any> | null | undefined, user: AuthUser): Promise<boolean> {
+  if (!teamId || !gameId || !user?.uid || !game?.isTeamAdmin || !isGameLiveStatusStuck(game)) return false;
+  const session = capturePacketSession(user.uid);
+  const assertCurrent = () => assertPacketSession(session);
+  assertCurrent();
+  const path = `teams/${teamId}/games/${gameId}`;
+  const patch = { liveStatus: 'scheduled', liveStartedAt: null };
+  if (isNativeRuntime()) {
+    const snapshot = await nativeGetDocumentSnapshot(`teams/${encodeURIComponent(teamId)}/games/${encodeURIComponent(gameId)}`, assertCurrent);
+    assertCurrent();
+    if (!snapshot.updateTime || !isGameLiveStatusStuck(snapshot.document)) return false;
+    try {
+      await nativeCommitWrites([{
+        update: { name: getFirestoreDocumentName(path), fields: buildFirestoreFields(patch) },
+        updateMask: { fieldPaths: Object.keys(patch) },
+        currentDocument: { updateTime: snapshot.updateTime }
+      }], assertCurrent);
+      assertCurrent();
+      return true;
+    } catch (error) {
+      if (isNativeConflictError(error)) return false;
+      throw error;
+    }
+  }
+  return withTimeout(runTransaction(db, async (transaction: any) => {
+    assertCurrent();
+    const ref = doc(db, path);
+    const snapshot = await transaction.get(ref);
+    assertCurrent();
+    if (!snapshot.exists() || !isGameLiveStatusStuck(snapshot.data())) return false;
+    transaction.set(ref, patch, { merge: true });
+    return true;
+  }), 'Live status repair');
+}
+
 async function runNativeScoreUpdatePublish(
   teamId: string,
   gameId: string,
   score: GameScoreSnapshot,
   user: AuthUser,
   previousScore?: Partial<GameScoreSnapshot> | null,
-  createdAt = new Date()
+  createdAt = new Date(),
+  assertCurrent?: () => void
 ) {
   const gamePath = `teams/${encodeURIComponent(teamId)}/games/${encodeURIComponent(gameId)}`;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      const snapshot = await nativeGetDocumentSnapshot(gamePath);
+      const snapshot = await nativeGetDocumentSnapshot(gamePath, assertCurrent);
+      assertCurrent?.();
       const currentGame = (snapshot.document || {}) as Record<string, unknown>;
       assertGameAllowsLivePublishing(currentGame);
-      const liveGamePatch = buildLiveTrackingGamePatch(currentGame, user, createdAt);
+      const lifecycleNow = new Date();
+      const liveGamePatch = buildLiveTrackingGamePatch(currentGame, user, lifecycleNow);
       const payload = {
         eventId: createAppLiveEventId(),
         type: 'score_update',
@@ -6934,7 +7028,8 @@ async function runNativeScoreUpdatePublish(
           },
           currentDocument: { exists: false }
         }
-      ]);
+      ], assertCurrent);
+      assertCurrent?.();
       updateLocalLiveGameSnapshot(teamId, gameId, (local) => ({
         ...local,
         homeScore: payload.homeScore,
@@ -6943,7 +7038,7 @@ async function runNativeScoreUpdatePublish(
       invalidateParentScheduleCaches(user, { teamId, id: gameId });
       return {
         ...payload,
-        committedLifecycle: { liveStatus: 'live' as const }
+        committedLifecycle: resolveCommittedLiveStatus(currentGame, liveGamePatch, lifecycleNow)
       };
     } catch (error) {
       if (isNativeConflictError(error) && attempt < 2) continue;
@@ -7008,7 +7103,7 @@ async function flushPendingLivePublishQueue() {
   return livePublishQueueFlushPromise;
 }
 
-export async function publishLiveScoreUpdateEvent(teamId: string, gameId: string, score: GameScoreSnapshot, user: AuthUser, previousScore?: Partial<GameScoreSnapshot> | null) {
+export async function publishLiveScoreUpdateEvent(teamId: string, gameId: string, score: GameScoreSnapshot, user: AuthUser, previousScore?: Partial<GameScoreSnapshot> | null, assertCurrent?: () => void) {
   if (!teamId || !gameId) {
     throw new Error('A scheduled game is required before posting live play-by-play.');
   }
@@ -7016,26 +7111,32 @@ export async function publishLiveScoreUpdateEvent(teamId: string, gameId: string
     throw new Error('Sign in before posting live play-by-play.');
   }
 
+  assertCurrent?.();
   ensureLivePublishQueueFlushListener();
   const lockKey = `score-update:${teamId}:${gameId}`;
   return withLivePublishLock(lockKey, async () => {
+    assertCurrent?.();
     if (isNativeRuntime()) {
       await flushPendingLivePublishQueue().catch(() => undefined);
     }
 
+    assertCurrent?.();
     const createdAt = new Date();
     try {
       if (isNativeRuntime()) {
-        return await runNativeScoreUpdatePublish(teamId, gameId, score, user, previousScore, createdAt);
+        return await runNativeScoreUpdatePublish(teamId, gameId, score, user, previousScore, createdAt, assertCurrent);
       }
 
       const gamePath = `teams/${teamId}/games/${gameId}`;
-      const payload = await withTimeout(runTransaction(db, async (transaction: any) => {
+      const { payload, committedLifecycle } = await withTimeout(runTransaction(db, async (transaction: any) => {
+        assertCurrent?.();
         const gameRef = doc(db, gamePath);
         const gameSnap = await transaction.get(gameRef);
+        assertCurrent?.();
         const gameData = (gameSnap.exists?.() ? gameSnap.data() || {} : {}) as Record<string, unknown>;
         assertGameAllowsLivePublishing(gameData);
-        const liveGamePatch = buildLiveTrackingGamePatch(gameData, user, createdAt);
+        const lifecycleNow = new Date();
+        const liveGamePatch = buildLiveTrackingGamePatch(gameData, user, lifecycleNow);
         const nextPayload = {
           eventId: createAppLiveEventId(),
           type: 'score_update',
@@ -7058,8 +7159,9 @@ export async function publishLiveScoreUpdateEvent(teamId: string, gameId: string
           ...liveGamePatch
         }, { merge: true });
         transaction.set(doc(db, `${gamePath}/liveEvents/${nextPayload.eventId}`), nextPayload);
-        return nextPayload;
-      }) as Promise<LiveScoreEventPayload>, 'Live score event');
+        return { payload: nextPayload, committedLifecycle: resolveCommittedLiveStatus(gameData, liveGamePatch, lifecycleNow) };
+      }) as Promise<{ payload: LiveScoreEventPayload; committedLifecycle: { liveStatus: 'live' } | null }>, 'Live score event');
+      assertCurrent?.();
       updateLocalLiveGameSnapshot(teamId, gameId, (local) => ({
         ...local,
         homeScore: payload.homeScore,
@@ -7068,9 +7170,10 @@ export async function publishLiveScoreUpdateEvent(teamId: string, gameId: string
       invalidateParentScheduleCaches(user, { teamId, id: gameId });
       return {
         ...payload,
-        committedLifecycle: { liveStatus: 'live' as const }
+        committedLifecycle
       };
     } catch (error) {
+      assertCurrent?.();
       if (error instanceof LiveScorePublishingClosedError || !isNativeRuntime()) throw error;
       logScheduleWarning('Queueing native live score event publish.', 'live-score-publish-queue', error, { fallback: 'queue', teamId, gameId });
       if (!isNativeOfflineError(error)) throw error;
@@ -7346,7 +7449,8 @@ async function runNativePlayerGameStatWrite(
       const existingStats = readLiveStats(statsDoc, gameDoc);
       const playerStatTotal = normalizeGameScoreValue(existingStats[statKey]) + value;
       existingStats[statKey] = playerStatTotal;
-      const liveGamePatch = buildLiveTrackingGamePatch(gameDoc, user, scoreUpdatedAt);
+      const lifecycleNow = new Date();
+      const liveGamePatch = buildLiveTrackingGamePatch(gameDoc, user, lifecycleNow);
       const liveEventId = createAppLiveEventId();
       const trackerEventId = createAppLiveEventId();
       const liveEvent = buildPlayerGameStatLiveEvent({ playerId, playerName, playerNumber, statKey, value, homeScore, awayScore, user, game: gameDoc, eventId: liveEventId });
@@ -7458,7 +7562,7 @@ async function runNativePlayerGameStatWrite(
           eventId: liveEventId,
           createdAt: scoreUpdatedAt
         },
-        committedLifecycle: { liveStatus: 'live' }
+        committedLifecycle: resolveCommittedLiveStatus(gameDoc, liveGamePatch, lifecycleNow)
       };
     } catch (error) {
       if (isNativeConflictError(error) && attempt < 2) continue;
@@ -7571,7 +7675,7 @@ export async function recordPlayerGameStat(teamId: string, gameId: string, playe
         trackerEventId,
         liveEventId,
         liveEvent,
-        committedLifecycle: { liveStatus: 'live' }
+        committedLifecycle: resolveCommittedLiveStatus(gameData, liveGamePatch, scoreUpdatedAt)
       };
     }) as Promise<PlayerGameStatResult>, 'Player game stat');
 

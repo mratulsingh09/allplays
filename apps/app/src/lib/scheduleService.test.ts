@@ -267,7 +267,7 @@ import { getCachedAppData, invalidateCachedAppData, loadCachedAppData } from './
 import { mapScheduleEventDocument, mapScheduleEventRecord } from './firestore/mappers';
 import { loadManagedTeamsFromNativeCallable, loadProfileDocument } from './profileService';
 import { getScheduleTournamentInfo } from './scheduleLogic';
-import { adjustGameScore, buildPlayerScoringLiveEvent, buildSingleGameTournamentLegacySchedulePayload, cancelScheduledGameForApp, claimOfficialAssignmentItem, completeGameWrapupForApp, createScheduledGameForApp, createScheduledPracticeForApp, createScheduledTournamentBlockForApp, createStaffRsvpAvailabilityLoader, deleteScheduledGameForApp, deleteScheduledPracticeForApp, deleteScheduledPracticeSeriesForApp, removeScheduledPracticeDateForApp, enableRsvpForImportedCalendarEvent, flushPendingLivePublishOperations, hydrateParentScheduleDetails, hydrateParentScheduleEventOptionalDetails, hydrateParentScheduleRsvps, linkGameYouTubeReplayForApp, loadAutoFilledLineupDraftPreviewForApp, loadGameDayLiveEventsForApp, loadHomeScoringPlayers, loadOfficialAssignments, loadOfficialAssignmentsAccess, loadParentPlayerSchedule, loadParentSchedule, loadTeamUpcomingCount, loadParentScheduleAssignments, loadParentScheduleChildren, loadParentScheduleEventDetail, loadParentScheduleRideOffers, loadParentScheduleScope, loadScheduledPracticeSeriesForEdit, loadStaffPracticeAttendance, loadStaffScheduleRsvpBreakdown, publishLiveScoreUpdateEvent, recordPlayerGameStat, recordPlayerScoringStat, releaseParentScheduleAssignmentClaim, removeGameReplayForApp, resolveCachedParentScheduleEvents, resolveLiveGameClockSnapshot, resolveParentGameRoute, respondToOfficialAssignmentItem, revertScheduledPracticeOccurrenceForApp, saveScheduledGameLineupDraftForApp, saveStaffPracticeAttendance, submitParentScheduleRsvp, submitParentScheduleRsvpForChildren, submitStaffScheduleRsvpOverride, TournamentBlockPartialSaveError, undoRecordedPlayerGameStat, updateGameScore, updateLiveGameClockState, updateScheduledGameForApp, updateScheduledPracticeForApp } from './scheduleService';
+import { adjustGameScore, buildPlayerScoringLiveEvent, buildSingleGameTournamentLegacySchedulePayload, cancelScheduledGameForApp, claimOfficialAssignmentItem, completeGameWrapupForApp, createScheduledGameForApp, createScheduledPracticeForApp, createScheduledTournamentBlockForApp, createStaffRsvpAvailabilityLoader, deleteScheduledGameForApp, deleteScheduledPracticeForApp, deleteScheduledPracticeSeriesForApp, removeScheduledPracticeDateForApp, enableRsvpForImportedCalendarEvent, flushPendingLivePublishOperations, hydrateParentScheduleDetails, hydrateParentScheduleEventOptionalDetails, hydrateParentScheduleRsvps, linkGameYouTubeReplayForApp, loadAutoFilledLineupDraftPreviewForApp, loadGameDayLiveEventsForApp, loadHomeScoringPlayers, loadOfficialAssignments, loadOfficialAssignmentsAccess, loadParentPlayerSchedule, loadParentSchedule, loadTeamUpcomingCount, loadParentScheduleAssignments, loadParentScheduleChildren, loadParentScheduleEventDetail, loadParentScheduleRideOffers, loadParentScheduleScope, loadScheduledPracticeSeriesForEdit, loadStaffPracticeAttendance, loadStaffScheduleRsvpBreakdown, publishLiveScoreUpdateEvent, recordPlayerGameStat, recordPlayerScoringStat, releaseParentScheduleAssignmentClaim, removeGameReplayForApp, repairStuckLiveGameStatusForApp, resolveCachedParentScheduleEvents, resolveLiveGameClockSnapshot, resolveParentGameRoute, respondToOfficialAssignmentItem, revertScheduledPracticeOccurrenceForApp, saveScheduledGameLineupDraftForApp, saveStaffPracticeAttendance, submitParentScheduleRsvp, submitParentScheduleRsvpForChildren, submitStaffScheduleRsvpOverride, TournamentBlockPartialSaveError, undoRecordedPlayerGameStat, updateGameScore, updateLiveGameClockState, updateScheduledGameForApp, updateScheduledPracticeForApp } from './scheduleService';
 
 function playerSnapshot(id: string, data: Record<string, unknown> | null) {
   return {
@@ -4467,7 +4467,7 @@ describe('live game clock state', () => {
       liveClockMs: 135432,
       liveClockRunning: true,
       liveClockPeriod: 'Q2',
-      currentGame: { liveStatus: 'scheduled' }
+      currentGame: { date: new Date(), liveStatus: 'scheduled' }
     }, { uid: 'coach-1', email: 'coach@example.com' } as any);
 
     expect(updateGame).toHaveBeenCalledWith('team-1', 'game-1', expect.objectContaining({
@@ -4533,7 +4533,7 @@ describe('live score publishing', () => {
     mocks.transactionGet.mockReset();
     mocks.transactionGet.mockResolvedValue({
       exists: () => true,
-      data: () => ({ id: 'game-1', status: 'scheduled', liveStatus: 'scheduled', liveHasData: false, period: 'Q2', liveClockMs: 321000 })
+      data: () => ({ date: new Date(), id: 'game-1', status: 'scheduled', liveStatus: 'scheduled', liveHasData: false, period: 'Q2', liveClockMs: 321000 })
     });
   });
 
@@ -4569,6 +4569,28 @@ describe('live score publishing', () => {
       gameClockMs: 321000,
       committedLifecycle: { liveStatus: 'live' }
     });
+  });
+
+  it('does not write play-by-play when the session changes during the transaction read', async () => {
+    let generation = 1;
+    const guard = (expected: number) => () => {
+      if (generation !== expected) throw new Error('Session changed');
+    };
+    const game = { exists: () => true, data: () => ({ status: 'scheduled', date: new Date() }) };
+    mocks.transactionGet.mockImplementationOnce(async () => {
+      generation += 1;
+      return game;
+    }).mockResolvedValueOnce(game);
+
+    await expect(publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 12, awayScore: 8 }, user, null, guard(1)))
+      .rejects.toThrow('Session changed');
+    expect(mocks.transactionSet).not.toHaveBeenCalled();
+    expect(invalidateCachedAppData).not.toHaveBeenCalled();
+
+    await publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 13, awayScore: 8 }, user, null, guard(2));
+    expect(mocks.transactionSet.mock.calls.filter(([ref]) => ref.path.includes('/liveEvents/'))).toEqual([
+      [expect.anything(), expect.objectContaining({ homeScore: 13, awayScore: 8 })]
+    ]);
   });
 
   it('invalidates the schedule caches after publishing a score so lists show the new score (#5326)', async () => {
@@ -4677,12 +4699,12 @@ describe('live score publishing', () => {
     vi.setSystemTime(new Date('2026-06-10T18:00:00.000Z'));
     mocks.transactionGet.mockReset().mockResolvedValueOnce({
       exists: () => true,
-      data: () => ({ date, status: 'scheduled' })
+      data: () => ({ date, status: 'scheduled', liveClockRunning: true })
     });
     try {
       const publish = publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 5, awayScore: 3 }, user);
       if (eligible) {
-        await expect(publish).resolves.toMatchObject({ committedLifecycle: { liveStatus: 'live' } });
+        await expect(publish).resolves.toMatchObject({ committedLifecycle: date && date !== 'not a date' ? { liveStatus: 'live' } : null });
         expect(mocks.transactionSet).toHaveBeenCalledTimes(2);
       } else {
         await expect(publish).rejects.toThrow(LiveScorePublishingClosedError);
@@ -4711,11 +4733,162 @@ describe('live score publishing', () => {
   });
 });
 
+describe('live status flip gate (#5321)', () => {
+  const user = { uid: 'coach-1', displayName: 'Coach', email: 'coach@example.com', roles: [] } as any;
+  const now = new Date('2026-06-12T16:00:00.000Z');
+
+  function mockGameDoc(game: Record<string, unknown>) {
+    mocks.transactionGet.mockReset();
+    mocks.transactionGet.mockResolvedValue({
+      exists: () => true,
+      data: () => game
+    });
+  }
+
+  function getGameDocWrite() {
+    const call = mocks.transactionSet.mock.calls.find(([ref]: any[]) => ref?.path === 'teams/team-1/games/game-1');
+    return call?.[1] as Record<string, unknown> | undefined;
+  }
+
+  beforeEach(() => {
+    packetIO.auth.currentUser = { uid: user.uid };
+    (globalThis as any).window = { location: { protocol: 'https:' }, setTimeout, clearTimeout } as any;
+    vi.clearAllMocks();
+    capacitorCoreMock.isNativePlatform.mockReturnValue(false);
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('persists a score for a future game without stamping it live when the clock never started', async () => {
+    mockGameDoc({
+      id: 'game-1', status: 'scheduled', liveStatus: 'scheduled', liveHasData: false, period: 'Q1',
+      date: new Date('2026-06-13T18:30:00.000Z')
+    });
+
+    const result = await publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 3, awayScore: 0 }, user);
+
+    const write = getGameDocWrite();
+    expect(write).toMatchObject({ homeScore: 3, awayScore: 0 });
+    expect(write).not.toHaveProperty('liveStatus');
+    expect(write).not.toHaveProperty('liveStartedAt');
+    expect(result.committedLifecycle).toBeNull();
+    expect(mocks.transactionSet).toHaveBeenCalledWith(
+      expect.objectContaining({ path: expect.stringContaining('liveEvents/') }),
+      expect.objectContaining({ homeScore: 3, awayScore: 0 })
+    );
+  });
+
+  it('does not flip a future game live even when its clock was started early', async () => {
+    mockGameDoc({
+      id: 'game-1', status: 'scheduled', liveStatus: 'scheduled', liveHasData: false, period: 'Q1',
+      date: new Date('2026-06-13T18:30:00.000Z'), liveClockMs: 321000, liveClockRunning: false
+    });
+
+    const result = await publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 3, awayScore: 0 }, user);
+
+    expect(getGameDocWrite()).not.toHaveProperty('liveStatus');
+    expect(result.committedLifecycle).toBeNull();
+  });
+
+  it('flips a game live once it is inside the pre-start grace window and the clock started', async () => {
+    mockGameDoc({
+      id: 'game-1', status: 'scheduled', liveStatus: 'scheduled', liveHasData: false, period: 'Q1',
+      date: new Date('2026-06-12T16:30:00.000Z'), liveClockMs: 120000, liveClockRunning: true
+    });
+
+    const result = await publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 3, awayScore: 0 }, user);
+
+    expect(getGameDocWrite()).toMatchObject({ liveStatus: 'live', liveHasData: true, liveStartedAt: expect.any(Date) });
+    expect(result.committedLifecycle).toEqual({ liveStatus: 'live' });
+  });
+
+  it('persists a score inside the grace window without the live stamp when the clock never started', async () => {
+    mockGameDoc({
+      id: 'game-1', status: 'scheduled', liveStatus: 'scheduled', liveHasData: false, period: 'Q1',
+      date: new Date('2026-06-12T16:30:00.000Z')
+    });
+
+    const result = await publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 3, awayScore: 0 }, user);
+
+    expect(getGameDocWrite()).not.toHaveProperty('liveStatus');
+    expect(result.committedLifecycle).toBeNull();
+  });
+
+  it('persists a clock start for a future game without stamping it live', async () => {
+    vi.mocked(updateGame).mockResolvedValue(undefined as any);
+
+    const payload = await updateLiveGameClockState('team-1', 'game-1', {
+      liveClockMs: 0,
+      liveClockRunning: true,
+      liveClockPeriod: 'Q1',
+      currentGame: { liveStatus: 'scheduled', date: new Date('2026-06-13T18:30:00.000Z') }
+    }, user);
+
+    expect(payload).toMatchObject({ liveClockMs: 0, liveClockRunning: true, liveClockPeriod: 'Q1' });
+    expect(payload).not.toHaveProperty('liveStatus');
+    expect(vi.mocked(updateGame)).toHaveBeenCalledWith('team-1', 'game-1', expect.not.objectContaining({ liveStatus: 'live' }));
+  });
+
+  it('flips a game live when the clock is started inside the pre-start grace window', async () => {
+    vi.mocked(updateGame).mockResolvedValue(undefined as any);
+
+    const payload = await updateLiveGameClockState('team-1', 'game-1', {
+      liveClockMs: 0,
+      liveClockRunning: true,
+      liveClockPeriod: 'Q1',
+      currentGame: { liveStatus: 'scheduled', date: new Date('2026-06-12T16:30:00.000Z') }
+    }, user);
+
+    expect(payload).toMatchObject({ liveStatus: 'live', liveHasData: true, liveStartedAt: expect.any(Date) });
+  });
+
+  const early = { status: 'scheduled', liveStatus: 'live', isTeamAdmin: true, date: new Date('2026-06-13T18:30:00Z'), liveStartedAt: now };
+
+  it('repairs a future game stuck live back to scheduled', async () => {
+    mockGameDoc(early);
+    expect(await repairStuckLiveGameStatusForApp('team-1', 'game-1', early, user)).toBe(true);
+    expect(getGameDocWrite()).toEqual({ liveStatus: 'scheduled', liveStartedAt: null });
+  });
+
+  it.each([{ liveClockRunning: true }, { gameClockMs: 300000 }, { date: now }, { status: 'final' },
+    { badgeScoreControl: true }, { trackingEngine: 'diamond-v2' }, { deleted: true }])('skips changed games: %o', async (change) => {
+    mockGameDoc({ ...early, ...change });
+    expect(await repairStuckLiveGameStatusForApp('team-1', 'game-1', early, user)).toBe(false);
+    expect(getGameDocWrite()).toBeUndefined();
+  });
+
+  it('does not repair if the account changes while reading the game', async () => {
+    mocks.transactionGet.mockReset().mockImplementationOnce(async () => {
+      packetIO.epoch++;
+      return { exists: () => true, data: () => early };
+    });
+    await expect(repairStuckLiveGameStatusForApp('team-1', 'game-1', early, user))
+      .rejects.toThrow('Packet session changed');
+    expect(getGameDocWrite()).toBeUndefined();
+  });
+
+  it('does not repair as a delegated scorer', async () => {
+    expect(await repairStuckLiveGameStatusForApp('team-1', 'game-1', { ...early, isTeamAdmin: false }, user)).toBe(false);
+    expect(mocks.transactionGet).not.toHaveBeenCalled();
+  });
+
+  it('does not return a premature live stamp as committed', async () => {
+    mockGameDoc(early);
+    const result = await publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 3, awayScore: 0 }, user);
+    expect(result.committedLifecycle).toBeNull();
+  });
+});
+
 describe('native live publishing fallbacks', () => {
   const user = { uid: 'coach-1', displayName: '', email: 'coach@example.com', roles: [] };
   let localStorageState: Record<string, string>;
 
   beforeEach(() => {
+    packetIO.auth.currentUser = { uid: user.uid };
     vi.clearAllMocks();
     localStorageState = {};
     (globalThis as any).window = {
@@ -4734,6 +4907,25 @@ describe('native live publishing fallbacks', () => {
     } as any;
     (globalThis as any).fetch = vi.fn();
     vi.mocked(getNativeAuthIdToken).mockResolvedValue('native-token' as any);
+  });
+
+  it('conditions native repair on the fresh game revision', async () => {
+    const date = new Date(Date.now() + 86400000);
+    const updateTime = new Date().toISOString();
+    vi.mocked(globalThis.fetch)
+      .mockResolvedValueOnce({ ok: true, json: async () => ({
+        name: 'projects/allplays-test/databases/(default)/documents/teams/team-1/games/game-1', updateTime, fields: {
+          status: { stringValue: 'scheduled' }, liveStatus: { stringValue: 'live' },
+          date: { timestampValue: date.toISOString() }
+        }
+      }) } as any)
+      .mockResolvedValueOnce({ ok: true, json: async () => ({}) } as any);
+    expect(await repairStuckLiveGameStatusForApp('team-1', 'game-1', {
+      status: 'scheduled', liveStatus: 'live', date, isTeamAdmin: true
+    }, user as any)).toBe(true);
+    expect(JSON.parse(String(vi.mocked(globalThis.fetch).mock.calls[1][1]?.body)).writes[0]).toMatchObject({
+      currentDocument: { updateTime }, updateMask: { fieldPaths: ['liveStatus', 'liveStartedAt'] }
+    });
   });
 
   it.each([
@@ -4769,6 +4961,30 @@ describe('native live publishing fallbacks', () => {
       .rejects.toMatchObject({ message: expect.stringContaining('Permission denied.'), status: 403 });
     expect(globalThis.fetch).toHaveBeenCalledTimes(1);
     expect(localStorageState['allplays.pendingLivePublishQueue.v1']).toBeUndefined();
+  });
+
+  it.each(['read succeeds', 'read fails'])('does not commit or queue native play-by-play for a retired session (%s)', async (outcome) => {
+    let current = true;
+    const assertCurrent = () => {
+      if (!current) throw new Error('Session changed');
+    };
+    vi.mocked(globalThis.fetch).mockImplementationOnce(async () => {
+      current = false;
+      if (outcome === 'read fails') throw new Error('Failed to fetch');
+      return {
+        ok: true, json: async () => ({
+          name: 'projects/allplays-test/databases/(default)/documents/teams/team-1/games/game-1',
+          updateTime: '2026-06-19T16:00:00.000Z',
+          fields: { status: { stringValue: 'scheduled' } }
+        })
+      } as Response;
+    });
+
+    await expect(publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 12, awayScore: 8 }, user, null, assertCurrent))
+      .rejects.toThrow('Session changed');
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(localStorageState['allplays.pendingLivePublishQueue.v1']).toBeUndefined();
+    expect(invalidateCachedAppData).not.toHaveBeenCalled();
   });
 
   it('publishes native live score updates from mapped Firestore documents', async () => {
@@ -4850,6 +5066,7 @@ describe('native live publishing fallbacks', () => {
             homeScore: { integerValue: '10' },
             awayScore: { integerValue: '8' },
             period: { stringValue: 'Q3' },
+            date: { timestampValue: new Date().toISOString() },
             liveClockMs: { integerValue: '245000' }
           }
         })
@@ -4940,6 +5157,7 @@ describe('native live publishing fallbacks', () => {
             homeScore: { integerValue: '10' },
             awayScore: { integerValue: '8' },
             period: { stringValue: 'Q3' },
+            date: { timestampValue: new Date().toISOString() },
             liveClockMs: { integerValue: '245000' }
           }
         })
@@ -5031,6 +5249,36 @@ describe('native live publishing fallbacks', () => {
     expect(localStorageState['allplays.pendingLivePublishQueue.v1']).toContain('score_update');
   });
 
+  it('rechecks the live window on native queue replay without changing the event time', async () => {
+    const now = new Date();
+    const queuedAt = new Date(now.getTime() - 2 * 60 * 60 * 1000).toISOString();
+    localStorageState['allplays.pendingLivePublishQueue.v1'] = JSON.stringify([{
+      id: 'pending-score-1', kind: 'score_update', teamId: 'team-1', gameId: 'game-1',
+      score: { homeScore: 3, awayScore: 0 }, user, createdAt: queuedAt
+    }]);
+    vi.mocked(globalThis.fetch)
+      .mockReset()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({
+        name: 'projects/allplays-test/databases/(default)/documents/teams/team-1/games/game-1',
+        updateTime: now.toISOString(),
+        fields: {
+          status: { stringValue: 'scheduled' },
+          date: { timestampValue: now.toISOString() },
+          liveClockRunning: { booleanValue: true }
+        }
+      }) } as any)
+      .mockResolvedValueOnce({ ok: true, json: async () => ({}) } as any)
+      .mockRejectedValue(new Error('offline'));
+
+    await publishLiveScoreUpdateEvent('team-1', 'game-2', { homeScore: 1, awayScore: 0 }, user as any);
+
+    const commit = vi.mocked(globalThis.fetch).mock.calls.find(([url]) => String(url).includes(':commit'));
+    const writes = JSON.parse(String(commit?.[1]?.body)).writes;
+    expect(writes[0].update.fields.liveStatus).toEqual({ stringValue: 'live' });
+    expect(writes[1].update.fields.createdAt).toEqual({ timestampValue: queuedAt });
+    expect(localStorageState['allplays.pendingLivePublishQueue.v1']).not.toContain('pending-score-1');
+  });
+
   it.each(['scheduled', 'completed'])('replays a queued native score only while its game is open (%s)', async (status) => {
     vi.mocked(globalThis.fetch).mockRejectedValueOnce(new Error('offline'));
     const queued = await publishLiveScoreUpdateEvent('team-1', 'queued-game', { homeScore: 4, awayScore: 2 }, user);
@@ -5119,7 +5367,7 @@ describe('player-attributed live scoring', () => {
     (globalThis as any).window = { location: { protocol: 'https:' }, setTimeout, clearTimeout } as any;
     vi.clearAllMocks();
     mocks.transactionGet
-      .mockResolvedValueOnce({ exists: () => true, data: () => ({ homeScore: 10, awayScore: 8, period: 'Q3', liveClockMs: 245000, statTrackerConfigId: 'public' }) })
+      .mockResolvedValueOnce({ exists: () => true, data: () => ({ date: new Date(), homeScore: 10, awayScore: 8, period: 'Q3', liveClockMs: 245000, statTrackerConfigId: 'public' }) })
       .mockResolvedValueOnce({ exists: () => true, data: () => ({ stats: { pts: 4, reb: 1 } }) })
       .mockResolvedValueOnce({ exists: () => true, data: () => ({ statDefinitions: [] }) });
   });

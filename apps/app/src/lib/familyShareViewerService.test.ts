@@ -429,6 +429,7 @@ describe('familyShareViewerService', () => {
       hasReplayVideo: false
     }))).toMatchObject({ kind: 'replay', label: 'Watch Replay' });
     expect(resolveFamilyShareWatchCta(buildFamilyEvent({
+      date: new Date(),
       status: 'scheduled',
       liveStatus: 'live',
       hasReplayVideo: false
@@ -447,6 +448,7 @@ describe('familyShareViewerService', () => {
   });
 
   it.each([
+    ['premature live stamp', { status: 'scheduled', liveStatus: 'live', date: new Date(Date.now() + 86400000) }],
     ['missing replay evidence', { hasReplayVideo: false }],
     ['private public projection', { canOpenPublicViewer: false }],
     ['completed report while still live', { liveStatus: 'live' }],

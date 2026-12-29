@@ -1646,7 +1646,12 @@ describe('loadParentPlayerDetail custom roster fields', () => {
     });
   });
 
-  it.each([60, -30])('keeps a live game scheduled %i minutes from now in reports but out of incentives (#5319)', async (offset) => {
+  it.each([
+    { offset: 60, showLive: true },
+    { offset: -30, showLive: true },
+    { offset: -73 * 60, showLive: false },
+    { offset: -30, showLive: false, liveStatus: 'scheduled' }
+  ])('excludes unfinished games ($offset minutes from now, showLive=$showLive) from incentives (#5319)', async ({ offset, showLive, liveStatus = 'live' }) => {
     const now = Date.now();
     const liveGame = {
       eventKey: 'team-1-live-game-1-player-1',
@@ -1663,7 +1668,8 @@ describe('loadParentPlayerDetail custom roster fields', () => {
       isDbGame: true,
       isCancelled: false,
       status: 'scheduled',
-      liveStatus: 'live',
+      liveStatus,
+      rawReplayLifecycle: { type: 'game', status: 'scheduled', liveStatus },
       homeScore: 3,
       awayScore: 0,
       assignments: [],
@@ -1674,18 +1680,22 @@ describe('loadParentPlayerDetail custom roster fields', () => {
       eventKey: 'team-1-future-game-1-player-1',
       id: 'future-game-1',
       date: new Date(now + 2 * 60 * 60 * 1000),
-      liveStatus: 'scheduled',
       homeScore: null,
       awayScore: null
     };
-    const priorGames = Array.from({ length: 6 }, (_, index) => ({
-      ...liveGame,
-      eventKey: `team-1-prior-${index}-player-1`,
-      id: `prior-${index}`,
-      date: new Date(now - (index + 1) * 24 * 60 * 60 * 1000),
-      status: 'completed',
-      liveStatus: 'completed'
-    }));
+    const priorGames = Array.from({ length: 6 }, (_, index) => {
+      const status = index === 0 ? undefined : 'completed';
+      const liveStatus = index === 0 ? undefined : index === 1 ? 'scheduled' : 'completed';
+      return {
+        ...liveGame,
+        eventKey: `team-1-prior-${index}-player-1`,
+        id: `prior-${index}`,
+        date: new Date(Math.min(now, liveGame.date.getTime()) - (index + 1) * 24 * 60 * 60 * 1000),
+        status,
+        liveStatus,
+        rawReplayLifecycle: { type: 'game', status, liveStatus }
+      };
+    });
     const schedule = {
       children: [{ teamId: 'team-1', teamName: 'Comets', playerId: 'player-1', playerName: 'Sam Player' }],
       events: [futureGame, liveGame, ...priorGames]
@@ -1697,7 +1707,10 @@ describe('loadParentPlayerDetail custom roster fields', () => {
     } as any;
     scheduleServiceMocks.loadParentPlayerSchedule.mockResolvedValueOnce(schedule).mockResolvedValueOnce({
       ...schedule,
-      events: [futureGame, { ...liveGame, status: 'completed', liveStatus: 'completed' }, ...priorGames]
+      events: [futureGame, {
+        ...liveGame, status: 'completed', liveStatus: 'completed',
+        rawReplayLifecycle: { type: 'game', status: 'completed', liveStatus: 'completed' }
+      }, ...priorGames]
     });
     let liveGameReads = 0;
     await legacyPlayerDbMocks.getAggregatedStatsForPlayer.withImplementation(
@@ -1708,7 +1721,7 @@ describe('loadParentPlayerDetail custom roster fields', () => {
           async () => {
             const liveDetail = await loadParentPlayerDetail(user, 'team-1', 'player-1');
             expect(liveDetail.statRows.map((row) => row.event.id)).toEqual([liveGame.id, ...priorGames.slice(0, 5).map(({ id }) => id)]);
-            expect(liveDetail.statRows[0]).toMatchObject({ isLive: true, stats: { pts: 2 } });
+            expect(liveDetail.statRows[0]).toMatchObject({ isLive: showLive, stats: { pts: 2 } });
             expect(liveDetail.incentives.seasonGameEarnings.map((earning) => earning.event.id)).toEqual(priorGames.map(({ id }) => id));
             expect(liveDetail.incentives.unpaidCents).toBe(600);
 

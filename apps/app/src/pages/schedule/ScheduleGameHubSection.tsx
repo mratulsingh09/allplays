@@ -4,8 +4,10 @@ import { ChevronDown, ClipboardCheck, ExternalLink, FileText, Radio, RefreshCw, 
 import {
   cancelPracticeOccurrenceForApp,
   cancelScheduledGameForApp,
+  isGameLiveStatusStuck,
   loadScheduleStatTrackerConfigsForApp,
   loadScheduledPracticeSeriesForEdit,
+  repairStuckLiveGameStatusForApp,
   updateScheduledGameForApp,
   updateScheduledPracticeForApp,
   revertScheduledPracticeOccurrenceForApp,
@@ -30,6 +32,7 @@ import {
   type ParentPracticePacketChild,
   type ScheduleHomeScoringPlayer,
 } from '../../lib/scheduleService';
+import { assertPacketSession, capturePacketSession } from '../../lib/authService';
 import { getLiveScoreBlockReason, isFinalGame, LiveScorePublishingClosedError } from '../../lib/liveScoreEligibility';
 import type { PlayerGameStatResult, LineupDraftPreviewResult } from '../../lib/scheduleGameDayService';
 import { openPublicUrl, sharePublicUrl } from '../../lib/publicActions';
@@ -58,6 +61,7 @@ import {
   getScheduleLocationLabel,
   getScheduleTitle,
   getLiveClockViewModel,
+  isScheduleEventLiveNow,
   type ParentScheduleEvent,
   type PracticePacketCompletion,
 } from '../../lib/scheduleLogic';
@@ -1355,6 +1359,20 @@ export function ScheduleGameHubSection({ auth, event, childEvents, requestedPane
   const canCancelGame = Boolean(
     !isPractice && event.isDbGame && !event.isCancelled && event.canUpdateScore && (!isDiamondOwned || event.isTeamAdmin) && auth.user
   );
+  const repairedStuckLiveStatusRef = useRef<string | null>(null);
+  useEffect(() => {
+    // Repair path (#5321): a game stamped live by an early score/stat write
+    // shows as live before it starts. When a team admin opens the hub,
+    // reset it to scheduled once and refresh; the display guard already
+    // hides the false live label everywhere else.
+    if (!auth.user || !canUpdateScore || !event.isTeamAdmin || !event.isDbGame || isPractice) return;
+    if (repairedStuckLiveStatusRef.current === event.eventKey) return;
+    if (!isGameLiveStatusStuck(event as Record<string, any>)) return;
+    repairedStuckLiveStatusRef.current = event.eventKey;
+    void repairStuckLiveGameStatusForApp(event.teamId, event.id, event as Record<string, any>, auth.user)
+      .then((repaired) => { if (repaired) void onEventRefresh(); })
+      .catch((error) => logger.warn('Unable to repair stuck live game status.', { error }));
+  }, [auth.user, canUpdateScore, event, isPractice, onEventRefresh]);
   const isRecurringPracticeOccurrence = Boolean(isPractice && event.id.includes('__'));
   const canCancelPracticeOccurrence = Boolean(isRecurringPracticeOccurrence && event.isDbGame && !event.isCancelled && event.isTeamAdmin && auth.user);
   const canPublishLineup = Boolean(!isPractice && event.isDbGame && event.isTeamStaff && isLegacyOwned);
@@ -1595,6 +1613,7 @@ export function ScheduleGameHubSection({ auth, event, childEvents, requestedPane
           ) : null}
           {canUseLegacyScoring ? (
             <LiveScoreEditor
+              key={JSON.stringify([auth.user?.uid, event.teamId, event.id])}
               auth={auth}
               event={event}
               homePlayers={homeScoringPlayers}
@@ -3269,8 +3288,7 @@ function LiveGameClockPanel({ auth, event, onLiveClockUpdated }: { auth: AuthSta
   const activePeriod = periods[activePeriodIndex] || clockState.period;
   const hasNextPeriod = activePeriodIndex < periods.length - 1;
   const liveClockView = getLiveClockViewModel({
-    type: event.type,
-    liveStatus: event.liveStatus,
+    ...event,
     liveClockMs: clockState.persistedClockMs,
     liveClockRunning: clockState.running,
     liveClockPeriod: activePeriod,
@@ -3406,6 +3424,11 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
   const pendingLocalSaveRef = useRef<ScoreSnapshot | null>(null);
   const autosaveTimeoutRef = useRef<number | null>(null);
   const lastAutosaveFailureRef = useRef<ScoreSnapshot | null>(null);
+  const mountedRef = useRef(false);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   useEffect(() => {
     const pendingLocalSave = pendingLocalSaveRef.current;
@@ -3457,8 +3480,11 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
   };
 
   const { date, status: gameStatus, liveStatus } = event;
-  const saveScore = useCallback(async (mode: 'manual' | 'autosave' = 'manual', scoreOverride?: ScoreSnapshot) => {
-    if (!auth.user) return;
+  // Autosave-only editor (#5321): the manual Save button was dead because the
+  // 700ms autosave cleared dirty state before it could be clicked. Scores save
+  // automatically; only a Retry button appears, after a failed autosave.
+  const saveScore = useCallback(async (scoreOverride?: ScoreSnapshot) => {
+    if (!auth.user || !mountedRef.current) return;
     const nextScore = scoreOverride || { homeScore, awayScore };
     if (nextScore.homeScore === savedHomeScore && nextScore.awayScore === savedAwayScore) return;
     if (autosaveTimeoutRef.current !== null) {
@@ -3469,36 +3495,53 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
     const previousScore = { homeScore: savedHomeScore, awayScore: savedAwayScore };
     setSaving(true);
     setStatus(null);
+    let assertCurrent: (() => void) | undefined;
+    const isCurrent = () => {
+      try {
+        assertCurrent?.();
+        return true;
+      } catch {
+        return false;
+      }
+    };
     try {
+      // Navigation can remove the editor without ending the signed-in session.
+      const session = capturePacketSession(auth.user.uid);
+      assertCurrent = () => assertPacketSession(session);
       const payload = await updateGameScore(event.teamId, event.id, nextScore, auth.user);
+      if (!isCurrent()) return;
       const nextHomeScore = Number(payload.homeScore ?? nextScore.homeScore);
       const nextAwayScore = Number(payload.awayScore ?? nextScore.awayScore);
-      pendingLocalSaveRef.current = { homeScore: nextHomeScore, awayScore: nextAwayScore };
-      lastAutosaveFailureRef.current = null;
-      onScoreUpdated(nextHomeScore, nextAwayScore);
+      if (mountedRef.current) {
+        pendingLocalSaveRef.current = { homeScore: nextHomeScore, awayScore: nextAwayScore };
+        lastAutosaveFailureRef.current = null;
+        onScoreUpdated(nextHomeScore, nextAwayScore);
+      }
       if ((nextHomeScore !== previousScore.homeScore || nextAwayScore !== previousScore.awayScore) && !getLiveScoreBlockReason({ date, status: gameStatus, liveStatus })) {
         try {
           const { publishLiveScoreUpdateEvent } = await loadScheduleGameDayService();
-          const published = await publishLiveScoreUpdateEvent(event.teamId, event.id, { homeScore: nextHomeScore, awayScore: nextAwayScore }, auth.user, previousScore);
+          if (!isCurrent()) return;
+          const published = await publishLiveScoreUpdateEvent(event.teamId, event.id, { homeScore: nextHomeScore, awayScore: nextAwayScore }, auth.user, previousScore, assertCurrent);
+          if (!mountedRef.current || !isCurrent()) return;
           if (published?.committedLifecycle?.liveStatus === 'live') onLiveStatusUpdated();
-          setStatus({ tone: 'success', message: mode === 'autosave' ? 'Score autosaved and posted to live play-by-play.' : 'Score saved and posted to live play-by-play.' });
+          setStatus({ tone: 'success', message: published?.committedLifecycle ? 'Score autosaved and posted to live play-by-play.' : 'Score autosaved.' });
           return;
         } catch (publishError) {
+          if (!isCurrent()) return;
           if (!(publishError instanceof LiveScorePublishingClosedError)) {
             logger.warn('Score saved but live play-by-play posting failed.', { error: publishError });
-            setStatus({ tone: 'warning', message: mode === 'autosave' ? 'Score autosaved. Live play-by-play post failed.' : 'Score saved. Live play-by-play post failed.' });
+            if (mountedRef.current) setStatus({ tone: 'warning', message: 'Score autosaved. Live play-by-play post failed.' });
             return;
           }
         }
       }
-      setStatus({ tone: 'success', message: mode === 'autosave' ? 'Score autosaved.' : 'Score saved.' });
+      if (mountedRef.current) setStatus({ tone: 'success', message: 'Score autosaved.' });
     } catch (error: any) {
-      if (mode === 'autosave') {
-        lastAutosaveFailureRef.current = nextScore;
-      }
-      setStatus({ tone: 'error', message: error?.message || (mode === 'autosave' ? 'Unable to autosave score. Retry save.' : 'Unable to save score.') });
+      if (!mountedRef.current || !isCurrent()) return;
+      lastAutosaveFailureRef.current = nextScore;
+      setStatus({ tone: 'error', message: error?.message || 'Unable to autosave score.' });
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   }, [auth.user, awayScore, date, event.id, event.teamId, gameStatus, homeScore, liveStatus, onLiveStatusUpdated, onScoreUpdated, savedAwayScore, savedHomeScore]);
 
@@ -3513,7 +3556,7 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
     autosaveTimeoutRef.current = window.setTimeout(() => {
       autosaveTimeoutRef.current = null;
       setAutosaveScheduled(false);
-      void saveScore('autosave', { homeScore, awayScore });
+      void saveScore({ homeScore, awayScore });
     }, autosaveDelayMs);
 
     return () => {
@@ -3525,23 +3568,24 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
     };
   }, [auth.user, awayScore, dirty, homeScore, playerScoringId, saveScore, saving]);
 
-  const manualScoreSaveLabel = status?.tone === 'error' && dirty ? 'Retry save' : (saving ? 'Saving score' : 'Save score');
+  const showRetrySave = status?.tone === 'error' && dirty;
   const scoreSaveLockNotice = 'Saving score. Taps now won’t count. Tap again when enabled.';
   const helperText = autosaveScheduled
-    ? 'Autosaving manual score change…'
-    : 'Save or undo manual score changes before recording player stats.';
-  const stickyStatusMessage = saving
+    ? 'Player stats unlock after the score saves.'
+    : 'Retry or undo score changes before recording player stats.';
+  const scoreStatusMessage = saving
     ? scoreSaveLockNotice
     : status?.message || (autosaveScheduled
-      ? 'Autosaving manual score change…'
+      ? 'Autosaving score change…'
       : dirty ? 'Unsaved score changes.' : 'Score saved.');
 
   const recordPlayerTwo = async (player: ScheduleHomeScoringPlayer) => {
-    if (!auth.user || saving || playerScoringId || dirty) return;
+    if (!auth.user || !mountedRef.current || saving || playerScoringId || dirty) return;
     setPlayerScoringId(player.id);
     setStatus(null);
     try {
       const { recordPlayerScoringStat } = await loadScheduleGameDayService();
+      if (!mountedRef.current) return;
       const result = await recordPlayerScoringStat(event.teamId, event.id, player.id, {
         statKey: 'pts',
         value: 2,
@@ -3549,6 +3593,7 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
         playerNumber: player.number,
         teamSide: event.isHome === false ? 'away' : 'home'
       }, auth.user);
+      if (!mountedRef.current) return;
       setHomeScore(result.homeScore);
       setAwayScore(result.awayScore);
       pendingLocalSaveRef.current = { homeScore: result.homeScore, awayScore: result.awayScore };
@@ -3558,11 +3603,11 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
         candidate.id === player.id ? { ...candidate, points: result.playerPoints } : candidate
       )));
       setPreviousScoreSnapshots([]);
-      setStatus({ tone: 'success', message: `${player.name} +2 recorded and posted to live play-by-play.` });
+      setStatus({ tone: 'success', message: result.committedLifecycle ? `${player.name} +2 recorded and posted to live play-by-play.` : `${player.name} +2 recorded.` });
     } catch (error: any) {
-      setStatus({ tone: 'error', message: error?.message || 'Unable to record player scoring.' });
+      if (mountedRef.current) setStatus({ tone: 'error', message: error?.message || 'Unable to record player scoring.' });
     } finally {
-      setPlayerScoringId(null);
+      if (mountedRef.current) setPlayerScoringId(null);
     }
   };
 
@@ -3579,9 +3624,6 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
       <div className="mt-3 grid gap-2 sm:grid-cols-2">
         <ScoreStepper label="Home" value={homeScore} onDecrease={() => adjust('home', -1)} onIncrease={() => adjust('home', 1)} disabled={saving || Boolean(playerScoringId)} />
         <ScoreStepper label="Away" value={awayScore} onDecrease={() => adjust('away', -1)} onIncrease={() => adjust('away', 1)} disabled={saving || Boolean(playerScoringId)} />
-      </div>
-      <div aria-live={showStickyControls ? undefined : 'polite'} className={saving ? 'mt-2 text-xs font-bold text-gray-700' : undefined}>
-        {saving ? scoreSaveLockNotice : null}
       </div>
       {hasBasketballGameTools ? <div className="mt-3 rounded-xl border border-gray-200 bg-white p-3">
         <div className="flex items-center justify-between gap-2">
@@ -3616,14 +3658,16 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
       </div> : null}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              className="primary-button min-h-11 px-4 text-sm"
-              onClick={() => void saveScore('manual')}
-              disabled={saving || Boolean(playerScoringId) || !dirty}
-            >
-              {manualScoreSaveLabel}
-            </button>
+            {showRetrySave ? (
+              <button
+                type="button"
+                className="primary-button min-h-11 px-4 text-sm"
+                onClick={() => void saveScore()}
+                disabled={saving || Boolean(playerScoringId) || !dirty}
+              >
+                Retry save
+              </button>
+            ) : null}
             {previousScoreSnapshots.length ? (
               <button
                 type="button"
@@ -3636,7 +3680,7 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
               </button>
             ) : null}
           </div>
-          {status ? <span className={`text-xs font-bold ${status.tone === 'error' ? 'text-rose-700' : status.tone === 'warning' ? 'text-amber-700' : 'text-emerald-700'}`}>{status.message}</span> : null}
+          <span aria-live={showStickyControls ? undefined : 'polite'} className={`text-xs font-bold ${saving ? 'text-gray-700' : status?.tone === 'error' ? 'text-rose-700' : status?.tone === 'warning' || dirty ? 'text-amber-700' : 'text-emerald-700'}`}>{scoreStatusMessage}</span>
         </div>
       </div>
       {showStickyControls ? <div className="mobile-live-score-tray" data-testid="mobile-live-score-tray" role="region" aria-label="Mobile live score controls">
@@ -3651,17 +3695,19 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
           </div>
           <div className="mt-2 flex min-h-11 items-center justify-between gap-2 px-1">
             <span className={`min-w-0 text-xs font-bold ${saving ? 'text-gray-700' : status?.tone === 'error' ? 'text-rose-700' : status?.tone === 'warning' || dirty ? 'text-amber-700' : 'text-emerald-700'}`} aria-live="polite">
-              {stickyStatusMessage}
+              {scoreStatusMessage}
             </span>
-            <button
-              type="button"
-              className="primary-button min-h-11 flex-none px-3 text-xs"
-              onClick={() => void saveScore('manual')}
-              disabled={saving || Boolean(playerScoringId) || !dirty}
-              aria-label={`${manualScoreSaveLabel} from sticky controls`}
-            >
-              {manualScoreSaveLabel}
-            </button>
+            {showRetrySave ? (
+              <button
+                type="button"
+                className="primary-button min-h-11 flex-none px-3 text-xs"
+                onClick={() => void saveScore()}
+                disabled={saving || Boolean(playerScoringId) || !dirty}
+                aria-label="Retry save from sticky controls"
+              >
+                Retry save
+              </button>
+            ) : null}
           </div>
         </div>
       </div> : null}
@@ -4779,7 +4825,7 @@ function getScoreLabel(event: ParentScheduleEvent) {
   const liveStatus = String(event.liveStatus || '').trim().toLowerCase();
   if (event.isCancelled || ['cancelled', 'canceled'].includes(status)
     || ['cancelled', 'canceled'].includes(liveStatus)) return '';
-  const isLive = status === 'live' || liveStatus === 'live';
+  const isLive = isScheduleEventLiveNow(event);
   const isCompleted = status === 'completed' || status === 'final' || liveStatus === 'completed' || liveStatus === 'final';
   const isPastScheduledResult = event.date.getTime() < Date.now() - pastScheduledGameScoreCutoffMs;
   if (!isLive && !isCompleted && !isPastScheduledResult) return '';
