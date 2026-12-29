@@ -5,7 +5,7 @@ const minimum = Object.freeze({
     'js/rsvp-summary.js': '2', 'js/game-day-rsvp-breakdown.js': '3',
     'js/admin.js': '443384', 'js/badge-controller.js': '9',
     'js/certificates/studio.js': '443407', 'js/live-game.js': '443406',
-    'js/live-game-overlay.js': '112', 'js/live-tracker.js': '443364',
+    'js/live-game-overlay.js': '112', 'js/live-tracker.js': '443363',
     'js/team-fees-admin.js': '443403', 'js/team-media.js': '44566',
     'js/track-basketball.js': '443359', 'js/tracking-items-admin.js': '443401',
     'js/team-staff-permissions.js': '443386', 'js/team-admin-banner.js': '443388',

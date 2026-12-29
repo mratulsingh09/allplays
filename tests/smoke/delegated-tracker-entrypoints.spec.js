@@ -666,8 +666,9 @@ for (const [file, sport, title, sendEmail = false] of [
     }
 }
 
-for (const [width, choice] of [[390, 'preserve'], [1280, 'replace'], [390, 'clear'], [1280, 'retry']]) {
-    test(`Basketball Live report: ${choice} at ${width}px`, async ({ page, baseURL }, testInfo) => {
+for (const [width, choice, replay] of [[390, 'preserve'], [1280, 'replace'], [390, 'clear'],
+    [1280, 'replace', 'manual'], [390, 'preserve', 'timer']]) {
+    test(`Basketball Live report: ${choice} at ${width}px${replay ? ` with ${replay} replay` : ''}`, async ({ page, baseURL }, testInfo) => {
         await page.setViewportSize({ width, height: 850 });
         await installScenario(page, { scorekeeping: true, opponent: 'Visiting Basketball Club with a long name' });
         // Use the real Finish and epoch writer with a local transaction fixture.
@@ -700,7 +701,7 @@ for (const [width, choice] of [[390, 'preserve'], [1280, 'replace'], [390, 'clea
             localStorage.savedGame ||= JSON.stringify({ summary: 'Previous report' });
             window.failFinish = retry;
             if (retry) Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
-        }, { retry: choice === 'retry' });
+        }, { retry: Boolean(replay) });
         // Stop navigation here to inspect the exact game update from the previous page.
         await page.route('**/game.html', route => route.fulfill({ contentType: 'text/html', body: '<title>Final</title>' }));
         await page.goto(`${baseURL}${TRACKERS[2].path}`);
@@ -723,10 +724,11 @@ for (const [width, choice] of [[390, 'preserve'], [1280, 'replace'], [390, 'clea
             await page.keyboard.press('Space');
             await expect(publish).toBeFocused();
         }
-        await page.evaluate((report) => {
-            window.releaseSummary();
+        await page.evaluate(({ report, reject }) => {
+            if (reject) window.rejectSummary();
+            else window.releaseSummary();
             localStorage.savedGame = JSON.stringify({ summary: report });
-        }, newerReport);
+        }, { report: newerReport, reject: choice === 'replace' });
         await expect(draft).toHaveValue(choice === 'clear' ? '' : replacement);
         await expect(publish).toBeChecked({ checked: choice !== 'preserve' });
         await page.getByRole('button', { name: 'Live', exact: true }).click();
@@ -738,9 +740,14 @@ for (const [width, choice] of [[390, 'preserve'], [1280, 'replace'], [390, 'clea
         }
         await page.screenshot({ path: testInfo.outputPath('finish-summary.png') });
         await save.click();
-        if (choice === 'retry') {
+        if (replay) {
             const retry = page.getByRole('button', { name: 'Retry Finalization Sync' });
             await expect(retry).toBeVisible();
+            const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('liveTrackerPendingFinish:team-1:game-1')));
+            expect(stored.finishPlan.updateReportSummary).toBe(choice === 'replace');
+            if (choice === 'preserve') expect(stored.finishPlan.gameUpdate).not.toHaveProperty('summary');
+            // Accept Continue if the local tracker session finished persisting before reload.
+            page.once('dialog', dialog => dialog.accept());
             await page.reload();
             await expect(page.locator('#game-subtitle')).toContainText('Visiting Basketball Club');
             await page.getByRole('button', { name: 'Finish', exact: true }).click();
@@ -749,8 +756,14 @@ for (const [width, choice] of [[390, 'preserve'], [1280, 'replace'], [390, 'clea
             await expect(publish).toBeDisabled();
             await expect(page.getByRole('button', { name: 'AI Summary', exact: true })).toBeDisabled();
             await expect(page.getByRole('button', { name: 'Retry Finalization Sync' })).toBeVisible();
-            await page.evaluate(() => { window.failFinish = false; });
-            await retry.click();
+            await page.evaluate((mode) => {
+                if (mode === 'timer') {
+                    Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
+                    window.dispatchEvent(new Event('online'));
+                }
+                window.failFinish = false;
+            }, replay);
+            if (replay === 'manual') await retry.click();
             await expect(page.getByRole('button', { name: 'Finalization Synced' })).toBeDisabled();
         } else {
             await expect(page).toHaveURL(/\/game\.html#/);
