@@ -156,7 +156,7 @@ describe('game day RSVP wiring', () => {
     it('imports the RSVP controller helper and exports the click handler from that controller', () => {
         const source = readFileSync(resolve(process.cwd(), 'game-day.html'), 'utf8');
 
-        expect(source).toContain("import { createGameDayRsvpController } from './js/game-day-rsvp-controls.js?v=5';");
+        expect(source).toContain("import { createGameDayRsvpController } from './js/game-day-rsvp-controls.js?v=6';");
         expect(source).toContain('const gameDayRsvpController = createGameDayRsvpController({');
         expect(source).toContain('window.setCoachPlayerRsvp = gameDayRsvpController.setCoachPlayerRsvp;');
         expect(source).toContain('gameDayRsvpController.renderRsvpPanel();');
@@ -196,6 +196,52 @@ it.each([false, new Error('loader rejected')])('reports current reload failure (
     expect(error).toHaveBeenCalledTimes(1);
     expect(timer).toHaveBeenCalledTimes(1);
     expect(clear).toHaveBeenCalledWith(1);
+});
+
+it('supersedes an in-flight failure reconciliation when another older write acknowledges', async () => {
+    const documentRef = createDocumentRef();
+    const first = Promise.withResolvers();
+    const second = Promise.withResolvers();
+    const oldRead = Promise.withResolvers();
+    const latest = Promise.withResolvers();
+    const submit = vi.fn()
+        .mockReturnValueOnce(first.promise)
+        .mockReturnValueOnce(second.promise)
+        .mockReturnValueOnce(latest.promise);
+    const accept = vi.fn();
+    const load = vi.fn(async isCurrent => {
+        const read = load.mock.calls.length;
+        if (read === 1) await oldRead.promise;
+        if (!isCurrent()) return;
+        accept(read);
+        return true;
+    });
+    const error = vi.fn();
+    const timer = vi.fn();
+    const { setCoachPlayerRsvp: save } = createGameDayRsvpController({
+        state: {}, documentRef, submitRsvpForPlayer: submit, loadRsvps: load,
+        consoleRef: { error }, setTimeoutFn: timer
+    });
+
+    const firstSave = save('p1', 'going');
+    const secondSave = save('p2', 'going');
+    const denied = save('p3', 'maybe');
+    first.resolve(null);
+    await firstSave;
+    expect(load).not.toHaveBeenCalled();
+    latest.reject(new Error('Write denied'));
+    await Promise.resolve();
+    expect(load).toHaveBeenCalledTimes(1);
+    second.resolve(null);
+    await secondSave;
+    oldRead.reject(new Error('Obsolete reconciliation error'));
+    await denied;
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(accept.mock.calls).toEqual([[2]]);
+    expect(submit).toHaveBeenCalledTimes(3);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(timer).not.toHaveBeenCalled();
+    expect(documentRef.getElementById('coach-rsvp-status').textContent).toBe('Save failed');
 });
 
 it('expires current feedback after exactly 1800 ms', async () => {

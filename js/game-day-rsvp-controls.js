@@ -16,6 +16,7 @@ export function createGameDayRsvpController({
     let readNumber = 0;
     let feedbackTimer;
     let needsReconciliation = false;
+    let latestWriteFailed = false;
 
     function beginRefresh(options) {
         const edit = editNumber;
@@ -27,6 +28,16 @@ export function createGameDayRsvpController({
             return loaded;
         })();
         return { isCurrent, finished };
+    }
+
+    async function reconcileAfterWriteFailure() {
+        if (!latestWriteFailed || !needsReconciliation) return;
+        const refresh = beginRefresh({ preservePanelOnError: true });
+        try {
+            await refresh.finished;
+        } catch (error) {
+            if (refresh.isCurrent()) consoleRef.error('RSVP reconciliation error', error);
+        }
     }
 
     function renderRsvpPanel() {
@@ -100,6 +111,7 @@ export function createGameDayRsvpController({
     async function setCoachPlayerRsvp(playerId, response) {
         if (!playerId || !response) return;
         const edit = ++editNumber;
+        latestWriteFailed = false;
         // Invalidate reads before the write starts, not just when it settles.
         ++readNumber;
         let isCurrent = () => edit === editNumber;
@@ -116,9 +128,14 @@ export function createGameDayRsvpController({
                 playerId,
                 response
             });
-            if (edit !== editNumber) return;
-            writeSucceeded = true;
             needsReconciliation = true;
+            if (edit !== editNumber) {
+                // An earlier write can acknowledge either before or after the newer write fails.
+                // A fresh read also supersedes any reconciliation already in flight.
+                await reconcileAfterWriteFailure();
+                return;
+            }
+            writeSucceeded = true;
             const refresh = beginRefresh();
             isCurrent = refresh.isCurrent;
             const reloadSucceeded = await refresh.finished;
@@ -134,15 +151,9 @@ export function createGameDayRsvpController({
             if (!isCurrent()) return;
             consoleRef.error('setCoachPlayerRsvp error', err);
             if (statusEl) statusEl.textContent = 'Save failed';
-            // A newer tap can invalidate the read for an acknowledged write.
-            // Re-read under the current edit without changing its failure feedback.
-            if (!writeSucceeded && needsReconciliation) {
-                const refresh = beginRefresh({ preservePanelOnError: true });
-                try {
-                    await refresh.finished;
-                } catch (error) {
-                    if (refresh.isCurrent()) consoleRef.error('RSVP reconciliation error', error);
-                }
+            if (!writeSucceeded) {
+                latestWriteFailed = true;
+                await reconcileAfterWriteFailure();
             }
         }
     }
