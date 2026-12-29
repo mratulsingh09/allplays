@@ -228,7 +228,7 @@ function PlayerNotes({ label, plays, busy, onLog }: {
             setText(event.target.value);
           }} />
       </label>
-      <button type="button" aria-label={`Log note for ${label}`} className="secondary-button min-h-11 px-4 text-sm"
+      <button type="button" aria-label={`Log note for ${label}`} className="secondary-button !min-h-11 px-4 text-sm"
         disabled={busy || !text.trim() || duplicate} onClick={() => {
           const sequence = onLog(text, lastLogged.current);
           if (sequence !== null) {
@@ -764,7 +764,7 @@ function StandardTrackerGame({ auth, decodedTeamId, decodedEventId }: {
                       <div className="text-xs text-gray-600">{play.period} · {play.clock}</div>
                       <p>{play.text}</p>
                       {play.kind === 'note' ? (
-                        <button type="button" className="secondary-button mt-1 min-h-11 px-3 text-xs"
+                        <button type="button" className="secondary-button mt-1 !min-h-11 px-3 text-xs"
                           aria-label={`Remove note ${play.sequence} for ${play.label}`}
                           disabled={Boolean(savingCellId) || undoing} onClick={() => removeNote(play.sequence)}>Remove note</button>
                       ) : null}

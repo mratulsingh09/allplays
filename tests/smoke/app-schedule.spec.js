@@ -1451,12 +1451,20 @@ for (const width of [320, 1280]) {
         await expect(page.getByText('Ravens Academy')).toBeVisible();
         const teamNote = page.getByRole('textbox', { name: /Notes for Team/ }).first();
         const opponentNote = page.getByRole('textbox', { name: /Notes for Opponent/ });
+        const logTeamNote = page.getByRole('button', { name: /Log note for Team/ }).first();
+        const logOpponentNote = page.getByRole('button', { name: /Log note for Opponent/ });
+        const expectTouchHeight = async (control, label) => {
+            await expect(control).toBeEnabled();
+            expect.soft(await control.evaluate(node => node.getBoundingClientRect().height), label).toBeGreaterThanOrEqual(44);
+        };
         const log = page.getByRole('list', { name: 'Plays this visit' });
         await expect(page.getByText('No plays this visit.')).toBeVisible();
         await teamNote.fill('team observation');
         await teamNote.press('Enter');
         await expect(page.getByText('No plays this visit.')).toBeVisible();
-        await page.getByRole('button', { name: /Log note for Team/ }).first().click();
+        await expectTouchHeight(teamNote, 'Team note field height');
+        await expectTouchHeight(logTeamNote, 'Team Log button height');
+        await logTeamNote.click();
         await expect(teamNote).toBeFocused();
         const stat = page.getByRole('button', { name: 'Opponent #9 Taylor Guard GOALS add one' });
         await page.evaluate(() => { window.__rejectTrackerStat = true; });
@@ -1500,13 +1508,18 @@ for (const width of [320, 1280]) {
         });
         await opponentNote.fill('<b>' + 'x'.repeat(240) + '</b>');
         expect((await opponentNote.inputValue()).length).toBe(240);
-        await page.getByRole('button', { name: /Log note for Opponent/ }).click();
+        await expectTouchHeight(opponentNote, 'Opponent note field height');
+        await expectTouchHeight(logOpponentNote, 'Opponent Log button height');
+        await logOpponentNote.click();
         await expect(log.getByRole('listitem')).toHaveText([
             /Opponent.*<b>x+/, /Opponent.*GOALS \+1/, /Team.*team observation/
         ]);
         expect(await log.evaluate(node => node.scrollWidth)).toBe(await log.evaluate(node => node.clientWidth));
         expect(await page.evaluate(() => window.__trackerCalls.recordEvents.length)).toBe(1);
-        await log.getByRole('button', { name: /Remove note.*Opponent/ }).click();
+        const removeOpponentNote = log.getByRole('button', { name: /Remove note.*Opponent/ });
+        await expectTouchHeight(log.getByRole('button', { name: /Remove note.*Team/ }), 'Team Remove note button height');
+        await expectTouchHeight(removeOpponentNote, 'Opponent Remove note button height');
+        await removeOpponentNote.click();
         await expect(page.getByRole('heading', { name: 'Game log · this visit' })).toBeFocused();
         await expect(log.getByRole('listitem')).toHaveCount(2);
         await page.reload();
