@@ -1,5 +1,6 @@
+import { createMockUserToken } from '@firebase/util';
 import { readFileSync } from 'node:fs';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     assertFails,
     assertSucceeds,
@@ -7,13 +8,16 @@ import {
 } from '@firebase/rules-unit-testing';
 import {
     collection,
+    collectionGroup,
     deleteDoc,
     doc,
     getDoc,
     getDocs,
+    query,
     serverTimestamp,
     setDoc,
-    Timestamp
+    Timestamp,
+    where
 } from 'firebase/firestore';
 
 const rules = readFileSync(new URL('../../firestore.rules', import.meta.url), 'utf8');
@@ -255,6 +259,17 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('coaches-only game note Fi
         await assertFails(getDoc(sharedNoteRef(parentDb)));
     });
 
+    it('authorizes both shared schedule queries only for viewers with team-wide access', async () => {
+        for (const uid of ['owner-1', 'parent-1']) {
+            const db = authedDb(uid);
+            for (const field of ['homeTeamId', 'awayTeamId']) {
+                await assertSucceeds(getDocs(query(collectionGroup(db, 'sharedGames'), where(field, '==', 'team-1'))));
+            }
+        }
+        const db = authedDb('scorekeeper-1');
+        await assertFails(getDocs(query(collectionGroup(db, 'sharedGames'), where('homeTeamId', '==', 'team-1'))));
+    });
+
     it('denies note collection listing while allowing an exact missing note only beneath an existing game', async () => {
         const ownerDb = authedDb('owner-1', 'owner@example.com');
         await assertFails(getDocs(collection(ownerDb, 'teams/team-1/games/game-1/coachNotes')));
@@ -326,4 +341,140 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('coaches-only game note Fi
         await assertFails(setDoc(directNoteRef(unverifiedOwnerDb), validPayload('owner-1')));
         await assertFails(setDoc(sharedNoteRef(unverifiedOwnerDb), validPayload('owner-1')));
     });
+
+    // Team, first/second player, games, practices, home, away. Keep partial grants visible.
+    const all = '1111111', none = '0000000', teams = ['team-1', 'team-2'], childIds = ['player-1', 'player-2'];
+    // [principal, first team, second team, verified]; missing permissions default to none.
+    const roles = [
+        ['owner-1', all], ['other-owner', none, all], ['team-admin', all], ['team-admin', none, none, false],
+        ['platform-admin-1', all, all], ['parent-1', all], ['guardian', all, all], ['guardian', all, all, false],
+        ['streamer-1', all], ['team-only', '1001111'], ['key-only', '0100000'], ['partial', '1101111'],
+        ['legacy-coach-1'], ['player'], ['scorekeeper-1'], ['videographer-1'], ['volunteer'], ['unrelated-1'], ['new'], [null]
+    ];
+
+    async function seedInventory() {
+        await testEnv.withSecurityRulesDisabled(async context => {
+            const db = context.firestore(), date = new Timestamp(-1, 123456789);
+            const put = (path, data) => setDoc(doc(db, path), data, { merge: true });
+            const keys = teams.flatMap(t => childIds.map(p => t + '::' + p));
+            for (const team of teams) {
+                await put('teams/' + team, { isPublic: false });
+                for (const id of childIds) await put('teams/' + team + '/players/' + id, { active: true });
+                await put('teams/' + team + '/games/game-1', { date });
+                await put('teams/' + team + '/practiceSessions/p', { date, eventId: null });
+            }
+            await put('teams/team-1/games/game-2', { date, active: false });
+            for (const path of ['organizations/org-1/sharedGames/shared-game-1', 'tournaments/tournament-1/sharedGames/shared-game-2']) {
+                await put(path, { date });
+            }
+            for (const parent of ['organizations/a', 'tournaments/b']) {
+                await put(parent + '/sharedGames/s', { date, homeTeamId: teams[1], awayTeamId: teams[0] });
+            }
+            for (const uid of ['guardian', 'parent-1', 'streamer-1', 'team-only', 'key-only', 'partial']) {
+                const both = uid === 'guardian';
+                const count = both ? 4 : uid === 'team-only' ? 0 : ['partial', 'key-only'].includes(uid) ? 1 : 2;
+                await put('users/' + uid, { isAdmin: false, parentTeamIds: both ? teams : uid === 'key-only' ? [] : [teams[0]],
+                    parentPlayerKeys: keys.slice(0, count) });
+            }
+            await put('users/player', { playerKeys: [keys[0]] });
+            await put('users/volunteer', { isAdmin: false });
+            await put('teams/team-1', { teamPermissions: { streaming: { memberIds: ['streamer-1', 'volunteer'] } } });
+        });
+    }
+
+    it('checks each private inventory source independently and stops both SDK and REST batches at first refusal', async () => {
+        await seedInventory();
+        let db;
+        const { projectId } = testEnv, host = process.env.FIRESTORE_EMULATOR_HOST, send = globalThis.fetch;
+        expect(host).toMatch(/^(127\.0\.0\.1|localhost):\d+$/);
+        const origin = 'https://firestore.googleapis.com', base = origin + '/v1/projects/' + projectId + '/databases/(default)/documents';
+        const auth = { currentUser: null, app: { options: { projectId } } }, write = vi.fn(), starts = vi.fn();
+        const bind = fn => (_, ...args) => fn(db, ...args);
+        const observe = fn => ref => { starts(ref); return fn(ref); };
+        const boundary = {
+            db: {}, auth, Timestamp, query, where, doc: bind(doc), collection: bind(collection), collectionGroup: bind(collectionGroup),
+            getDoc: observe(getDoc), getDocs: observe(getDocs), setDoc: write, updateDoc: write, deleteDoc: write, runTransaction: write,
+            increment: vi.fn(), serverTimestamp, deleteField: vi.fn()
+        };
+        vi.doMock('@legacy/firebase.js', () => boundary);
+        vi.doMock('@legacy/firebase.js?v=4433199', () => boundary);
+        vi.doMock('@legacy/vendor/firebase-firestore.js', () => ({ waitForPendingWrites: write }));
+        vi.doMock('@legacy/db.js', () => ({ upsertPracticePacketCompletion: write }));
+        vi.doMock('../../apps/app/src/lib/firebaseAuthRuntime', () => ({ auth, onAuthStateChanged: vi.fn() }));
+        vi.doMock('../../apps/app/src/lib/adapters/legacyFirebaseAppCheck', () => ({ getGuardedPrimaryAppCheckHeaders: h => h }));
+        const { readPacketInventory } = await import('../../apps/app/src/lib/parentPacketTransport');
+        const { capturePacketSession } = await import('../../apps/app/src/lib/authService');
+        for (const [uid, first = none, second = none, verified = true] of roles) {
+            const token = uid && createMockUserToken({ sub: uid, email: uid + '@example.com', email_verified: verified }, projectId);
+            auth.currentUser = uid ? { uid, getIdToken: async () => token } : null;
+            db = uid ? authedDb(uid, undefined, verified) : testEnv.unauthenticatedContext().firestore();
+            for (const [index, teamId] of teams.entries()) {
+                const expected = index ? second : first, root = 'teams/' + teamId;
+                const reads = [
+                    () => getDoc(doc(db, root)), ...childIds.map(id => () => getDoc(doc(db, root + '/players/' + id))),
+                    ...['games', 'practiceSessions'].map(key => () => getDocs(collection(db, root + '/' + key))),
+                    ...['homeTeamId', 'awayTeamId'].map(key => () => getDocs(query(collectionGroup(db, 'sharedGames'), where(key, '==', teamId))))
+                ];
+                const paths = [root, ...childIds.map(id => root + '/players/' + id), root + '/games?pageSize=100',
+                    root + '/practiceSessions?pageSize=100'];
+                const probes = paths.map(path => [base + '/' + path, 'GET', undefined]);
+                for (const fieldPath of ['homeTeamId', 'awayTeamId']) {
+                    probes.push([base + ':runQuery', 'POST', { structuredQuery: {
+                        from: [{ collectionId: 'sharedGames', allDescendants: true }],
+                        where: { fieldFilter: { field: { fieldPath }, op: 'EQUAL', value: { stringValue: teamId } } }
+                    } }]);
+                }
+                const headers = token ? { Authorization: 'Bearer ' + token } : {};
+                const bridge = async (url, init, i) => {
+                    expect([url, init.method, init.body && JSON.parse(init.body)]).toEqual(probes[i]);
+                    expect(init.headers.Authorization === headers.Authorization).toBe(true);
+                    const response = await send('http://' + host + url.slice(origin.length), init);
+                    return Object.defineProperty(response, 'url', { value: url });
+                };
+                const raw = [];
+                for (const [i, read] of reads.entries()) {
+                    const [url, method, body] = probes[i];
+                    const response = await bridge(url, { method, body: JSON.stringify(body), headers: {
+                        ...headers, 'Content-Type': 'application/json'
+                    } }, i);
+                    expect(response.status).toBe(expected[i] === '1' ? 200 : 403);
+                    await response.json();
+                    raw.push(await (expected[i] === '1' ? assertSucceeds : assertFails)(read()));
+                }
+                starts.mockClear();
+                const caller = { signal: new AbortController().signal, deadline: Date.now() + 15000, check() {} };
+                if (!uid) expect(() => capturePacketSession('visitor')).toThrow();
+                const result = readPacketInventory(uid ? capturePacketSession(uid) : null, caller, 'sdk', { teamId, childIds });
+                let batch;
+                if (expected === all) {
+                    batch = await result;
+                    expect(batch.players.map(p => p.id)).toEqual(childIds);
+                    for (const [i, key] of ['games', 'sessions', 'home', 'away'].entries()) {
+                        expect(batch[key]).toEqual(raw[3 + i].docs.map(d => ({ path: d.ref.path, id: d.id, data: d.data() })));
+                    }
+                    expect(batch.sessions[0].data.date).toBeInstanceOf(Timestamp);
+                } else await expect(result).rejects.toThrow('Practice packet unavailable.');
+                expect(starts).toHaveBeenCalledTimes(!uid ? 0 : expected === all ? reads.length : expected.indexOf('0') + 1);
+                const statuses = [], dispatch = vi.fn(async (url, init) => {
+                    const response = await bridge(url, init, statuses.length);
+                    statuses.push(response.status);
+                    return response;
+                });
+                vi.stubGlobal('fetch', dispatch);
+                try {
+                    const rest = readPacketInventory(uid ? capturePacketSession(uid) : null, caller, 'rest', { teamId, childIds });
+                    if (batch) {
+                        const rows = await rest;
+                        const byPath = list => [...list].sort((a, b) => a.path.localeCompare(b.path));
+                        expect(rows.team).toStrictEqual(batch.team);
+                        for (const key of ['players', 'games', 'sessions', 'home', 'away'])
+                            expect(byPath(rows[key])).toStrictEqual(byPath(batch[key]));
+                    } else await expect(rest).rejects.toThrow('Practice packet unavailable.');
+                    expect(dispatch).toHaveBeenCalledTimes(starts.mock.calls.length);
+                    expect(statuses).toEqual([...expected.slice(0, starts.mock.calls.length)].map(bit => bit === '1' ? 200 : 403));
+                } finally { vi.unstubAllGlobals(); }
+                expect(write).not.toHaveBeenCalled();
+            }
+        }
+    }, 60000);
 });

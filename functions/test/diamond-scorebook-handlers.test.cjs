@@ -3,6 +3,8 @@
 const assert = require("node:assert/strict");
 const { describe, it } = require("node:test");
 
+const { resolveDelegatedAccess } = require("../delegated-team-context-core.cjs");
+
 const domainEngine = require("../diamond-engine");
 const privateNoteCore = require("../diamond-private-note-core.cjs");
 
@@ -644,7 +646,9 @@ function createHarness(overrides = {}) {
     clock: overrides.clock || (() => 1_750_000_000_000),
     random: overrides.random || (() => makeUuid(randomIndex++)),
     logger: { info() {}, warn() {}, error() {} },
-    resolveDelegatedAccess({ uid, user, team, game, rsvp }) {
+    resolveDelegatedAccess(args) {
+      if (overrides.useRealDelegatedAccess) return resolveDelegatedAccess(args);
+      const { uid, user, team, game, rsvp } = args;
       if (overrides.viewerAccessByUid?.[uid]) {
         return clone(overrides.viewerAccessByUid[uid]);
       }
@@ -3347,6 +3351,136 @@ describe("Diamond scorebook handler factory: durable operations", () => {
     );
   });
 
+
+  it("commits and reloads Full lineups without jersey numbers in Firestore", {
+    skip: !/^(127\.0\.0\.1|localhost):\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST || ""),
+  }, async (t) => {
+    const { initializeApp, deleteApp } = require("firebase-admin/app");
+    const { getFirestore } = require("firebase-admin/firestore");
+    const projectId = "demo-diamond-lineups";
+    const app = initializeApp({ projectId }, projectId);
+    const firestore = getFirestore(app);
+    const { teamId, gameId, appBuild } = {
+      teamId: "team-1", gameId: "game-1", appBuild: DIAMOND_APP_BUILD,
+    };
+    const request = { teamId, gameId };
+    const resourcePaths = paths(teamId, gameId);
+    const fixture = baseDocuments();
+    t.after(async () => {
+      try {
+        await Promise.all((await firestore.listCollections()).map((ref) => firestore.recursiveDelete(ref)));
+      } finally {
+        await deleteApp(app);
+      }
+    });
+    const seed = firestore.batch();
+    for (const [path, data] of Object.entries(fixture)) {
+      seed.set(firestore.doc(path), data);
+    }
+    await seed.commit();
+    const harness = createHarness({ firestore, useRealDelegatedAccess: true });
+    const read = async (path) => (await firestore.doc(path).get()).data();
+    const readRoot = () => read(resourcePaths.scorebook);
+    const reload = (context = harness.managerContext) =>
+      harness.handlers.getDiamondState({ ...request, visibility: "private" }, context);
+    const send = (command, context = harness.managerContext) =>
+      harness.handlers.submitDiamondCommand(command, context);
+    const envelope = async (id, type, payload = {}) => {
+      const root = await readRoot();
+      return {
+        ...request, appBuild, schemaVersion: 2,
+        commandId: makeUuid(id),
+        expectedInstanceId: root.instanceId,
+        leaseId: root.scorerLease.leaseId,
+        expectedRevision: root.checkpoint.sequence,
+        rulesProfileId: root.rulesProfileId,
+        rulesProfileVersion: root.rulesProfileVersion,
+        type, payload,
+      };
+    };
+
+    const activation = await harness.handlers.activateDiamondGame({
+      ...request, appBuild, requestId: makeUuid(1), captureMode: "full",
+    }, harness.managerContext);
+    assert.equal(activation.state.revision, 1);
+
+    for (const [index, side] of ["away", "home"].entries()) {
+      const revision = index + 2;
+      const manual = `manual:${makeUuid(20 + index)}`;
+      const entries = [
+        { slot: 1, playerId: manual, displayName: "Manual Player", ...(index ? { jerseyNumber: "   " } : {}) },
+        { slot: 2, playerId: `${side}-1`, jerseyNumber: " 007 " },
+      ];
+      const command = await envelope(revision, "set_lineup", { side, entries });
+      assert.equal(command.expectedRevision, revision - 1);
+      const saved = await send(command);
+      assert.equal(saved.outcome, "accepted");
+      assert.equal(saved.revision, revision);
+
+      const event = await read(resourcePaths.event(saved.eventId));
+      assert.deepEqual(event.payload, { side, entries });
+      const receipt = await read(resourcePaths.command(command.commandId));
+      assert.equal(receipt.result.eventId, saved.eventId);
+      const root = await readRoot();
+      assert.equal(root.checkpoint.sequence, revision);
+      for (const state of [event.after, root.checkpoint.state]) {
+        const [guest, numbered] = state.lineups[side].battingOrder;
+        assert.deepEqual([guest.activePlayerId, guest.displayName], [manual, "Manual Player"]);
+        assert.equal(Object.hasOwn(guest, "jerseyNumber"), false);
+        assert.deepEqual([numbered.activePlayerId, numbered.jerseyNumber], [`${side}-1`, "007"]);
+        assert.equal(Object.hasOwn(numbered, "displayName"), false);
+      }
+      const snapshot = await reload();
+      assert.equal(snapshot.revision, revision);
+      assert.deepEqual(snapshot.presentation.lineups[side].map(({ playerId, slot, name, number }) => [
+        playerId, slot, name, number ?? null,
+      ]), [[manual, 1, "Manual Player", null], [`${side}-1`, 2, `${side}-1`, "007"]]);
+
+      const companionPaths = [resourcePaths.scorebook, resourcePaths.publicState, resourcePaths.game];
+      const snapshotWrites = async () => ({
+        documents: await Promise.all(companionPaths.map(read)),
+        events: (await firestore.collection(resourcePaths.events).get()).docs.map((doc) => doc.id),
+        receipts: (await firestore.collection(`${resourcePaths.scorebook}/commands`).get()).docs.map((doc) => doc.id),
+      });
+      const before = await snapshotWrites();
+      assert.equal(before.events.length, revision);
+      assert.equal(before.receipts.length, revision);
+      assert.deepEqual(
+        (({ outcome, revision, eventId }) => ({ outcome, revision, eventId }))(await send(command)),
+        { outcome: "duplicate", revision, eventId: saved.eventId },
+      );
+      const stale = await send({ ...command, commandId: makeUuid(30 + index) });
+      assert.equal(stale.rejection?.code, "stale-revision");
+      await assert.rejects(send({
+        ...command, commandId: makeUuid(40 + index), expectedRevision: revision, leaseId: makeUuid(90),
+      }), (error) => error.details?.reason === "lease-token-mismatch");
+      assert.deepEqual(await snapshotWrites(), before);
+    }
+
+    const helper = await reload(harness.scorerContext);
+    assert.equal(helper.lease.status, "held-by-other");
+    const heldCommand = await envelope(50, "set_lineup", { side: "away", entries: [{ slot: 1, playerId: "away-1" }] });
+    await assert.rejects(send(heldCommand, harness.scorerContext),
+      (error) => error.details?.reason === "lease-held-by-other");
+    assert.equal(await read(resourcePaths.command(heldCommand.commandId)), undefined);
+
+    for (const [index, side] of ["away", "home"].entries()) {
+      const defense = await send(await envelope(60 + index, "set_defensive_alignment", {
+        side, assignments: [{ position: "P", playerId: `manual:${makeUuid(20 + index)}` }],
+      }));
+      assert.equal(defense.outcome, "accepted");
+      const event = await read(resourcePaths.event(defense.eventId));
+      assert.equal(Object.hasOwn(event.before.lineups[side].battingOrder[0], "jerseyNumber"), false);
+    }
+    const started = await send(await envelope(62, "start"));
+    assert.equal(started.outcome, "accepted");
+    assert.equal(started.revision, 6);
+    const active = await reload();
+    assert.equal(active.state.lifecycle, "active");
+    assert.equal(active.revision, 6);
+    assert.equal(active.state.lineups.away.defense.P, `manual:${makeUuid(20)}`);
+    assert.equal(active.state.lineups.home.defense.P, `manual:${makeUuid(21)}`);
+  });
 
   it("serializes concurrent devices and definitively rejects the stale expected revision", async () => {
     const harness = createHarness();
@@ -12732,6 +12866,38 @@ describe("Diamond scorebook handler factory: durable operations", () => {
     );
   });
 
+
+  it("admits only a verified legacy stream volunteer to a private Diamond viewer", async () => {
+    const uid = "volunteer-1";
+    const email = "volunteer@example.test";
+    const harness = createHarness({
+      useRealDelegatedAccess: true,
+      authUsers: { [uid]: { uid, email, emailVerified: false } },
+    });
+    await activate(harness);
+    const resourcePaths = paths("team-1", "game-1");
+    harness.firestore.seed(resourcePaths.team, {
+      ...harness.firestore.read(resourcePaths.team),
+      isPublic: false,
+      streamAccessMode: "selected_volunteers",
+      streamVolunteerEmails: [email],
+    });
+    harness.firestore.seed(resourcePaths.game, {
+      ...harness.firestore.read(resourcePaths.game),
+      visibility: "private",
+      shareable: false,
+    });
+    const input = { teamId: "team-1", gameId: "game-1", limit: 50 };
+    const view = (email_verified) => harness.handlers.getPublicDiamondGame(
+      input,
+      { auth: { uid, token: { email, email_verified } } },
+    );
+
+    await assert.rejects(view(true), (error) => error.code === "not-found");
+    harness.authUsers.get(uid).emailVerified = true;
+    const result = await view(false);
+    assert.equal(result.game.trackingEngine, DIAMOND_ENGINE);
+  });
 
   it("keeps a media-only role outside a private Diamond viewer", async () => {
     const harness = createHarness({

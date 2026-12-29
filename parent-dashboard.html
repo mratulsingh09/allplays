@@ -17,27 +17,8 @@
   <meta name="robots" content="noindex,nofollow">
     <link rel="icon" type="image/png" href="img/logo_small.png">
     <title>Parent Dashboard - ALL PLAYS</title>
-    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="css/tailwind.generated.css?v=1">
     <link rel="stylesheet" href="css/styles.css">
-    <script>
-        tailwind.config = {
-            theme: {
-                extend: {
-                    colors: {
-                        primary: {
-                            50: '#eef2ff',
-                            100: '#e0e7ff',
-                            500: '#6366f1',
-                            600: '#4f46e5',
-                            700: '#4338ca',
-                            800: '#3730a3',
-                            900: '#312e81'
-                        }
-                    }
-                }
-            }
-        }
-    </script>
   <script type="module" src="/js/telemetry.js?v=4"></script>
 </head>
 
@@ -154,8 +135,8 @@
                     <h3 class="font-semibold text-blue-900 mb-2">Need to add another player?</h3>
                     <p class="text-sm text-blue-800">Ask the coach to send you an invite code for that player. Once you have it, you can redeem it here.</p>
                     <div class="mt-4">
-                        <input type="text" id="redeem-code-input" placeholder="Enter Invite Code" class="w-full px-3 py-2 border border-blue-200 rounded-lg text-sm mb-2 uppercase">
-                        <button id="redeem-code-btn" class="w-full bg-blue-600 text-white py-2 rounded-lg text-sm font-medium hover:bg-blue-700 transition">Redeem Code</button>
+                        <input type="text" id="redeem-code-input" disabled placeholder="Enter Invite Code" class="w-full px-3 py-2 border border-blue-200 rounded-lg text-sm mb-2 uppercase">
+                        <button id="redeem-code-btn" disabled class="w-full bg-blue-600 text-white py-2 rounded-lg text-sm font-medium hover:bg-blue-700 transition">Redeem Code</button>
                     </div>
                 </div>
 
@@ -165,20 +146,20 @@
                         <p class="text-xs text-gray-500 mt-1">Don't have an invite code yet? Request parent access from a coach or team admin.</p>
                     </div>
                     <div class="p-4 space-y-3">
-                        <select id="request-team-select" class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm">
+                        <select id="request-team-select" disabled class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm">
                             <option value="">Select Team</option>
                         </select>
                         <select id="request-player-select" class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm" disabled>
                             <option value="">Select Player</option>
                         </select>
-                        <select id="request-relation-select" class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm">
+                        <select id="request-relation-select" disabled class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm">
                             <option value="Parent">Parent</option>
                             <option value="Mother">Mother</option>
                             <option value="Father">Father</option>
                             <option value="Guardian">Guardian</option>
                             <option value="Other">Other</option>
                         </select>
-                        <button id="submit-parent-access-request-btn" class="w-full bg-primary-600 text-white py-2 rounded-lg text-sm font-medium hover:bg-primary-700 transition">Request Access</button>
+                        <button id="submit-parent-access-request-btn" disabled class="w-full bg-primary-600 text-white py-2 rounded-lg text-sm font-medium hover:bg-primary-700 transition">Request Access</button>
                         <div id="parent-membership-request-status" class="hidden text-xs rounded-lg px-3 py-2"></div>
                     </div>
                     <div class="p-4 border-t border-gray-100 bg-gray-50">
@@ -264,7 +245,7 @@
     </main>
 
     <div id="footer-container"></div>
-    <div id="packet-preview-modal" class="hidden fixed inset-0 z-50">
+    <div id="packet-preview-modal" class="hidden fixed inset-0 z-[60]">
         <div class="absolute inset-0 bg-black/50" onclick="closePracticePacketPreview()"></div>
         <div class="absolute inset-y-0 right-0 w-full max-w-lg bg-white shadow-2xl overflow-y-auto">
             <div class="sticky top-0 bg-white border-b border-gray-200 px-6 py-4 flex items-center justify-between z-10">
@@ -320,7 +301,7 @@
                         class="w-full bg-indigo-600 text-white py-2 rounded-lg text-sm font-medium hover:bg-indigo-700 transition">
                         Send Invitation
                     </button>
-                    <div id="co-parent-invite-status" class="text-sm mt-2 hidden"></div>
+                    <div id="co-parent-invite-status" class="text-sm mt-2" aria-live="polite"></div>
                 </div>
             </div>
         </div>
@@ -361,7 +342,6 @@
             getTrackedCalendarEventUids,
             getUnreadChatCounts,
             getPracticeSessions,
-            getPracticePacketCompletions,
             upsertPracticePacketCompletion,
             updateUserProfile,
             getUserProfile,
@@ -387,8 +367,8 @@
             listFamilyShareTokens,
             revokeFamilyShareToken,
             updateFamilyShareTokenCalendars
-        } from './js/db.js?v=4433217';
-        import { renderHeader, renderFooter, escapeHtml, fetchAndParseCalendar, extractOpponent, isPracticeEvent, expandRecurrence, getCalendarEventTrackingId, isTrackedCalendarEvent } from './js/utils.js?v=443393';
+        } from './js/db.js?v=4433235';
+        import { renderHeader, renderFooter, escapeHtml, fetchAndParseCalendar, extractOpponent, isPracticeEvent, expandRecurrence, getCalendarEventTrackingId, isTrackedCalendarEvent } from './js/utils.js?v=443410';
         import {
             getIncentiveRules,
             saveIncentiveRule as saveIncentiveRuleFn,
@@ -405,10 +385,12 @@
             renderRuleBuilder,
             getCapSetting,
             saveCapSetting as saveCapSettingFn,
-        } from './js/parent-incentives.js?v=11';
-        import { functions, httpsCallable } from './js/firebase.js?v=4433197';
-        import { requireAuth, checkAuth } from './js/auth.js?v=4433222';
-        import { assertCompletePlayerStatEvidence, loadCompletePlayerStatsForGames } from './js/diamond-legacy-game-context.js?v=3';
+        } from './js/parent-incentives.js?v=13';
+        import { functions, httpsCallable } from './js/firebase.js?v=4433199';
+        import { auth, onAuthStateChanged } from './js/firebase.js?v=4433199';
+        import { createPacketEligibility, getConfirmedPacketProfile, getParentPracticePacketCompletion, validPacketId } from './js/parent-packet-completion.js?v=4';
+        import { requireAuth, checkAuth } from './js/auth.js?v=4433239';
+        import { assertCompletePlayerStatEvidence, loadCompletePlayerStatsForGames } from './js/diamond-legacy-game-context.js?v=5';
         import { hasReplayVideoEvidence, resolveScheduleWatchCta } from './js/schedule-watch-cta.js?v=4';
         import {
             resolvePracticePacketSessionIdForEvent as resolvePracticePacketSessionIdForEventBase,
@@ -418,14 +400,14 @@
         } from './js/parent-dashboard-packets.js?v=3';
         import { filterVisiblePracticeSessions } from './js/parent-dashboard-practice-sessions.js?v=1';
         import { resolveRsvpPlayerIdsForSubmission, resolveMyRsvpByChildForGame } from './js/parent-dashboard-rsvp.js?v=6';
-        import { createParentDashboardRsvpController } from './js/parent-dashboard-rsvp-controls.js?v=2';
+        import { createParentDashboardRsvpController } from './js/parent-dashboard-rsvp-controls.js?v=4';
         import { getEventRideshareSummary, getOfferSeatInfo } from './js/rideshare-helpers.js?v=2';
         import { mergeAssignmentsWithClaims } from './js/snack-helpers.js?v=1';
-        import { resolveSelectedRideChildId, getRideOfferUiState, createRideRequestHandlers } from './js/parent-dashboard-rideshare-controls.js?v=2';
+        import { resolveSelectedRideChildId, getRideOfferUiState, createRideRequestHandlers } from './js/parent-dashboard-rideshare-controls.js?v=4';
         import { applyRsvpHydration } from './js/rsvp-hydration.js?v=1';
-        import { handleParentTeamFeeCheckoutClick, renderParentTeamFees } from './js/parent-dashboard-fees.js?v=7';
-        import { initiateTeamFeeCheckout } from './js/stripe-service.js?v=10';
-        import { renderFamilyPlanSection } from './js/family-plan.js?v=15';
+        import { handleParentTeamFeeCheckoutClick, renderParentTeamFees } from './js/parent-dashboard-fees.js?v=8';
+        import { initiateTeamFeeCheckout } from './js/stripe-service.js?v=12';
+        import { renderFamilyPlanSection } from './js/family-plan.js?v=20';
         import { buildAppJoinUrl } from './js/join-code.js?v=3';
         import { buildAvailabilityNoteRows, formatAvailabilityCutoff, isAvailabilityLocked, normalizeAvailabilityPreferences } from './js/availability-preferences.js?v=1';
 
@@ -435,13 +417,6 @@
         let allScheduleEvents = [];
         let currentUserId = null;
         let currentUser = null;
-        let registrationApplications = [];
-        let registrationNextCursor = null;
-        let registrationRetryCursor = null;
-        let registrationRetryAvailable = false;
-        let registrationErrors = [];
-        let registrationLoadInFlight = false;
-        let registrationUser = null;
         let allPracticePacketSessions = [];
         let practicePacketFilter = 'recent_upcoming';
         let scheduleViewFilter = 'upcoming-all';
@@ -449,28 +424,29 @@
         let scheduleCalendarMonth = new Date().getMonth();
         let scheduleCalendarYear = new Date().getFullYear();
         let activeDayModal = null;
-        const practicePacketSessionMap = new Map();
+        let previewRow = null;
+        let authGeneration = 0;
+        let packetEligibility = null;
+        const packetKey = (team, session) => JSON.stringify([authGeneration, currentUserId, team, session]);
         const rideshareOffersByEvent = new Map();
         const assignmentClaimsByEvent = new Map();
         const teamChildrenByTeamId = new Map();
         const selectedRideChildByOffer = new Map();
         const requestablePlayersByTeam = new Map();
-        let publicRequestTeams = [];
+        let requestRosterRun = 0;
         let parentMembershipRequests = [];
-        let incentivesPanelPlayer = null;  // { id, name, teamId }
+        let incentivesPanelPlayer = null;
         let incentivesPanelRules = [];
         let parentDashboardHydrationRun = 0;
         const certificatesByPlayerKey = new Map();
-        const incentivesEarningsCache = new Map(); // gameId__playerId → { totalCents, breakdown }
+        const incentivesEarningsCache = new Map(); // gameId__playerId → total cents
         window.setPracticePacketFilter = setPracticePacketFilter;
         window.setScheduleFilter = setScheduleFilter;
         window.setScheduleView = setScheduleView;
         window.navScheduleMonth = navScheduleMonth;
         window.openScheduleDayModal = openScheduleDayModal;
         window.closeScheduleDayModal = closeScheduleDayModal;
-        window.openPracticePacketPreview = openPracticePacketPreview;
         window.closePracticePacketPreview = closePracticePacketPreview;
-        window.markPracticePacketComplete = markPracticePacketComplete;
         window.handleClaimAssignmentSlot = handleClaimAssignmentSlot;
         window.handleReleaseAssignmentClaim = handleReleaseAssignmentClaim;
         window.toggleRideOfferForm = toggleRideOfferForm;
@@ -492,23 +468,19 @@
         window.openInviteCoParentModal = openInviteCoParentModal;
         window.closeInviteCoParentModal = closeInviteCoParentModal;
 
-        let currentAthleteForInvite = null; // Stores { teamId, playerId, playerName }
+        let currentAthleteForInvite = null;
 
         function openInviteCoParentModal(teamId, playerId, playerName) {
-            currentAthleteForInvite = { teamId, playerId, playerName };
+            const active = captureDashboardAccount();
+            if (!active()) return;
+            closeInviteCoParentModal();
+            currentAthleteForInvite = { teamId, playerId, active };
             const titleEl = document.getElementById('invite-co-parent-modal-title');
             const playerInfoEl = document.getElementById('invite-co-parent-modal-player-info');
             const modalEl = document.getElementById('invite-co-parent-modal');
-            const statusEl = document.getElementById('co-parent-invite-status');
-            const emailInput = document.getElementById('co-parent-email-input');
 
             if (titleEl) titleEl.textContent = `Invite Co-Parent for ${playerName}`;
             if (playerInfoEl) playerInfoEl.textContent = `Athlete: ${playerName}`;
-            if (emailInput) emailInput.value = '';
-            if (statusEl) {
-                statusEl.classList.add('hidden');
-                statusEl.textContent = '';
-            }
             modalEl.classList.remove('hidden');
             document.body.style.overflow = 'hidden';
         }
@@ -517,22 +489,35 @@
             document.getElementById('invite-co-parent-modal')?.classList.add('hidden');
             document.body.style.overflow = '';
             currentAthleteForInvite = null;
+            for (const id of ['invite-co-parent-modal-title', 'invite-co-parent-modal-player-info', 'co-parent-invite-status']) {
+                const element = document.getElementById(id);
+                if (element) element.textContent = '';
+            }
+            const emailInput = document.getElementById('co-parent-email-input');
+            if (emailInput) emailInput.value = '';
+            const sendBtn = document.getElementById('send-co-parent-invite-btn');
+            if (sendBtn) {
+                sendBtn.disabled = false;
+                sendBtn.textContent = 'Send Invitation';
+            }
         }
 
         async function sendCoParentInvite() {
-            if (!currentAthleteForInvite || !currentUserId) return;
+            const athlete = currentAthleteForInvite;
+            const active = () => athlete === currentAthleteForInvite && athlete?.active();
+            if (!active()) return;
 
-            const { teamId, playerId, playerName } = currentAthleteForInvite;
+            const { teamId, playerId } = athlete;
             const emailInput = document.getElementById('co-parent-email-input');
             const coParentEmail = emailInput?.value.trim();
             const statusEl = document.getElementById('co-parent-invite-status');
             const sendBtn = document.getElementById('send-co-parent-invite-btn');
 
+            if (sendBtn?.disabled) return;
             if (!coParentEmail) {
                 if (statusEl) {
                     statusEl.textContent = 'Please enter an email address.';
                     statusEl.className = 'text-sm mt-2 text-red-600';
-                    statusEl.classList.remove('hidden');
                 }
                 return;
             }
@@ -542,7 +527,6 @@
                 if (statusEl) {
                     statusEl.textContent = 'Please enter a valid email address.';
                     statusEl.className = 'text-sm mt-2 text-red-600';
-                    statusEl.classList.remove('hidden');
                 }
                 return;
             }
@@ -552,10 +536,7 @@
                     sendBtn.disabled = true;
                     sendBtn.textContent = 'Sending...';
                 }
-                if (statusEl) {
-                    statusEl.classList.add('hidden');
-                    statusEl.textContent = '';
-                }
+                if (statusEl) statusEl.textContent = '';
 
                 const createCoParentInvite = httpsCallable(functions, 'createCoParentInvite');
                 const response = await createCoParentInvite({
@@ -563,28 +544,36 @@
                     playerId,
                     email: coParentEmail
                 });
+                if (!active()) return;
                 const invite = response?.data || {};
                 const inviteCode = String(invite?.code || '').trim().toUpperCase();
                 const inviteUrl = buildAppJoinUrl(inviteCode, 'coparent', window.location.origin);
 
                 if (statusEl) {
+                    const reuseMessage = 'Existing invite reused. No new email was sent.';
+                    const message = invite.reused === true
+                        ? reuseMessage
+                        : `Co-parent invite created and queued for ${escapeHtml(coParentEmail)}.`;
                     statusEl.innerHTML = inviteUrl
-                        ? `Co-parent invite created and queued for ${escapeHtml(coParentEmail)}. You can also share this link: <a class="underline font-medium break-all" href="${escapeHtml(inviteUrl)}">${escapeHtml(inviteUrl)}</a><br><span class="text-xs text-gray-600">Join code: <span class="font-mono font-semibold">${escapeHtml(inviteCode)}</span></span>`
-                        : 'Co-parent invite created. Share the invite code with the co-parent.';
+                        ? `${message} You can also share this link: <a class="underline font-medium break-all" href="${escapeHtml(inviteUrl)}">${escapeHtml(inviteUrl)}</a><br><span class="text-xs text-gray-600">Join code: <span class="font-mono font-semibold">${escapeHtml(inviteCode)}</span></span>`
+                        : invite.reused === true
+                            ? reuseMessage
+                            : 'Co-parent invite created. Share the invite code with the co-parent.';
                     statusEl.className = 'text-sm mt-2 text-green-600';
-                    statusEl.classList.remove('hidden');
                 }
                 if (emailInput) emailInput.value = ''; // Clear email input on success
 
             } catch (error) {
-                console.error('Error sending co-parent invite:', error);
+                if (!active()) return;
                 if (statusEl) {
-                    statusEl.textContent = error?.message || 'Failed to send invitation.';
+                    const errorCode = String(error?.code || '').replace(/^functions\//, '');
+                    statusEl.textContent = errorCode === 'resource-exhausted'
+                        ? 'Too many co-parent invites. Please wait and try again.'
+                        : 'Failed to send invitation. Please try again.';
                     statusEl.className = 'text-sm mt-2 text-red-600';
-                    statusEl.classList.remove('hidden');
                 }
             } finally {
-                if (sendBtn) {
+                if (active() && sendBtn) {
                     sendBtn.disabled = false;
                     sendBtn.textContent = 'Send Invitation';
                 }
@@ -649,10 +638,10 @@
             }).join('');
         }
 
-        function populateRequestTeamOptions() {
+        function populateRequestTeamOptions(teams = []) {
             const selectEl = document.getElementById('request-team-select');
             if (!selectEl) return;
-            selectEl.innerHTML = '<option value="">Select Team</option>' + publicRequestTeams.map((team) => (
+            selectEl.innerHTML = '<option value="">Select Team</option>' + teams.map((team) => (
                 `<option value="${escapeAttr(team.id)}">${escapeHtml(team.name || 'Team')}</option>`
             )).join('');
         }
@@ -671,32 +660,65 @@
             selectEl.disabled = false;
         }
 
-        async function handleRequestTeamSelection() {
-            const teamId = document.getElementById('request-team-select')?.value || '';
-            if (!teamId) {
-                populateRequestPlayerOptions([]);
-                return;
-            }
-
-            if (!requestablePlayersByTeam.has(teamId)) {
-                const players = await getPlayers(teamId);
-                requestablePlayersByTeam.set(teamId, (players || []).filter((player) => player?.active !== false));
-            }
-
-            populateRequestPlayerOptions(requestablePlayersByTeam.get(teamId) || []);
-        }
-
-        async function loadRequestAccessOptions() {
-            publicRequestTeams = (await getTeams({ publicOnly: true })).filter((team) => team?.isPublic === true);
+        function resetRequestAccessControls(signedIn) {
+            requestRosterRun++;
+            requestablePlayersByTeam.clear();
+            const code = document.getElementById('redeem-code-input');
+            code.value = '';
+            code.disabled = !signedIn;
+            document.getElementById('redeem-code-btn').disabled = !signedIn;
             populateRequestTeamOptions();
-            await handleRequestTeamSelection();
+            document.getElementById('request-team-select').disabled = true;
+            populateRequestPlayerOptions();
+            const relation = document.getElementById('request-relation-select');
+            relation.value = 'Parent';
+            relation.disabled = !signedIn;
+            const button = document.getElementById('submit-parent-access-request-btn');
+            button.disabled = true;
+            button.textContent = 'Request Access';
+            const status = document.getElementById('parent-membership-request-status');
+            status.textContent = '';
+            status.classList.add('hidden');
         }
 
-        async function refreshParentMembershipRequestList(userId) {
+        async function handleRequestTeamSelection(active) {
+            if (!active()) return;
+            const run = ++requestRosterRun;
+            const teamId = document.getElementById('request-team-select').value;
+            const isCurrent = () => active() && run === requestRosterRun;
+            populateRequestPlayerOptions();
+            if (!teamId) return;
+
             try {
-                parentMembershipRequests = await listMyParentMembershipRequests(userId);
+                if (!requestablePlayersByTeam.has(teamId)) {
+                    const players = await getPlayers(teamId);
+                    if (!isCurrent()) return;
+                    requestablePlayersByTeam.set(teamId, (players || []).filter((player) => player?.active !== false));
+                }
+                populateRequestPlayerOptions(requestablePlayersByTeam.get(teamId));
+            } catch (err) {
+                if (isCurrent()) setParentMembershipRequestStatus('Unable to load roster for that team.', 'error');
+            }
+        }
+
+        async function loadRequestAccessOptions(active) {
+            if (!active()) return;
+            const teams = await getTeams({ publicOnly: true });
+            if (!active()) return;
+            populateRequestTeamOptions(teams.filter((team) => team?.isPublic === true));
+            document.getElementById('request-team-select').disabled = false;
+            document.getElementById('submit-parent-access-request-btn').disabled = false;
+        }
+
+        async function refreshParentMembershipRequestList(userId, active) {
+            if (!active()) return;
+            try {
+                const requests = await listMyParentMembershipRequests(userId);
+                if (!active()) return;
+                parentMembershipRequests = requests;
                 renderParentMembershipRequests();
             } catch (err) {
+                if (!active()) return;
                 console.warn('[parent-dashboard] Failed to load parent membership requests:', err);
                 parentMembershipRequests = [];
                 const listEl = document.getElementById('parent-membership-request-list');
@@ -710,15 +732,16 @@
             return `${teamId || ''}::${playerId || ''}`;
         }
 
-        async function loadParentCertificateLinks(children = []) {
+        async function loadParentCertificateLinks(children, active) {
             certificatesByPlayerKey.clear();
             const lookups = (children || [])
                 .filter((child) => child?.teamId && child?.playerId)
                 .map(async (child) => {
                     try {
                         const certificates = await listCertificatesForPlayer(child.teamId, child.playerId, { status: 'published', limit: 5 });
-                        certificatesByPlayerKey.set(parentCertificateKey(child.teamId, child.playerId), certificates);
+                        if (active()) certificatesByPlayerKey.set(parentCertificateKey(child.teamId, child.playerId), certificates);
                     } catch (error) {
+                        if (!active()) return;
                         console.warn('[parent-dashboard] Failed to load certificates for child:', error);
                         certificatesByPlayerKey.set(parentCertificateKey(child.teamId, child.playerId), []);
                     }
@@ -727,6 +750,10 @@
         }
 
         async function submitParentAccessRequest() {
+            const active = captureDashboardAccount();
+            const userId = currentUserId;
+            const btn = document.getElementById('submit-parent-access-request-btn');
+            if (!active() || btn.disabled) return;
             const teamId = document.getElementById('request-team-select')?.value || '';
             const playerId = document.getElementById('request-player-select')?.value || '';
             const relation = document.getElementById('request-relation-select')?.value || 'Parent';
@@ -735,23 +762,20 @@
                 return;
             }
 
-            const btn = document.getElementById('submit-parent-access-request-btn');
-            const originalText = btn?.textContent || 'Request Access';
-            if (btn) {
-                btn.disabled = true;
-                btn.textContent = 'Submitting...';
-            }
+            btn.disabled = true;
+            btn.textContent = 'Submitting...';
 
             try {
-                await createParentMembershipRequest(teamId, playerId, relation);
+                await createParentMembershipRequest(teamId, playerId, relation, { active });
+                if (!active()) return;
                 setParentMembershipRequestStatus('Access request submitted. A coach or admin can approve it from roster management.', 'success');
-                await refreshParentMembershipRequestList(currentUserId);
+                await refreshParentMembershipRequestList(userId, active);
             } catch (err) {
-                setParentMembershipRequestStatus(err?.message || 'Unable to submit access request.', 'error');
+                if (active()) setParentMembershipRequestStatus(err?.message || 'Unable to submit access request.', 'error');
             } finally {
-                if (btn) {
+                if (active()) {
                     btn.disabled = false;
-                    btn.textContent = originalText;
+                    btn.textContent = 'Request Access';
                 }
             }
         }
@@ -807,12 +831,15 @@
             return assignmentClaimsByEvent.get(getEventClaimsKey(teamId, eventId)) || {};
         }
 
-        async function refreshAssignmentClaimsForEvent(teamId, gameId) {
+        async function refreshAssignmentClaimsForEvent(teamId, gameId, active = captureDashboardAccount()) {
+            if (!active()) return;
             const key = getEventClaimsKey(teamId, gameId);
             try {
                 const claims = await getAssignmentClaims(teamId, gameId);
+                if (!active()) return;
                 assignmentClaimsByEvent.set(key, claims);
             } catch (err) {
+                if (!active()) return;
                 console.warn('Unable to load assignment claims for event:', teamId, gameId, err);
                 assignmentClaimsByEvent.set(key, {});
             }
@@ -841,25 +868,31 @@
         }
 
         async function handleClaimAssignmentSlot(teamId, gameId, role) {
+            const active = captureDashboardAccount();
+            if (!active()) return;
             try {
                 const name = currentUser?.displayName || currentUser?.email || 'Parent';
-                await claimAssignmentSlot(teamId, gameId, role, { name });
-                await refreshAssignmentClaimsForEvent(teamId, gameId);
+                await claimAssignmentSlot(teamId, gameId, role, { name, active });
+                await refreshAssignmentClaimsForEvent(teamId, gameId, active);
+                if (!active()) return;
                 renderScheduleFromControls();
-                rerenderActiveDayModal();
             } catch (err) {
+                if (!active()) return;
                 console.error('Failed to claim assignment slot:', err);
                 alert(`Could not sign up: ${err?.message || err}`);
             }
         }
 
         async function handleReleaseAssignmentClaim(teamId, gameId, role) {
+            const active = captureDashboardAccount();
+            if (!active()) return;
             try {
-                await releaseAssignmentClaim(teamId, gameId, role);
-                await refreshAssignmentClaimsForEvent(teamId, gameId);
+                await releaseAssignmentClaim(teamId, gameId, role, { active });
+                await refreshAssignmentClaimsForEvent(teamId, gameId, active);
+                if (!active()) return;
                 renderScheduleFromControls();
-                rerenderActiveDayModal();
             } catch (err) {
+                if (!active()) return;
                 console.error('Failed to release assignment claim:', err);
                 alert(`Could not release: ${err?.message || err}`);
             }
@@ -1012,7 +1045,8 @@
             openScheduleDayModal(activeDayModal.year, activeDayModal.month, activeDayModal.day);
         }
 
-        async function refreshRideshareForEvent(teamId, gameId, legacyGameId = '') {
+        async function refreshRideshareForEvent(teamId, gameId, legacyGameId = '', active = captureDashboardAccount()) {
+            if (!active()) return;
             const key = getEventRideKey(teamId, gameId);
             try {
                 const matchingEvents = allScheduleEvents.filter((event) => event.teamId === teamId && event.id === gameId);
@@ -1022,14 +1056,16 @@
                     childIds: resolveChildChoices(teamId).map((child) => child.childId),
                     canManageTeamRequests: currentUser?.isAdmin === true || matchingEvents.some((event) => event.isTeamAdmin === true)
                 });
+                if (!active()) return;
                 rideshareOffersByEvent.set(key, offers);
             } catch (err) {
+                if (!active()) return;
                 console.warn('Unable to load rideshare offers for event:', teamId, gameId, err);
                 rideshareOffersByEvent.set(key, []);
             }
         }
 
-        async function hydrateRideshareOffersForSchedule(events = []) {
+        async function hydrateRideshareOffersForSchedule(events, active) {
             const uniqueEvents = Array.from(new Map(
                 (events || [])
                     .filter((ev) => canShowRideshareForEvent(ev))
@@ -1040,11 +1076,11 @@
                     }])
             ).values());
             await Promise.all(uniqueEvents.map(async ({ teamId, gameId, legacyGameId }) => {
-                await refreshRideshareForEvent(teamId, gameId, legacyGameId);
+                await refreshRideshareForEvent(teamId, gameId, legacyGameId, active);
             }));
         }
 
-        async function hydrateAssignmentClaimsForSchedule(events = []) {
+        async function hydrateAssignmentClaimsForSchedule(events, active) {
             const uniqueEvents = Array.from(new Map(
                 (events || [])
                     .filter((ev) => ev?.isDbGame && !ev?.isCancelled && ev?.teamId && ev?.id)
@@ -1052,7 +1088,7 @@
                     .map((ev) => [getEventClaimsKey(ev.teamId, ev.id), { teamId: ev.teamId, gameId: ev.id }])
             ).values());
             await Promise.all(uniqueEvents.map(({ teamId, gameId }) =>
-                refreshAssignmentClaimsForEvent(teamId, gameId)
+                refreshAssignmentClaimsForEvent(teamId, gameId, active)
             ));
         }
 
@@ -1063,25 +1099,30 @@
         }
 
         async function submitRideOfferFromForm(teamId, gameId, legacyGameId, eventKey) {
+            const active = captureDashboardAccount();
+            if (!active()) return;
             try {
                 const seatsEl = document.getElementById(`ride-seats-${eventKey}`);
                 const directionEl = document.getElementById(`ride-direction-${eventKey}`);
                 const noteEl = document.getElementById(`ride-note-${eventKey}`);
                 const seatCapacity = Number.parseInt(seatsEl?.value || '0', 10);
-                await ensureParentTeamAccess(currentUserId, [teamId], { strict: true });
+                await ensureParentTeamAccess(currentUserId, [teamId], { strict: true, active });
+                if (!active()) return;
                 await createRideOffer(teamId, gameId, {
                     seatCapacity,
                     direction: directionEl?.value || 'to',
                     note: noteEl?.value || '',
                     driverName: currentUser?.displayName || currentUser?.email || 'Parent Driver'
                 }, {
-                    fallbackGameIds: legacyGameId ? [legacyGameId] : []
+                    fallbackGameIds: legacyGameId ? [legacyGameId] : [],
+                    active
                 });
-                await refreshRideshareForEvent(teamId, gameId, legacyGameId);
+                await refreshRideshareForEvent(teamId, gameId, legacyGameId, active);
+                if (!active()) return;
                 renderScheduleFromControls();
-                rerenderActiveDayModal();
                 toggleRideOfferForm(eventKey);
             } catch (err) {
+                if (!active()) return;
                 console.error('Failed to create ride offer:', err);
                 alert(`Could not create ride offer: ${err?.message || err}`);
             }
@@ -1094,6 +1135,7 @@
             selectedRideChildByOffer,
             requestRideSpot,
             cancelRideRequest,
+            captureAccount: captureDashboardAccount,
             refreshRideshareForEvent,
             renderScheduleFromControls,
             rerenderActiveDayModal,
@@ -1106,31 +1148,38 @@
         window.cancelMyRideRequest = cancelMyRideRequest;
 
         async function updateRideRequestDecision(teamId, gameId, legacyGameId, offerGameId, offerId, requestId, status) {
+            const active = captureDashboardAccount();
+            if (!active()) return;
             try {
-                await updateRideRequestStatus(teamId, offerGameId, offerId, requestId, status);
-                await refreshRideshareForEvent(teamId, gameId, legacyGameId);
+                await updateRideRequestStatus(teamId, offerGameId, offerId, requestId, status, { active });
+                await refreshRideshareForEvent(teamId, gameId, legacyGameId, active);
+                if (!active()) return;
                 renderScheduleFromControls();
-                rerenderActiveDayModal();
             } catch (err) {
+                if (!active()) return;
                 console.error('Failed to update request decision:', err);
                 alert(`Could not update request: ${err?.message || err}`);
             }
         }
 
         async function toggleRideOfferClosed(teamId, gameId, legacyGameId, offerGameId, offerId, currentStatus) {
+            const active = captureDashboardAccount();
+            if (!active()) return;
             try {
                 const nextStatus = currentStatus === 'open' ? 'closed' : 'open';
                 await closeRideOffer(teamId, offerGameId, offerId, nextStatus);
-                await refreshRideshareForEvent(teamId, gameId, legacyGameId);
+                await refreshRideshareForEvent(teamId, gameId, legacyGameId, active);
+                if (!active()) return;
                 renderScheduleFromControls();
-                rerenderActiveDayModal();
             } catch (err) {
+                if (!active()) return;
                 console.error('Failed to update offer status:', err);
                 alert(`Could not update offer: ${err?.message || err}`);
             }
         }
 
         const { submitGameRsvp, submitGameRsvpFromButton } = createParentDashboardRsvpController({
+            captureAccount: captureDashboardAccount,
             getAllScheduleEvents: () => allScheduleEvents,
             getCurrentUserId: () => currentUserId,
             getCurrentUser: () => currentUser,
@@ -1159,25 +1208,45 @@
         }
 
         function toDateSafe(value) {
-            if (!value) return null;
-            const d = value?.toDate ? value.toDate() : new Date(value);
-            return Number.isNaN(d?.getTime?.()) ? null : d;
+            if (!value || typeof value === 'boolean' || Array.isArray(value)) return null;
+            const d = typeof value.toDate === 'function' ? value.toDate() : new Date(value);
+            return Number.isFinite(d?.getTime?.()) ? d : null;
         }
 
         function resolvePracticePacketSessionIdForEvent(event) {
-            return resolvePracticePacketSessionIdForEventBase(event, allPracticePacketSessions);
+            return resolvePracticePacketSessionIdForEventBase(event, getPracticePacketRowsForEvent(event));
         }
 
         function resolvePracticePacketContextForEvent(event) {
-            return resolvePracticePacketContextForEventBase(event, allPracticePacketSessions);
+            return resolvePracticePacketContextForEventBase(event, getPracticePacketRowsForEvent(event));
+        }
+
+        function getPracticePacketRowsForEvent(event) {
+            const eventChildIds = event?.childIds?.length ? event.childIds : [event?.childId || event?.playerId].filter(Boolean);
+            return allPracticePacketSessions.filter(row => row.teamId === event?.teamId &&
+                row.children.some(child => isPacketChildEligible(row, child) &&
+                    (!eventChildIds.length || eventChildIds.includes(child.id))));
+        }
+
+        function isPacketChildEligible(row, child) {
+            return row.active() && row.eligibility.has(row.teamId, child.id);
         }
 
         function getScopedPracticePacketRow(row, selectedPlayerId = '') {
-            return getScopedPracticePacketRowBase(row, selectedPlayerId);
+            return getScopedPracticePacketRowBase({
+                ...row, children: row.children.filter(child => isPacketChildEligible(row, child))
+            }, selectedPlayerId);
         }
 
         // ── Family Share Links ─────────────────────────────────────────────────
         let familyShareChildren = [];
+        let shareLinkCreatePending = false;
+
+        function captureDashboardAccount() {
+            const generation = authGeneration;
+            const user = currentUser;
+            return () => !!user && generation === authGeneration && auth.currentUser === user && currentUserId === user.uid;
+        }
         // In-progress calendar URLs for the creation form
         const shareFormCalendarUrls = [];
 
@@ -1244,7 +1313,10 @@
                 newBtn.disabled = !hasChildren;
                 newBtn.title = hasChildren ? '' : 'Share links are available after a linked player loads.';
             }
-            if (createBtn) createBtn.disabled = !hasChildren;
+            if (createBtn) {
+                createBtn.disabled = !hasChildren || shareLinkCreatePending;
+                createBtn.textContent = shareLinkCreatePending ? 'Creating...' : 'Create Link';
+            }
             if (summaryEl) {
                 summaryEl.textContent = hasChildren
                     ? `This link shares ${familyShareChildren.length} linked player${familyShareChildren.length === 1 ? '' : 's'} in a read-only family page.`
@@ -1322,12 +1394,15 @@
         }
 
         async function saveTokenCalendarUrls(tokenId, urls) {
+            const active = captureDashboardAccount();
+            if (!active()) return;
             const saveBtn = document.getElementById(`token-cal-save-${tokenId}`);
             if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Saving…'; }
             try {
                 await updateFamilyShareTokenCalendars(tokenId, urls);
-                await loadShareLinks();
+                if (active()) await loadShareLinks();
             } catch (err) {
+                if (!active()) return;
                 console.error('[parent-dashboard] Failed to update share link calendars:', err);
                 alert('Could not save: ' + (err?.message || 'Unknown error'));
                 if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = 'Save'; }
@@ -1335,12 +1410,14 @@
         }
 
         async function loadShareLinks() {
-            if (!currentUserId) return;
+            const active = captureDashboardAccount();
+            if (!active()) return;
             const listEl = document.getElementById('share-links-list');
             if (!listEl) return;
             listEl.innerHTML = '<div class="text-xs text-gray-400">Loading share links...</div>';
             try {
                 const tokens = await listFamilyShareTokens(currentUserId);
+                if (!active()) return;
                 if (!tokens.length) {
                     listEl.innerHTML = '<div class="rounded-xl border border-dashed border-gray-200 bg-gray-50 px-3 py-4 text-xs text-gray-500">No active share links yet. Create one when you want to send a read-only family page.</div>';
                     return;
@@ -1415,6 +1492,7 @@
                     `;
                 }).join('');
             } catch (err) {
+                if (!active()) return;
                 console.warn('[parent-dashboard] Failed to load share links:', err);
                 if (listEl) {
                     listEl.innerHTML = `
@@ -1437,7 +1515,10 @@
         };
 
         window.copyShareLink = function(url, btn) {
+            const active = captureDashboardAccount();
+            if (!active()) return;
             navigator.clipboard.writeText(url).then(() => {
+                if (!active()) return;
                 const orig = btn.textContent;
                 btn.textContent = 'Copied!';
                 btn.classList.add('text-green-700', 'bg-green-50', 'border-green-200');
@@ -1448,16 +1529,18 @@
                     btn.classList.add('text-primary-700', 'bg-primary-50', 'border-primary-200');
                 }, 2000);
             }).catch(() => {
-                alert('Copy failed. Please copy the link manually.');
+                if (active()) alert('Copy failed. Please copy the link manually.');
             });
         };
 
         window.revokeShareLink = async function(tokenId) {
-            if (!confirm('Revoke this share link? Anyone using it will lose access.')) return;
+            const active = captureDashboardAccount();
+            if (!active() || !confirm('Revoke this share link? Anyone using it will lose access.') || !active()) return;
             try {
                 await revokeFamilyShareToken(tokenId);
-                await loadShareLinks();
+                if (active()) await loadShareLinks();
             } catch (err) {
+                if (!active()) return;
                 console.error('[parent-dashboard] Failed to revoke share link:', err);
                 alert('Could not revoke link: ' + (err?.message || 'Unknown error'));
             }
@@ -1506,26 +1589,32 @@
             });
 
             createBtn?.addEventListener('click', async () => {
-                if (!currentUserId) return;
+                const active = captureDashboardAccount();
+                if (!active() || shareLinkCreatePending) return;
                 if (!familyShareChildren.length) {
                     showShareLinkWorkflowStatus('No linked players are available to share yet.', 'error');
                     return;
                 }
                 const label = document.getElementById('share-link-label')?.value?.trim() || '';
-                const origText = createBtn.textContent;
-                createBtn.disabled = true;
-                createBtn.textContent = 'Creating...';
+                shareLinkCreatePending = true;
+                updateShareLinkControlsReady();
                 if (statusEl) { statusEl.classList.add('hidden'); statusEl.textContent = ''; }
                 try {
                     const tokenId = await createFamilyShareToken(currentUserId, familyShareChildren, label, [...shareFormCalendarUrls]);
+                    if (!active()) return;
                     const url = buildFamilyShareUrl(tokenId);
                     setShareLinkFormOpen(false);
                     resetShareLinkForm();
                     await loadShareLinks();
+                    if (!active()) return;
                     try { await navigator.clipboard.writeText(url); } catch (_) {}
+                    if (!active()) return;
                     showShareLinkWorkflowStatus('Link created and copied to clipboard.', 'success');
-                    setTimeout(hideShareLinkWorkflowStatus, 5000);
+                    setTimeout(() => {
+                        if (active()) hideShareLinkWorkflowStatus();
+                    }, 5000);
                 } catch (err) {
+                    if (!active()) return;
                     console.error('[parent-dashboard] Failed to create share link:', err);
                     if (statusEl) {
                         statusEl.className = 'text-xs rounded-lg px-3 py-2 bg-red-50 text-red-700 border border-red-200';
@@ -1533,45 +1622,112 @@
                         statusEl.classList.remove('hidden');
                     }
                 } finally {
-                    createBtn.disabled = false;
-                    createBtn.textContent = origText;
-                    updateShareLinkControlsReady();
+                    if (active()) {
+                        shareLinkCreatePending = false;
+                        updateShareLinkControlsReady();
+                    }
                 }
             });
         }
 
         async function init() {
             try {
-                const user = await requireAuth();
-                currentUserId = user.uid;
-                currentUser = user;
-
+                document.addEventListener('click', handlePacketClick);
+                const loadingSchedule = document.getElementById('schedule-list').innerHTML;
+                const accountPanels = ['my-players-list', 'team-chats-list', 'family-plan-card', 'team-fees-list', 'parent-membership-request-list']
+                    .map(id => document.getElementById(id))
+                    .filter(Boolean)
+                    .map(panel => [panel, panel.innerHTML]);
+                document.getElementById('redeem-code-btn').addEventListener('click', () => {
+                    if (!captureDashboardAccount()()) return;
+                    const code = document.getElementById('redeem-code-input').value.trim();
+                    if (!code) return alert('Please enter a code');
+                    location.assign(`/app/#/accept-invite?code=${encodeURIComponent(code)}`);
+                });
+                document.getElementById('request-team-select').addEventListener('change', () => {
+                    void handleRequestTeamSelection(captureDashboardAccount());
+                });
+                document.getElementById('submit-parent-access-request-btn').addEventListener('click', submitParentAccessRequest);
+                onAuthStateChanged(auth, user => {
+                    const generation = ++authGeneration;
+                    parentDashboardHydrationRun++;
+                    allPracticePacketSessions = [];
+                    packetEligibility = null;
+                    allScheduleEvents = [];
+                    teamChildrenByTeamId.clear();
+                    rideshareOffersByEvent.clear();
+                    selectedRideChildByOffer.clear();
+                    incentivesEarningsCache.clear();
+                    assignmentClaimsByEvent.clear();
+                    certificatesByPlayerKey.clear();
+                    parentMembershipRequests = [];
+                    resetRequestAccessControls(!!user);
+                    document.getElementById('team-fees-card')?.classList.add('hidden');
+                    for (const [panel, loading] of accountPanels) {
+                        panel.innerHTML = user ? loading : '';
+                    }
+                    closePracticePacketPreview();
+                    closeScheduleDayModal();
+                    closeInviteCoParentModal();
+                    closeIncentivesPanel();
+                    document.getElementById('schedule-list').innerHTML = loadingSchedule;
+                    for (const id of ['practice-packets-list', 'schedule-calendar-grid', 'schedule-day-modal-content', 'player-filter']) {
+                        document.getElementById(id)?.replaceChildren();
+                    }
+                    currentUser = user;
+                    currentUserId = user?.uid || null;
+                    familyShareChildren = [];
+                    shareLinkCreatePending = false;
+                    setShareLinkFormOpen(false);
+                    resetShareLinkForm();
+                    hideShareLinkWorkflowStatus();
+                    document.getElementById('share-links-list')?.replaceChildren();
+                    updateShareLinkControlsReady();
+                    const active = () => generation === authGeneration && auth.currentUser === user && currentUserId === user?.uid;
+                    const registration = {
+                        user, active, applications: [], errors: [], inFlight: false,
+                        nextCursor: null, retryCursor: null, retryAvailable: false
+                    };
+                    renderRegistrationApplications(registration, { loading: !!user });
+                    void loadDashboard(active, registration);
+                });
                 // Allow checkAuth to populate user object fully
                 checkAuth((updatedUser) => {
                      renderHeader(document.getElementById('header-container'), updatedUser);
                 });
-
                 initShareLinkControls();
                 if (paymentsEnabled) {
                     document.getElementById('team-fees-list')?.addEventListener('click', (event) => {
                         handleParentTeamFeeCheckoutClick(event, {
+                            active: captureDashboardAccount(),
                             initiateCheckout: initiateTeamFeeCheckout,
                             locationTarget: window.location
                         });
                     });
                 }
+            } catch (error) {
+                renderDashboardLoadFailure(error);
+            }
+        }
 
+        async function loadDashboard(active, registration) {
+            try {
+                const user = await requireAuth();
+                if (!user || !active() || user !== currentUser) return;
                 const [data] = await Promise.all([
                     getParentDashboardData(user.uid),
-                    loadRequestAccessOptions(),
-                    refreshParentMembershipRequestList(user.uid)
+                    loadRequestAccessOptions(active),
+                    refreshParentMembershipRequestList(user.uid, active)
                 ]);
+                if (!active()) return;
                 familyShareChildren = data.children || [];
                 updateShareLinkControlsReady();
                 await loadShareLinks();
-                await loadParentCertificateLinks(data.children);
+                if (!active()) return;
+                await loadParentCertificateLinks(data.children, active);
+                if (!active()) return;
                 renderPlayers(data.children, data.dashboardState || null);
-                void loadInitialRegistrationApplications(user);
+                void loadRegistrationApplicationsPage(registration, null);
                 teamChildrenByTeamId.clear();
                 (data.children || []).forEach((child) => {
                     if (!child?.teamId) return;
@@ -1581,7 +1737,19 @@
 
                 // Get unique team IDs and fetch unread counts
                 const teamIds = [...new Set(data.children.map(c => c.teamId).filter(Boolean))];
-                await ensureParentTeamAccess(user.uid, teamIds);
+                const eligibility = createPacketEligibility(data.children);
+                let profileConfirmed = false;
+                await ensureParentTeamAccess(user.uid, teamIds, {
+                    active,
+                    readProfile: getConfirmedPacketProfile,
+                    onProfile(profile) {
+                        eligibility.restrictTo(profile?.parentOf);
+                        profileConfirmed = true;
+                    }
+                });
+                if (!active()) return;
+                if (!profileConfirmed) eligibility.restrictTo([]);
+                packetEligibility = eligibility;
                 const unreadLookupUser = {
                     ...user,
                     uid: user.uid,
@@ -1600,28 +1768,15 @@
                     return acc;
                 }, {});
                 const unreadCounts = await getUnreadChatCounts(user.uid, teamIds, { conversationLookupByTeam });
+                if (!active()) return;
                 renderTeamChats(data.children, unreadCounts);
-                await renderFamilyPlanSection(document.getElementById('family-plan-card'), user, { playerLinks: data.children || [] });
-                await loadParentTeamFees(user.uid, data.children);
-                queueParentDashboardHydration(data.children, user.uid);
-
-                // Redeem Code Logic
-                document.getElementById('redeem-code-btn').addEventListener('click', () => {
-                    const code = document.getElementById('redeem-code-input').value.trim();
-                    if(!code) return alert('Please enter a code');
-
-                    location.assign(`/app/#/accept-invite?code=${encodeURIComponent(code)}`);
-                });
-                document.getElementById('request-team-select')?.addEventListener('change', async () => {
-                    try {
-                        await handleRequestTeamSelection();
-                    } catch (err) {
-                        setParentMembershipRequestStatus('Unable to load roster for that team.', 'error');
-                    }
-                });
-                document.getElementById('submit-parent-access-request-btn')?.addEventListener('click', submitParentAccessRequest);
-
+                await renderFamilyPlanSection(document.getElementById('family-plan-card'), user, { playerLinks: data.children || [], active });
+                if (!active()) return;
+                await loadParentTeamFees(user.uid, data.children, active);
+                if (!active()) return;
+                queueParentDashboardHydration(data.children, user.uid, active);
             } catch (error) {
+                if (!active()) return;
                 console.error(error);
                 renderDashboardLoadFailure(error);
             }
@@ -1666,13 +1821,14 @@
             }
         }
 
-        async function loadParentTeamFees(userId, children) {
+        async function loadParentTeamFees(userId, children, active) {
             const card = document.getElementById('team-fees-card');
             const list = document.getElementById('team-fees-list');
             if (!card || !list) return;
 
             try {
                 const fees = await listParentTeamFeeRecipients(userId, children || []);
+                if (!active()) return;
                 const html = renderParentTeamFees(fees, { paymentsEnabled });
                 if (!html) {
                     card.classList.add('hidden');
@@ -1682,17 +1838,19 @@
                 list.innerHTML = html;
                 card.classList.remove('hidden');
             } catch (error) {
+                if (!active()) return;
                 console.warn('[parent-dashboard] Failed to load team fees:', error);
                 card.classList.remove('hidden');
                 list.innerHTML = `<div class="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">Team fees could not be loaded right now.</div>`;
             }
         }
 
-        function queueParentDashboardHydration(children, userId) {
+        function queueParentDashboardHydration(children, userId, active) {
             const runId = ++parentDashboardHydrationRun;
             window.setTimeout(() => {
-                hydrateParentDashboardData(children, userId, runId).catch((error) => {
-                    if (runId !== parentDashboardHydrationRun) return;
+                if (!active() || runId !== parentDashboardHydrationRun) return;
+                hydrateParentDashboardData(children, userId, runId, active).catch((error) => {
+                    if (!active() || runId !== parentDashboardHydrationRun) return;
                     console.error('[parent-dashboard] Failed to hydrate schedule data:', error);
                     allScheduleEvents = [];
                     allPracticePacketSessions = [];
@@ -1704,27 +1862,28 @@
             }, 150);
         }
 
-        async function hydrateParentDashboardData(children, userId, runId) {
+        async function hydrateParentDashboardData(children, userId, runId, active) {
+            const current = () => active() && runId === parentDashboardHydrationRun;
             const combinedSchedule = await buildCombinedSchedule(children);
-            if (runId !== parentDashboardHydrationRun) return;
+            if (!current()) return;
 
             allScheduleEvents = combinedSchedule;
             await Promise.all([
-                hydrateRideshareOffersForSchedule(allScheduleEvents),
-                hydrateAssignmentClaimsForSchedule(allScheduleEvents)
+                hydrateRideshareOffersForSchedule(combinedSchedule, current),
+                hydrateAssignmentClaimsForSchedule(combinedSchedule, current)
             ]);
-            if (runId !== parentDashboardHydrationRun) return;
+            if (!current()) return;
 
             // Fetch my RSVPs for tracked DB events (games + practices).
             const uniqueGameKeys = [...new Set(
-                allScheduleEvents
+                combinedSchedule
                     .filter((event) => event.isDbGame && !event.isCancelled && event.teamId && event.id)
                     .map((event) => `${event.teamId}::${event.id}`)
             )];
             const unsummarizedByTeam = new Map();
             uniqueGameKeys.forEach((key) => {
                 const [teamId, gameId] = parseTeamGameKey(key);
-                const shouldLoadSummary = allScheduleEvents.some((event) => event.teamId === teamId && event.id === gameId && event.isTeamAdmin && !event.rsvpSummary);
+                const shouldLoadSummary = combinedSchedule.some((event) => event.teamId === teamId && event.id === gameId && event.isTeamAdmin && !event.rsvpSummary);
                 if (!shouldLoadSummary) return;
                 if (!unsummarizedByTeam.has(teamId)) unsummarizedByTeam.set(teamId, []);
                 unsummarizedByTeam.get(teamId).push(gameId);
@@ -1738,24 +1897,25 @@
                     summaryMapsByTeam.set(teamId, new Map());
                 }
             }));
-            if (runId !== parentDashboardHydrationRun) return;
+            if (!current()) return;
 
             await Promise.all(uniqueGameKeys.map(async (key) => {
                 const [teamId, gameId] = parseTeamGameKey(key);
                 try {
-                    const linkedPlayerIds = allScheduleEvents
+                    const linkedPlayerIds = combinedSchedule
                         .filter((event) => event?.teamId === teamId && event?.id === gameId)
                         .map((event) => event?.childId || event?.playerId || '')
                         .filter(Boolean);
                     const rsvps = await getMyRsvps(teamId, gameId, userId, linkedPlayerIds);
-                    const eventForPrefs = allScheduleEvents.find((event) => event.teamId === teamId && event.id === gameId);
+                    if (!current()) return;
+                    const eventForPrefs = combinedSchedule.find((event) => event.teamId === teamId && event.id === gameId);
                     const availabilityNotes = buildAvailabilityNoteRows(rsvps, eventForPrefs?.availabilityPreferences, !!eventForPrefs?.isTeamAdmin);
-                    const myRsvpByChild = resolveMyRsvpByChildForGame(allScheduleEvents, teamId, gameId, rsvps, userId);
+                    const myRsvpByChild = resolveMyRsvpByChildForGame(combinedSchedule, teamId, gameId, rsvps, userId);
                     const summary = summaryMapsByTeam.get(teamId)?.get(gameId) || null;
-                    applyRsvpHydration(allScheduleEvents, teamId, gameId, {
+                    applyRsvpHydration(combinedSchedule, teamId, gameId, {
                         summary
                     });
-                    allScheduleEvents.forEach((event) => {
+                    combinedSchedule.forEach((event) => {
                         if (event?.teamId !== teamId || event?.id !== gameId) return;
                         const childId = event?.childId || event?.playerId || '';
                         if (!childId) return;
@@ -1768,10 +1928,10 @@
                     // Ignore per-game RSVP read failures.
                 }
             }));
-            if (runId !== parentDashboardHydrationRun) return;
-
-            allPracticePacketSessions = await buildPracticePacketSessions(children);
-            if (runId !== parentDashboardHydrationRun) return;
+            if (!current()) return;
+            const packets = await buildPracticePacketSessions(children, current);
+            if (!current()) return;
+            allPracticePacketSessions = packets;
 
             initPlayerFilter(children);
             setScheduleFilter('upcoming-all');
@@ -1783,7 +1943,9 @@
             const strict = !!options?.strict;
             if (!userId || !Array.isArray(teamIds) || teamIds.length === 0) return;
             try {
-                const profile = await getUserProfile(userId);
+                const profile = await (options.readProfile || getUserProfile)(userId);
+                if (options.active && !options.active()) return;
+                options.onProfile?.(profile);
                 const existing = Array.isArray(profile?.parentTeamIds) ? profile.parentTeamIds : [];
                 const merged = [...new Set([...existing, ...teamIds])];
                 const expectedParentPlayerKeys = [...new Set(
@@ -1794,6 +1956,7 @@
                 const currentParentPlayerKeys = Array.isArray(profile?.parentPlayerKeys) ? profile.parentPlayerKeys : [];
                 const needsUpdate = merged.length !== existing.length ||
                     JSON.stringify(expectedParentPlayerKeys.slice().sort()) !== JSON.stringify(currentParentPlayerKeys.slice().sort());
+                if (options.active && !options.active()) return;
                 if (needsUpdate) {
                     await updateUserProfile(userId, {
                         parentTeamIds: merged,
@@ -2094,15 +2257,24 @@
             select.innerHTML = `
                 <option value="">All Players</option>
                 ${children.map(child => `
-                    <option value="${child.playerId}">${escapeHtml(child.playerName)}</option>
+                    <option value="${escapeAttr(child.playerId)}">${escapeHtml(child.playerName)}</option>
                 `).join('')}
             `;
 
-            select.addEventListener('change', (e) => {
+            select.onchange = (e) => {
+                closePracticePacketPreview();
+                closeScheduleDayModal();
                 const playerId = e.target.value || '';
                 renderScheduleFromControls(playerId);
                 renderPracticePackets(playerId);
-            });
+            };
+        }
+
+        function isCompletedScheduleGame(event) {
+            if (event.type !== 'game' || !event.isDbGame || event.isCancelled) return false;
+            const statuses = [event.status, event.liveStatus].map(value => String(value || '').toLowerCase());
+            return !statuses.some(value => value === 'cancelled' || value === 'canceled')
+                && statuses.some(value => value === 'completed' || value === 'final');
         }
 
         function getFilteredScheduleEvents(selectedPlayerId = '') {
@@ -2112,16 +2284,16 @@
                 ? allScheduleEvents.filter(ev => ev.childId === selectedPlayerId)
                 : [...allScheduleEvents];
             if (scheduleViewFilter === 'upcoming-all') {
-                events = events.filter(ev => (ev.date?.toDate ? ev.date.toDate() : new Date(ev.date)) >= cutoff);
+                events = events.filter(ev => (ev.date?.toDate ? ev.date.toDate() : new Date(ev.date)) >= cutoff && !isCompletedScheduleGame(ev));
                 events.sort((a, b) => a.date - b.date);
             } else if (scheduleViewFilter === 'upcoming-games') {
-                events = events.filter(ev => ev.type === 'game' && (ev.date?.toDate ? ev.date.toDate() : new Date(ev.date)) >= cutoff);
+                events = events.filter(ev => ev.type === 'game' && (ev.date?.toDate ? ev.date.toDate() : new Date(ev.date)) >= cutoff && !isCompletedScheduleGame(ev));
                 events.sort((a, b) => a.date - b.date);
             } else if (scheduleViewFilter === 'upcoming-practices') {
                 events = events.filter(ev => ev.type === 'practice' && (ev.date?.toDate ? ev.date.toDate() : new Date(ev.date)) >= cutoff);
                 events.sort((a, b) => a.date - b.date);
             } else if (scheduleViewFilter === 'past-all') {
-                events = events.filter(ev => (ev.date?.toDate ? ev.date.toDate() : new Date(ev.date)) < cutoff);
+                events = events.filter(ev => (ev.date?.toDate ? ev.date.toDate() : new Date(ev.date)) < cutoff || isCompletedScheduleGame(ev));
                 events.sort((a, b) => b.date - a.date);
             }
             return events;
@@ -2148,6 +2320,7 @@
                 listEl.classList.remove('hidden');
                 renderSchedule(events);
             }
+            rerenderActiveDayModal();
         }
 
         function getCalendarEntries(events) {
@@ -2286,16 +2459,9 @@
             const dayStart = new Date(year, month, day);
             const dayEnd = new Date(year, month, day, 23, 59, 59);
             const playerId = document.getElementById('player-filter')?.value || '';
-            const getEventsForModal = (sourceEvents) => getCalendarEntries(sourceEvents)
-                .filter((ev) => ev.date >= dayStart && ev.date <= dayEnd)
+            const events = getCalendarEntries(getFilteredScheduleEvents(playerId))
+                .filter(ev => ev.date >= dayStart && ev.date <= dayEnd)
                 .sort((a, b) => a.date - b.date);
-            let events = getEventsForModal(getFilteredScheduleEvents(playerId));
-            if (!events.length) {
-                const fallbackEvents = playerId
-                    ? allScheduleEvents.filter((ev) => ev.childId === playerId)
-                    : allScheduleEvents;
-                events = getEventsForModal(fallbackEvents);
-            }
 
             titleEl.textContent = dayStart.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
             if (!events.length) {
@@ -2311,7 +2477,7 @@
                     const homePacketBlocks = Array.isArray(homePacket?.blocks) ? homePacket.blocks : [];
                     const homePacketReady = ev.type === 'practice' && homePacketBlocks.length > 0;
                     const homePacketMinutes = homePacket?.totalMinutes || homePacketBlocks.reduce((sum, b) => sum + (parseInt(b?.duration, 10) || 0), 0);
-                    const packetSessionId = homePacketReady ? (packetContext.sessionId || resolvePracticePacketSessionIdForEvent(ev)) : null;
+                    const packetSessionId = homePacketReady && packetContext.homePacket ? (packetContext.sessionId || resolvePracticePacketSessionIdForEvent(ev)) : null;
                     return `
                         <div class="mb-4 p-4 rounded-lg border border-gray-200 ${ev.isCancelled ? 'opacity-60' : ''}">
                             <div class="text-xs font-semibold uppercase ${ev.type === 'practice' ? 'text-amber-700' : 'text-primary-700'}">${ev.type}</div>
@@ -2330,7 +2496,7 @@
                                     <div class="text-[11px] font-bold uppercase tracking-wide text-blue-800">Home Packet</div>
                                     <div class="text-sm text-blue-900">${homePacketBlocks.length} drill${homePacketBlocks.length === 1 ? '' : 's'} · ${homePacketMinutes} min</div>
                                     ${packetSessionId
-                                        ? `<button onclick="openPracticePacketPreview('${escapeAttr(packetSessionId)}')" class="mt-2 text-xs font-semibold text-primary-700 bg-white border border-primary-200 px-2 py-1 rounded hover:bg-primary-50">Open Packet</button>`
+                                        ? `<button data-packet="${escapeAttr(packetKey(ev.teamId, packetSessionId))}" class="mt-2 text-xs font-semibold text-primary-700 bg-white border border-primary-200 px-2 py-1 rounded hover:bg-primary-50">Open Packet</button>`
                                         : `<div class="text-xs text-gray-600 mt-1">Packet is ready, but this event is not linked to a session yet.</div>`
                                     }
                                 </div>
@@ -2407,35 +2573,33 @@
             renderScheduleFromControls();
         }
 
-        async function buildPracticePacketSessions(children) {
+        async function buildPracticePacketSessions(children, active) {
             const rows = [];
+            const eligibility = packetEligibility;
+            if (!active() || !eligibility || !validPacketId(currentUserId)) return rows;
             const byTeam = new Map();
-            (children || []).forEach((child) => {
-                if (!child?.teamId) return;
-                if (!byTeam.has(child.teamId)) byTeam.set(child.teamId, []);
-                byTeam.get(child.teamId).push(child);
-            });
-            const teamRows = await Promise.all(Array.from(byTeam.entries()).map(async ([teamId, teamChildren]) => {
+            for (const child of children || []) {
+                if (!eligibility.has(child?.teamId, child?.playerId)) continue;
+                if (!byTeam.has(child.teamId)) byTeam.set(child.teamId, new Map());
+                byTeam.get(child.teamId).set(child.playerId, child);
+            }
+            const teamRows = await Promise.all(Array.from(byTeam.entries()).map(async ([teamId, links]) => {
+                const teamChildren = [...links.values()];
                 const [sessions, dbGames] = await Promise.all([
                     getPracticeSessions(teamId),
                     getGames(teamId)
                 ]);
+                if (!active()) return [];
                 const visibleSessions = filterVisiblePracticeSessions(sessions || [], dbGames);
-                const completionsBySessionId = new Map();
-                await Promise.all(visibleSessions.map(async (session) => {
-                    try {
-                        const completions = await getPracticePacketCompletions(teamId, session.id);
-                        completionsBySessionId.set(session.id, completions || []);
-                    } catch (err) {
-                        completionsBySessionId.set(session.id, []);
-                    }
-                }));
+                const seen = new Set();
                 return visibleSessions.map((session) => {
-                    const d = session?.date?.toDate ? session.date.toDate() : new Date(session?.date);
-                    if (!d || Number.isNaN(d.getTime())) return null;
+                    if (!validPacketId(session?.id) || seen.has(session.id) || session.status === 'cancelled') return null;
+                    const d = toDateSafe(session.date);
+                    if (!d) return null;
                     const hasAttendance = hasRecordedAttendance(session?.attendance);
                     const hasPacket = hasHomePacket(session);
                     if (!hasAttendance && !hasPacket) return null;
+                    seen.add(session.id);
                     return {
                         sessionId: session.id,
                         teamId,
@@ -2445,14 +2609,14 @@
                         location: session.location || 'TBD',
                         attendance: hasAttendance ? session.attendance : null,
                         homePacket: hasPacket ? session.homePacketContent : null,
-                        completions: completionsBySessionId.get(session.id) || [],
-                        childNames: teamChildren.map(c => c.playerName).filter(Boolean),
-                        childIds: teamChildren.map(c => c.playerId).filter(Boolean),
-                        children: teamChildren.map(c => ({ id: c.playerId, name: c.playerName }))
+                        active, eligibility, key: packetKey(teamId, session.id), completions: [],
+                        children: teamChildren.map(c => ({ id: c.playerId, name: c.playerName, revision: 0 }))
                     };
                 }).filter(Boolean);
             }));
             teamRows.forEach((batch) => rows.push(...batch));
+            await Promise.all(rows.filter(row => row.homePacket).flatMap(row =>
+                row.children.map(child => readPacketStatus(row, child))));
             rows.sort((a, b) => a.date - b.date);
             return rows;
         }
@@ -2463,7 +2627,9 @@
             if (!card || !list) return;
             const now = new Date();
             const recentCutoff = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000);
-            let rows = (allPracticePacketSessions || []).filter(row => !selectedPlayerId || row.childIds.includes(selectedPlayerId));
+            let rows = allPracticePacketSessions
+                .map(row => getScopedPracticePacketRow(row, selectedPlayerId))
+                .filter(row => row.visibleChildren.length);
             if (practicePacketFilter === 'recent_upcoming') {
                 rows = rows.filter(row => row.date >= recentCutoff);
                 rows.sort((a, b) => a.date - b.date);
@@ -2477,25 +2643,21 @@
                 return;
             }
             card.classList.remove('hidden');
-            practicePacketSessionMap.clear();
             list.innerHTML = rows.map((row) => {
-                const scopedRow = getScopedPracticePacketRow(row, selectedPlayerId);
                 const dateStr = row.date.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
                 const timeStr = row.date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
                 const blocks = Array.isArray(row.homePacket?.blocks) ? row.homePacket.blocks : [];
                 const homePacketReady = blocks.length > 0;
                 const totalMinutes = row.homePacket?.totalMinutes || blocks.reduce((sum, b) => sum + (parseInt(b?.duration, 10) || 0), 0);
                 const preview = blocks.slice(0, 3).map(b => b?.drillTitle || b?.title).filter(Boolean);
-                const names = [...scopedRow.visibleChildNames];
+                const names = [...row.visibleChildNames];
                 const att = row.attendance;
                 const attendanceReady = !!(att && Array.isArray(att.players) && att.players.length > 0);
                 const attSummary = attendanceReady
                     ? `${att.players.filter(p => p.status === 'present' || p.status === 'late').length}/${att.players.length} present`
                     : null;
-                const completionChildIds = scopedRow.completionChildIds;
-                const completedCount = scopedRow.completedCount;
-                const visibleChildren = scopedRow.visibleChildren;
-                practicePacketSessionMap.set(row.sessionId, row);
+                const completedCount = row.completedCount;
+                const visibleChildren = row.visibleChildren;
                 return `
                     <div class="p-5">
                         <div class="flex items-start justify-between gap-3">
@@ -2505,7 +2667,7 @@
                                 <p class="text-xs text-gray-500 mt-0.5">${escapeHtml(row.location)}</p>
                             </div>
                             ${homePacketReady
-                                ? `<button onclick="openPracticePacketPreview('${row.sessionId}')" class="text-xs font-semibold text-primary-700 bg-primary-50 border border-primary-200 px-2 py-1 rounded hover:bg-primary-100">Open Packet</button>`
+                                ? `<button data-packet="${escapeAttr(row.key)}" class="text-xs font-semibold text-primary-700 bg-primary-50 border border-primary-200 px-2 py-1 rounded hover:bg-primary-100">Open Packet</button>`
                                 : ''
                             }
                         </div>
@@ -2520,10 +2682,7 @@
                         ${names.length ? `<p class="mt-2 text-[11px] text-gray-500">Applies to: ${escapeHtml(names.join(', '))}</p>` : ''}
                         ${homePacketReady && visibleChildren.length ? `
                             <div class="mt-2 flex flex-wrap gap-2">
-                                ${visibleChildren.map(child => {
-                                    const done = completionChildIds.has(child.id);
-                                    return `<button onclick="markPracticePacketComplete('${row.sessionId}', '${child.id}')" class="text-[11px] px-2 py-1 rounded border ${done ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'}">${done ? 'Completed' : 'Mark Complete'}: ${escapeHtml(child.name || 'Child')}</button>`;
-                                }).join('')}
+                                ${packetActions(row)}
                             </div>
                         ` : ''}
                     </div>
@@ -2531,37 +2690,133 @@
             }).join('');
         }
 
-        async function markPracticePacketComplete(sessionId, childId) {
-            const row = practicePacketSessionMap.get(sessionId);
-            if (!row || !childId) return;
-            const child = (row.children || []).find(c => c.id === childId) || null;
+        function confirmPacket(row, child, completion) {
+            child.revision++;
+            child.unavailable = false;
+            child.done = true;
+            row.completions = [...row.completions.filter(c => c.childId !== child.id), completion];
+        }
+
+        async function readPacketStatus(row, child) {
+            if (!isPacketChildEligible(row, child) || child.done) return;
+            const revision = ++child.revision;
+            let timer;
             try {
-                await ensureParentTeamAccess(currentUserId, [row.teamId]);
-                const completionPayload = buildPracticePacketCompletionPayloadBase({
-                    currentUserId,
-                    currentUser,
-                    childId,
-                    childName: child?.name || null
+                const completion = await Promise.race([
+                    getParentPracticePacketCompletion(row.teamId, row.sessionId, currentUserId, child.id),
+                    new Promise((_, reject) => { timer = setTimeout(reject, 10000); })
+                ]);
+                if (!isPacketChildEligible(row, child) || revision !== child.revision) return;
+                if (completion) confirmPacket(row, child, completion);
+                else child.unavailable = !!child.pending;
+            } catch {
+                if (isPacketChildEligible(row, child) && revision === child.revision) child.unavailable = true;
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+
+        function packetActions(row) {
+            return row.visibleChildren.map(child => {
+                const done = row.completionChildIds.has(child.id);
+                const busy = !done && !!child.pending;
+                return `<span class="max-w-full">
+                    <button data-packet="${escapeAttr(row.key)}" data-child="${escapeAttr(child.id)}"
+                        aria-busy="${busy}" aria-disabled="${done || (busy && !child.recheck)}"
+                        class="max-w-full break-words text-[11px] px-2 py-1 rounded border ${done ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'}">${done ? 'Completed' : 'Mark Complete'}: ${escapeHtml(child.name || 'Child')}</button>
+                    ${child.unavailable ? '<span role="status" class="block text-xs text-amber-800">Completion status unavailable</span>' : ''}
+                </span>`;
+            }).join('');
+        }
+
+        function refreshPacket(row) {
+            if (!row.active()) return;
+            const focus = document.activeElement;
+            const surface = focus?.closest('#practice-packets-list, #packet-preview-content');
+            renderPracticePackets(document.getElementById('player-filter').value);
+            if (previewRow === row) openPracticePacketPreview(row);
+            if (surface && !focus.isConnected) {
+                Array.from(surface.querySelectorAll('[data-packet]')).find(button =>
+                    button.dataset.packet === focus.dataset.packet && button.dataset.child === focus.dataset.child)?.focus();
+            }
+        }
+
+        function handlePacketClick(event) {
+            const button = event.target.closest('button[data-packet]');
+            if (!button?.isConnected || button.closest('.hidden') || !button.closest('#practice-packets-list, #packet-preview-content, #schedule-list, #schedule-day-modal-content')) return;
+            const row = allPracticePacketSessions.find(r => r.key === button.dataset.packet);
+            if (!row?.active() || !row.homePacket) return;
+            const children = getScopedPracticePacketRow(row, document.getElementById('player-filter').value).visibleChildren;
+            if (!children.length) return;
+            if (!button.dataset.child) {
+                openPracticePacketPreview(row);
+                for (const child of children.filter(c => c.unavailable)) {
+                    void readPacketStatus(row, child).then(() => refreshPacket(row));
+                }
+                return;
+            }
+            const child = children.find(c => c.id === button.dataset.child);
+            if (!child || child.done) return;
+            if (!child.pending) void markPracticePacketComplete(row, child, !!button.closest('#packet-preview-content'));
+            else if (child.recheck) void readPacketStatus(row, child).then(() => refreshPacket(row));
+        }
+
+        async function markPracticePacketComplete(row, child, preview) {
+            const active = () => isPacketChildEligible(row, child);
+            if (!active()) return;
+            const payload = buildPracticePacketCompletionPayloadBase({ currentUserId, currentUser, childId: child.id, childName: child.name });
+            child.pending = true;
+            child.recheck = false;
+            refreshPacket(row);
+            let timer;
+            try {
+                let profileConfirmed = false;
+                await ensureParentTeamAccess(currentUserId, [row.teamId], {
+                    active: row.active,
+                    readProfile: getConfirmedPacketProfile,
+                    onProfile(profile) {
+                        profileConfirmed = true;
+                        if (!row.eligibility.restrictTo(profile?.parentOf)) return;
+                        refreshPacket(row);
+                        if (previewRow && previewRow !== row) openPracticePacketPreview(previewRow);
+                        renderScheduleFromControls();
+                    }
                 });
-                await upsertPracticePacketCompletion(row.teamId, sessionId, completionPayload);
-                const existing = Array.isArray(row.completions) ? row.completions : [];
-                const next = existing.filter(c => !(c.childId === childId && c.parentUserId === currentUserId));
-                next.push({
-                    ...completionPayload,
-                    status: 'completed'
-                });
-                row.completions = next;
-                const idx = allPracticePacketSessions.findIndex(s => s.sessionId === sessionId);
-                if (idx >= 0) allPracticePacketSessions[idx].completions = next;
-                const selectedPlayerId = document.getElementById('player-filter')?.value || '';
-                renderPracticePackets(selectedPlayerId);
+                if (!profileConfirmed) {
+                    if (active()) alert('Could not verify your player links. Please try again.');
+                    return;
+                }
+                const selected = document.getElementById('player-filter').value;
+                if (!active() || child.done || (selected && selected !== child.id)) return;
+                const surface = document.getElementById(preview ? 'packet-preview-content' : 'practice-packets-list');
+                if (!Array.from(surface.querySelectorAll('[data-child]')).some(button =>
+                    button.dataset.packet === row.key && button.dataset.child === child.id)) return;
+
+                // The deadline only starts reconciliation; the SDK may still commit.
+                timer = setTimeout(() => {
+                    if (!active() || child.done) return;
+                    child.recheck = true;
+                    refreshPacket(row);
+                    void readPacketStatus(row, child).then(() => refreshPacket(row));
+                }, 10000);
+                await upsertPracticePacketCompletion(row.teamId, row.sessionId, payload);
+                if (active()) confirmPacket(row, child, { ...payload, status: 'completed' });
             } catch (err) {
-                console.error('Failed to mark packet complete:', err);
-                alert(`Could not mark packet complete: ${err?.message || err?.code || 'permission or network issue'}`);
+                clearTimeout(timer);
+                if (!active() || child.done) return;
+                if (!['permission-denied', 'unauthenticated', 'invalid-argument'].includes(err?.code)) {
+                    await readPacketStatus(row, child);
+                }
+                if (active() && !child.done) alert(`Could not mark packet complete: ${err?.message || err?.code || 'permission or network issue'}`);
+            } finally {
+                clearTimeout(timer);
+                child.pending = false;
+                refreshPacket(row);
             }
         }
 
         function setPracticePacketFilter(next) {
+            closePracticePacketPreview();
             practicePacketFilter = next === 'past' ? 'past' : 'recent_upcoming';
             const recentBtn = document.getElementById('packet-filter-recent');
             const pastBtn = document.getElementById('packet-filter-past');
@@ -2574,26 +2829,19 @@
             renderPracticePackets(selectedPlayerId);
         }
 
-        function openPracticePacketPreview(sessionId) {
-            let row = practicePacketSessionMap.get(sessionId);
-            if (!row) {
-                row = (allPracticePacketSessions || []).find((candidate) =>
-                    candidate?.sessionId === sessionId || candidate?.eventId === sessionId
-                ) || null;
-                if (row?.sessionId) practicePacketSessionMap.set(row.sessionId, row);
+        function openPracticePacketPreview(row) {
+            const selectedPlayerId = document.getElementById('player-filter')?.value || '';
+            const scopedRow = getScopedPracticePacketRow(row, selectedPlayerId);
+            if (!scopedRow.visibleChildren.length) {
+                closePracticePacketPreview();
+                return;
             }
-            if (!row || !row.homePacket || !Array.isArray(row.homePacket.blocks)) return;
+            previewRow = row;
             const content = document.getElementById('packet-preview-content');
             if (!content) return;
             const blocks = row.homePacket.blocks;
             const total = row.homePacket.totalMinutes || blocks.reduce((sum, b) => sum + (parseInt(b?.duration, 10) || 0), 0);
-            const selectedPlayerId = document.getElementById('player-filter')?.value || '';
-            const scopedRow = getScopedPracticePacketRow(row, selectedPlayerId);
-            const completionChildIds = scopedRow.completionChildIds;
-            const completionControls = scopedRow.visibleChildren.map(child => {
-                const done = completionChildIds.has(child.id);
-                return `<button onclick="markPracticePacketComplete('${row.sessionId}', '${child.id}')" class="text-[11px] px-2 py-1 rounded border ${done ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'}">${done ? 'Completed' : 'Mark Complete'}: ${escapeHtml(child.name || 'Child')}</button>`;
-            }).join('');
+            const completionControls = packetActions(scopedRow);
             content.innerHTML = `
                 <p class="text-sm text-gray-700 mb-3">${escapeHtml(row.title || 'Practice')} · ${escapeHtml(row.date.toLocaleDateString('en-US'))}</p>
                 <div class="text-xs text-blue-800 bg-blue-50 border border-blue-100 rounded px-2 py-1 inline-block mb-4">Total: ${total} min</div>
@@ -2612,17 +2860,9 @@
         }
 
         function closePracticePacketPreview() {
+            previewRow = null;
+            document.getElementById('packet-preview-content')?.replaceChildren();
             document.getElementById('packet-preview-modal')?.classList.add('hidden');
-        }
-
-        async function loadInitialRegistrationApplications(user) {
-            registrationUser = user;
-            registrationApplications = [];
-            registrationNextCursor = null;
-            registrationRetryCursor = null;
-            registrationRetryAvailable = false;
-            registrationErrors = [];
-            await loadRegistrationApplicationsPage(null);
         }
 
         function getRegistrationApplicationKey(application = {}) {
@@ -2653,36 +2893,39 @@
             });
         }
 
-        async function loadRegistrationApplicationsPage(cursor) {
-            if (!registrationUser || registrationLoadInFlight) return;
-            registrationLoadInFlight = true;
-            renderRegistrationApplications(registrationApplications, registrationErrors, { loading: true });
+        async function loadRegistrationApplicationsPage(registration, cursor) {
+            if (!registration.user || !registration.active() || registration.inFlight) return;
+            registration.inFlight = true;
+            renderRegistrationApplications(registration, { loading: true });
             try {
-                const page = await listParentRegistrationApplicationsPage(registrationUser, { cursor });
-                registrationApplications = mergeRegistrationApplications(
-                    registrationApplications,
+                const page = await listParentRegistrationApplicationsPage(registration.user, { cursor });
+                if (!registration.active()) return;
+                registration.applications = mergeRegistrationApplications(
+                    registration.applications,
                     page.applications || []
                 );
-                registrationErrors = page.errors || [];
-                registrationRetryAvailable = registrationErrors.length > 0;
-                registrationRetryCursor = registrationRetryAvailable
+                registration.errors = page.errors || [];
+                registration.retryAvailable = registration.errors.length > 0;
+                registration.retryCursor = registration.retryAvailable
                     ? (page.retryCursor ?? cursor)
                     : null;
-                registrationNextCursor = page.nextCursor || null;
+                registration.nextCursor = page.nextCursor || null;
             } catch (error) {
+                if (!registration.active()) return;
                 console.warn('[parent-dashboard] Failed to load registration applications:', error);
-                registrationErrors = [{
+                registration.errors = [{
                     message: 'Registration applications could not be loaded. Retry this registration page.'
                 }];
-                registrationRetryAvailable = true;
-                registrationRetryCursor = cursor;
+                registration.retryAvailable = true;
+                registration.retryCursor = cursor;
             } finally {
-                registrationLoadInFlight = false;
-                renderRegistrationApplications(registrationApplications, registrationErrors);
+                registration.inFlight = false;
+                if (registration.active()) renderRegistrationApplications(registration);
             }
         }
 
-        function renderRegistrationApplications(applications, errors = [], options = {}) {
+        function renderRegistrationApplications(registration, options = {}) {
+            const { applications, errors } = registration;
             const container = document.getElementById('registration-applications-list');
             if (!container) return;
             const errorHtml = errors.length > 0
@@ -2696,7 +2939,7 @@
                     ? `<div class="text-xs text-gray-500">Loading applications...</div>`
                     : `<div class="text-center py-4 text-gray-500 text-sm">No registration applications submitted yet.</div>`);
                 document.getElementById('registration-retry-btn')?.addEventListener('click', () => {
-                    void loadRegistrationApplicationsPage(registrationRetryCursor);
+                    void loadRegistrationApplicationsPage(registration, registration.retryCursor);
                 });
                 return;
             }
@@ -2732,15 +2975,15 @@
                     </div>
                 `;
             }).join('');
-            const loadMoreHtml = !registrationRetryAvailable && registrationNextCursor
+            const loadMoreHtml = !registration.retryAvailable && registration.nextCursor
                 ? `<button type="button" id="registration-load-more-btn" class="w-full rounded-lg border border-primary-200 px-3 py-2 text-sm font-semibold text-primary-700 hover:bg-primary-50 disabled:opacity-60" ${options.loading ? 'disabled' : ''}>${options.loading ? 'Loading...' : 'Load more'}</button>`
                 : '';
             container.innerHTML = errorHtml + applicationsHtml + loadMoreHtml;
             document.getElementById('registration-retry-btn')?.addEventListener('click', () => {
-                void loadRegistrationApplicationsPage(registrationRetryCursor);
+                void loadRegistrationApplicationsPage(registration, registration.retryCursor);
             });
             document.getElementById('registration-load-more-btn')?.addEventListener('click', () => {
-                void loadRegistrationApplicationsPage(registrationNextCursor);
+                void loadRegistrationApplicationsPage(registration, registration.nextCursor);
             });
         }
 
@@ -2904,7 +3147,7 @@
                 const homePacketReady = game.type === 'practice' && homePacketBlocks.length > 0;
                 const homePacketMinutes = homePacket?.totalMinutes || homePacketBlocks.reduce((sum, b) => sum + (parseInt(b?.duration, 10) || 0), 0);
                 const homePacketPreview = homePacketBlocks.slice(0, 2).map(b => b?.drillTitle || b?.title).filter(Boolean);
-                const packetSessionId = homePacketReady ? (packetContext.sessionId || resolvePracticePacketSessionIdForEvent(game)) : null;
+                const packetSessionId = homePacketReady && packetContext.homePacket ? (packetContext.sessionId || resolvePracticePacketSessionIdForEvent(game)) : null;
                 const presentCount = attendanceRecorded
                     ? attendance.players.filter(p => p.status === 'present' || p.status === 'late').length
                     : 0;
@@ -2978,7 +3221,7 @@
                                 <div class="text-sm text-blue-900">${homePacketBlocks.length} drill${homePacketBlocks.length === 1 ? '' : 's'} · ${homePacketMinutes} min</div>
                                 ${homePacketPreview.length ? `<div class="text-xs text-blue-700 mt-1">${escapeHtml(homePacketPreview.join(' • '))}</div>` : ''}
                                 ${packetSessionId
-                                    ? `<button onclick="openPracticePacketPreview('${escapeAttr(packetSessionId)}')" class="mt-2 text-xs font-semibold text-primary-700 bg-white border border-primary-200 px-2 py-1 rounded hover:bg-primary-50">Open Packet</button>`
+                                    ? `<button data-packet="${escapeAttr(packetKey(game.teamId, packetSessionId))}" class="mt-2 text-xs font-semibold text-primary-700 bg-white border border-primary-200 px-2 py-1 rounded hover:bg-primary-50">Open Packet</button>`
                                     : `<div class="text-xs text-gray-600 mt-1">Packet is ready, but this event is not linked to a session yet.</div>`
                                 }
                             </div>
@@ -3105,7 +3348,10 @@
         // ── Incentives Panel ──────────────────────────────────────────────
 
         async function openIncentivesPanel(playerId, playerName, teamId) {
-            incentivesPanelPlayer = { id: playerId, name: playerName, teamId };
+            const active = captureDashboardAccount();
+            if (!active()) return;
+            incentivesPanelRules = [];
+            incentivesPanelPlayer = { id: playerId, name: playerName, teamId, active };
             const panel = document.getElementById('incentives-panel');
             const title = document.getElementById('incentives-panel-title');
             const content = document.getElementById('incentives-panel-content');
@@ -3117,9 +3363,19 @@
         }
 
         function closeIncentivesPanel() {
-            document.getElementById('incentives-panel').classList.add('hidden');
+            closeIncentiveRuleBuilder();
+            document.getElementById('incentives-panel')?.classList.add('hidden');
+            for (const id of ['incentives-panel-title', 'incentives-panel-content']) {
+                document.getElementById(id)?.replaceChildren();
+            }
             document.body.style.overflow = '';
             incentivesPanelPlayer = null;
+            incentivesPanelRules = [];
+        }
+
+        function captureIncentivesPanel() {
+            const player = incentivesPanelPlayer;
+            return () => player === incentivesPanelPlayer && player?.active();
         }
 
         function assertCompleteIncentiveStatEvidence(activeRules, gameStats) {
@@ -3130,7 +3386,8 @@
         }
 
         async function refreshIncentivesPanel() {
-            if (!incentivesPanelPlayer || !currentUserId) return;
+            const active = captureIncentivesPanel();
+            if (!active()) return;
             const { id: playerId, name: playerName, teamId } = incentivesPanelPlayer;
             const content = document.getElementById('incentives-panel-content');
             try {
@@ -3141,10 +3398,13 @@
                     getCapSetting(currentUserId, playerId),
                 ]);
 
+                if (!active()) return;
+
                 // Reload the authoritative inventory before computing season
                 // absence/totals. The general schedule may be a cache-only or
                 // partial shared-game view and is not completeness evidence.
                 const completeTeamGames = await getGames(teamId, { requireCompleteSharedGames: true });
+                if (!active()) return;
                 const pastGames = completeTeamGames
                     .filter((game) => {
                         const type = String(game?.type || 'game').trim().toLowerCase();
@@ -3173,6 +3433,7 @@
                     playerId,
                     loadClassicPlayerStats: getAggregatedStatsForPlayer
                 });
+                if (!active()) return;
                 incentivesPanelRules = rules;
 
                 // Validate every game before mutating the last-complete earnings cache.
@@ -3202,6 +3463,7 @@
                 // Attach rule builder interactivity
                 attachRuleBuilderListeners();
             } catch (error) {
+                if (!active()) return;
                 console.error('Failed to load incentives panel:', error);
                 content.innerHTML = `
                     <div class="rounded-xl border border-red-200 bg-red-50 px-4 py-5">
@@ -3213,8 +3475,10 @@
         }
 
         function openIncentiveRuleBuilder(teamId, playerId) {
-            if (!incentivesPanelPlayer) return;
+            const active = captureIncentivesPanel();
+            if (!active() || teamId !== incentivesPanelPlayer.teamId || playerId !== incentivesPanelPlayer.id) return;
             getStatOptionsForTeam(teamId).then(statOptions => {
+                if (!active()) return;
                 const builderEl = document.getElementById('incentive-rule-builder');
                 if (!builderEl) return;
                 builderEl.innerHTML = renderRuleBuilder(statOptions, teamId, playerId);
@@ -3225,10 +3489,12 @@
         }
 
         function editIncentiveRule(userId, ruleId) {
-            if (!incentivesPanelPlayer || userId !== currentUserId) return;
+            const active = captureIncentivesPanel();
+            if (!active() || userId !== currentUserId) return;
             const rule = incentivesPanelRules.find(candidate => candidate.id === ruleId);
             if (!rule) return;
             getStatOptionsForTeam(incentivesPanelPlayer.teamId).then(statOptions => {
+                if (!active()) return;
                 const builderEl = document.getElementById('incentive-rule-builder');
                 if (!builderEl) return;
                 builderEl.innerHTML = renderRuleBuilder(statOptions, incentivesPanelPlayer.teamId, incentivesPanelPlayer.id, rule);
@@ -3329,6 +3595,8 @@
         }
 
         async function saveIncentiveRuleFromBuilder(teamId, playerId) {
+            const active = captureIncentivesPanel();
+            if (!active() || teamId !== incentivesPanelPlayer.teamId || playerId !== incentivesPanelPlayer.id) return;
             const editRuleId = document.getElementById('incentive-edit-rule-id')?.value || null;
             const existingRule = editRuleId ? incentivesPanelRules.find(candidate => candidate.id === editRuleId) : null;
             const statKey = document.getElementById('incentive-stat-key')?.value;
@@ -3362,29 +3630,38 @@
                 thresholdOp,
                 active: existingRule ? existingRule.active !== false : true,
             });
+            if (!active()) return;
             closeIncentiveRuleBuilder();
             await refreshIncentivesPanel();
         }
 
         async function handleToggleIncentiveRule(userId, ruleId) {
+            const active = captureIncentivesPanel();
+            if (!active() || userId !== currentUserId) return;
             const rule = incentivesPanelRules.find(candidate => candidate.id === ruleId);
             if (!rule) return;
             await toggleIncentiveRuleFn(userId, rule);
-            await refreshIncentivesPanel();
+            if (active()) await refreshIncentivesPanel();
         }
 
         async function handleDeleteIncentiveRule(userId, ruleId) {
+            const active = captureIncentivesPanel();
+            if (!active() || userId !== currentUserId) return;
             if (!confirm('Stop using this rule for future games? Past earnings will stay unchanged.')) return;
             await retireIncentiveRuleFn(userId, ruleId);
-            await refreshIncentivesPanel();
+            if (active()) await refreshIncentivesPanel();
         }
 
         async function handleMarkGamePaid(userId, gameId, playerId, teamId, amountCents) {
+            const active = captureIncentivesPanel();
+            if (!active() || userId !== currentUserId) return;
             await markGamePaidFn(userId, gameId, playerId, teamId, amountCents);
-            await refreshIncentivesPanel();
+            if (active()) await refreshIncentivesPanel();
         }
 
         async function handleSaveIncentiveCap(userId, playerId) {
+            const active = captureIncentivesPanel();
+            if (!active() || userId !== currentUserId) return;
             const teamId = incentivesPanelPlayer?.teamId;
             if (!teamId) return;
             const input = document.getElementById('incentive-cap-input');
@@ -3396,14 +3673,16 @@
                 if (isNaN(dollars) || dollars < 0) { alert('Enter a valid dollar amount (or leave blank for no cap).'); return; }
                 await saveCapSettingFn(userId, teamId, playerId, Math.round(dollars * 100));
             }
-            await refreshIncentivesPanel();
+            if (active()) await refreshIncentivesPanel();
         }
 
         async function handleRemoveIncentiveCap(userId, playerId) {
+            const active = captureIncentivesPanel();
+            if (!active() || userId !== currentUserId) return;
             const teamId = incentivesPanelPlayer?.teamId;
             if (!teamId) return;
             await saveCapSettingFn(userId, teamId, playerId, null);
-            await refreshIncentivesPanel();
+            if (active()) await refreshIncentivesPanel();
         }
 
         init();

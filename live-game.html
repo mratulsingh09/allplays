@@ -30,27 +30,7 @@
   <meta name="twitter:description" content="Follow the game live on ALL PLAYS.">
   <meta name="twitter:image" content="https://allplays.ai/img/logo_large.png">
   <link rel="icon" type="image/png" href="img/logo_small.png">
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      theme: {
-        extend: {
-          colors: {
-            ink: '#0b132b',
-            slate: '#1c2541',
-            teal: '#5bc0be',
-            coral: '#ff6b6b',
-            gold: '#ffd93d',
-            sand: '#f7f5ed'
-          },
-          fontFamily: {
-            display: ['"Space Grotesk"', 'ui-sans-serif'],
-            body: ['"Inter Tight"', 'ui-sans-serif']
-          }
-        }
-      }
-    }
-  </script>
+  <link rel="stylesheet" href="css/tailwind.generated.css?v=1">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter+Tight:wght@400;500;600&display=swap" rel="stylesheet">
@@ -223,6 +203,7 @@
         <div class="text-center">
           <div id="period" class="text-teal font-medium">Q1</div>
           <div id="clock" class="text-sand/70 text-sm">0:00</div>
+          <span id="clock-unavailable" class="sr-only" hidden>Clock unavailable</span>
           <div id="live-badge" class="hidden inline-flex items-center gap-1 mt-1">
             <span id="live-badge-dot" class="w-2 h-2 bg-red-500 rounded-full animate-pulse"></span>
             <span id="live-badge-text" class="text-red-400 text-xs font-medium">LIVE</span>
@@ -614,6 +595,6 @@
 
   <div id="footer-container"></div>
 
-    <script type="module" src="js/live-game.js?v=443384"></script>
+    <script type="module" src="js/live-game.js?v=443403"></script>
 </body>
 </html>

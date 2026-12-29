@@ -1,13 +1,13 @@
 // @vitest-environment jsdom
 import { useCallback, useState } from 'react';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getHorizontalScrollTarget, getParentToolAuthInvalidation, ParentTools, type ParentToolId } from './ParentTools';
 import { CalendarTool } from './parent-tools/CalendarTool';
 import type { AuthState } from '../lib/types';
 import { APP_BACK_DISMISS_EVENT, getNativeBackTarget } from '../lib/nativeBackButton';
-import { copyPublicText, openPublicUrl, sharePublicUrl } from '../lib/publicActions';
+import { copyPublicText, exportCalendarIcsFile, openPublicUrl, sharePublicUrl } from '../lib/publicActions';
 
 const parentToolsServiceMocks = vi.hoisted(() => ({
     buildParentScheduleIcs: vi.fn(),
@@ -51,7 +51,8 @@ const parentToolsAccessServiceMocks = vi.hoisted(() => ({
     loadParentAccessTeam: vi.fn(),
     discoverParentAccessTeams: vi.fn(),
     loadParentAccessPlayers: vi.fn(),
-    submitParentAccessRequest: vi.fn()
+    submitParentAccessRequest: vi.fn(),
+    cancelParentAccessRequest: vi.fn()
 }));
 
 const inviteRedemptionMocks = vi.hoisted(() => ({
@@ -100,6 +101,7 @@ vi.mock('../lib/parentToolsAccessService', () => parentToolsAccessServiceMocks);
 vi.mock('../lib/inviteRedemption', () => inviteRedemptionMocks);
 vi.mock('../lib/publicActions', () => ({
     copyPublicText: vi.fn(),
+    exportCalendarIcsFile: vi.fn(),
     openPublicUrl: vi.fn(),
     sharePublicUrl: vi.fn()
 }));
@@ -524,6 +526,84 @@ describe('ParentTools access', () => {
         expect(screen.queryByRole('link', { name: 'Calendar' })).toBeNull();
     });
 
+    it.each(['household', 'calendar'])('replaces a confirmed empty %s entry and Back returns home', async (tool) => {
+        function RouteState({ snapshot }: { snapshot: AuthState }) {
+            const navigate = useNavigate();
+            const location = useLocation();
+            return <>
+                <output aria-label="Path">{location.pathname}</output>
+                <button onClick={() => navigate(-1)}>Browser Back</button>
+                <Routes><Route path="/parent-tools/:toolId" element={<ParentTools auth={snapshot} />} /></Routes>
+            </>;
+        }
+        const route = (snapshot: AuthState) => (
+            <MemoryRouter initialEntries={['/home', `/parent-tools/${tool}`]}>
+                <Routes><Route path="*" element={<RouteState snapshot={snapshot} />} /></Routes>
+            </MemoryRouter>
+        );
+        const view = render(route({ ...auth, parentLinkStatus: 'pending' }));
+        expect(screen.getByLabelText('Path').textContent).toBe(`/parent-tools/${tool}`);
+        view.rerender(route({ ...auth, parentLinkStatus: 'ready' }));
+        expect((await screen.findByLabelText('Path')).textContent).toBe('/parent-tools/access');
+        expect(await screen.findByText('Link a player in Access to unlock the rest of Parent Tools.')).toBeTruthy();
+        expect(parentToolsServiceMocks.loadParentHouseholdInviteModel).not.toHaveBeenCalled();
+        expect(parentToolsServiceMocks.loadParentCalendarTools).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByRole('button', { name: 'Browser Back' }));
+        expect(screen.getByLabelText('Path').textContent).toBe('/home');
+    });
+
+    it('offers recovery on failure and after a fresh retry deadline, without blocking a late link', async () => {
+        vi.useFakeTimers();
+        try {
+            const pending: AuthState = { ...auth, parentLinkStatus: 'pending' };
+            const failed: AuthState = { ...auth, parentLinkStatus: 'failed' };
+            const refresh = vi.fn(async () => null);
+            const route = (snapshot: AuthState) => (
+                <MemoryRouter initialEntries={['/parent-tools/household']}>
+                    <Routes><Route path="/parent-tools/:toolId" element={<ParentTools auth={{ ...snapshot, refresh }} />} /></Routes>
+                </MemoryRouter>
+            );
+            const view = render(route(failed));
+            const retry = screen.getByRole('button', { name: 'Retry' });
+            expect(screen.getByRole('status').textContent).toBe('Could not confirm player links.');
+            expect(screen.getByRole('link', { name: 'Go to Access' })).toBeTruthy();
+            act(() => {
+                retry.click();
+                retry.click();
+                view.rerender(route(pending));
+            });
+            expect(refresh).toHaveBeenCalledTimes(1);
+            expect((screen.getByRole('button', { name: 'Retry' }) as HTMLButtonElement).disabled).toBe(true);
+            await act(async () => { await vi.advanceTimersByTimeAsync(9999); });
+            expect(screen.getByRole('status').textContent).toBe('Checking player links…');
+            await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+            expect(screen.getByRole('status').textContent).toBe('Could not confirm player links.');
+            expect(parentToolsServiceMocks.loadParentHouseholdInviteModel).not.toHaveBeenCalled();
+            view.rerender(route({ ...linkedAuth, parentLinkStatus: 'ready' }));
+        } finally {
+            vi.useRealTimers();
+        }
+        expect(await screen.findByText('No pending household invites')).toBeTruthy();
+        expect(parentToolsServiceMocks.loadParentHouseholdInviteModel.mock.calls[0][0]?.parentOf).toEqual(linkedAuth.user?.parentOf);
+    });
+
+    it('keeps Access open if a link arrives after leaving Household', async () => {
+        const route = (snapshot: AuthState) => (
+            <MemoryRouter initialEntries={['/parent-tools/household']}>
+                <Routes><Route path="/parent-tools/:toolId" element={<ParentTools auth={snapshot} />} /></Routes>
+            </MemoryRouter>
+        );
+        const view = render(route({ ...auth, parentLinkStatus: 'failed' }));
+        fireEvent.click(screen.getByRole('link', { name: 'Go to Access' }));
+        expect(await screen.findByRole('heading', { name: 'Access requests' })).toBeTruthy();
+        expect(screen.queryByText(/Link a player.*unlock/)).toBeNull();
+        view.rerender(route({ ...linkedAuth, parentLinkStatus: 'ready' }));
+        expect(screen.getByRole('link', { name: 'Access' }).getAttribute('aria-current')).toBe('page');
+        expect(parentToolsServiceMocks.loadParentHouseholdInviteModel).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByRole('link', { name: 'Household' }));
+        expect(await screen.findByText('No pending household invites')).toBeTruthy();
+    });
+
     it('shows the full tab set when a parent already has linked players', async () => {
         renderParentTools(['/parent-tools/access'], false, linkedAuth);
 
@@ -748,6 +828,30 @@ describe('ParentTools access', () => {
 
         fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
         await waitFor(() => expect(parentToolsServiceMocks.loadParentCalendarTools).toHaveBeenNthCalledWith(3, linkedAuth.user, { force: true }));
+    });
+
+    it('retries a failed calendar export without reloading the schedule', async () => {
+        parentToolsServiceMocks.loadParentCalendarTools.mockResolvedValue({
+            events: [{ id: 'event-1', teamId: 'team-1', type: 'game', date: new Date('2100-06-01T18:00:00Z') }],
+            teams: [{ teamId: 'team-1', teamName: 'Bears', eventCount: 1 }]
+        });
+        const contents = 'BEGIN:VCALENDAR\r\nEND:VCALENDAR';
+        parentToolsServiceMocks.buildParentScheduleIcs.mockReturnValue(contents);
+        vi.mocked(exportCalendarIcsFile)
+            .mockRejectedValueOnce(new Error('Calendar download interrupted.'))
+            .mockResolvedValueOnce('downloaded');
+
+        renderParentTools(['/parent-tools/calendar'], false, linkedAuth);
+
+        await screen.findByText('Bears');
+        fireEvent.click(screen.getByRole('button', { name: 'Download .ics' }));
+        expect(await screen.findByText('Calendar download interrupted.')).toBeTruthy();
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+
+        await waitFor(() => expect(exportCalendarIcsFile).toHaveBeenCalledTimes(2));
+        expect(exportCalendarIcsFile).toHaveBeenLastCalledWith('all-plays-family-schedule.ics', contents);
+        expect(parentToolsServiceMocks.loadParentCalendarTools).toHaveBeenCalledTimes(1);
+        expect(await screen.findByText('Calendar download started.')).toBeTruthy();
     });
 
     it('prioritizes live calendar subscriptions and preserves each feed action', async () => {

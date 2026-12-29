@@ -20,11 +20,18 @@ type FamilyShareErrorState = {
 
 export function FamilyShare() {
   const { token = '' } = useParams();
+  return <FamilyShareLink key={token} token={token} />;
+}
+
+function FamilyShareLink({ token }: { token: string }) {
   const [model, setModel] = useState<FamilyShareViewModel | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<FamilyShareErrorState | null>(null);
 
-  const refresh = useCallback(() => {
+  const [attempt, setAttempt] = useState(0);
+  const refresh = useCallback(() => setAttempt((current) => current + 1), []);
+
+  useEffect(() => {
     let active = true;
     setLoading(true);
     setModel(null);
@@ -41,9 +48,7 @@ export function FamilyShare() {
         if (active) setLoading(false);
       });
     return () => { active = false; };
-  }, [token]);
-
-  useEffect(refresh, [refresh]);
+  }, [token, attempt]);
 
   if (loading) {
     return (

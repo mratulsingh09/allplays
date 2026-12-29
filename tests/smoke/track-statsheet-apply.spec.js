@@ -199,6 +199,10 @@ async function installModuleMocks(page) {
             return store.config ? [clone(store.config)] : [];
         }
 
+        export async function getLiveEvents() {
+            return [];
+        }
+
         export async function getGames() {
             const store = loadStore();
             return [clone(store.game)];
@@ -288,8 +292,8 @@ async function installModuleMocks(page) {
             return null;
         }
 
-        export async function getTeamStatsForGame() {
-            return {};
+        export async function getTeamStatsForGameSnapshot() {
+            return { exists: () => false };
         }
 
         export async function setCompletedGamePlayerStats() {

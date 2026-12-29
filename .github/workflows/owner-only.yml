@@ -1,0 +1,114 @@
+name: owner-only
+
+# Posts the required `owner-only` status. It passes only when the pull request was
+# opened by the repository owner or the owner's PaulBot App, from a branch in this repo.
+#
+# workflow_run always uses this file from master, so a pull request can't change its own
+# result. It never checks out or runs pull request code. Keep it that way. GitHub blocks
+# pull_request_target in public repositories, so don't go back to that.
+#
+# Each run looks at every open pull request and posts only what is missing or wrong, so
+# a missed event is repaired by the next one. It also takes back the pass of a pull request
+# that was closed without merging, so a pass never outlives the pull request it was for.
+
+on:
+  workflow_run:
+    workflows:
+      - pr-fast
+      - pr-closed
+    types:
+      - requested
+      - completed
+  schedule: # for a closed pull request whose event GitHub didn't send, for example because of a conflict
+    - cron: '11,41 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: owner-only
+  cancel-in-progress: false
+
+jobs:
+  owner-only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      # Account ids can't be reused by someone else. Names can.
+      ALLOWED_AUTHOR_IDS: "211066188 309595148"
+    steps:
+      - name: Post the owner-only status
+        run: |
+          set -euo pipefail
+          gh api graphql --paginate -f owner="${REPO%/*}" -f name="${REPO#*/}" -f query='
+            query($owner: String!, $name: String!, $endCursor: String) {
+              repository(owner: $owner, name: $name) {
+                pullRequests(states: OPEN, first: 50, after: $endCursor) {
+                  pageInfo { hasNextPage endCursor }
+                  nodes {
+                    headRefOid
+                    headRepository { nameWithOwner }
+                    author { ... on User { databaseId } ... on Bot { databaseId } }
+                    commits(last: 1) { nodes { commit { status { context(name: "owner-only") { state } } } } }
+                  }
+                }
+              }
+            }' > pulls.json
+
+          # Closed without merging, newest change first, page by page back to a week ago. Runs
+          # come at least every half hour, so nothing older can still have a pass.
+          week_ago=$(jq -nr 'now - 7 * 86400 | todate')
+          cursor=""
+          : > closed.json
+          while :; do
+            gh api graphql -f owner="${REPO%/*}" -f name="${REPO#*/}" ${cursor:+-f cursor="$cursor"} -f query='
+              query($owner: String!, $name: String!, $cursor: String) {
+                repository(owner: $owner, name: $name) {
+                  pullRequests(states: CLOSED, first: 50, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes {
+                      headRefOid
+                      updatedAt
+                      commits(last: 1) { nodes { commit { status { context(name: "owner-only") { state } } } } }
+                    }
+                  }
+                }
+              }' > page.json
+            cat page.json >> closed.json
+            cursor=$(jq -r --arg since "$week_ago" '.data.repository.pullRequests
+              | if .pageInfo.hasNextPage and .nodes[-1].updatedAt > $since then .pageInfo.endCursor else "" end' page.json)
+            [ -n "$cursor" ] || break
+          done
+
+          # Pull requests that share a head commit also share its status, so there is one
+          # answer per commit. Otherwise a copy could block the owner's pull request.
+          # A closed one counts for nothing. Its commit only loses a pass that is still there.
+          jq -rn --slurpfile open pulls.json --slurpfile closed closed.json --arg repo "$REPO" --arg ids "$ALLOWED_AUTHOR_IDS" '
+            def state: .commits.nodes[0].commit | .status.context.state // "NONE";
+            [($closed[].data.repository.pullRequests.nodes[] | {sha: .headRefOid, current: state, open: false, allowed: false}),
+             ($open[].data.repository.pullRequests.nodes[] | {
+              sha: .headRefOid,
+              current: state,
+              open: true,
+              allowed: ((.author.databaseId | tostring) as $id
+                | ($ids | split(" ") | index($id) != null) and .headRepository.nameWithOwner == $repo)
+            })]
+            | group_by(.sha)[]
+            | select(any(.open) or .[0].current == "SUCCESS")
+            | {sha: .[0].sha, current: .[0].current, wanted: (if any(.allowed) then "SUCCESS" else "FAILURE" end)}
+            | select(.current != .wanted)
+            | [.sha, (.wanted | ascii_downcase)] | @tsv' > changes.tsv
+
+          while IFS=$'\t' read -r sha state; do
+            description="Not opened by the owner from this repository"
+            if [ "$state" = success ]; then description="Opened by the owner from this repository"; fi
+            gh api --silent "repos/$REPO/statuses/$sha" \
+              -f state="$state" -f context=owner-only -f description="$description"
+            echo "$sha $state"
+          done < changes.tsv

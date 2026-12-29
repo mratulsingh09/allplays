@@ -1,3 +1,4 @@
+import * as liveGameState from '../../js/live-game-state.js';
 import * as liveAggregateStats from '../../js/live-aggregate-stats.js';
 import { getOverlayLiveClockMs } from '../../js/live-game-overlay-model.js';
 import { getTeamScorePair } from '../../js/season-record.js';
@@ -5,6 +6,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { DIAMOND_ENGINE, buildDiamondViewerUrl } from '../../js/diamond-scorebook-routing.js';
 import { isViewerChatEnabled } from '../../js/live-game-chat.js';
+import { isRecordedReplayTeamPassGateEnabled, resolveTeamEntitlementSeasonId } from '../../js/team-entitlements-core.js';
+import * as playingTimeVisibility from '../../js/playing-time-visibility.js';
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
@@ -268,7 +271,7 @@ function buildModuleSource() {
             'const { computePanelVisibility } = deps.liveStreamUtils;'
         )
         .replace(
-            "import { hasFullTeamAccess } from './team-access.js?v=44338';",
+            "import { hasFullTeamAccess } from './team-access.js?v=44339';",
             'const { hasFullTeamAccess } = deps.teamAccess;'
         )
         .replace(
@@ -308,7 +311,7 @@ function buildModuleSource() {
             'const { BROADCAST_SETUP_STATUSES, BROADCAST_STREAM_STATUSES, MAX_HIGHLIGHT_CLIP_MS, buildBroadcastSetupSession, buildHighlightReelPlaylist, buildHighlightShareUrl, buildStreamScoreContext, canAccessNativeCameraCapture, canSaveBroadcastSetupSession, createHighlightClipDraft, hasActiveLiveLifecycle, hasCompletedReplayLifecycle, resolveBroadcastProviderMetadata, resolveBroadcastStreamControlState, resolveReplayVideoOptions, shouldReloadVideoPlayback } = deps.liveGameVideo;'
         )
         .replaceAll(
-            "import('./game-replay-playback.js?v=5')",
+            "import('./game-replay-playback.js?v=7')",
             'Promise.resolve(deps.replayPlayback)'
         )
         .replace(
@@ -348,6 +351,10 @@ function buildModuleSource() {
             'const { BROADCAST_STREAM_HEARTBEAT_MS, buildBroadcastRuntimeSession } = deps.gameDayBroadcast;'
         )
         .replace(
+            /import\s+\{[\s\S]*?\}\s+from\s+'\.\/playing-time-visibility\.js\?v=\d+';/,
+            'const { appendExcludePlayingTimeAiInstruction, filterPlayingTimeStatColumns, filterPlayingTimeStatsByPlayer, isPlayingTimeExcluded } = deps.playingTimeVisibility;'
+        )
+        .replace(
             "init().catch(error => {\n  console.error('Live game init failed:', error);\n  const feed = document.querySelector('#plays-feed');\n  if (feed) feed.innerHTML = '<div class=\"text-sand/60 text-center py-6\">Something went wrong loading the game. Try refreshing the page.</div>';\n});",
             "const __initPromise = init().catch(error => {\n  console.error('Live game init failed:', error);\n  const feed = document.querySelector('#plays-feed');\n  if (feed) feed.innerHTML = '<div class=\"text-sand/60 text-center py-6\">Something went wrong loading the game. Try refreshing the page.</div>';\n});\nreturn { state, els, initPromise: __initPromise, seekReplay, handleGameUpdate, canAttachScoreLinkedClips };"
         );
@@ -376,8 +383,13 @@ async function bootReplayPage({
     replayEvents = [],
     game: gameOverrides = {},
     replay = true,
+    useLiveState = false,
+    classic,
     team: teamOverrides = {},
     teamContextError = null,
+    waitForTeamContext,
+    gameNotFound = false,
+    useRealTeamEntitlementChecks = false,
     configsError = null,
     playersError = null,
     videoOptions = null,
@@ -431,20 +443,29 @@ async function bootReplayPage({
     const subscribeLiveChat = vi.fn(() => () => {});
     const subscribeReactions = vi.fn(() => () => {});
     const trackViewerPresence = vi.fn(() => () => {});
+    const subscriptions = {};
+    const captureSubscription = (source) => (_teamId, _gameId, next, error) => {
+        subscriptions[source] = { next, error };
+        return () => {};
+    };
+    const announceEvent = vi.fn(() => false);
     const deps = {
         liveAggregateStats,
+        playingTimeVisibility,
         db: {
             subscribeAggregatedStats: () => () => {},
             getGameDayTeamContext: async () => {
+                await waitForTeamContext;
                 if (teamContextError) throw teamContextError;
+                if (teamOverrides === null) return null;
                 return { id: 'T1', name: 'Raptors', sport: 'basketball', ...teamOverrides };
             },
-            getGame: async () => game,
+            getGame: async () => gameNotFound ? null : game,
             getPlayers: async () => {
                 if (playersError) throw playersError;
                 return [];
             },
-            subscribeLiveEvents: () => () => {},
+            subscribeLiveEvents: captureSubscription('events'),
             subscribeLiveChat,
             postLiveChatMessage: async () => {},
             subscribeReactions,
@@ -457,13 +478,13 @@ async function bootReplayPage({
                 if (configsError) throw configsError;
                 return [];
             },
-            subscribeGame: () => () => {},
+            subscribeGame: captureSubscription('game'),
             updateGame: async () => {},
             uploadGameClip: async () => ({ url: '' }),
             deleteUploadedMediaObjects: async () => undefined
         },
         utils: {
-            getUrlParams: () => ({ teamId: 'T1', gameId: 'G1', replay: String(replay), config }),
+            getUrlParams: () => ({ teamId: 'T1', gameId: 'G1', replay: String(replay), config, classic }),
             escapeHtml: (value) => String(value ?? ''),
             renderHeader() {},
             renderFooter() {},
@@ -502,7 +523,7 @@ async function bootReplayPage({
                 isPaused: () => false,
                 setEnabled: () => false,
                 setPaused: () => false,
-                announceEvent: () => false
+                announceEvent
             })
         },
         liveGameReplay: {
@@ -647,8 +668,12 @@ async function bootReplayPage({
             TEAM_PASS_FEATURES: { RECORDED_REPLAY: 'recorded-replay' },
             canAccessPremiumFanFeature: () => videoUnlocked,
             getTeamEntitlementStatus: () => ({ active: videoUnlocked, isActive: videoUnlocked }),
-            isRecordedReplayTeamPassGateEnabled: () => teamPassGateEnabled,
-            resolveTeamEntitlementSeasonId: () => null
+            isRecordedReplayTeamPassGateEnabled: useRealTeamEntitlementChecks
+                ? isRecordedReplayTeamPassGateEnabled
+                : () => teamPassGateEnabled,
+            resolveTeamEntitlementSeasonId: useRealTeamEntitlementChecks
+                ? resolveTeamEntitlementSeasonId
+                : () => null
         },
         firebaseAi: {
             getAI: () => ({}),
@@ -656,7 +681,7 @@ async function bootReplayPage({
             GoogleAIBackend: {}
         },
         firebaseApp: { getApp: () => ({}) },
-        liveGameState: {
+        liveGameState: useLiveState ? liveGameState : {
             resolveOpponentDisplayName: () => 'Opponent',
             normalizeLiveStatColumns: (columns) => columns || [],
             resolveLiveStatColumns: () => [],
@@ -722,6 +747,9 @@ async function bootReplayPage({
     await moduleInstance.initPromise;
 
     return {
+        subscriptions,
+        announceEvent,
+        element: ensureElement,
         finalScore: ensureElement('final-score'),
         homeScore: ensureElement('home-score'),
         awayScore: ensureElement('away-score'),
@@ -916,13 +944,15 @@ describe('live game replay initialization', () => {
     it('boots a sanitized public replay when private-team enrichment is unavailable', async () => {
         const page = await bootReplayPage({
             replay: true,
-            teamContextError: Object.assign(new Error('private team'), { code: 'functions/not-found' }),
+            team: null,
+            useRealTeamEntitlementChecks: true,
             configsError: Object.assign(new Error('private configs'), { code: 'permission-denied' }),
             playersError: Object.assign(new Error('roster temporarily unavailable'), { code: 'unavailable' }),
             game: {
                 status: 'completed',
                 liveStatus: 'scheduled',
                 isPublicProjection: true,
+                season: 'legacy-season',
                 teamName: 'Private Raptors'
             },
             videoOptions: {
@@ -937,6 +967,7 @@ describe('live game replay initialization', () => {
 
         expect(page.state.team).toMatchObject({ id: 'T1', name: 'Private Raptors' });
         expect(page.state.game.isPublicProjection).toBe(true);
+        expect(page.state.teamEntitlement).toMatchObject({ seasonId: 'legacy-season', reason: 'feature-disabled' });
         expect(page.videoIframe.classList.contains('hidden')).toBe(false);
         expect(page.videoIframe.src).toBe('https://www.youtube.com/embed/PK1HyC37doc');
     });
@@ -975,6 +1006,59 @@ describe('live game replay initialization', () => {
         expect(page.state.game.isPublicProjection).toBe(true);
         expect(page.videoIframe.classList.contains('hidden')).toBe(false);
         expect(page.videoIframe.src).toBe('https://www.youtube.com/embed/PK1HyC37doc?autoplay=1&mute=1');
+    });
+
+    it('renders public baseball scores and plays after a delayed private-team lookup failure', async () => {
+        let finishTeamLookup;
+        const waitForTeamContext = new Promise(resolve => { finishTeamLookup = resolve; });
+        const denied = Object.assign(new Error('permission denied'), { code: 'permission-denied' });
+        const boot = bootReplayPage({
+            replay: false,
+            useLiveState: true,
+            useRealTeamEntitlementChecks: true,
+            waitForTeamContext,
+            teamContextError: denied,
+            playersError: denied,
+            configsError: denied,
+            game: {
+                status: 'live', liveStatus: 'live', sport: 'baseball', period: 'Top 1',
+                isPublicProjection: true, isHome: true, teamName: 'Public Team',
+                homeScore: 1, awayScore: 0
+            }
+        });
+        await Promise.resolve();
+        finishTeamLookup();
+        const page = await boot;
+        const feed = page.element('plays-feed');
+
+        expect([page.homeScore.textContent, page.awayScore.textContent]).toEqual(['1', '0']);
+        expect(page.state.team).toEqual({ id: 'T1', name: 'Public Team', sport: 'baseball', photoUrl: null });
+        expect(page.state.teamEntitlement).toMatchObject({ seasonId: '2026', reason: 'feature-disabled' });
+        expect(page.state.players).toEqual([]);
+        expect(page.engagementSubscriptions.trackViewerPresence).not.toHaveBeenCalled();
+        expect(feed.textContent).not.toContain('Something went wrong loading the game');
+        page.subscriptions.events.next([{
+            id: 'home-run', type: 'stat', statKey: 'hr', value: 1,
+            description: 'Home run', homeScore: 1, awayScore: 0, createdAt: { toMillis: () => 1000 }
+        }]);
+        const cards = feed.children.filter(card => card.dataset.eventId);
+        expect(cards).toHaveLength(1);
+        expect(cards[0].textContent).toContain('Home run');
+    });
+
+    it('keeps a private game without a public projection unavailable to signed-out viewers', async () => {
+        const page = await bootReplayPage({
+            replay: false,
+            team: null,
+            gameNotFound: true,
+            useRealTeamEntitlementChecks: true
+        });
+
+        expect(page.element('plays-feed').textContent).toBe('Game not found.');
+        expect(page.homeScore.textContent).toBe('');
+        expect(page.awayScore.textContent).toBe('');
+        expect(page.subscriptions.events).toBeUndefined();
+        expect(page.engagementSubscriptions.trackViewerPresence).not.toHaveBeenCalled();
     });
 
     it('keeps a scoped private viewer available when roster access is denied', async () => {
@@ -1208,5 +1292,190 @@ describe('live game replay initialization', () => {
         expect(populatedReplayPage.chatInput.disabled).toBe(true);
         expect(emptyReplayPage.chatLockedNotice.classList.contains('hidden')).toBe(false);
         expect(populatedReplayPage.chatLockedNotice.classList.contains('hidden')).toBe(false);
+    });
+});
+
+describe('classic live scoreboard placement', () => {
+    const venue = { scoreOrientation: 'venue' };
+    const teamOrder = { scoreOrientation: 'team-opponent' };
+    const stamp = (ms) => ({ toMillis: () => ms });
+    const hr = {
+        id: 'hr', type: 'stat', playerId: 'batter', statKey: 'hr', value: 1,
+        description: 'Home run', homeScore: 1, awayScore: 0, createdAt: stamp(1000)
+    };
+    const game = {
+        isHome: false, liveStatus: 'live', sport: 'baseball', period: 'Top 1',
+        opponent: 'Host', opponentTeamPhoto: '/host.png', homeScore: 0, awayScore: 0
+    };
+    const open = (fields = {}) => bootReplayPage({
+        replay: false, useLiveState: true, game: { ...game, ...fields },
+        team: { name: 'Visitor', photoUrl: '/visitor.png', sport: 'baseball' }
+    });
+    const deliver = (viewer, fields) => viewer.subscriptions.game.next({ ...game, ...fields });
+    const events = (viewer, ...plays) => viewer.subscriptions.events.next(plays);
+    const cards = (viewer) => viewer.element('plays-feed').children.filter((card) => card.dataset.eventId);
+    function board(viewer, teamFirst, managed, opponent, { hostPhoto = true } = {}) {
+        const visitor = ['Visitor', String(managed), '/visitor.png'];
+        const host = ['Host', String(opponent), hostPhoto ? '/host.png' : null];
+        const expected = teamFirst ? [visitor, host] : [host, visitor];
+        expect(['home', 'away'].map((side) => {
+            const photo = viewer.element(`${side}-team-photo`);
+            return [
+                viewer.element(`${side}-team-name`).textContent,
+                viewer.element(`${side}-score`).textContent,
+                photo.classList.contains('hidden') ? null : photo.src
+            ];
+        })).toEqual(expected);
+        expect([viewer.state.homeScore, viewer.state.awayScore]).toEqual(expected.map((side) => Number(side[1])));
+    }
+
+    it.each([
+        ['inferred venue to team order', {}, false, teamOrder, true],
+        ['team order to explicit venue', teamOrder, true, venue, false],
+        ['unchanged team order', teamOrder, true, teamOrder, true]
+    ])('%s keeps the same scorer in both delivery orders and on fresh load', async (_, start, before, end, after) => {
+        const snapshot = { ...end, homeScore: after ? 1 : 0, awayScore: after ? 0 : 1 };
+        for (const playFirst of [true, false]) {
+            const viewer = await open(start);
+            board(viewer, before, 0, 0);
+            if (playFirst) {
+                events(viewer, hr);
+                board(viewer, before, 1, 0);
+                deliver(viewer, snapshot);
+            } else {
+                deliver(viewer, snapshot);
+                board(viewer, after, 1, 0);
+                expect(cards(viewer)).toHaveLength(0);
+                events(viewer, hr);
+            }
+            board(viewer, after, 1, 0);
+            const [card] = cards(viewer);
+            expect(card.textContent).toContain('Home run');
+            deliver(viewer, snapshot);
+            events(viewer, hr);
+            board(viewer, after, 1, 0);
+            expect(cards(viewer)).toEqual([card]);
+        }
+        const fresh = await open(snapshot);
+        board(fresh, after, 1, 0);
+        events(fresh, hr);
+        board(fresh, after, 1, 0);
+        expect(cards(fresh)).toHaveLength(1);
+    });
+
+    it.each([
+        ['inferred flip', {}, true],
+        ['app venue metadata', { liveStartedAt: stamp(500) }, false],
+        ['home game', { isHome: true }, true],
+        ['shared mirror', { sharedScheduleSourceTeamId: 'source' }, true]
+    ])('uses actual placement for %s and keeps missing photos hidden', async (_, fields, after) => {
+        const viewer = await open({ ...fields, opponentTeamPhoto: null });
+        events(viewer, hr);
+        board(viewer, fields.isHome === true || !!fields.sharedScheduleSourceTeamId, 1, 0, { hostPhoto: false });
+        deliver(viewer, { ...fields, opponentStats: {}, opponentTeamPhoto: null });
+        board(viewer, after, 1, 0, { hostPhoto: false });
+        expect(cards(viewer)).toHaveLength(1);
+    });
+
+    it('leaves Diamond classic fallback on snapshot scores without subscribing to classic plays', async () => {
+        const diamond = { trackingEngine: DIAMOND_ENGINE };
+        const viewer = await bootReplayPage({
+            replay: false, classic: '1', useLiveState: true,
+            game: { ...game, ...diamond, ...venue, homeScore: 2, awayScore: 5 },
+            team: { name: 'Visitor', photoUrl: '/visitor.png', sport: 'baseball' }
+        });
+        board(viewer, false, 5, 2);
+        expect(viewer.subscriptions.events).toBeUndefined();
+        deliver(viewer, { ...diamond, ...teamOrder, homeScore: 6, awayScore: 2 });
+        board(viewer, true, 6, 2);
+        expect(cards(viewer)).toHaveLength(0);
+        expect(viewer.subscriptions.events).toBeUndefined();
+    });
+
+    it('retains the newest partial event totals across stale snapshots, duplicates and listener errors', async () => {
+        const viewer = await open();
+        const scored = { ...hr, homeScore: 5, awayScore: 2 };
+        events(viewer, scored);
+        events(viewer, scored, { id: 'app-live-clock', type: 'clock_sync', awayScore: 7 });
+        board(viewer, false, 7, 2);
+        const [card] = cards(viewer);
+        const stats = viewer.state.stats;
+        const announcements = viewer.announceEvent.mock.calls.length;
+        for (const source of ['events', 'game']) {
+            viewer.subscriptions[source].error({ code: 'unavailable' });
+            board(viewer, false, 7, 2);
+            expect(cards(viewer)).toEqual([card]);
+            expect(viewer.element('connection-banner').classList.contains('hidden')).toBe(false);
+            events(viewer, scored);
+            expect(viewer.element('connection-banner').classList.contains('hidden')).toBe(true);
+        }
+        for (let i = 0; i < 2; i++) {
+            deliver(viewer, { ...teamOrder, homeScore: 5, awayScore: 2 });
+            board(viewer, true, 7, 2);
+            events(viewer, scored);
+        }
+        events(viewer, scored, { id: 'partial', type: 'clock_sync', awayScore: 3 });
+        board(viewer, true, 7, 3);
+        deliver(viewer, venue);
+        board(viewer, false, 7, 3);
+        expect(cards(viewer)).toEqual([card]);
+        expect(viewer.state.stats).toBe(stats);
+        expect(viewer.announceEvent).toHaveBeenCalledTimes(announcements);
+        expect(viewer.homeScore.classList.contains('score-pulse')).toBe(false);
+        expect(viewer.awayScore.classList.contains('score-pulse')).toBe(false);
+    });
+
+    it.each([true, false])('reset and placement change agree (reset event first: %s)', async (eventFirst) => {
+        const viewer = await open();
+        events(viewer, { ...hr, homeScore: 5, awayScore: 2 });
+        const reset = { id: 'reset', type: 'reset', homeScore: 0, awayScore: 0, createdAt: stamp(2000) };
+        if (eventFirst) {
+            events(viewer, hr, reset);
+            board(viewer, false, 0, 0);
+        }
+        deliver(viewer, { ...teamOrder, liveResetAt: stamp(2000) });
+        board(viewer, true, 0, 0);
+        expect(cards(viewer)).toHaveLength(0);
+        expect(viewer.state.stats).toEqual({});
+        events(viewer, hr, reset, { ...hr, id: 'late', createdAt: stamp(1500) }, { ...hr, id: 'new', createdAt: stamp(3000) });
+        board(viewer, true, 1, 0);
+        expect(cards(viewer).map((e) => e.dataset.eventId)).toEqual(['new']);
+    });
+
+    it.each(['scheduled', 'empty window', 'completed'])('preserves the %s branch', async (mode) => {
+        const viewer = await open(teamOrder);
+        events(viewer, hr);
+        if (mode === 'scheduled') {
+            deliver(viewer, { ...venue, liveStatus: 'scheduled' });
+            board(viewer, false, 0, 0);
+            expect(cards(viewer)).toHaveLength(0);
+        } else if (mode === 'empty window') {
+            events(viewer);
+            board(viewer, true, 0, 0);
+            expect(cards(viewer)).toHaveLength(0);
+        } else {
+            deliver(viewer, { ...venue, liveStatus: 'completed', homeScore: 2, awayScore: 5 });
+            board(viewer, false, 5, 2);
+            expect(viewer.finalScore.textContent).toBe('2 - 5');
+            return;
+        }
+        deliver(viewer, venue);
+        events(viewer, { ...hr, id: 'new' });
+        board(viewer, false, 1, 0);
+        expect(cards(viewer)).toHaveLength(1);
+    });
+
+    it.each([
+        ['one missing', { homeScore: 0 }, 0, 2],
+        ['both missing', {}, 5, 2],
+        ['both zero', { homeScore: 0, awayScore: 0 }, 0, 0],
+        ['complete pair', { homeScore: 5, awayScore: 2 }, 5, 2]
+    ])('accepts snapshot scores with no plays: %s', async (_, scores, managed, opponent) => {
+        const viewer = await open({ homeScore: 2, awayScore: 5 });
+        deliver(viewer, { ...teamOrder, ...scores, homeScore: scores.homeScore, awayScore: scores.awayScore });
+        board(viewer, true, managed, opponent);
+        deliver(viewer, { ...teamOrder, homeScore: 0, awayScore: undefined });
+        board(viewer, true, 0, opponent);
+        expect(cards(viewer)).toHaveLength(0);
     });
 });

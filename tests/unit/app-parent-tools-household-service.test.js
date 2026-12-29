@@ -37,7 +37,7 @@ vi.mock('../../js/db.js', () => ({
     moveTeamMediaItems: dbMocks.moveTeamMediaItems,
     setTeamMediaAlbumCover: dbMocks.setTeamMediaAlbumCover
 }));
-vi.mock('../../js/firebase.js?v=4433197', () => ({
+vi.mock('../../js/firebase.js?v=4433199', () => ({
     db: {},
     doc: vi.fn(),
     collection: vi.fn(),
@@ -77,6 +77,9 @@ vi.mock('../../apps/app/src/lib/authService.ts', () => ({
     getNativeAuthIdToken: vi.fn()
 }));
 vi.mock('../../apps/app/src/lib/scheduleService.ts', () => ({ loadParentSchedule: vi.fn() }));
+vi.mock('../../apps/app/src/lib/profileService.ts', () => ({
+    hydrateParentAccessUser: vi.fn(async (user) => user)
+}));
 
 import {
     createParentHouseholdMemberInvite,

@@ -1,0 +1,22 @@
+{
+    "schemaVersion": "parent-coverage-contract-v1",
+    "workflowId": "P33",
+    "title": "Member-visible team media and permission-controlled upload",
+    "actors": ["primary"],
+    "viewport": "mobile",
+    "mutatesProduction": true,
+    "cleanupRequired": true,
+    "lifecycleTransition": false,
+    "steps": [
+        { "action": "login", "actor": "primary" },
+        { "action": "goto", "route": "/teams/{TEAM_ID}/media" },
+        { "action": "expectVisible", "target": { "kind": "text", "name": "Team media", "exact": true } },
+        { "action": "expectHidden", "target": { "kind": "role", "role": "button", "name": "Create album", "exact": true } },
+        { "action": "expectHidden", "target": { "kind": "role", "role": "button", "name": "Delete selected", "exact": true } },
+        { "action": "uploadSyntheticImage", "target": { "kind": "label", "name": "Upload photos", "exact": true }, "mutationId": "team-media-photo", "commitMutation": true },
+        { "action": "expectVisible", "target": { "kind": "role", "role": "button", "name": "Delete {RUN_MARKER}.png", "exact": true } }
+    ],
+    "cleanupSteps": [
+        { "action": "click", "target": { "kind": "role", "role": "button", "name": "Delete {RUN_MARKER}.png", "exact": true }, "mutationId": "team-media-photo", "scope": "{RUN_MARKER}.png" }
+    ]
+}

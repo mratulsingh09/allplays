@@ -1,3 +1,4 @@
+import { teamScheduleHelpers } from './team-schedule-extract.js';
 import { boundedMap } from '../../js/bounded-map.js';
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -22,6 +23,7 @@ function extractAsyncFunctionBody(source, name, nextSignature) {
 
 function buildGetAllEvents(overrides = {}) {
     const source = readTeamPage();
+    const predicate = extractFunctionBody(source, 'isDbScheduleCancelled', 'async function getAllEvents');
     const body = extractAsyncFunctionBody(source, 'getAllEvents', 'async function renderSchedule');
     const deps = {
         boundedMap,
@@ -60,6 +62,9 @@ function buildGetAllEvents(overrides = {}) {
             currentTeamAccessInfo,
             currentUser
         } = deps;
+        function isDbScheduleCancelled(game) {
+${predicate}
+        }
         return async function(team, dbGames) {
 ${body}
         };
@@ -78,6 +83,7 @@ function buildGetNextGame(overrides = {}) {
 
     const createGetNextGame = new Function('deps', `
         const { showPractices } = deps;
+        ${teamScheduleHelpers(source)}
         return function(allEvents) {
 ${body}
         };
@@ -85,6 +91,40 @@ ${body}
 
     return createGetNextGame(deps);
 }
+
+function buildInitialNextGame() {
+    const source = readTeamPage();
+    const start = source.indexOf('const initialDbSchedulePreview =');
+    const end = source.indexOf('nextGameCountdown = initialNextGame;', start);
+    const predicate = extractFunctionBody(source, 'isDbScheduleCancelled', 'async function getAllEvents');
+    return new Function('getNextGame', 'dbGames', `
+        function isDbScheduleCancelled(game) {
+${predicate}
+        }
+        ${source.slice(start, end)}
+        return initialNextGame;
+    `).bind(null, buildGetNextGame());
+}
+
+it.each([
+    { status: 'cancelled' },
+    { status: ' CANCELED ' },
+    { liveStatus: ' CaNcElLeD ' },
+    { liveStatus: 'canceled' },
+    { isCancelled: true }
+])('skips %j in the initial Next Game preview', (cancellation) => {
+    const selectInitial = buildInitialNextGame();
+    const cancelled = {
+        status: 'scheduled',
+        opponent: 'Cancelled Opponent',
+        date: '2099-03-10T18:00:00Z',
+        ...cancellation
+    };
+    const scheduled = { status: 'scheduled', opponent: 'Scheduled Opponent', date: '2099-03-10T19:00:00Z' };
+
+    expect(selectInitial([cancelled, scheduled])?.opponent).toBe('Scheduled Opponent');
+    expect(selectInitial([cancelled])).toBeNull();
+});
 
 function buildCanExposePublicFanFeed() {
     const source = readTeamPage();
@@ -201,4 +241,14 @@ it('stops starting queued RSVP reads after auth changes', async () => {
     const events = await getAllEvents({calendarUrls:[]}, Array.from({length:30}, (_, i) => ({id:`game-${i}`, date:'2099-03-10', type:'game'})));
     expect(events).toBeNull();
     expect(reads).toBe(1);
+});
+
+it('does not select a liveStatus-only early final before or after team hydration', async () => {
+    const games = [
+        { id: 'final', type: 'game', status: 'scheduled', liveStatus: 'final', opponent: 'Final fixture', date: '2099-03-10T18:00:00Z' },
+        { id: 'next', type: 'game', status: 'scheduled', opponent: 'Next fixture', date: '2099-03-10T19:00:00Z' }
+    ];
+    expect(buildInitialNextGame()(games)?.opponent).toBe('Next fixture');
+    const hydrated = await buildGetAllEvents()({ calendarUrls: [] }, games);
+    expect(buildGetNextGame()(hydrated)?.id).toBe('next');
 });

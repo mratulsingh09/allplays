@@ -38,8 +38,18 @@ export const auth = initializeAuth(app, { persistence: browserLocalPersistence }
 export const functions = getFunctions(app); connectFunctionsEmulator(functions, '127.0.0.1', 5301);
 export const db = initializeFirestore(app, { experimentalForceLongPolling: true, useFetchStreams: false }); connectFirestoreEmulator(db, '127.0.0.1', 8380);
 `);
-  writeFileSync(join(dir, 'auth-sdk.ts'), `import './firebase'; export * from 'firebase/app'; export * from 'firebase/auth'; export const resolvePrimaryFirebaseConfig = async () => ({ projectId: '${projectId}', apiKey: 'local-only', authDomain: 'localhost' }); export const initializePrimaryAppCheck = async () => null;`);
-  writeFileSync(join(dir, 'app-check.ts'), `export const initializePrimaryAppCheck = async () => null; export const getPrimaryAppCheckToken = async () => null; export const getPrimaryAppCheckHeaders = async (headers = {}) => headers;`);
+  writeFileSync(join(dir, 'auth-sdk.ts'), `
+import './firebase';
+export * from 'firebase/app';
+export * from 'firebase/auth';
+export { CustomProvider as AppCheckCustomProvider, initializeAppCheck } from 'firebase/app-check';
+export const resolvePrimaryFirebaseConfig = async () => ({ projectId: '${projectId}', apiKey: 'local-only', authDomain: 'localhost' });
+export const initializePrimaryAppCheck = async () => null;
+// These browser fixtures never issue native App Check tokens.
+export const normalizeNativeAppCheckToken = () => { throw new Error('Unexpected native App Check token in browser fixture'); };
+`);
+  // Only emulator endpoints are in scope; none are primary Firebase REST requests.
+  writeFileSync(join(dir, 'app-check.ts'), `export const isPrimaryFirebaseRestRequest = () => false; export const initializePrimaryAppCheck = async () => null; export const getPrimaryAppCheckToken = async () => null; export const getPrimaryAppCheckHeaders = async (headers = {}) => headers;`);
   writeFileSync(join(dir, 'images.ts'), `import { storage } from './firebase'; export const imageStorage = storage; export const ensureImageAuth = async () => null; export const requireImageAuth = async () => null;`);
   writeFileSync(join(dir, 'index.html'), '<html><head><title>Isolated invitation QA</title></head><body><div id="root"></div><script type="module" src="/entry.tsx"></script></body></html>');
   writeFileSync(join(dir, 'entry.tsx'), "import '../src/main';");

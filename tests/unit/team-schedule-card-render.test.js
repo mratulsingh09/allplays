@@ -1,3 +1,4 @@
+import { teamScheduleHelpers } from './team-schedule-extract.js';
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { getGameReplayLifecycle } from '../../js/game-replay-video.js';
@@ -29,6 +30,7 @@ function buildRenderDbGame(overrides = {}) {
 
     const createRenderer = new Function('deps', `
         const { currentTeamId, formatDate, formatTime, escapeHtml, mapLink, getGameReplayLifecycle, hasReplayVideoEvidence } = deps;
+        ${teamScheduleHelpers(readTeamPage())}
         return function(game) {
 ${body}
         };
@@ -215,4 +217,20 @@ describe('team page schedule card rendering', () => {
         expect(html).toContain('bg-yellow-100 text-yellow-800');
         expect(html).toContain('View Report');
     });
+});
+
+it.each([[0, 2], [undefined, undefined], [NaN, 0]])('renders split-state finals with scores %s and %s', (homeScore, awayScore) => {
+    const { renderDbGame } = buildRenderDbGame();
+    const game = { id: 'early', date: '2099-03-10T18:00:00Z', status: 'scheduled', liveStatus: 'final', homeScore, awayScore };
+    const html = renderDbGame(game);
+    expect(html).not.toMatch(/Upcoming|LIVE NOW|View Live|data-share-mode|View Report|Replay/);
+    if (homeScore === 0) {
+        expect(html).toMatch(/>0<.*>2</s);
+        expect(html).toMatch(/>\s*L\s*<\/span>/);
+    } else {
+        expect(html).toMatch(/>\s*Final\s*<\/span>/);
+        expect(html).not.toMatch(/>\s*(W|L|T|NaN|undefined)\s*</);
+    }
+    expect(renderDbGame({ ...game, status: 'completed' })).toContain('Share Report');
+    expect(renderDbGame({ ...game, status: 'completed' })).toContain('Replay');
 });

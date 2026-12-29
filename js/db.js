@@ -1,3 +1,4 @@
+import { resolveSafeProfilePhotoWriteUrl } from './safe-image-url.js?v=1';
 import { getLiveStatsEpoch, liveStatsMetadata, readLiveStatsForWrite } from './live-aggregate-stats.js?v=2';
 import {
     db,
@@ -34,7 +35,7 @@ import {
     uploadBytes,
     getDownloadURL,
     deleteObject
-} from './firebase.js?v=4433197';
+} from './firebase.js?v=4433199';
 import { getPrimaryAppCheckHeaders } from './firebase-app-check-rest.js?v=2';
 import { imageStorage, ensureImageAuth, requireImageAuth } from './firebase-images.js?v=18';
 import { uploadBytesResumable } from './vendor/firebase-storage.js';
@@ -96,8 +97,9 @@ import {
     createSharedScheduleId,
     buildMirroredGamePayload,
     buildSharedScheduleSourceUpdate,
-    buildSharedScheduleDetachUpdate
-} from './shared-schedule-sync.js?v=3';
+    buildSharedScheduleDetachUpdate,
+    createFinalSchedulePairWriter
+} from './shared-schedule-sync.js?v=7';
 import { normalizeTeamNotificationPreferences } from './notification-preferences.js?v=1';
 import { normalizeAdSpaceSponsors, normalizeLocalAttractionSponsors } from './local-attractions.js?v=2';
 import { generateJoinCode, normalizeJoinCode } from './join-code.js?v=3';
@@ -110,12 +112,15 @@ import {
     projectSharedGameForTeam
 } from './shared-games.js?v=2';
 import {
+    MAX_ATHLETE_PROFILE_CLIPS,
+    MAX_ATHLETE_PROFILE_CLIP_TEXT_LENGTH,
+    normalizeAthleteProfileClipUrl,
     normalizeAthleteProfileDraft,
     collectAthleteProfileMediaCleanupPaths,
     summarizeAthleteProfileCareer,
     collectAthleteGameClipsForPlayer
-} from './athlete-profile-utils.js?v=4';
-import { loadCompleteAthleteProfileSeasonStats } from './diamond-legacy-game-context.js?v=3';
+} from './athlete-profile-utils.js?v=9';
+import { loadCompleteAthleteProfileSeasonStats } from './diamond-legacy-game-context.js?v=5';
 import {
     DIAMOND_PLAYER_STAT_CATALOG,
     resolveDiamondPublicTeamStatDocument
@@ -129,8 +134,8 @@ import {
 import {
     FRIEND_INVITE_TYPE,
     buildFriendInviteAccessCodeData
-} from './friend-invite.js?v=1';
-import { commitCertificateDefaults } from './certificates/persistence.js?v=9';
+} from './friend-invite.js?v=2';
+import { commitCertificateDefaults } from './certificates/persistence.js?v=11';
 
 export async function normalizeParentScopeLinks(parentLinks = []) {
     // Dedupe first (no I/O) so every remaining link is fetched exactly once.
@@ -256,7 +261,7 @@ import {
     loadVolunteerScreeningTargetRegistrations
 } from './volunteer-screening-access.js?v=2';
 import { buildTournamentGroupOverrideKey, buildTournamentPoolOverrideKey, matchesTournamentStandingsGroup } from './tournament-standings.js?v=4';
-import { buildBulkDeleteUpdates, buildMoveUpdates, buildReorderUpdates, isSafeTeamMediaUrl, isSupportedTeamMediaDocument, isSupportedTeamMediaImage, normalizeTeamMediaFolderDraft, normalizeTeamMediaVideoDraft, normalizeAlbumVisibility, sortByMediaOrder } from './team-media-utils.js?v=44340';
+import { buildBulkDeleteUpdates, buildMoveUpdates, buildReorderUpdates, isSafeTeamMediaUrl, isSupportedTeamMediaDocument, isSupportedTeamMediaImage, normalizeTeamMediaFolderDraft, normalizeTeamMediaVideoDraft, normalizeAlbumVisibility, sortByMediaOrder } from './team-media-utils.js?v=44341';
 import { getApp } from './vendor/firebase-app.js';
 import {
     computeOfficiatingCoverageStatus,
@@ -267,7 +272,7 @@ import { buildOfficiatingNotificationRecord } from './officiating-notifications.
 import {
     getTeamEmailAttachmentTotalBytes,
     normalizeTeamEmailAttachments
-} from './team-email-attachments.js?v=11';
+} from './team-email-attachments.js?v=13';
 export {
     TEAM_EMAIL_ATTACHMENT_LIMIT_BYTES,
     assertTeamEmailAttachmentLimit,
@@ -276,7 +281,7 @@ export {
     getTeamEmailDraft,
     normalizeTeamEmailAttachments,
     uploadTeamEmailAttachment
-} from './team-email-attachments.js?v=11';
+} from './team-email-attachments.js?v=13';
 // import { getAI, getGenerativeModel, GoogleAIBackend } from 'https://www.gstatic.com/firebasejs/12.6.0/firebase-vertexai.js';
 export { collection, getDocs, deleteDoc, query };
 const limitQuery = limit;
@@ -332,6 +337,26 @@ export function normalizeOfficialDraft(draft = {}) {
 
 function getTeamGameDocRef(teamId, gameId) {
     return doc(db, 'teams', teamId, 'games', gameId);
+}
+
+let finalSchedulePairWriter;
+
+function getFinalSchedulePairWriter() {
+    return finalSchedulePairWriter ??= createFinalSchedulePairWriter({
+        currentUser: () => auth.currentUser,
+        gameRef: getTeamGameDocRef,
+        transact: (operation) => runTransaction(db, operation),
+        Timestamp,
+        deleteField
+    });
+}
+
+export async function openFinalSchedulePair(teamId, gameId) {
+    return getFinalSchedulePairWriter().openFinalSchedulePair(teamId, gameId);
+}
+
+export async function saveFinalSchedulePair(baseline, patch) {
+    return getFinalSchedulePairWriter().saveFinalSchedulePair(baseline, patch);
 }
 
 function getTeamGameCollectionRef(teamId) {
@@ -620,7 +645,6 @@ export async function uploadUserPhoto(file, uid = '', options = {}) {
         contentType: file.type || 'application/octet-stream'
     });
     const downloadURL = await getDownloadUrlOrDeleteUpload(snapshot.ref);
-    console.log('User photo URL:', downloadURL);
 
     return { url: downloadURL, path };
 }
@@ -825,7 +849,7 @@ export async function uploadStatSheetPhoto(teamId, gameId, file, options = {}) {
         : downloadURL;
 }
 
-import { resolveZip } from './utils.js?v=443393'; // Import resolveZip
+import { resolveZip } from './utils.js?v=443410'; // Import resolveZip
 
 function normalizePublicTeamSearchValue(value, { uppercase = false } = {}) {
     const normalized = String(value || '').trim();
@@ -1134,17 +1158,23 @@ export async function getTeams(options = {}) {
     return filterTeamsByActive(teams, includeInactive);
 }
 
+function isPublicProjectionTransportFallbackError(error) {
+    const code = String(error?.code || '').toLowerCase();
+    return (
+        code === 'functions/internal'
+        || code === 'internal'
+        || code === 'functions/unavailable'
+        || code === 'unavailable'
+        || code === 'functions/unknown'
+        || code === 'unknown'
+        || code === 'functions/deadline-exceeded'
+        || code === 'deadline-exceeded'
+    );
+}
+
 export async function getTeam(teamId, options = {}) {
     const includeInactive = !!options.includeInactive;
-    const docRef = doc(db, "teams", teamId);
-    try {
-        const docSnap = await getDoc(docRef);
-        if (!docSnap.exists()) return null;
-        const team = { id: docSnap.id, ...docSnap.data() };
-        if (!includeInactive && !isTeamActive(team)) return null;
-        return team;
-    } catch (error) {
-        if (!isPermissionDeniedError(error)) throw error;
+    const readPublicProfile = async () => {
         const callable = httpsCallable(functions, 'getPublicTeamProfile');
         try {
             const response = await callable({ teamId });
@@ -1157,6 +1187,29 @@ export async function getTeam(teamId, options = {}) {
             }
             throw projectionError;
         }
+    };
+    let preferredProjectionError = null;
+    if (options?.preferPublicProjection === true) {
+        try {
+            return await readPublicProfile();
+        } catch (projectionError) {
+            if (!isPublicProjectionTransportFallbackError(projectionError)) {
+                throw projectionError;
+            }
+            preferredProjectionError = projectionError;
+        }
+    }
+    const docRef = doc(db, "teams", teamId);
+    try {
+        const docSnap = await getDoc(docRef);
+        if (!docSnap.exists()) return null;
+        const team = { id: docSnap.id, ...docSnap.data() };
+        if (!includeInactive && !isTeamActive(team)) return null;
+        return team;
+    } catch (error) {
+        if (!isPermissionDeniedError(error)) throw error;
+        if (preferredProjectionError) throw preferredProjectionError;
+        return readPublicProfile();
     }
 }
 
@@ -2110,7 +2163,7 @@ async function buildPublicUserProfilePresentationPayload(userData = {}) {
     return {
         displayName: displayName || null,
         fullName: fullName || null,
-        photoUrl: compactPublicProfileString(userData.photoUrl) || null,
+        photoUrl: resolveSafeProfilePhotoWriteUrl(userData.photoUrl) || null,
         updatedAt: Timestamp.now()
     };
 }
@@ -2148,8 +2201,14 @@ async function syncPublicUserProfile(userId, userData = null) {
 
 export async function updateUserProfile(userId, profile) {
     const docRef = doc(db, "users", userId);
-    profile.updatedAt = Timestamp.now();
-    await setDoc(docRef, profile, { merge: true });
+    const payload = { ...profile, updatedAt: Timestamp.now() };
+    if (Object.prototype.hasOwnProperty.call(profile, 'photoUrl')) {
+        payload.photoUrl = resolveSafeProfilePhotoWriteUrl(profile.photoUrl) || null;
+    }
+    if (payload.photoPath && !payload.photoUrl) {
+        throw new Error('Profile photo URL is invalid. Please try uploading again.');
+    }
+    await setDoc(docRef, payload, { merge: true });
     await syncPublicUserProfile(userId);
 }
 
@@ -3865,7 +3924,8 @@ function getCurrentUserIdentity() {
     };
 }
 
-export async function createParentMembershipRequest(teamId, playerId, relation = 'Parent') {
+export async function createParentMembershipRequest(teamId, playerId, relation = 'Parent', { active = () => true } = {}) {
+    const requester = auth.currentUser;
     const identity = getCurrentUserIdentity();
     if (!identity.userId) {
         throw new Error('You must be signed in to request parent access');
@@ -3874,11 +3934,18 @@ export async function createParentMembershipRequest(teamId, playerId, relation =
         throw new Error('Team and player are required');
     }
 
+    const assertActive = () => {
+        if (!active() || auth.currentUser !== requester || requester.uid !== identity.userId) {
+            throw new Error('The signed-in account changed before the request was submitted');
+        }
+    };
+    assertActive();
     const [team, players, profile] = await Promise.all([
         getTeam(teamId),
         getPlayers(teamId),
         getUserProfile(identity.userId)
     ]);
+    assertActive();
     const player = (players || []).find((entry) => entry.id === playerId);
 
     if (!team || !player) {
@@ -3895,6 +3962,7 @@ export async function createParentMembershipRequest(teamId, playerId, relation =
     const requestId = buildParentMembershipRequestId(identity.userId, playerId);
     const requestRef = doc(db, `teams/${teamId}/membershipRequests`, requestId);
     const existingSnap = await getDoc(requestRef);
+    assertActive();
     if (existingSnap.exists()) {
         const existingData = existingSnap.data() || {};
         if (existingData.status === 'pending') {
@@ -4556,6 +4624,17 @@ export async function getGames(teamId, options = {}) {
     const requireCompleteSharedGames = options?.requireCompleteSharedGames === true;
     const tournamentGroups = normalizeTournamentStandingsGroups(options);
     const hasTournamentGroup = tournamentGroups.length > 0;
+    let preferredProjectionError = null;
+    if (options?.preferPublicProjection === true && !hasTournamentGroup && !requireCompleteSharedGames) {
+        try {
+            return await getPublicGamesProjection(teamId, options);
+        } catch (projectionError) {
+            if (!isPublicProjectionTransportFallbackError(projectionError)) {
+                throw projectionError;
+            }
+            preferredProjectionError = projectionError;
+        }
+    }
     const gamesRef = getTeamGameCollectionRef(teamId);
     let teamGames = [];
     const rangeConstraints = [];
@@ -4591,6 +4670,7 @@ export async function getGames(teamId, options = {}) {
     } catch (error) {
         if (requireCompleteSharedGames && isGameInventoryCacheOnlyError(error)) throw error;
         if (isPermissionDeniedError(error)) {
+            if (preferredProjectionError) throw preferredProjectionError;
             return getPublicGamesProjection(teamId, options);
         }
         // Tournament group equality queries use single fields and need no
@@ -4692,10 +4772,15 @@ export async function getAggregatedStatsForGames(teamId, gameIds) {
     return totalsByPlayer;
 }
 
+// Keep the SDK snapshot intact so callers can distinguish missing data from an unverified read.
+export async function getTeamStatsForGameSnapshot(teamId, gameId) {
+    const docRef = doc(db, `${getGameDocRef(teamId, gameId).path}/teamStats`, 'team');
+    return getDoc(docRef);
+}
+
 export async function getTeamStatsForGame(teamId, gameId) {
     try {
-        const docRef = doc(db, `${getGameDocRef(teamId, gameId).path}/teamStats`, 'team');
-        const docSnap = await getDoc(docRef);
+        const docSnap = await getTeamStatsForGameSnapshot(teamId, gameId);
         if (!docSnap.exists()) return {};
         const data = docSnap.data() || {};
         return data.stats || {};
@@ -4732,12 +4817,24 @@ export async function getAggregatedStatsDocumentForPlayer(teamId, gameId, player
 }
 
 export async function getGame(teamId, gameId, options = {}) {
+    let preferredProjectionError = null;
+    if (options?.preferPublicProjection === true) {
+        try {
+            return await getPublicGameProjection(teamId, gameId);
+        } catch (projectionError) {
+            if (!isPublicProjectionTransportFallbackError(projectionError)) {
+                throw projectionError;
+            }
+            preferredProjectionError = projectionError;
+        }
+    }
     const docRef = getGameDocRef(teamId, gameId);
     let docSnap;
     try {
         docSnap = await getDoc(docRef);
     } catch (error) {
         if (isPermissionDeniedError(error)) {
+            if (preferredProjectionError) throw preferredProjectionError;
             return getPublicGameProjection(teamId, gameId);
         }
         throw error;
@@ -6311,10 +6408,13 @@ export async function listTeamFeeBatches(teamId) {
     return snapshot.docs.map((batchDoc) => ({ id: batchDoc.id, ...batchDoc.data() }));
 }
 
-export async function listTeamFeeRecipients(teamId, batchId, { hydrateAdminBilling = true } = {}) {
+export async function listTeamFeeRecipients(teamId, batchId, { hydrateAdminBilling = true, requireServer = false } = {}) {
     if (!teamId || !batchId) return [];
     const recipientsRef = collection(db, 'teams', teamId, 'feeBatches', batchId, 'feeRecipients');
     const snapshot = await getDocs(recipientsRef);
+    if (requireServer && (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites)) {
+        throw new Error('Unable to confirm the fee balance from the server.');
+    }
     const recipients = snapshot.docs.map((recipientDoc) => ({ id: recipientDoc.id, ...recipientDoc.data() }));
     const sortRecipients = (items) => items.sort((a, b) => String(a.playerName || a.childName || a.parentName || a.parentEmail || '').localeCompare(String(b.playerName || b.childName || b.parentName || b.parentEmail || '')));
     if (!hydrateAdminBilling) return sortRecipients(recipients);
@@ -6450,7 +6550,10 @@ export async function updateTeamFeeRecipient(teamId, batchId, recipientId, updat
 
     const recipientRef = doc(db, 'teams', teamId, 'feeBatches', batchId, 'feeRecipients', recipientId);
     const adminBillingRef = doc(db, 'teams', teamId, 'feeBatches', batchId, 'feeRecipients', recipientId, 'adminBilling', 'latest');
-    const { ledgerEntries = [], adminBilling = null, auditActorId = null, ...unsafeRecipientUpdates } = updates;
+    const {
+        ledgerEntries = [], adminBilling = null, auditActorId = null,
+        expectedDueCents, expectedPaidCents, expectedLatestAuditId, ...unsafeRecipientUpdates
+    } = updates;
     const recipientUpdates = sanitizeTeamFeeRecipientValue(unsafeRecipientUpdates, { topLevel: true });
     const safeLedgerEntries = Array.isArray(ledgerEntries)
         ? addManualPaymentLedgerEntryIds(sanitizeTeamFeeRecipientValue(ledgerEntries))
@@ -6518,14 +6621,16 @@ export async function updateTeamFeeRecipient(teamId, batchId, recipientId, updat
         'lastRefundedAt'
     ].some((key) => Object.prototype.hasOwnProperty.call(recipientUpdates, key));
 
-    if (invalidatesOnlineCheckout) {
-        updatePayload.checkoutStatus = 'stale';
-        updatePayload.checkoutAttemptToken = deleteField();
-        updatePayload.checkoutUrl = deleteField();
-        updatePayload.paymentLink = deleteField();
-        updatePayload.stripeCheckoutSessionId = deleteField();
-        updatePayload.checkoutAmountCents = deleteField();
-    }
+    const checkoutInvalidation = invalidatesOnlineCheckout ? {
+        checkoutStatus: 'stale',
+        checkoutAttemptToken: deleteField(),
+        checkoutUrl: deleteField(),
+        paymentLink: deleteField(),
+        stripeCheckoutSessionId: deleteField(),
+        checkoutAmountCents: deleteField()
+    } : {};
+    const guardedPayment = isManualPaymentUpdate
+        && [expectedDueCents, expectedPaidCents, expectedLatestAuditId].some((value) => value !== undefined);
 
     if (safeLedgerEntries.length > 0 && !isBalanceAdjustmentUpdate) {
         updatePayload.paymentLedger = arrayUnion(...safeLedgerEntries);
@@ -6544,6 +6649,36 @@ export async function updateTeamFeeRecipient(teamId, batchId, recipientId, updat
             const amountDueCents = Number.isFinite(Number(amountDueRaw)) ? Math.max(0, Number(amountDueRaw)) : 0;
             const priorPaidRaw = recipient.amountPaidCents ?? recipient.paidAmountCents ?? 0;
             const priorPaidCents = Number.isFinite(Number(priorPaidRaw)) ? Math.max(0, Number(priorPaidRaw)) : 0;
+
+            if (!guardedPayment) Object.assign(transactionUpdatePayload, checkoutInvalidation);
+
+            if (guardedPayment) {
+                if (!Number.isSafeInteger(expectedDueCents) || expectedDueCents < 0
+                    || !Number.isSafeInteger(expectedPaidCents) || expectedPaidCents < 0
+                    || !(expectedLatestAuditId === null || (typeof expectedLatestAuditId === 'string' && expectedLatestAuditId))) {
+                    throw new Error('Missing payment balance snapshot.');
+                }
+                if (expectedDueCents !== amountDueCents || expectedPaidCents !== priorPaidCents
+                    || expectedLatestAuditId !== (recipient.latestAuditId ?? null)
+                    || !['unpaid', 'partial', 'adjusted'].includes(String(recipient.status || 'unpaid').trim().toLowerCase())) {
+                    throw Object.assign(new Error('Balance changed. Refresh before recording another payment.'), { code: 'fee-balance-changed' });
+                }
+
+                // Keep in sync with serverOwnedTeamFeeCheckoutFields in firestore.rules.
+                const checkoutFields = [
+                    'checkoutUrl', 'checkoutURL', 'paymentLink', 'paymentLinkUrl', 'paymentUrl',
+                    'checkoutStatus', 'checkoutAttemptToken', 'checkoutAmountCents', 'checkoutCreatedAt',
+                    'checkoutCreationReservationId', 'checkoutCreationStartedAt', 'checkoutCreationPayerUid',
+                    'checkoutCreationAmountCents', 'checkoutCreationRequest', 'paymentProvider',
+                    'stripePaymentStatus', 'stripePaymentAmountCents', 'stripeCheckoutSessionId',
+                    'checkoutSessionId', 'lastPaidStripeCheckoutSessionId'
+                ];
+                const mode = String(recipient.collectionMode || recipient.paymentMode || '').trim().toLowerCase();
+                if (!['offline_manual', 'offline', 'manual'].includes(mode)
+                    || checkoutFields.some((field) => Object.hasOwn(recipient, field) || Object.hasOwn(unsafeRecipientUpdates, field))) {
+                    throw Object.assign(new Error('This recipient is not eligible for offline payment.'), { code: 'fee-payment-validation' });
+                }
+            }
 
             if (isManualPaymentUpdate) {
                 const remainingBalanceCents = Math.max(0, amountDueCents - priorPaidCents);
@@ -6681,7 +6816,7 @@ export async function updateTeamFeeRecipient(teamId, batchId, recipientId, updat
         return;
     }
 
-    await updateDoc(recipientRef, updatePayload);
+    await updateDoc(recipientRef, { ...updatePayload, ...checkoutInvalidation });
     if (adminBillingPayload) {
         await setDoc(adminBillingRef, adminBillingPayload, { merge: true });
     }
@@ -7547,6 +7682,21 @@ export async function getAthleteProfile(profileId) {
 }
 
 export async function saveAthleteProfile(userId, draft, options = {}) {
+    // Do not let normalization silently drop media and schedule its Storage cleanup.
+    const clips = Array.isArray(draft?.clips) ? draft.clips : [];
+    if (clips.length > MAX_ATHLETE_PROFILE_CLIPS) {
+        throw new Error('Save at most ' + MAX_ATHLETE_PROFILE_CLIPS + ' highlight clips.');
+    }
+    if (clips.some((clip) => (clip?.url || clip?.storagePath) && !normalizeAthleteProfileClipUrl(clip.url))) {
+        throw new Error('Fix or remove invalid highlight clip links before saving.');
+    }
+    for (const [index, clip] of clips.entries()) {
+        for (const [field, name] of [['title', 'title'], ['label', 'note']]) {
+            if (String(clip?.[field] || '').trim().length > MAX_ATHLETE_PROFILE_CLIP_TEXT_LENGTH) {
+                throw new Error(`Highlight clip ${index + 1} ${name} must be at most ${MAX_ATHLETE_PROFILE_CLIP_TEXT_LENGTH} characters.`);
+            }
+        }
+    }
     const userProfile = await getUserProfile(userId);
     const parentLinks = Array.isArray(userProfile?.parentOf) ? userProfile.parentOf : [];
     const allowedSeasons = resolveAllowedAthleteSeasonLinks(parentLinks);
@@ -9184,18 +9334,29 @@ export function subscribeLiveEvents(teamId, gameId, callback, onError) {
 /**
  * Get all live events (for replay)
  */
-export async function getLiveEvents(teamId, gameId) {
+export async function getLiveEvents(teamId, gameId, { completed = false } = {}) {
     const eventsRef = getGameSubcollectionRef(teamId, gameId, 'liveEvents');
     const events = [];
     let cursor = null;
     // Active games permit at most 20 events per read, including manager reads.
+    // Rules lift that bound once a game is completed, so callers that know the
+    // game is over can avoid one sequential round trip per 20 events.
+    let pageSize = completed ? 1000 : 20;
     // Use the document cursor so events sharing a timestamp are not skipped.
     while (true) {
-        const constraints = [orderBy('createdAt', 'asc'), limit(20)];
+        const constraints = [orderBy('createdAt', 'asc'), limit(pageSize)];
         if (cursor) constraints.push(startAfter(cursor));
-        const snapshot = await getDocs(query(eventsRef, ...constraints));
+        let snapshot;
+        try {
+            snapshot = await getDocs(query(eventsRef, ...constraints));
+        } catch (error) {
+            // The caller's game may be stale, for example after a reopen.
+            if (pageSize === 20 || !isPermissionDeniedError(error)) throw error;
+            pageSize = 20;
+            continue;
+        }
         events.push(...snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
-        if (snapshot.docs.length < 20) return events;
+        if (snapshot.docs.length < pageSize) return events;
         cursor = snapshot.docs[snapshot.docs.length - 1];
     }
 }
@@ -10392,11 +10553,16 @@ async function mergeRsvpNotesForExistingRsvps(teamId, gameId, rsvps = []) {
     return mergeRsvpNotesIntoRsvps(rsvps, notes);
 }
 
-async function writeRsvpNote(teamId, gameId, rsvpId, { userId, displayName, playerIds, response, note, respondedAt }) {
+function assertActiveSave(active) {
+    if (active && !active()) throw new Error('Sign-in changed before the save finished.');
+}
+
+async function writeRsvpNote(teamId, gameId, rsvpId, { userId, displayName, playerIds, response, note, respondedAt }, active) {
     const visibility = await loadTeamRsvpNoteVisibility(teamId);
     const noteRef = doc(db, `teams/${teamId}/games/${gameId}/rsvpNotes`, rsvpId);
     const normalizedPlayerIds = uniqueNonEmptyIds(playerIds);
     const primaryPlayerId = normalizedPlayerIds.length === 1 ? normalizedPlayerIds[0] : null;
+    assertActiveSave(active);
     await setDoc(noteRef, {
         userId,
         parentEmail: deleteField(),
@@ -10495,9 +10661,9 @@ async function assertAvailabilityOpen(teamId, gameId) {
 // denormalization and self-heals on the next submit/read).
 function refreshGameRsvpSummaryInBackground(teamId, gameId, options = {}) {
     Promise.resolve()
-        .then(() => computeRsvpSummary(teamId, gameId, options))
+        .then(() => options.active && !options.active() ? null : computeRsvpSummary(teamId, gameId, options))
         .then((summary) => {
-            if (!summary) return undefined;
+            if (!summary || (options.active && !options.active())) return undefined;
             return updateDoc(doc(db, `teams/${teamId}/games`, gameId), { rsvpSummary: summary })
                 .catch((err) => {
                     if (err?.code !== 'permission-denied' && err?.code !== 'not-found') {
@@ -10512,7 +10678,7 @@ function refreshGameRsvpSummaryInBackground(teamId, gameId, options = {}) {
         });
 }
 
-export async function submitRsvp(teamId, gameId, userId, { displayName, playerIds, response, note }) {
+export async function submitRsvp(teamId, gameId, userId, { displayName, playerIds, response, note, active }) {
     await assertAvailabilityOpen(teamId, gameId);
     const authUid = auth.currentUser?.uid || null;
     if (userId && authUid && userId !== authUid) {
@@ -10539,6 +10705,7 @@ export async function submitRsvp(teamId, gameId, userId, { displayName, playerId
 
     if (normalizedPlayerIds.length > 1) {
         const visibility = await loadTeamRsvpNoteVisibility(teamId);
+        assertActiveSave(active);
         await commitFamilyRsvpWrite({
             db,
             writeBatch,
@@ -10556,6 +10723,7 @@ export async function submitRsvp(teamId, gameId, userId, { displayName, playerId
             }
         });
     } else {
+        assertActiveSave(active);
         await setDoc(rsvpRef, rsvpPayload);
         await writeRsvpNote(teamId, gameId, effectiveUserId, {
             userId: effectiveUserId,
@@ -10564,7 +10732,7 @@ export async function submitRsvp(teamId, gameId, userId, { displayName, playerId
             response,
             note,
             respondedAt
-        });
+        }, active);
     }
 
     // Best effort: aggregate summary if caller can read RSVPs.
@@ -10572,12 +10740,12 @@ export async function submitRsvp(teamId, gameId, userId, { displayName, playerId
     // depending on team linkage state in profile claims/data.
     // Denormalized summary refresh runs in the background so the RSVP resolves
     // as soon as the write lands (a slow summary must not time out the save).
-    refreshGameRsvpSummaryInBackground(teamId, gameId);
+    refreshGameRsvpSummaryInBackground(teamId, gameId, { active });
 
     return null;
 }
 
-export async function submitRsvpForPlayer(teamId, gameId, userId, { displayName, playerId, response, note, skipAvailabilityCutoff = false }) {
+export async function submitRsvpForPlayer(teamId, gameId, userId, { displayName, playerId, response, note, skipAvailabilityCutoff = false, active }) {
     if (!skipAvailabilityCutoff) {
         await assertAvailabilityOpen(teamId, gameId);
     }
@@ -10598,6 +10766,7 @@ export async function submitRsvpForPlayer(teamId, gameId, userId, { displayName,
     const docId = buildCoachOverrideRsvpDocId(effectiveUserId, normalizedPlayerId);
     const rsvpRef = doc(db, `teams/${teamId}/games/${gameId}/rsvps`, docId);
     const respondedAt = Timestamp.now();
+    assertActiveSave(active);
     await setDoc(rsvpRef, {
         userId: effectiveUserId,
         displayName: normalizeRsvpDisplayName(displayName),
@@ -10614,9 +10783,10 @@ export async function submitRsvpForPlayer(teamId, gameId, userId, { displayName,
         response,
         note,
         respondedAt
-    });
+    }, active);
     if (docId !== effectiveUserId) {
         const legacyRsvpRef = doc(db, `teams/${teamId}/games/${gameId}/rsvps`, effectiveUserId);
+        assertActiveSave(active);
         let legacySnap = null;
         try {
             legacySnap = await getDoc(legacyRsvpRef);
@@ -10624,13 +10794,14 @@ export async function submitRsvpForPlayer(teamId, gameId, userId, { displayName,
             if (err?.code !== 'permission-denied') throw err;
         }
         if (legacySnap?.exists() && shouldDeleteLegacyRsvpForOverride(legacySnap.data(), normalizedPlayerId)) {
+            assertActiveSave(active);
             await deleteDoc(legacyRsvpRef);
         }
     }
 
     // Refresh the denormalized summary in the background (fresh roster) so the
     // RSVP write resolves immediately instead of blocking on the recompute.
-    refreshGameRsvpSummaryInBackground(teamId, gameId, { freshRoster: true });
+    refreshGameRsvpSummaryInBackground(teamId, gameId, { freshRoster: true, active });
 
     return null;
 }
@@ -10873,6 +11044,7 @@ export async function createRideOffer(teamId, gameId, payload = {}, options = {}
         : 'to';
 
     const note = typeof payload.note === 'string' ? payload.note.trim() : '';
+    assertActiveSave(options?.active);
     const offerRef = await addDoc(collection(db, `teams/${teamId}/games/${targetGameId}/rideOffers`), {
         driverUserId: user.uid,
         driverName: payload.driverName || user.displayName || user.email || 'Parent Driver',
@@ -10919,7 +11091,9 @@ export async function requestRideSpot(teamId, gameId, offerId, payload = {}) {
     const requestRef = doc(db, `teams/${teamId}/games/${gameId}/rideOffers/${offerId}/requests`, requestId);
 
     return runTransaction(db, async (tx) => {
+        assertActiveSave(payload.active);
         const [offerSnap, existingRequestSnap] = await Promise.all([tx.get(offerRef), tx.get(requestRef)]);
+        assertActiveSave(payload.active);
         if (!offerSnap.exists()) throw new Error('Ride offer not found.');
 
         const offer = offerSnap.data() || {};
@@ -10967,7 +11141,7 @@ export async function requestRideSpot(teamId, gameId, offerId, payload = {}) {
 /**
  * Driver/admin updates request status with seat-capacity protection.
  */
-export async function updateRideRequestStatus(teamId, gameId, offerId, requestId, nextStatus) {
+export async function updateRideRequestStatus(teamId, gameId, offerId, requestId, nextStatus, { active } = {}) {
     const requestRef = doc(db, `teams/${teamId}/games/${gameId}/rideOffers/${offerId}/requests`, requestId);
     const offerRef = doc(db, `teams/${teamId}/games/${gameId}/rideOffers`, offerId);
     const normalizedNextStatus = normalizeRideRequestStatus(nextStatus);
@@ -10976,7 +11150,9 @@ export async function updateRideRequestStatus(teamId, gameId, offerId, requestId
     }
 
     return runTransaction(db, async (tx) => {
+        assertActiveSave(active);
         const [offerSnap, requestSnap] = await Promise.all([tx.get(offerRef), tx.get(requestRef)]);
+        assertActiveSave(active);
         if (!offerSnap.exists()) throw new Error('Ride offer not found.');
         if (!requestSnap.exists()) throw new Error('Ride request not found.');
 
@@ -11011,12 +11187,14 @@ export async function closeRideOffer(teamId, gameId, offerId, status = RIDE_OFFE
     });
 }
 
-export async function cancelRideRequest(teamId, gameId, offerId, requestId) {
+export async function cancelRideRequest(teamId, gameId, offerId, requestId, { active } = {}) {
     const requestRef = doc(db, `teams/${teamId}/games/${gameId}/rideOffers/${offerId}/requests`, requestId);
     const offerRef = doc(db, `teams/${teamId}/games/${gameId}/rideOffers`, offerId);
 
     return runTransaction(db, async (tx) => {
+        assertActiveSave(active);
         const [offerSnap, requestSnap] = await Promise.all([tx.get(offerRef), tx.get(requestRef)]);
+        assertActiveSave(active);
         if (!requestSnap.exists()) return;
         const offer = offerSnap.exists() ? (offerSnap.data() || {}) : null;
         const request = requestSnap.data() || {};
@@ -11095,7 +11273,7 @@ export async function getPlayerTrackingStatuses(teamId, playerIds = []) {
  * Claim an open assignment slot on behalf of the signed-in parent.
  * Fails if the slot is already claimed by someone else.
  */
-export async function claimAssignmentSlot(teamId, gameId, role, { name } = {}) {
+export async function claimAssignmentSlot(teamId, gameId, role, { name, active } = {}) {
     const user = auth.currentUser;
     if (!user?.uid) throw new Error('You must be signed in to claim a slot.');
     const trimmedRole = (role || '').toString().trim();
@@ -11106,7 +11284,9 @@ export async function claimAssignmentSlot(teamId, gameId, role, { name } = {}) {
     const claimRef = doc(db, `teams/${teamId}/games/${gameId}/assignmentClaims`, trimmedRole);
 
     await runTransaction(db, async (tx) => {
+        assertActiveSave(active);
         const snap = await tx.get(claimRef);
+        assertActiveSave(active);
         if (snap.exists()) throw new Error('This slot has already been claimed.');
         tx.set(claimRef, {
             claimedByUserId: user.uid,
@@ -11121,7 +11301,7 @@ export async function claimAssignmentSlot(teamId, gameId, role, { name } = {}) {
  * Parents may only release their own claim; admins may release any claim
  * (enforced by Firestore rules).
  */
-export async function releaseAssignmentClaim(teamId, gameId, role) {
+export async function releaseAssignmentClaim(teamId, gameId, role, { active } = {}) {
     const user = auth.currentUser;
     if (!user?.uid) throw new Error('You must be signed in to release a claim.');
     const trimmedRole = (role || '').toString().trim();
@@ -11130,6 +11310,7 @@ export async function releaseAssignmentClaim(teamId, gameId, role) {
     const claimRef = doc(db, `teams/${teamId}/games/${gameId}/assignmentClaims`, trimmedRole);
     const snap = await getDoc(claimRef);
     if (!snap.exists()) return;
+    assertActiveSave(active);
     await deleteDoc(claimRef);
 }
 

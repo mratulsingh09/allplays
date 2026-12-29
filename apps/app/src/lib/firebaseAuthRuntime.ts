@@ -1,4 +1,10 @@
 import {
+  AppCheckCustomProvider,
+  initializeAppCheck,
+  normalizeNativeAppCheckToken,
+  beforeAuthStateChanged,
+  deleteApp,
+  updateCurrentUser,
   applyActionCode,
   confirmPasswordReset,
   createUserWithEmailAndPassword,
@@ -23,6 +29,7 @@ import {
   updatePassword,
   verifyPasswordResetCode
 } from './adapters/legacyFirebaseAuthSdk';
+import { getPrimaryAppCheckToken } from './adapters/legacyFirebaseAppCheck';
 import { createLogger } from './logger';
 import { isNativeRuntime } from './nativeRuntime';
 import { nativeFirebaseConfig } from '../config/firebaseRuntimeConfig';
@@ -70,7 +77,47 @@ async function initializeFirebaseAuth(appInstance: typeof app) {
 
 export const auth = await initializeFirebaseAuth(app);
 
+let nativeExchangeSequence = 0;
+
+// The SDK exchange can complete after native auth changes. Keep its side
+// effects off the default app until the current bridge explicitly publishes.
+export async function withNativeWebViewUser<T>(token: string, apply: (user: any) => Promise<T>): Promise<T> {
+  const stagingApp = initializeApp(app.options, {
+    name: `allplays-native-auth-exchange-${++nativeExchangeSequence}`,
+    automaticDataCollectionEnabled: false
+  });
+  let stagingAuth: ReturnType<typeof initializeAuth>;
+  try {
+    const appCheckToken = await getPrimaryAppCheckToken();
+    if (appCheckToken) {
+      initializeAppCheck(stagingApp, {
+        provider: new AppCheckCustomProvider({
+          getToken: async () => normalizeNativeAppCheckToken({ token: appCheckToken })
+        }),
+        isTokenAutoRefreshEnabled: false
+      });
+    }
+    stagingAuth = initializeAuth(stagingApp, { persistence: inMemoryPersistence });
+    stagingAuth.tenantId = auth.tenantId;
+    stagingAuth.languageCode = auth.languageCode;
+    const credential = await signInWithCustomToken(stagingAuth, token);
+    return await apply(credential.user);
+  } finally {
+    // Clear only the temporary session before disposing of its app.
+    try {
+      if (stagingAuth) await signOut(stagingAuth);
+    } catch (error) {
+      logger.warn('Unable to sign out staged WebView authentication.', { error });
+    }
+    await deleteApp(stagingApp).catch((error) => {
+      logger.warn('Unable to dispose of staged WebView authentication.', { error });
+    });
+  }
+}
+
 export {
+  beforeAuthStateChanged,
+  updateCurrentUser,
   applyActionCode,
   confirmPasswordReset,
   createUserWithEmailAndPassword,
@@ -79,7 +126,6 @@ export {
   isSignInWithEmailLink,
   onAuthStateChanged,
   signInWithEmailAndPassword,
-  signInWithCustomToken,
   signInWithEmailLink,
   signInWithPopup,
   signInWithRedirect,

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { serializePublicGame } from '../../functions/public-team-api-core.cjs';
 import { test, expect } from '@playwright/test';
 
 function buildUrl(baseURL, path) {
@@ -43,9 +45,11 @@ function buildDbStub({
     games,
     trackedUids,
     publicCalendarEvents = [],
+    players = [],
     configs = [],
     configReadMode = 'success',
     privateRsvps = [],
+    deferSchedule = false,
     deferRsvps = false
 }) {
     return `
@@ -67,10 +71,16 @@ export async function getTeam(teamId) {
 }
 
 export async function getPlayers() {
-    return [];
+    return ${JSON.stringify(players)};
 }
 
-export async function getGames() {
+export async function getLiveEvents() { return []; }
+export async function getGameEvents(teamId, gameId) {
+    if (window.__readEvents) return window.__readEvents(gameId);
+    return window.__teamEvents || [];
+}
+export async function getGames(teamId, options) {
+    window.__preferPublicGames = options?.preferPublicProjection;
     return clone(games);
 }
 
@@ -84,6 +94,7 @@ export async function getPublicTeamCalendarEvents() {
 
 export async function getConfigs() {
     window.__getConfigsCalls = (window.__getConfigsCalls || 0) + 1;
+    if (configReadMode === 'defer') await new Promise(resolve => { window.releaseConfig = resolve; });
     if (configReadMode === 'reject') {
         throw new Error('classic config unavailable');
     }
@@ -91,6 +102,9 @@ export async function getConfigs() {
 }
 
 export async function getTrackedCalendarEventUids() {
+    if (${JSON.stringify(deferSchedule)}) {
+        await new Promise((resolve) => { window.__releaseSchedule = resolve; });
+    }
     return clone(trackedUids);
 }
 
@@ -174,7 +188,7 @@ export async function getPlayerTrackingStatuses() {
 	`;
 }
 
-function buildUtilsStub({ calendarEvents, teamId = 'team-a' }) {
+function buildUtilsStub({ calendarEvents, teamId = 'team-a', rejectCalendar = false, realSeasons = false, localIcs = false }) {
     return `
 const calendarEvents = ${JSON.stringify(calendarEvents)};
 
@@ -208,7 +222,14 @@ export function formatTime(value) {
     });
 }
 
-export async function fetchAndParseCalendar() {
+export async function fetchAndParseCalendar(url) {
+    if (${JSON.stringify(localIcs)}) {
+        const { parseICS } = await import('./utils.js');
+        const response = await fetch(url);
+        if (!response.ok) throw new Error('Calendar unavailable');
+        return parseICS(await response.text());
+    }
+    if (${JSON.stringify(rejectCalendar)}) throw new Error('Calendar unavailable');
     return calendarEvents.map((event) => ({
         ...event,
         dtstart: new Date(event.dtstart)
@@ -246,11 +267,11 @@ export function expandRecurrence(events = []) {
     return Array.isArray(events) ? events : [];
 }
 
-export function escapeHtml(value) {
-    return String(value ?? '');
-}
+${realSeasons
+    ? "export { escapeHtml } from './utils.js';"
+    : "export function escapeHtml(value) { return String(value ?? ''); }"}
 
-export async function shareOrCopy() {}
+export async function shareOrCopy(input) { window.__lastShare = input; return { status: 'copied' }; }
 `;
 }
 
@@ -337,13 +358,49 @@ export function calculateSeasonRecord(games, options = {}) {
     }, { wins: 0, losses: 0, ties: 0 });
 }
 
+export function inferSeasonLabelFromGame(game) {
+    if (typeof game?.seasonLabel === 'string' && game.seasonLabel.trim()) {
+        return game.seasonLabel.trim();
+    }
+    const d = toDate(game?.date || Date.now());
+    return Number.isNaN(d.getTime()) ? String(new Date().getFullYear()) : String(d.getUTCFullYear());
+}
+
+export function gameCountsTowardSeasonRecord(game) {
+    return game?.countsTowardSeasonRecord !== false;
+}
+
+export function isCompletedGame(game) {
+    if (!game || game.type === 'practice') return false;
+    const status = String(game.status || '').toLowerCase();
+    const liveStatus = String(game.liveStatus || '').toLowerCase();
+    if (status !== 'completed' && liveStatus !== 'completed') return false;
+    return typeof game.homeScore === 'number' && typeof game.awayScore === 'number';
+}
+
+export function getTeamScorePair(game) {
+    const orientation = String(game?.scoreOrientation || '').trim().toLowerCase();
+    const isSharedMirror = !!String(game?.sharedScheduleSourceTeamId || '').trim();
+    const hasLegacyTrackerPayload = game?.liveHasData === true
+        || Object.prototype.hasOwnProperty.call(game || {}, 'opponentStats');
+    const hasAppVenueTrackingMetadata = game?.liveStartedAt != null;
+    const useStoredScoreOrder = isSharedMirror
+        || orientation === 'team-opponent'
+        || (orientation !== 'venue' && hasLegacyTrackerPayload && !hasAppVenueTrackingMetadata)
+        || game?.isHome !== false;
+    return {
+        teamScore: useStoredScoreOrder ? game?.homeScore : game?.awayScore,
+        opponentScore: useStoredScoreOrder ? game?.awayScore : game?.homeScore
+    };
+}
+
 export function listSeasonLabels(games) {
     const labels = Array.from(new Set((Array.isArray(games) ? games : []).map((game) => String(toDate(game.date).getUTCFullYear()))));
     return labels.sort().reverse();
 }
 `;
 
-function buildFirebaseStub({ deferPrivateCalendarToken = false } = {}) {
+function buildFirebaseStub({ pointsByGame = {}, deferPrivateCalendarToken = false } = {}) {
     return `
 export const db = {};
 export const functions = {};
@@ -353,6 +410,18 @@ export function httpsCallable(_functions, name) {
     return async (data) => {
         window.__privateCalendarCallableCalls ||= [];
         window.__privateCalendarCallableCalls.push({ name, data });
+        if (name === 'getGameReplayPlayback') {
+            return { data: { state: 'ready', available: true,
+                replayVideo: { provider: 'youtube', videoId: 'T3f9AjVhn9U', status: 'ready' } } };
+        }
+        if (name === 'syncGameReplayTiming') {
+            await new Promise(resolve => window.finishTiming = resolve);
+            const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('youtube:T3f9AjVhn9U'));
+            return { data: { state: 'ready', replayTiming: {
+                status: 'ready', startedAtMs: 1772400000000, durationSec: 3600, revision: 'a'.repeat(64),
+                videoKey: Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('')
+            } } };
+        }
         if (name === 'getPrivateTeamCalendarFeedToken' && deferPrivateCalendarToken) {
             window.__pendingPrivateCalendarTokens ||= [];
             return new Promise((resolve) => {
@@ -383,6 +452,13 @@ export function orderBy() {
 }
 
 export async function getDocs(ref) {
+    const pointsByGame = ${JSON.stringify(pointsByGame)};
+    const gameId = ref?.path?.endsWith('/aggregatedStats') ? ref.path.split('/').at(-2) : null;
+    if (gameId && pointsByGame[gameId] != null) {
+        if (window.__statsGate) await window.__statsGate;
+        const docs = [{ id: 'p1', data: () => ({ stats: { pts: pointsByGame[gameId] } }) }];
+        return { empty: false, docs, forEach: callback => docs.forEach(callback) };
+    }
     if (String(ref?.path || '').endsWith('/statTrackerConfigs')) {
         window.__getConfigsCalls = (window.__getConfigsCalls || 0) + 1;
     }
@@ -513,16 +589,18 @@ document.head.appendChild(smokeStyles);
         contentType: 'application/javascript',
         body: NATIVE_STUB
     }));
-    await page.route(/\/js\/stat-leaderboards\.js(?:\?v=\d+)?$/, (route) => route.fulfill({
-        status: 200,
-        contentType: 'application/javascript',
-        body: scenario.enableAnalyticsLoad ? ANALYTICS_STAT_STUB : STAT_STUB
-    }));
-    await page.route('**/js/season-record.js', (route) => route.fulfill({
-        status: 200,
-        contentType: 'application/javascript',
-        body: SEASON_RECORD_STUB
-    }));
+    if (!scenario.realSeasons) {
+        await page.route(/\/js\/stat-leaderboards\.js(?:\?v=\d+)?$/, (route) => route.fulfill({
+            status: 200,
+            contentType: 'application/javascript',
+            body: scenario.enableAnalyticsLoad ? ANALYTICS_STAT_STUB : STAT_STUB
+        }));
+        await page.route('**/js/season-record.js', (route) => route.fulfill({
+            status: 200,
+            contentType: 'application/javascript',
+            body: SEASON_RECORD_STUB
+        }));
+    }
     await page.route('**/js/auth.js?v=*', (route) => route.fulfill({
         status: 200,
         contentType: 'application/javascript',
@@ -588,6 +666,31 @@ document.head.appendChild(smokeStyles);
         body: TEAM_STAFF_PERMISSIONS_STUB
     }));
 }
+
+test('team banner preserves the full photo and falls back to the logo alone on a failed load', async ({ page, baseURL }) => {
+    const pageErrors = [];
+    page.on('pageerror', error => pageErrors.push(error.message));
+    const bannerUrl = new URL('/img/ai-soccer.jpg', baseURL).href;
+    const photoUrl = new URL('/img/logo_small.png', baseURL).href;
+    await mockTeamPageModules(page, {
+        team: { name: 'Comets', sport: 'Soccer', isPublic: true, bannerUrl, photoUrl },
+        games: [], trackedUids: [], calendarEvents: []
+    });
+    await page.goto(buildUrl(baseURL, '/team.html#teamId=team-a'), { waitUntil: 'load' });
+    expect(pageErrors).toEqual([]);
+    const header = page.locator('#team-header');
+    const banner = header.getByRole('img', { name: 'Comets team banner' });
+    const logo = header.getByRole('img', { name: 'Comets', exact: true });
+    await expect(banner).toHaveAttribute('src', bannerUrl);
+    await expect(banner).toHaveCSS('object-fit', 'contain');
+    await expect(logo).toHaveAttribute('src', photoUrl);
+    await expect(logo).toHaveCSS('object-fit', 'contain');
+    await page.route(bannerUrl, route => route.abort());
+    await page.reload({ waitUntil: 'load' });
+    await expect(logo).toBeVisible();
+    await expect(header.locator('.ap-team-banner')).toHaveCount(0);
+    expect(pageErrors).toEqual([]);
+});
 
 test('team Diamond config mismatch retries twice per load and exposes a reload-safe retry action', async ({ page, baseURL }) => {
     const pageErrors = [];
@@ -1111,11 +1214,453 @@ test('team schedule keeps tracked duplicates and cancelled items out of the wron
     await page.locator('#schedule-filter-past-events').click();
     await page.locator('#schedule-view-list').click();
     await expect(page.locator('#schedule-list')).toContainText('Falcons');
-    await expect(page.locator('#schedule-list')).toContainText('Storm');
+    await expect(page.locator('#schedule-list')).not.toContainText('Storm');
     await expect(page.locator('#schedule-list')).not.toContainText('Meteors');
     await expect(page.locator('#schedule-list')).not.toContainText('Duplicate FC');
 
+    await page.locator('#schedule-filter-cancelled').press('Space');
+    await expect(page.locator('#schedule-filter-cancelled')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#schedule-filter-past-events')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('#schedule-list')).toContainText('Storm');
+    await expect(page.locator('#schedule-list')).not.toContainText('Falcons');
     await page.locator('#schedule-view-calendar').click();
     await expect(page.locator('#schedule-calendar-grid')).toContainText('vs Storm');
     await expect(page.locator('#schedule-calendar-grid')).not.toContainText('Duplicate FC');
 });
+
+for (const width of [390, 1280]) {
+    test(`team cancellation filters and initial Next Game at ${width}px`, async ({ page, baseURL }, testInfo) => {
+        await page.setViewportSize({ width, height: 844 });
+        await page.clock.setFixedTime(new Date('2026-12-15T00:00:00Z'));
+        const event = (id, offset, fields = {}) => ({
+            id,
+            type: 'game',
+            opponent: id,
+            status: 'scheduled',
+            date: makeIso(new Date(Date.UTC(2026, 11, 15, offset))),
+            ...fields
+        });
+        await mockTeamPageModules(page, {
+            team: { name: 'Team A', sport: 'Soccer' },
+            games: [
+                ...Array.from({ length: 7 }, (_, i) => event(`Final ${i + 1}`, -24 * (i + 1), {
+                    status: 'completed', homeScore: 3, awayScore: 1
+                })),
+                ...Array.from({ length: 5 }, (_, i) => event(`Cancelled Fixture ${i + 1}`, 2 + i, {
+                    status: ' Cancelled '
+                })),
+                event('Cancelled Practice', 8, { type: 'practice', title: 'Cancelled Practice', isCancelled: true }),
+                event('Scheduled Control', 48)
+            ],
+            trackedUids: [],
+            calendarEvents: [],
+            deferSchedule: true
+        });
+        await page.goto(buildUrl(baseURL, '/team.html#teamId=team-a'), { waitUntil: 'domcontentloaded' });
+        const nextGame = page.locator('#season-overview-next-game-body');
+        const cancelled = page.locator('#schedule-filter-cancelled');
+        await page.waitForFunction(() => typeof window.__releaseSchedule === 'function');
+        await expect(nextGame).toContainText('Scheduled Control');
+        await page.evaluate(() => window.__releaseSchedule());
+        await expect(cancelled).toHaveAttribute('aria-pressed', 'false');
+        await expect(nextGame).toContainText('Scheduled Control');
+
+        const cards = page.locator('#schedule-list > div');
+        await page.locator('#schedule-filter-past-events').press('Enter');
+        await expect(cards).toHaveCount(7);
+        await expect(cards.filter({ hasText: /Final [1-7]/ })).toHaveCount(7);
+        await cancelled.press('Enter');
+        await expect(cards).toHaveCount(5);
+        await expect(cards.first()).toContainText('Cancelled Fixture 5');
+        await page.locator('#show-practices').check();
+        await expect(cards).toHaveCount(6);
+        await expect(cards.first()).toContainText('Cancelled Practice');
+        await expect(nextGame).toContainText('Scheduled Control');
+        await testInfo.attach('cancelled-list', {
+            body: await page.locator('#schedule-list').screenshot(),
+            contentType: 'image/png'
+        });
+
+        await page.locator('#schedule-view-calendar').click();
+        const practiceMarker = page.locator('#schedule-calendar-grid').getByText('Practice', { exact: true });
+        await expect(practiceMarker).toBeVisible();
+        await page.locator('#show-practices').uncheck();
+        await expect(practiceMarker).toHaveCount(0);
+        await page.locator('#schedule-filter-all-upcoming').click();
+        await page.locator('#schedule-view-list').click();
+        await expect(cards).toHaveCount(1);
+        await expect(cards.first()).toContainText('Scheduled Control');
+    });
+}
+
+test('team shows an empty Cancelled list when a calendar feed fails', async ({ page, baseURL }) => {
+    await mockTeamPageModules(page, {
+        team: { name: 'Team A', sport: 'Soccer', calendarUrls: ['https://calendar.test/team-a.ics'] },
+        games: [],
+        trackedUids: [],
+        calendarEvents: [],
+        rejectCalendar: true
+    });
+    await page.goto(buildUrl(baseURL, '/team.html#teamId=team-a'), { waitUntil: 'domcontentloaded' });
+    const cancelled = page.locator('#schedule-filter-cancelled');
+    await expect(cancelled).toHaveAttribute('aria-pressed', 'false');
+    await cancelled.click();
+    await expect(page.locator('#schedule-list')).toHaveText('No cancelled events.');
+});
+
+test('team videos show playable scores for the selected season and clear on season change', async ({ page, baseURL }) => {
+    const game = { type: 'game', status: 'completed', opponent: 'Rivals FC', homeScore: 6, awayScore: 1 };
+    await mockTeamPageModules(page, {
+        team: { name: 'Comets', sport: 'Soccer' }, trackedUids: [], calendarEvents: [],
+        games: [
+            { ...game, id: 'latest', date: '2026-03-01T16:00:00Z', hasRecordedReplay: true },
+            { ...game, id: 'older', date: '2025-03-01T16:00:00Z', hasRecordedReplay: false }
+        ]
+    });
+    await page.addInitScript(() => {
+        window.__teamEvents = Array.from({ length: 7 }, (_, i) => ({
+            id: 'score-' + i, type: 'goal', statKey: 'goals', isOpponent: i === 6, value: 1,
+            period: 'H2', gameTime: '4' + i + ':04', timestamp: 1772400100000 + i * 60000
+        }));
+    });
+    await page.route('https://i.ytimg.com/**', route => route.fulfill({ path: 'img/ai-soccer.jpg' }));
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(buildUrl(baseURL, '/team.html#teamId=team-a'), { waitUntil: 'domcontentloaded' });
+    const gallery = page.locator('#team-videos');
+    await gallery.scrollIntoViewIfNeeded();
+    await page.waitForFunction(() => !!window.finishTiming);
+    await expect(gallery).toContainText('Loading scoring highlights');
+    await page.evaluate(() => window.finishTiming());
+    const links = gallery.getByRole('link');
+    await expect(links).toHaveCount(5);
+    await expect(links.first()).toHaveAttribute('href', /action=score-5&actionMode=play/);
+    await gallery.getByRole('button', { name: 'Show all 6' }).click();
+    await expect(links).toHaveCount(6);
+    await gallery.getByRole('button', { name: 'Share clip' }).first().click();
+    expect(await page.evaluate(() => window.__lastShare.url)).toContain('action=score-5&actionMode=clip');
+    await page.locator('#season-record-filter').selectOption('2025');
+    await gallery.scrollIntoViewIfNeeded();
+    await expect(gallery).toContainText('No playable scoring highlights');
+    await expect(links).toHaveCount(0);
+});
+
+test('team skips an early final in Next Game and keeps its calendar details in Past Events', async ({ page, baseURL }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.clock.setFixedTime(new Date('2026-12-15T12:00:00Z'));
+    await mockTeamPageModules(page, {
+        team: { name: 'Team A', sport: 'Soccer' },
+        games: [
+            { id: 'early', type: 'game', opponent: 'Final fixture', date: '2026-12-15T14:00:00Z',
+                status: 'scheduled', liveStatus: 'final', homeScore: 0, awayScore: 2 },
+            { id: 'next', type: 'game', opponent: 'Next fixture', date: '2026-12-15T15:00:00Z', status: 'scheduled' }
+        ],
+        trackedUids: [],
+        deferSchedule: true
+    });
+    await page.goto(buildUrl(baseURL, '/team.html#teamId=team-a'), { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => typeof window.__releaseSchedule === 'function');
+    const nextGame = page.locator('#season-overview-next-game-body');
+    await expect(nextGame).toContainText('Next fixture');
+    await page.evaluate(() => window.__releaseSchedule());
+    const list = page.locator('#schedule-list');
+    await expect(list).toContainText('Recent Results (Last 3)');
+    await expect(nextGame).toContainText('Next fixture');
+    await page.locator('#schedule-filter-upcoming-games').click();
+    await expect(list).toContainText('Next fixture');
+    await expect(list).not.toContainText('Final fixture');
+    await page.locator('#schedule-filter-past-events').press('Enter');
+    await expect(list).toContainText('Final fixture');
+    await expect(list).not.toContainText('View Live');
+    await page.locator('#schedule-view-calendar').click();
+    await page.locator('[data-schedule-day="15"]').click();
+    await expect(page.locator('#schedule-day-modal-content')).toContainText('Score: 0 - 2');
+    await page.evaluate(() => window.setScheduleFilter('upcoming-games'));
+    await expect(page.locator('#schedule-day-modal-content')).toContainText('Next fixture');
+    await expect(page.locator('#schedule-day-modal-content')).not.toContainText('Final fixture');
+});
+
+const winter = `Winter 2 < 3 & 4 > 1 "&amp;" 'A'`;
+const seasonGame = { type: 'game', status: 'completed', opponent: 'Rivals', homeScore: 4, awayScore: 1 };
+const seasonGames = [
+    { ...seasonGame, id: 'win', date: '2021-07-01T12:00:00Z', seasonLabel: `  ${winter}  `, hasRecordedReplay: true },
+    { ...seasonGame, id: 'loss', date: '2020-07-01T23:00:00-07:00', homeScore: 0, seasonLabel: '  ' }
+];
+
+async function openSeasonPage(page, baseURL, overrides = {}) {
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('dialog', async dialog => {
+        errors.push(dialog.message());
+        await dialog.dismiss();
+    });
+    await page.route('**/*', route => new URL(route.request().url()).origin === new URL(baseURL).origin
+        ? route.continue() : route.abort());
+    await mockTeamPageModules(page, {
+        team: { name: 'Team A', sport: 'Soccer' }, trackedUids: [], calendarEvents: [],
+        games: seasonGames, realSeasons: true, enableAnalyticsLoad: true,
+        players: [{ id: 'p1', name: 'Player 1' }], pointsByGame: { win: 4, loss: 2 },
+        configs: [{ columns: ['PTS'], statDefinitions: [
+            { id: 'pts', acronym: 'PTS', label: 'PTS', visibility: 'public', scope: 'player', topStat: true }
+        ] }],
+        ...overrides
+    });
+    await page.addInitScript(() => {
+        window.__teamEvents = [{
+            id: 'score-1', type: 'goal', statKey: 'goals', isOpponent: false, value: 1,
+            period: 'H2', gameTime: '41:04', timestamp: 1772400160000
+        }];
+    });
+    await page.goto(buildUrl(baseURL, '/team.html#teamId=team-a'), { waitUntil: 'domcontentloaded' });
+    return errors;
+}
+
+async function expectSeason(page, selected, tally, labels = [winter, '2020']) {
+    const title = page.locator('#season-record-title');
+    const filter = page.locator('#season-record-filter');
+    const heading = `Season Record (${selected})`;
+    await expect(title).toHaveText(heading);
+    expect(await title.textContent()).toBe(heading);
+    await expect(title).toHaveAccessibleName(heading.replace(/\s+/g, ' '));
+    await expect(title.locator('*')).toHaveCount(0);
+    await expect(filter).toHaveValue(selected);
+    expect(await filter.locator('option').evaluateAll(options =>
+        options.map(option => [option.textContent, option.value, option.childElementCount])
+    )).toEqual(labels.map(label => [label, label, 0]));
+    await expect(page.locator('#season-record-value')).toHaveText(tally);
+}
+
+async function expectSeasonPanels(page, win) {
+    const graphs = page.locator('#team-performance-graphs');
+    const gallery = page.locator('#team-videos');
+    const leaders = page.locator('#configured-team-leaderboards-section');
+    const summary = win ? '1 wins, 0 losses, 0 ties' : '0 wins, 1 losses, 0 ties';
+    await expect(graphs.getByRole('img', { name: summary })).toHaveCount(1);
+    await expect(leaders).toContainText('Configured Stat Leaders');
+    await expect(leaders.getByText('PTS', { exact: true })).toBeAttached();
+    await expect(leaders.getByRole('link')).toHaveAccessibleName(win ? /Player 1.* 4$/ : /Player 1.* 2$/);
+    await gallery.scrollIntoViewIfNeeded();
+    await expect(gallery.getByRole('heading')).toHaveText('Videos');
+    if (win) {
+        await expect(gallery.getByRole('link')).toHaveAttribute('href', /action=score-1&actionMode=play/);
+    } else {
+        await expect(gallery).toContainText('No playable scoring highlights this season.');
+        await expect(gallery.getByRole('link')).toHaveCount(0);
+    }
+    for (const panel of [graphs, gallery, leaders]) await expect(panel).not.toContainText('Winter');
+}
+
+for (const width of [390, 1280]) {
+    test(`season text and selected results stay consistent at ${width}px`, async ({ page, baseURL }) => {
+        await page.setViewportSize({ width, height: 844 });
+        const errors = await openSeasonPage(page, baseURL);
+        const filter = page.locator('#season-record-filter');
+        await expectSeason(page, winter, '1-0');
+        await page.locator('#team-videos').scrollIntoViewIfNeeded();
+        await page.waitForFunction(() => !!window.finishTiming);
+        await expect(page.locator('#team-videos')).toContainText('Loading scoring highlights…');
+        await page.evaluate(() => window.finishTiming());
+        await expectSeasonPanels(page, true);
+        if (width === 1280) {
+            await filter.press('ArrowDown');
+            await expect(filter).toBeFocused();
+        } else {
+            await filter.selectOption('2020');
+        }
+        await expectSeason(page, '2020', '0-1');
+        await expectSeasonPanels(page, false);
+        await filter.selectOption(winter);
+        await expectSeason(page, winter, '1-0');
+        await expectSeasonPanels(page, true);
+        expect(errors).toEqual([]);
+    });
+}
+
+for (const projected of [true, false]) {
+    test(`season text matches the ${projected ? 'public' : 'direct'} game key`, async ({ page, baseURL }) => {
+        const label = winter + '   ' + 'B'.repeat(100);
+        const games = [{ ...seasonGames[0], seasonLabel: label }, seasonGames[1]];
+        const db = readFileSync(new URL('../../js/db.js', import.meta.url), 'utf8');
+        const mapper = db.match(/function mapPublicGameProjection\([\s\S]*?\n}/)[0];
+        const map = new Function('mapExactPublicDiamondEnvelope', `${mapper}; return mapPublicGameProjection;`)(() => null);
+        const errors = await openSeasonPage(page, baseURL, {
+            authenticatedManager: !projected,
+            games: projected ? games.map(game => map(serializePublicGame(game), 'team-a')) : games
+        });
+        await expect(page.locator('#season-record-title')).toBeVisible();
+        expect(await page.evaluate(() => window.__preferPublicGames)).toBe(projected);
+        const key = projected ? label.replace(/\s+/g, ' ').slice(0, 100) : label;
+        await expectSeason(page, key, '1-0', [key, '2020']);
+        expect(errors).toEqual([]);
+    });
+}
+
+for (const empty of [true, false]) {
+    test(`season defaults to the current year ${empty ? 'without games' : 'before a named season'}`, async ({ page, baseURL }) => {
+        const year = String(new Date().getUTCFullYear());
+        const games = empty ? [] : [seasonGames[0], { ...seasonGames[1], date: `${year}-07-01T12:00:00Z` }];
+        const errors = await openSeasonPage(page, baseURL, { games });
+        await expectSeason(page, year, empty ? '0-0' : '0-1', empty ? [year] : [winter, year]);
+        if (empty) await expect(page.locator('#season-record-played')).toHaveText('No countable games completed yet');
+        expect(errors).toEqual([]);
+    });
+}
+
+for (const [mode, width] of [['reject', 390], ['reject', 1280], ['defer', 390], ['missing', 1280]]) {
+    test(`season record works independently of stats: ${mode} at ${width}px`, async ({ page, baseURL }) => {
+        await page.setViewportSize({ width, height: 844 });
+        if (mode === 'defer') {
+            await page.addInitScript(() => {
+                window.__statsGate = new Promise(resolve => { window.releaseStats = resolve; });
+            });
+        }
+        const rejected = mode === 'reject' && page.waitForEvent('console', msg => msg.text().includes('classic config unavailable'));
+        const errors = await openSeasonPage(page, baseURL, mode === 'missing' ? { configs: [] } : { configReadMode: mode });
+        await expectSeason(page, winter, '1-0');
+        await page.locator('#season-record-filter').selectOption('2020');
+        await expectSeason(page, '2020', '0-1');
+        if (mode === 'defer') {
+            await page.evaluate(() => window.releaseConfig());
+            await expectSeason(page, '2020', '0-1');
+            await page.evaluate(() => window.releaseStats());
+            await expect(page.locator('#configured-team-leaderboards-section')).toContainText('Configured Stat Leaders');
+        } else {
+            if (rejected) await rejected;
+            await expect(page.locator('#configured-team-leaderboards-section')).toHaveText('');
+        }
+        await expectSeason(page, '2020', '0-1');
+        await page.locator('#season-record-filter').selectOption(winter);
+        await expectSeason(page, winter, '1-0');
+        expect(errors).toEqual([]);
+    });
+}
+
+for (const first of ['previous', 'current']) {
+    test(`season videos ignore retired reads when ${first} finishes first`, async ({ page, baseURL }) => {
+        await page.addInitScript(() => {
+            window.pending = {};
+            window.__readEvents = id => new Promise((resolve, reject) => {
+                window.pending[id] = { resolve, reject };
+            });
+        });
+        const errors = await openSeasonPage(page, baseURL, {
+            games: seasonGames.map(game => ({ ...game, hasRecordedReplay: true }))
+        });
+        const gallery = page.locator('#team-videos');
+        await gallery.scrollIntoViewIfNeeded();
+        await page.waitForFunction(() => !!window.pending.win);
+        await page.locator('#season-record-filter').selectOption('2020');
+        await gallery.scrollIntoViewIfNeeded();
+        await page.waitForFunction(() => !!window.pending.loss);
+        if (first === 'previous') {
+            await page.evaluate(() => window.pending.win.reject(new Error('unavailable')));
+            await expect(gallery).toContainText('Loading scoring highlights…');
+            await page.evaluate(() => window.pending.loss.resolve([]));
+            await expectSeasonPanels(page, false);
+        } else {
+            await page.evaluate(() => window.pending.loss.reject(new Error('unavailable')));
+            const retry = gallery.getByRole('button', { name: 'Retry' });
+            await expect(retry).toBeVisible();
+            await page.evaluate(() => {
+                window.pending.win.resolve([]);
+                window.__readEvents = () => window.__teamEvents;
+            });
+            await retry.click();
+            await page.waitForFunction(() => !!window.finishTiming);
+            await page.evaluate(() => window.finishTiming());
+            await expect(gallery.getByRole('link')).toHaveAttribute('href', /gameId=loss.*action=score-1/);
+        }
+        await expectSeason(page, '2020', '0-1');
+        expect(errors).toEqual([]);
+    });
+}
+
+for (const width of [390, 1280]) {
+    test(`team schedule links only likely venues at ${width}px`, async ({ page, context, baseURL }, testInfo) => {
+        await page.setViewportSize({ width, height: 844 });
+        const errors = [];
+        page.on('pageerror', error => errors.push(error.message));
+        const origin = new URL(baseURL).origin;
+        const calendarUrl = origin + '/test-schedule.ics';
+        const dateAt = index => addDays(new Date(), 2 + index);
+        const household = `Household's ${'A'.repeat(100)}`;
+        const labels = ["Dad's", 'Dad’s', 'TBD', 'Main Gym', '123 Main St', household];
+        const saved = [], calendar = [];
+
+        for (const [index, location] of labels.entries()) {
+            for (const [kind, type] of ['practice', 'game'].entries()) {
+                const key = `${type} ${index + 1}`;
+                const date = dateAt(index * 4 + kind * 2);
+                saved.push({ id: `saved-${index}-${type}`, title: `Saved ${key}`,
+                    opponent: `Saved ${key}`, type, status: 'scheduled', date: makeIso(date), location });
+                const start = makeIso(dateAt(index * 4 + kind * 2 + 1)).replace(/[-:]|\.\d+/g, '');
+                calendar.push('BEGIN:VEVENT', `UID:import-${index}-${type}`, `DTSTART:${start}`,
+                    `SUMMARY:Imported ${key}`, `LOCATION:${location}`, 'END:VEVENT');
+            }
+        }
+
+        await page.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+        await page.route(calendarUrl, route => route.fulfill({ contentType: 'text/calendar',
+            body: ['BEGIN:VCALENDAR', 'VERSION:2.0', ...calendar, 'END:VCALENDAR'].join('\r\n') }));
+        let mapsRequests = 0;
+        await context.route('https://www.google.com/maps/search/**', route => {
+            mapsRequests++;
+            return route.fulfill({ body: 'Local Maps fixture' });
+        });
+        await mockTeamPageModules(page, {
+            team: { name: 'Fixture Team', sport: 'Soccer', calendarUrls: [calendarUrl] },
+            games: saved, calendarEvents: [], trackedUids: [], authenticatedManager: true,
+            realSeasons: true, localIcs: true
+        });
+        await page.goto(buildUrl(baseURL, '/team.html#teamId=team-a'));
+        const list = page.locator('#schedule-list');
+        const check = async (type) => {
+            for (const [index, location] of labels.entries()) {
+                for (const source of ['Saved', 'Imported']) {
+                    const row = list.locator(':scope > div.group').filter({ hasText: `${source} ${type} ${index + 1}` });
+                    const links = row.locator('a[href^="https://www.google.com/maps/"]');
+                    if (index < 3 || location === household) {
+                        const text = row.getByText(location, { exact: true });
+                        await expect(text).toBeVisible();
+                        expect(await text.evaluate(node => node.tabIndex)).toBe(-1);
+                        await expect(links).toHaveCount(0);
+                    } else {
+                        await expect(links).toHaveAccessibleName(location);
+                        await expect(links).toHaveAttribute('rel', 'noopener noreferrer');
+                        expect(new URL(await links.getAttribute('href')).searchParams.get('query')).toBe(location);
+                    }
+                }
+            }
+        };
+        await page.locator('#schedule-filter-upcoming-practices').click();
+        await check('practice');
+        await page.screenshot({ path: testInfo.outputPath('team-practices.png') });
+        expect(mapsRequests).toBe(0);
+        const venue = list.getByRole('link', { name: 'Main Gym', exact: true }).first();
+        await venue.focus();
+        const popupPromise = page.waitForEvent('popup');
+        await venue.press('Enter');
+        const popup = await popupPromise;
+        await expect(popup.getByText('Local Maps fixture')).toBeVisible();
+        expect(await popup.evaluate(() => window.opener)).toBeNull();
+        await popup.close();
+
+        await context.setOffline(true);
+        await page.locator('#schedule-filter-upcoming-games').click();
+        await check('game');
+        await page.locator('#schedule-filter-upcoming-practices').click();
+        await check('practice');
+        expect(mapsRequests).toBe(1);
+
+        await context.setOffline(false);
+        await page.locator('#schedule-filter-recent-results').click();
+        await expect(list).toContainText('No recent completed games right now.');
+        await page.route(calendarUrl, route => route.fulfill({ status: 503 }));
+        const calendarFailed = page.waitForEvent('console', msg => msg.text().includes('Calendar import unavailable:'));
+        await page.reload();
+        await calendarFailed;
+        await page.locator('#schedule-filter-upcoming-practices').click();
+        await expect(list.getByText('Saved practice 1', { exact: false })).toBeVisible();
+        await expect(list.getByText('Imported practice 1', { exact: false })).toHaveCount(0);
+        expect(errors).toEqual([]);
+    });
+}

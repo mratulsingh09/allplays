@@ -732,8 +732,8 @@ export async function getGameDayTeamContext(teamId) {
     return {
         ...(window.__LIVE_GAME_TEAM__ || {}),
         id: teamId,
-        name: 'Replay Test Team',
-        sport: 'basketball',
+        name: window.__LIVE_GAME_TEAM__?.name || 'Replay Test Team',
+        sport: window.__LIVE_GAME_TEAM__?.sport || 'basketball',
         isPublic: false,
         delegatedAccess: { parent: true }
     };
@@ -749,19 +749,20 @@ export async function getGame(_teamId, gameId) {
         date: window.__LIVE_GAME_GAME__?.date || '2026-05-09T19:00:00Z',
         liveStatus: window.__LIVE_GAME_GAME__?.liveStatus || 'completed',
         status: window.__LIVE_GAME_GAME__?.status || 'completed',
-        homeScore: 42,
-        awayScore: 38,
-        period: 'Final',
-        sport: 'basketball',
+        homeScore: window.__LIVE_GAME_GAME__?.homeScore ?? 42,
+        awayScore: window.__LIVE_GAME_GAME__?.awayScore ?? 38,
+        period: window.__LIVE_GAME_GAME__?.period || 'Final',
+        sport: window.__LIVE_GAME_GAME__?.sport || 'basketball',
         recordedVideo: { url: 'https://cdn.example.test/replay.mp4' }
     };
 }
 export async function getPlayers() {
     return window.__LIVE_GAME_PLAYERS__ || [];
 }
-export function subscribeLiveEvents(_teamId, _gameId, callback) {
+export function subscribeLiveEvents(_teamId, _gameId, callback, onError) {
     let active = true;
     window.__LIVE_GAME_EVENT_SNAPSHOT__ = rows => { if (active) callback(rows); };
+    window.__LIVE_GAME_EVENT_ERROR__ = error => { if (active) onError?.(error); };
     return () => { active = false; };
 }
 export function subscribeAggregatedStats(_teamId, _gameId, callback, onError) {
@@ -1155,6 +1156,127 @@ async function collectPageErrors(page) {
     page.on('pageerror', (error) => errors.push(error.message));
     return errors;
 }
+
+const PRIVATE_TEAM_PATH = '/team.html#teamId=fixture-private-team';
+
+async function routePrivateTeam(page, baseURL, { missing = false, signedIn = true } = {}) {
+    // No external services or real account data are used by these Team page cases.
+    await page.route('**/*', (route) => new URL(route.request().url()).origin === new URL(baseURL).origin
+        ? route.continue()
+        : route.abort());
+    await page.route('**/dashboard.html', (route) => route.fulfill({
+        contentType: 'text/html',
+        body: `<h1>Dashboard fixture</h1><a href="${PRIVATE_TEAM_PATH}">Open linked team</a>`
+    }));
+    const modules = {
+        auth: `
+            export function checkAuth(callback) {
+                const parent = {
+                    uid: 'fixture-parent', isAdmin: false, _authProfileHydrated: true,
+                    parentOf: [{ teamId: 'fixture-private-team', playerId: 'fixture-player' }]
+                };
+                window.refreshTeamAuth = () => callback({ ...parent, uid: 'fixture-next-parent' });
+                callback(${signedIn} ? parent : null);
+            }
+        `,
+        firebase: FIREBASE_STUB,
+        db: `
+            ${PERMISSION_ERROR}
+            const players = [{ id: 'fixture-player', name: 'Fixture Roster Player' }];
+            let playerReads = 0;
+            export async function getTeam(id) {
+                return ${missing} ? null : { id, name: 'Fixture Private Team', isPublic: false };
+            }
+            export async function getPlayers() {
+                if (++playerReads > 1) return players;
+                return new Promise((resolve, reject) => {
+                    window.finishTeamRead = (outcome) => {
+                        if (outcome === 'denied') reject(permissionDenied());
+                        else if (outcome === 'offline') reject(new Error('Fixture network failure'));
+                        else resolve(players);
+                    };
+                });
+            }
+            export async function getGames() { return []; }
+            export async function getConfigs() { return []; }
+            export async function getUnreadChatCounts() { return {}; }
+            export async function getTrackedCalendarEventUids() { return []; }
+            export async function getPublicTrackingItems() { return []; }
+            export async function getPlayerTrackingStatuses() { return []; }
+            export async function getAdSpaceSponsors() { return []; }
+            export async function getLocalAttractionSponsors() { return []; }
+        `
+    };
+    await page.route(/\/js\/(auth|firebase|db)\.js(?:\?.*)?$/, (route) => {
+        const module = new URL(route.request().url()).pathname.split('/').at(-1).slice(0, -3);
+        return route.fulfill({ contentType: 'application/javascript', body: modules[module] });
+    });
+}
+
+for (const [outcome, fromDashboard] of [['denied', true], ['denied', false], ['missing', false], ['offline', false]]) {
+    test(`private Team load shows Dashboard recovery when ${outcome} (${fromDashboard ? 'from Dashboard' : 'direct link'})`, async ({ page, baseURL }) => {
+        await page.setViewportSize({ width: 390, height: 844 });
+        await routePrivateTeam(page, baseURL, { missing: outcome === 'missing' });
+        if (fromDashboard) {
+            await page.goto(`${baseURL}/dashboard.html`);
+            await page.getByRole('link', { name: 'Open linked team' }).click();
+        } else {
+            await page.goto(`${baseURL}${PRIVATE_TEAM_PATH}`);
+        }
+
+        const header = page.locator('#team-header');
+        const schedule = page.locator('#schedule-view-calendar');
+        await expect.poll(() => page.evaluate(() => typeof window.finishTeamRead)).toBe('function');
+        await expect(header.getByRole('status')).toHaveText('Loading team…');
+        await expect(schedule).toBeDisabled();
+        await page.evaluate((result) => window.finishTeamRead(result), outcome);
+        await expect(header.getByRole('alert')).toHaveText('This team is unavailable.');
+        await expect(header.getByRole('status')).toHaveCount(0);
+        await expect(schedule).toBeDisabled();
+        await expect(page.locator('main')).not.toContainText(/Fixture Private Team|Fixture Roster Player|insufficient permissions|Fixture network failure/);
+
+        const back = header.getByRole('link', { name: 'Back to Dashboard' });
+        await expect(back).toHaveAttribute('href', 'dashboard.html');
+        await back.focus();
+        await expect(back).toBeFocused();
+        await page.keyboard.press('Enter');
+        await expect(page).toHaveURL(`${baseURL}/dashboard.html`);
+        await expect(page.getByRole('heading', { name: 'Dashboard fixture' })).toBeVisible();
+    });
+}
+
+test('private Team load ignores an old denial after a newer parent load succeeds', async ({ page, baseURL }) => {
+    await routePrivateTeam(page, baseURL);
+    await page.goto(`${baseURL}${PRIVATE_TEAM_PATH}`);
+    const header = page.locator('#team-header');
+    await expect.poll(() => page.evaluate(() => typeof window.finishTeamRead)).toBe('function');
+    await expect(header.getByRole('status')).toHaveText('Loading team…');
+    await page.evaluate(() => window.refreshTeamAuth());
+    const name = header.getByRole('heading', { name: 'Fixture Private Team' });
+    await expect(name).toBeVisible();
+    await expect(page.locator('#roster-list')).toContainText('Fixture Roster Player');
+    await expect(page.locator('#schedule-view-calendar')).toBeEnabled();
+
+    await page.evaluate(async () => {
+        window.finishTeamRead('denied');
+        // Give the rejected read and its enclosing load a chance to settle.
+        await new Promise(requestAnimationFrame);
+    });
+    await expect(name).toBeVisible();
+    await expect(header.getByRole('alert')).toHaveCount(0);
+    await expect(header.getByRole('status')).toHaveCount(0);
+    await expect(page.locator('#schedule-view-calendar')).toBeEnabled();
+});
+
+test('signed-out Team load recovers to Browse Teams', async ({ page, baseURL }) => {
+    await routePrivateTeam(page, baseURL, { missing: true, signedIn: false });
+    await page.goto(`${baseURL}${PRIVATE_TEAM_PATH}`);
+    await expect.poll(() => page.evaluate(() => typeof window.finishTeamRead)).toBe('function');
+    await page.evaluate(() => window.finishTeamRead('success'));
+    const header = page.locator('#team-header');
+    await expect(header.getByRole('alert')).toHaveText('This team is unavailable.');
+    await expect(header.getByRole('link', { name: 'Browse Teams' })).toHaveAttribute('href', 'teams.html');
+});
 
 test('edit roster renders players when optional registration and parent reads are denied', async ({ page, baseURL }) => {
     const pageErrors = await collectPageErrors(page);
@@ -1948,4 +2070,75 @@ for (const aggregateFirst of [true, false]) {
         await expect(page.locator('#lineup-oncourt')).not.toContainText('999');
         expect(errors).toEqual([]);
     });
+}
+
+for (const width of [390, 1280]) {
+    for (const playFirst of [true, false]) {
+        test(`classic scoreboard follows the team on ${width}px (play first: ${playFirst})`, async ({ page, baseURL }) => {
+            await page.setViewportSize({ width, height: 850 });
+            const errors = await collectPageErrors(page);
+            await page.addInitScript(() => {
+                window.__LIVE_GAME_TEAM__ = { name: 'Visitor', sport: 'baseball', photoUrl: '/visitor.png' };
+                window.__LIVE_GAME_GAME__ = {
+                    isHome: false, opponent: 'Host', opponentTeamPhoto: '/host.png',
+                    status: 'live', liveStatus: 'live', sport: 'baseball', period: 'Top 1', homeScore: 0, awayScore: 0
+                };
+            });
+            await routeLiveGameStubs(page, { authStub: ANONYMOUS_AUTH_STUB });
+            for (const module of ['live-game-state', 'live-sport-config', 'live-game-video', 'team-access', 'live-game-chat']) {
+                await page.unroute(new RegExp(`/js/${module}\\.js(?:\\?v=\\d+)?$`));
+            }
+            await page.route(/\/(host|visitor)\.png$/, route => route.fulfill({
+                contentType: 'image/png',
+                body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRfkAAAAASUVORK5CYII=', 'base64')
+            }));
+            const url = `${baseURL}/live-game.html?teamId=team-1&gameId=game-1`;
+            await page.goto(url, { waitUntil: 'domcontentloaded' });
+            if (width === 390) await page.getByRole('button', { name: 'Plays', exact: true }).click();
+            await expect.poll(() => page.evaluate(() => typeof window.__LIVE_GAME_EVENT_SNAPSHOT__)).toBe('function');
+            const board = async (home, homeScore, away, awayScore) => {
+                for (const [side, name, score] of [['home', home, homeScore], ['away', away, awayScore]]) {
+                    await expect(page.locator(`#${side}-team-name`)).toHaveText(name);
+                    await expect(page.locator(`#${side}-score`)).toHaveText(String(score));
+                    await expect(page.locator(`#${side}-team-photo`)).toBeVisible();
+                    await expect(page.locator(`#${side}-team-photo`)).toHaveAttribute('src', `/${name.toLowerCase()}.png`);
+                }
+            };
+            const cards = page.locator('#plays-feed [data-event-id]');
+            const play = () => page.evaluate(() => window.__LIVE_GAME_EVENT_SNAPSHOT__([
+                { id: 'hr', type: 'stat', statKey: 'hr', description: 'Home run', homeScore: 1, awayScore: 0 }
+            ]));
+            const snapshot = (orientation, homeScore, awayScore) => page.evaluate(
+                changes => window.__POLL_REPLAY_GAME__(changes),
+                { scoreOrientation: orientation, homeScore, awayScore }
+            );
+
+            await board('Host', 0, 'Visitor', 0);
+            await page.evaluate(() => window.__LIVE_GAME_EVENT_SNAPSHOT__([]));
+            await expect(page.locator('#plays-feed')).toContainText('Waiting for plays');
+            if (playFirst) {
+                await play();
+                await board('Host', 0, 'Visitor', 1);
+                await snapshot('team-opponent', 1, 0);
+            } else {
+                await snapshot('team-opponent', 1, 0);
+                await board('Visitor', 1, 'Host', 0);
+                await expect(cards).toHaveCount(0);
+                await play();
+            }
+            await board('Visitor', 1, 'Host', 0);
+            await expect(cards).toHaveCount(1);
+            await expect(cards.first()).toHaveText(/Home run/);
+            await page.evaluate(() => window.__LIVE_GAME_EVENT_ERROR__({ code: 'unavailable' }));
+            await expect(page.locator('#connection-banner')).toContainText('Live data unavailable (network)');
+            await board('Visitor', 1, 'Host', 0);
+            await snapshot('team-opponent', 1, 0);
+            await play();
+            await expect(page.locator('#connection-banner')).toBeHidden();
+            await snapshot('venue', 0, 1);
+            await board('Host', 0, 'Visitor', 1);
+            await expect(cards).toHaveCount(1);
+            expect(errors).toEqual([]);
+        });
+    }
 }

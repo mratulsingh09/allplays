@@ -149,6 +149,7 @@
                 "createNativeWebAuthToken",
                 "previewAccountMerge",
                 "processAccountDeletionRequest",
+                "cleanupDeletedAthleteProfilePrivacy",
                 "processPasswordResetEmailRequest",
                 "resendEmailWebhook",
                 "sweepPendingPasswordResetEmailRequests",
@@ -249,6 +250,7 @@
                 "apps/app/src/pages/team-detail/moreTabLoader.ts",
                 "apps/app/src/pages/team-detail/RosterTab.tsx",
                 "apps/app/src/pages/team-detail/rosterTabLoader.ts",
+                "apps/app/src/pages/team-detail/TeamVideos.tsx",
                 "apps/app/src/pages/TeamSettings.tsx",
                 "apps/app/src/pages/Teams.tsx"
             ],
@@ -266,6 +268,7 @@
                 "queueParentInviteEmail",
                 "reconcileLegacyTeamOwnership",
                 "reportSocialPostForCaller",
+                "sendFriendRequest",
                 "sweepIneligiblePublicUserProfiles",
                 "syncApprovedParentMembershipRequestUserLink",
                 "syncLegacyTeamOwnershipOnAuthCreate",
@@ -276,6 +279,7 @@
                 "toggleSocialPostReaction"
             ],
             "unitTests": [
+                "functions/test/friend-request-core.test.cjs",
                 "functions/test/parent-invite-creation.test.cjs",
                 "functions/test/player-share-preview-core.test.cjs",
                 "functions/test/public-opportunities-callables.test.cjs",
@@ -654,6 +658,7 @@
             "cloudFunctions": [
                 "acquireDiamondScorerLease",
                 "activateDiamondGame",
+                "beginFinalGameCorrection",
                 "cleanupAccountDiamondPrivateNotesOnAuthDelete",
                 "cleanupDeletedDiamondGame",
                 "cleanupPrivateReplayArchiveOnGameDelete",
@@ -673,6 +678,7 @@
                 "getReplayPrivacyMigrationStatus",
                 "listDiamondScorerCandidates",
                 "listDiamondEvents",
+                "listGameDayCandidates",
                 "liveGameSharePreview",
                 "manageGameReplayArchive",
                 "moderateDiamondLiveChat",
@@ -686,8 +692,10 @@
                 "regenerateDiamondProjection",
                 "resetTeamStatConfigs",
                 "saveAthleteProfileProjection",
+                "saveFinalGameCorrection",
                 "saveGameHighlightClips",
-                "submitDiamondCommand"
+                "submitDiamondCommand",
+                "syncGameReplayTiming"
             ],
             "unitTests": [
                 "functions/test/account-deletion-diamond-private-notes.test.cjs",
@@ -703,9 +711,12 @@
                 "functions/test/diamond-scorebook-runtime.test.cjs",
                 "functions/test/diamond-stat-config.test.cjs",
                 "functions/test/coaches-only-game-note-cleanup.test.cjs",
+                "functions/test/final-game-correction.test.cjs",
+                "functions/test/game-day-candidates.test.cjs",
                 "functions/test/live-game-share-preview-core.test.cjs",
                 "functions/test/replay-private-archive-callables.test.cjs",
                 "functions/test/replay-private-archive-core.test.cjs",
+                "functions/test/replay-tap-timing-core.test.cjs",
                 "functions/test/stat-config-management-core.test.cjs",
                 "tests/unit/app-baseball-scorekeeping-service.test.ts",
                 "tests/unit/app-game-report-service.test.js",
@@ -733,6 +744,7 @@
                 "tests/unit/track-basketball-opponent-hydration.test.js"
             ],
             "integrationTests": [
+                "tests/unit/game-day-candidates-rules-emulator.test.js",
                 "apps/app/src/pages/DiamondScorebook.test.tsx",
                 "apps/app/src/pages/DiamondScorebookRoute.test.tsx",
                 "apps/app/src/lib/diamondSubstitutionTargets.test.ts",
@@ -781,6 +793,7 @@
                 "apps/app/src/pages/parent-tools/shared.tsx"
             ],
             "cloudFunctions": [
+                "listParentPracticeSessions",
                 "notifyPracticePacketAssigned",
                 "notifyPracticePacketCompleted",
                 "notifyRideClaimCreated",
@@ -789,13 +802,16 @@
                 "notifyRideOfferCreated",
                 "getFamilyShareSchedule",
                 "getFamilyShareView",
+                "createHouseholdInvite",
                 "revokeHouseholdMemberAccess",
                 "resolveFamilyShareTokenChildren",
                 "sendPracticePacketDueTomorrowReminders"
             ],
             "unitTests": [
+                "functions/test/parent-practice-sessions-callable.test.cjs",
                 "functions/test/family-share-core.test.cjs",
                 "functions/test/household-access-core.test.cjs",
+                "functions/test/household-invite-creation.test.cjs",
                 "tests/unit/app-parent-tools-household-service.test.js",
                 "tests/unit/app-parent-tools-service.test.js",
                 "tests/unit/app-parent-tools-single-event-ics.test.ts",
@@ -808,6 +824,8 @@
                 "functions/test/family-share-view-core.test.cjs"
             ],
             "integrationTests": [
+                "functions/test/household-invite-creation.emulator.cjs",
+                "functions/test/parent-practice-sessions.emulator.cjs",
                 "apps/app/src/pages/FamilyShare.test.tsx",
                 "apps/app/src/pages/ParentTools.test.tsx",
                 "apps/app/src/pages/parent-tools/async-pattern-regression.test.ts",

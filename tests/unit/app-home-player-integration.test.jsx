@@ -32,6 +32,7 @@ const socialMocks = vi.hoisted(() => ({
 const playerMocks = vi.hoisted(() => ({
     loadParentPlayerDetail: vi.fn(),
     loadParentPlayerVideoClips: vi.fn(),
+    loadParentPlayerStatsDetail: vi.fn(),
     markParentPlayerIncentivePaid: vi.fn(),
     retireParentPlayerIncentiveRule: vi.fn(),
     saveParentAthleteProfileDraft: vi.fn(),
@@ -49,7 +50,10 @@ const profilePhotoServiceMocks = vi.hoisted(() => ({
 
 vi.mock('../../apps/app/src/lib/homeService.ts', () => homeMocks);
 vi.mock('../../apps/app/src/lib/socialService.ts', () => socialMocks);
-vi.mock('../../apps/app/src/lib/playerService.ts', () => playerMocks);
+vi.mock('../../apps/app/src/lib/playerService.ts', async () => ({
+    ...playerMocks,
+    normalizeAthleteProfileHighlightClipUrl: (await import('../../js/athlete-profile-utils.js')).normalizeAthleteProfileClipUrl
+}));
 vi.mock('../../apps/app/src/lib/profilePhotoService', () => profilePhotoServiceMocks);
 
 import { Home } from '../../apps/app/src/pages/Home.tsx';
@@ -557,6 +561,7 @@ beforeEach(() => {
             builderUrl: 'https://allplays.ai/athlete-profile-builder.html?teamId=team-1&playerId=player-1&profileId=profile-1'
         }
     });
+    playerMocks.loadParentPlayerStatsDetail.mockResolvedValue({ gameEventRows: [], statRows: [], summary: { topStats: [], trends: [] } });
     playerMocks.loadParentPlayerVideoClips.mockResolvedValue([
         { title: 'Fast break', url: 'https://video.example.test/clip', gameLabel: 'vs. Falcons' }
     ]);
@@ -650,13 +655,13 @@ describe('React app Home and player drill-in integration', () => {
         }), 'team-1', 'player-1');
         expect(container.textContent).toContain('Availability needed');
 
+        await clickButton(container, 'Saved Clips');
+        expect(container.textContent).toContain('Fast break');
         await clickButton(container, 'Reports');
         await waitForText(container, 'Player reports');
         expect(container.textContent).toContain('Game Stats');
         expect(container.textContent).toContain('Season Averages');
         expect(container.textContent).toContain('Bring ball');
-        await clickButton(container, 'Video Clips');
-        expect(container.textContent).toContain('Fast break');
 
         await clickButton(container, 'Profile');
         await waitForText(container, 'Edit Profile');
