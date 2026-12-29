@@ -32,6 +32,7 @@ function createInMemoryDb(seed = {}) {
           const matches = filters.every(({ field, op, expected }) => {
             if (op === '==') return data?.[field] === expected;
             if (op === 'array-contains') return Array.isArray(data?.[field]) && data[field].includes(expected);
+            if (op === 'array-contains-any') return Array.isArray(data?.[field]) && expected.some((id) => data[field].includes(id));
             if (op === 'in') return Array.isArray(expected) && expected.includes(data?.[field]);
             return false;
           });
@@ -351,4 +352,116 @@ test('a saved draft retains only the prior legacy audience for live staff tasks'
   const live = await service.query({ ...input, playerId: 'p3' }, ctx);
   assert.deepEqual(live.assignments, []);
   assert.deepEqual(live.tasks[0].items.map(i => i.resourceId), ['old']);
+});
+
+test('assignment roster traverses long delivery history independently and pages recipients once', async () => {
+  const base = `${ROOT}/team-a`;
+  const assignment = `${base}/assignments/history`;
+  const extra = { [assignment]: { assignmentId: 'history', publishedVersion: 101, playerIds: ['p1'] } };
+  const historical = Array.from({ length: 100 }, (_, i) => `z${String(i).padStart(3, '0')}`);
+  for (const pid of historical) extra[`teams/team-a/players/${pid}`] = { active: true };
+  for (let version = 1; version <= 101; version++) {
+    const playerIds = version === 1 ? historical : ['p1'];
+    extra[`${assignment}/versions/${version}`] = { assignmentId: 'history', version, playerIds };
+    extra[`${base}/outbox/${version === 1 ? 'last' : String(version).padStart(3, '0')}`] =
+      { assignmentId: 'history', version, playerIds };
+  }
+  const { service, ctx } = buildFixture(extra);
+  const input = { teamId: 'team-a', view: 'staff', assignmentId: 'history' };
+  const first = await service.query(input, ctx);
+  assert.equal(first.deliveries.length, 100);
+  assert.equal(first.players.length, 100);
+  assert.equal(first.cursors.players, historical[98]);
+  const next = await service.query({ ...input, cursors: first.cursors }, ctx);
+  assert.deepEqual(next.deliveries.map(d => d.version), [1]);
+  assert.deepEqual([...first.players, ...next.players].map(p => p.id), ['p1', ...historical]);
+  assert.equal(next.cursors.players, null);
+  const roster = await service.query({ ...input, cursors: { deliveries: null } }, ctx);
+  assert.deepEqual(roster.players, first.players);
+  assert.deepEqual(roster.deliveries, []);
+});
+
+test('roster-only reads use the first validated task or delivery, not the first candidate', async () => {
+  const base = `${ROOT}/team-a`;
+  const assignment = `${base}/assignments/history`;
+  const { service, ctx } = buildFixture({
+    [`${base}/assignments/a2`]: { assignmentId: 'a2', playerIds: ['p1'] },
+    [assignment]: { assignmentId: 'history', publishedVersion: 2, playerIds: ['p1'] },
+    [`${assignment}/versions/1`]: { assignmentId: 'history', version: 1, playerIds: ['p3'] },
+    [`${assignment}/versions/2`]: { assignmentId: 'history', version: 2, playerIds: ['p2'] },
+    [`${base}/tasks/000-stale`]: { teamId: 'team-a', assignmentId: 'a2', playerId: 'p2', version: 1, withdrawn: false },
+    [`${base}/tasks/${taskId('history', 'p2')}`]: { teamId: 'team-a', assignmentId: 'history', playerId: 'p2', version: 2, withdrawn: false },
+    [`${base}/outbox/000-invalid`]: { assignmentId: 'history', version: 2, playerIds: ['p3'] },
+    [`${base}/outbox/last-valid`]: { assignmentId: 'history', version: 1, playerIds: ['p3'] }
+  });
+  const input = { teamId: 'team-a', view: 'staff', cursors: { assignments: null, tasks: null, deliveries: null } };
+  const tasks = await service.query({ ...input, playerId: 'p2' }, ctx);
+  assert.deepEqual(tasks.players.map(p => p.id), ['p2']);
+  const history = await service.query({ ...input, assignmentId: 'history', playerId: 'p3' }, ctx);
+  assert.deepEqual(history.players.map(p => p.id), ['p3']);
+});
+
+test('withdrawn history does not consume the selected roster limit', async () => {
+  const base = `${ROOT}/team-a`;
+  const extra = {};
+  for (let i = 0; i < 101; i++) {
+    const assignmentId = `republished-${i}`;
+    const assignment = `${base}/assignments/${assignmentId}`;
+    extra[assignment] = { assignmentId, publishedVersion: 2, playerIds: ['p3'] };
+    extra[`${assignment}/versions/2`] = { assignmentId, version: 2, playerIds: ['p3'] };
+    for (const playerId of ['former', 'p3']) {
+      extra[`${base}/tasks/${taskId(assignmentId, playerId)}`] =
+        { teamId: 'team-a', assignmentId, playerId, version: playerId === 'former' ? 1 : 2, withdrawn: playerId === 'former' };
+    }
+  }
+  extra['teams/team-a/players/former'] = { active: true };
+  const { service, ctx } = buildFixture(extra);
+  const input = { teamId: 'team-a', view: 'staff', playerIds: ['former', 'p3'] };
+  const first = await service.query(input, ctx);
+  const next = await service.query({ ...input, cursors: first.cursors }, ctx);
+  assert.deepEqual([...first.players, ...next.players].map(p => p.id), ['p3']);
+  const tasks = [...first.tasks, ...next.tasks];
+  assert.equal(tasks.length, 101);
+  assert.ok(tasks.every(t => t.playerId === 'p3'));
+});
+
+test('all scoped cursors are returned rows and preserve later matches without replay', async () => {
+  const base = `${ROOT}/team-a`;
+  const extra = { 'teams/team-a/players/no-match': { active: true } };
+  const expected = [];
+  const taskKeys = new Set();
+  for (let i = 0; expected.length < 101 || i < 202; i++) {
+    const assignmentId = `scan-${String(i).padStart(4, '0')}`;
+    const key = taskId(assignmentId, 'p3');
+    const playerId = key[0] >= '8' && expected.length < 101 ? 'p3' : 'p2';
+    extra[`${base}/assignments/${assignmentId}`] = { assignmentId, playerIds: [playerId] };
+    // Use query order for the assignments and delivery streams; tasks retain canonical document IDs.
+    extra[`${base}/tasks/${taskId(assignmentId, playerId)}`] =
+      { teamId: 'team-a', assignmentId, playerId, version: 1, withdrawn: false };
+    extra[`${base}/outbox/${assignmentId}`] = { assignmentId, playerIds: [playerId] };
+    if (playerId === 'p3') {
+      expected.push(assignmentId);
+      taskKeys.add(key);
+    }
+  }
+  const { service, ctx } = buildFixture(extra);
+  const input = { teamId: 'team-a', view: 'staff', playerId: 'p3' };
+  const first = await service.query(input, ctx);
+  assert.equal(first.assignments.length, 100);
+  assert.equal(first.tasks.length, 100);
+  assert.equal(first.deliveries.length, 100);
+  assert.equal(first.cursors.assignments, first.assignments.at(-1).assignmentId);
+  assert.equal(first.cursors.deliveries, first.deliveries.at(-1).deliveryId);
+  assert.equal(first.cursors.tasks, taskId(first.tasks.at(-1).assignmentId, 'p3'));
+  assert.ok(taskKeys.has(first.cursors.tasks));
+  const next = await service.query({ ...input, cursors: first.cursors }, ctx);
+  for (const name of ['assignments', 'tasks', 'deliveries']) {
+    assert.equal(next.cursors[name], null);
+    assert.deepEqual([...first[name], ...next[name]].map(row => row.assignmentId).sort(), expected);
+  }
+  const noMatch = await service.query({ ...input, playerId: 'no-match' }, ctx);
+  for (const name of ['assignments', 'tasks', 'deliveries']) {
+    assert.deepEqual(noMatch[name], []);
+    assert.equal(noMatch.cursors[name], null);
+  }
 });

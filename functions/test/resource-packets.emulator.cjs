@@ -331,4 +331,49 @@ test('real Auth, callable and Firestore isolation with separate households', asy
     const next = await call('staff', { teamId: 'team-a', view: 'staff', cursors: first.cursors }, 'query');
     assert.equal(next.resources.length, 2); assert.equal(next.cursors.resources, null); assert.equal(next.assignments.length, 0);
   });
+  await t.test('scoped staff continuations work across Firestore batches and exhausted streams', async () => {
+    const teamId = 'staff-cursor-fixture';
+    const team = db.doc(`teams/${teamId}`);
+    const packets = db.doc(`${ROOT}/${teamId}`);
+    const batch = db.batch();
+    batch.set(team, { ownerId: 'staff', active: true });
+    for (const playerId of ['old', 'current', 'unrelated']) {
+      batch.set(team.collection('players').doc(playerId), { active: true });
+    }
+    const assignment = packets.collection('assignments').doc('history');
+    batch.set(assignment, { assignmentId: 'history', publishedVersion: 102, playerIds: ['current'] });
+    for (let version = 1; version <= 102; version++) {
+      const playerIds = version === 1 ? ['old'] : ['current'];
+      const deliveryId = version === 1 ? 'last' : String(version).padStart(3, '0');
+      batch.set(assignment.collection('versions').doc(String(version)), { assignmentId: 'history', version, playerIds });
+      batch.set(packets.collection('outbox').doc(deliveryId), { assignmentId: 'history', version, playerIds, state: 'sent' });
+    }
+    batch.set(packets.collection('tasks').doc(taskId('history', 'current')), {
+      teamId, assignmentId: 'history', playerId: 'current', version: 102, withdrawn: false
+    });
+    await batch.commit();
+    const staff = (scope) => call('staff', { teamId, view: 'staff', ...scope }, 'query');
+    try {
+      const roster = await staff({ assignmentId: 'history', cursors: { deliveries: null } });
+      assert.deepEqual(roster.players.map(p => p.id), ['current', 'old']);
+      await denied(staff({ assignmentId: 'history', playerId: 'unrelated' }));
+      const first = await staff({ playerIds: ['current', 'unrelated'] });
+      assert.deepEqual(first.players.map(p => p.id), ['current']);
+      assert.deepEqual(first.tasks.map(row => row.playerId), ['current']);
+      assert.deepEqual(first.assignments.map(row => row.assignmentId), ['history']);
+      assert.equal(first.deliveries.length, 100);
+      assert.equal(first.cursors.deliveries, first.deliveries.at(-1).deliveryId);
+      const next = await staff({ playerIds: ['current', 'unrelated'], cursors: first.cursors });
+      assert.deepEqual(next.deliveries.map(row => row.version), [102]);
+      assert.equal(next.cursors.deliveries, null);
+      assert.deepEqual(next.players, []);
+      assert.deepEqual((await staff({ playerId: 'unrelated' })).cursors, {
+        resources: null, assignments: null, tasks: null, players: null, deliveries: null, practices: null
+      });
+    } finally {
+      await db.recursiveDelete(packets);
+      await db.recursiveDelete(team);
+    }
+    assert.equal((await db.doc(`${ROOT}/team-a/assignments/packet-1`).get()).exists, true);
+  });
 });

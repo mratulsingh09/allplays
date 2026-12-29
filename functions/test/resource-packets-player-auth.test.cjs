@@ -22,6 +22,7 @@ function makeDb(initialDocs = {}) {
     collection(path) { return makeQuery(path); },
     async runTransaction(fn) {
       const tx = {
+        async getAll(...refs) { return refs.map((ref) => makeSnap(ref.path)); },
         async get(target) {
           if (target?.__query) {
             const prefix = `${target.collectionPath}/`;
