@@ -147,11 +147,17 @@ test('changelog category filter chips hide non-matching entries', async ({ page,
     const statusText = await status.textContent();
     expect(statusText).toMatch(/\d+ result/i);
 
+    // Category filters preserve collapsed releases. Open June to check its entries.
+    await page.locator('[data-target="body-jun-2026"]').click();
+
     // The known payments entry should be visible
     const paymentsEntry = page.locator('.entry').filter({
         has: page.locator('.entry-title', { hasText: 'Fee refunds, reminders, and guardrails' })
     });
     await expect(paymentsEntry).toBeVisible();
+
+    const platformEntry = page.locator('#jun-2026 .entry', { hasText: 'Native app parity wave' });
+    await expect(platformEntry).toBeHidden();
 
     // A December media entry should be hidden
     const mediaEntry = page.locator('#dec-2026 .entry', { hasText: 'Scoring highlights and replay jumps' });
@@ -162,6 +168,7 @@ test('changelog category filter chips hide non-matching entries', async ({ page,
     await expect(allChip).toHaveClass(/active/);
     await expect(status).toHaveText('');
     await expect(mediaEntry).toBeVisible();
+    await expect(platformEntry).toBeVisible();
 });
 
 test('changelog keyboard shortcut focuses search', async ({ page, baseURL }) => {
