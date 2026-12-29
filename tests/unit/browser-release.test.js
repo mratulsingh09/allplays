@@ -56,6 +56,10 @@ it('requires real edges, full paths, bindings, targets and entire queries on eve
     expect(() => check({}, next)).toThrow(/page.html.*db.js/);
     const bump = version => ({ [page]: html.replaceAll(id, `${db}?v=${version}`), [nested]: source.replace(current[db], version) });
     expect(() => check(bump('1'), { ...current, [db]: '1' })).toThrow();
+    // Match every fixture reference to the candidate expectation so only the floor can reject it.
+    const beforeAdoption = '4433237';
+    expect(() => check(bump(beforeAdoption), { ...current, [db]: beforeAdoption }))
+        .toThrow('js/db.js: expected release >= 4433238, got 4433237');
     check(bump(next[db]), next);
     expect(browserSpecifier('js/admin.js', '', next)).toBe(browserSpecifier('js/admin.js'));
 });
