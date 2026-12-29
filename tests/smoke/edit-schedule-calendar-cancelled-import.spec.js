@@ -143,7 +143,9 @@ export function formatRecurrence() {
 }
 export async function shareOrCopy() {}
 export function escapeHtml(value) {
-    return String(value ?? '');
+    return String(value ?? '').replace(/[&<>"']/g, char => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    })[char]);
 }
 `;
 
@@ -321,8 +323,8 @@ export function parseCsvText() {
 }
 `;
 
-async function mockEditScheduleDependencies(page) {
-    await page.route('**/js/db.js*', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: DB_STUB }));
+async function mockEditScheduleDependencies(page, { db = DB_STUB, realBrackets = false, standings = TOURNAMENT_STANDINGS_STUB } = {}) {
+    await page.route('**/js/db.js*', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: db }));
     await page.route('**/js/calendar-game-materialization.js*', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: CALENDAR_GAME_MATERIALIZATION_STUB }));
     await page.route('**/js/utils.js?v=*', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: UTILS_STUB }));
     await page.route(/\/js\/auth\.js(?:\?v=\d+)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: AUTH_STUB }));
@@ -335,9 +337,9 @@ async function mockEditScheduleDependencies(page) {
     await page.route('**/js/firebase.js?v=*', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: FIREBASE_STUB }));
     await page.route('**/js/vendor/firebase-app.js', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: FIREBASE_APP_STUB }));
     await page.route('**/js/firebase-ai.js?v=*', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: FIREBASE_AI_STUB }));
-    await page.route('**/js/tournament-brackets.js?v=1', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: TOURNAMENT_STUB }));
+    if (!realBrackets) await page.route('**/js/tournament-brackets.js?v=3', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: TOURNAMENT_STUB }));
     await page.route('**/js/schedule-notifications.js?v=*', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: SCHEDULE_NOTIFICATIONS_STUB }));
-    await page.route('**/js/tournament-standings.js?v=*', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: TOURNAMENT_STANDINGS_STUB }));
+    await page.route('**/js/tournament-standings.js?v=*', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: standings }));
     await page.route('**/js/schedule-csv-import.js?v=2', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: SCHEDULE_CSV_IMPORT_STUB }));
 }
 
@@ -369,3 +371,95 @@ test('past cancelled imported calendar events stay visible but hide track and pl
 
     expect(issues).toEqual([]);
 });
+
+test.use({ hasTouch: true });
+
+for (const width of [390, 1280]) {
+    test(`saved away bracket preview and pool controls at ${width}px`, async ({ page, baseURL }) => {
+        const visitor = 'Visiting Club <North> & Long Synthetic Label';
+        const row = (id, home, away, tournament = {}) => ({
+            id, opponent: id, date: '2099-01-01T12:00:00Z', type: 'game',
+            status: 'scheduled', competitionType: 'tournament',
+            tournament: { slotAssignments: { home, away }, ...tournament }
+        });
+        const team = teamName => ({ sourceType: 'team', teamName });
+        const seed = (poolName, rank) => ({ sourceType: 'pool_seed', poolName, seed: rank });
+        const result = outcome => ({ sourceType: 'game_result', gameId: 'semi', outcome });
+        const resolution = (home, away) => ({ homeLabel: home, awayLabel: away,
+            homeTeamName: home, awayTeamName: away, matchupLabel: `${home} vs ${away}`, ready: true });
+        const semi = { ...row('semi', seed('A', 1), seed('B', 1), { resolved: resolution('Host', visitor) }),
+            status: 'completed', isHome: false, homeScore: 3, awayScore: 1, scoreOrientation: 'team-opponent' };
+        const final = row('final', result('winner'), result('loser'), { resolved: resolution('Host', visitor) });
+        const target = row('target', result('winner'), seed('B', 2));
+        const rows = [semi, final, target, row('pool', team(visitor), team('Runner'), { poolName: 'B' })];
+        const writes = [];
+        let fail = false;
+        await page.setViewportSize({ width, height: 800 });
+        await page.exposeFunction('readFixtureSchedule', () => rows);
+        await page.exposeFunction('saveFixtureSlots', patches => {
+            if (fail) throw new Error('Fixture offline');
+            for (const { gameId, tournament } of patches) {
+                const game = rows.find(entry => entry.id === gameId);
+                Object.assign(game.tournament, tournament);
+                writes.push(gameId);
+            }
+        });
+        await mockEditScheduleDependencies(page, {
+            realBrackets: true,
+            db: DB_STUB.replace("['https://calendar.example.test/team.ics']", '[]')
+                .replace('function getEvents() { return []; }', 'function getEvents() { return window.readFixtureSchedule(); }')
+                .replace('function applyTournamentAdvancementPatches() {}',
+                    'function applyTournamentAdvancementPatches(_, patches) { return window.saveFixtureSlots(patches); }'),
+            standings: TOURNAMENT_STANDINGS_STUB.replace('return {};', `return { b: {
+                groupKey: 'pool-b', poolName: 'B', override: {}, computedRows: [{ teamName: 'Runner' }],
+                rows: [{ teamName: ${JSON.stringify(visitor)} }, { teamName: 'Runner' }]
+            } };`)
+        });
+        await page.goto(buildUrl(baseURL, '/edit-schedule.html#teamId=team-1'));
+        const schedule = page.locator('#schedule-list');
+        await expect(schedule.getByText(`${visitor} vs Host`, { exact: true })).toBeVisible();
+        await expect(schedule.locator('north')).toHaveCount(0);
+        expect(final.tournament.resolved.matchupLabel).toBe(`Host vs ${visitor}`);
+        expect(writes).toEqual([]);
+
+        const manual = page.getByRole('button', { name: 'Advance Pool', exact: true });
+        const finalized = page.getByRole('button', { name: 'Advance bracket slots', exact: true });
+        await expect(finalized).toBeVisible();
+        await manual.focus();
+        await expect(manual).toBeFocused();
+        const cancelled = [];
+        const cancel = async dialog => {
+            cancelled.push(dialog.message());
+            if (dialog.type() === 'prompt') await dialog.accept(`${visitor}\nRunner`);
+            else await dialog.dismiss();
+        };
+        page.on('dialog', cancel);
+        await manual.press('Enter');
+        await expect.poll(() => cancelled.at(-1)).toContain('Preview bracket advancement for B:');
+        page.off('dialog', cancel);
+        expect(writes).toEqual([]);
+
+        Object.assign(semi, { homeScore: 4, awayScore: 0, scoreOrientation: 'venue' });
+        await page.reload();
+        await expect(schedule.getByText(`Host vs ${visitor}`, { exact: true })).toBeVisible();
+        const messages = [];
+        page.on('dialog', async dialog => {
+            messages.push(dialog.message());
+            await dialog.accept();
+        });
+        fail = true;
+        await finalized.tap();
+        await expect.poll(() => messages.at(-1)).toContain('Fixture offline');
+        expect(writes).toEqual([]);
+        fail = false;
+        await finalized.tap();
+        await expect.poll(() => messages.at(-1)).toContain('Advanced B into 1 tournament game.');
+        expect(writes).toEqual(['target']);
+        expect(target.tournament.resolved.matchupLabel).toBe('Host vs Runner');
+        await page.reload();
+        await expect(schedule.getByText('Host vs Runner', { exact: true })).toBeVisible();
+        rows.length = 0;
+        await page.reload();
+        await expect(schedule.getByText('No events scheduled.')).toBeVisible();
+    });
+}

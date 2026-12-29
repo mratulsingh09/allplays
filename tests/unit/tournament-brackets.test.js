@@ -734,3 +734,57 @@ describe('tournament bracket helpers', () => {
     expect(collectTournamentAdvancementPatches(savedGames)).toEqual([]);
   });
 });
+
+describe('saved tournament score ordering', () => {
+  const team = teamName => Object.freeze({ sourceType: 'team', teamName });
+  const result = outcome => Object.freeze({ sourceType: 'game_result', gameId: 'semi', outcome });
+  const row = (id, home, away) => Object.freeze({
+    id, competitionType: 'tournament',
+    tournament: Object.freeze({ slotAssignments: Object.freeze({ home, away }) })
+  });
+  const semi = row('semi', team('Host'), team('Visitor'));
+  const final = row('final', result('winner'), result('loser'));
+  const rematch = row('rematch', result('loser'), result('winner'));
+  const read = (input, target = final) => collectTournamentAdvancementPatches(Object.freeze(
+    input ? [Object.freeze({ ...semi, status: 'completed', ...input }), target] : [target]
+  )).find(patch => patch.gameId === target.id).tournament.resolved;
+
+  it.each([
+    [false, ' TEAM-OPPONENT ', 3, 1, 'Visitor', 'Host'],
+    [false, 'team-opponent', 1, 4, 'Host', 'Visitor'],
+    [false, 'venue', 1, 3, 'Visitor', 'Host'],
+    [false, 'venue', 4, 1, 'Host', 'Visitor'],
+    [true, 'team-opponent', 1, 3, 'Visitor', 'Host'],
+    [true, 'team-opponent', 4, 1, 'Host', 'Visitor'],
+    [true, 'venue', 1, 3, 'Visitor', 'Host'],
+    [true, 'venue', 4, 1, 'Host', 'Visitor'],
+    [undefined, 'team-opponent', 4, 0, 'Host', 'Visitor'],
+    [null, 'team-opponent', 4, 0, 'Host', 'Visitor'],
+    [false, undefined, 0, 4, 'Visitor', 'Host'],
+    [false, 'unknown', 0, 4, 'Visitor', 'Host'],
+    [false, 'team-opponent', ' 3 ', '0', 'Visitor', 'Host']
+  ])('resolves both references from isHome=%s, order=%s, scores=%s:%s',
+    (isHome, scoreOrientation, homeScore, awayScore, winner, loser) => {
+      const scores = { isHome, scoreOrientation, homeScore, awayScore, liveStartedAt: 1, opponentStats: {} };
+      expect(read(scores)).toMatchObject({ homeTeamName: winner, awayTeamName: loser, ready: true });
+      expect(read(scores, rematch)).toMatchObject({ homeTeamName: loser, awayTeamName: winner, ready: true });
+    });
+
+  it.each([undefined, null, '', '  ', 'not a score', NaN, Infinity, false, [], {}])(
+    'keeps both slots unresolved when either total is invalid (%j)', invalid => {
+      for (const [homeScore, awayScore] of [[invalid, 3], [3, invalid]]) {
+        expect(read({ homeScore, awayScore })).toMatchObject({
+          homeTeamName: null, awayTeamName: null, ready: false, matchupLabel: 'Winner semi vs Loser semi'
+        });
+      }
+    }
+  );
+
+  it('does not infer a result for a missing, scheduled or tied game, and re-reads a correction', () => {
+    for (const input of [null, { status: 'scheduled', homeScore: 3, awayScore: 1 }, { homeScore: 0, awayScore: 0 }]) {
+      expect(read(input)).toMatchObject({ ready: false, matchupLabel: 'Winner semi vs Loser semi' });
+    }
+    expect(read({ isHome: false, scoreOrientation: 'team-opponent', homeScore: 3, awayScore: 1 }).matchupLabel).toBe('Visitor vs Host');
+    expect(read({ isHome: false, scoreOrientation: 'venue', homeScore: 4, awayScore: 1 }).matchupLabel).toBe('Host vs Visitor');
+  });
+});
