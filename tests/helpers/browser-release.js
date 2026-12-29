@@ -14,16 +14,16 @@ const minimum = Object.freeze({
 });
 
 export const current = Object.freeze({
-    'js/db.js': '4433236', 'js/auth.js': '4433240', 'js/utils.js': '443411',
+    'js/db.js': '4433238', 'js/auth.js': '4433242', 'js/utils.js': '443413',
     'js/firebase.js': '4433199', 'js/firebase-images.js': '18',
     'js/rsvp-summary.js': '2', 'js/game-day-rsvp-breakdown.js': '3',
-    'js/admin.js': '443382', 'js/badge-controller.js': '7',
-    'js/certificates/studio.js': '443405', 'js/live-game.js': '443404',
-    'js/live-game-overlay.js': '110', 'js/live-tracker.js': '443361',
-    'js/team-fees-admin.js': '443401', 'js/team-media.js': '44564',
-    'js/track-basketball.js': '443357', 'js/tracking-items-admin.js': '443399',
-    'js/team-staff-permissions.js': '443384', 'js/team-admin-banner.js': '443386',
-    'js/global-search.js': '443392', 'js/live-game-state.js': '83',
+    'js/admin.js': '443384', 'js/badge-controller.js': '9',
+    'js/certificates/studio.js': '443407', 'js/live-game.js': '443406',
+    'js/live-game-overlay.js': '112', 'js/live-tracker.js': '443363',
+    'js/team-fees-admin.js': '443403', 'js/team-media.js': '44566',
+    'js/track-basketball.js': '443359', 'js/tracking-items-admin.js': '443401',
+    'js/team-staff-permissions.js': '443386', 'js/team-admin-banner.js': '443388',
+    'js/global-search.js': '443394', 'js/live-game-state.js': '85',
     'js/global-search-visibility.js': '44336', 'js/team-visibility.js': '2'
 });
 

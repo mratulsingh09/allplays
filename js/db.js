@@ -849,7 +849,7 @@ export async function uploadStatSheetPhoto(teamId, gameId, file, options = {}) {
         : downloadURL;
 }
 
-import { resolveZip } from './utils.js?v=443411'; // Import resolveZip
+import { resolveZip } from './utils.js?v=443413'; // Import resolveZip
 
 function normalizePublicTeamSearchValue(value, { uppercase = false } = {}) {
     const normalized = String(value || '').trim();
@@ -1172,8 +1172,27 @@ function isPublicProjectionTransportFallbackError(error) {
     );
 }
 
+// Evidence belongs to this returned snapshot, not the document data or a fallback.
+function notifyCanonicalRead(onCanonicalRead, snapshot, expectedPath) {
+    if (typeof onCanonicalRead !== 'function') return;
+    try {
+        const path = snapshot.ref?.path;
+        if (!path || path !== expectedPath) return;
+        onCanonicalRead({
+            path,
+            metadata: {
+                fromCache: snapshot.metadata?.fromCache,
+                hasPendingWrites: snapshot.metadata?.hasPendingWrites
+            }
+        });
+    } catch {
+        // An observer cannot change the result or trigger the read's error handling.
+    }
+}
+
 export async function getTeam(teamId, options = {}) {
     const includeInactive = !!options.includeInactive;
+    const onCanonicalRead = options.onCanonicalRead;
     const readPublicProfile = async () => {
         const callable = httpsCallable(functions, 'getPublicTeamProfile');
         try {
@@ -1205,6 +1224,7 @@ export async function getTeam(teamId, options = {}) {
         if (!docSnap.exists()) return null;
         const team = { id: docSnap.id, ...docSnap.data() };
         if (!includeInactive && !isTeamActive(team)) return null;
+        notifyCanonicalRead(onCanonicalRead, docSnap, `teams/${teamId}`);
         return team;
     } catch (error) {
         if (!isPermissionDeniedError(error)) throw error;
@@ -2147,10 +2167,14 @@ export async function getParentTeams(userId, options = {}) {
 }
 
 // User profiles
-export async function getUserProfile(userId) {
+export async function getUserProfile(userId, options = {}) {
+    const onCanonicalRead = options?.onCanonicalRead;
     const docRef = doc(db, "users", userId);
     const snap = await getDoc(docRef);
-    return snap.exists() ? snap.data() : null;
+    if (!snap.exists()) return null;
+    const profile = snap.data();
+    if (profile != null) notifyCanonicalRead(onCanonicalRead, snap, `users/${userId}`);
+    return profile;
 }
 
 function compactPublicProfileString(value) {
@@ -4793,6 +4817,7 @@ export async function getAggregatedStatsDocumentForPlayer(teamId, gameId, player
 }
 
 export async function getGame(teamId, gameId, options = {}) {
+    const onCanonicalRead = options?.onCanonicalRead;
     let preferredProjectionError = null;
     if (options?.preferPublicProjection === true) {
         try {
@@ -4842,10 +4867,12 @@ export async function getGame(teamId, gameId, options = {}) {
                 isSharedGame: true
             });
         }
-        return markCanonicalGameProjectionProvenance({
+        const game = markCanonicalGameProjectionProvenance({
             id: docSnap.id,
             ...data
         });
+        notifyCanonicalRead(onCanonicalRead, docSnap, `teams/${teamId}/games/${gameId}`);
+        return game;
     } else {
         return null;
     }
