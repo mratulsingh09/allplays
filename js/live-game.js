@@ -3341,8 +3341,8 @@ async function init() {
   state.lastResetAt = getTimestampMs(game.liveResetAt) || 0;
   syncViewerClock(game);
 
-  const seasonId = resolveTeamEntitlementSeasonId({ game, team });
-  if (isRecordedReplayTeamPassGateEnabled({ game, team })) {
+  const seasonId = resolveTeamEntitlementSeasonId({ game, team: state.team });
+  if (isRecordedReplayTeamPassGateEnabled({ game, team: state.team })) {
     try {
       state.teamEntitlement = await getTeamEntitlementStatus({ teamId: state.teamId, seasonId });
     } catch (error) {
