@@ -730,6 +730,9 @@ async function mockScheduleModules(page, options = {}) {
                         awayScore: Number(score?.awayScore ?? 0),
                         scoreUpdatedBy: user?.uid || null
                     };
+                    if (${JSON.stringify(options.deferScoreSave === true)}) {
+                        await new Promise(resolve => { window.finishScheduleScoreSave = resolve; });
+                    }
                     window.__scheduleCalls.scoreUpdates = (window.__scheduleCalls.scoreUpdates || []).concat({ teamId, gameId, payload });
                     return payload;
                 }
@@ -746,7 +749,8 @@ async function mockScheduleModules(page, options = {}) {
                 export function isGameLiveStatusStuck() { return false; }
                 export async function repairStuckLiveGameStatusForApp() { return false; }
 
-                export async function publishLiveScoreUpdateEvent(teamId, gameId, score, user, previousScore) {
+                export async function publishLiveScoreUpdateEvent(teamId, gameId, score, user, previousScore, assertCurrent) {
+                    assertCurrent?.();
                     const payload = {
                         homeScore: Number(score?.homeScore ?? 0),
                         awayScore: Number(score?.awayScore ?? 0),
@@ -1914,6 +1918,37 @@ test('mobile game-day score tray stays above the bottom nav while deeper panels 
         { teamId: 'team-1', gameId: 'game-1', payload: { homeScore: 5, awayScore: 2, scoreUpdatedBy: 'user-1' } }
     ]);
     expect(await page.evaluate(() => window.__scheduleCalls.liveScoreEvents)).toHaveLength(1);
+});
+
+test('a live score autosave posts once to the original game after leaving the hub', async ({ page, baseURL }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await mockScheduleModules(page, {
+        isCoach: true,
+        staffManageable: true,
+        gameDate: '2026-05-20T12:00:00Z',
+        gameStatus: 'live',
+        gameLiveStatus: 'live',
+        gameHomeScore: 4,
+        gameAwayScore: 2,
+        deferScoreSave: true
+    });
+    await page.goto(appUrl(baseURL, '/schedule/team-1/game-1?childId=player-1&section=game'), { waitUntil: 'domcontentloaded' });
+    const tray = page.getByRole('region', { name: 'Mobile live score controls' });
+    await waitForScheduleRoute(page, tray);
+    await tray.getByRole('button', { name: 'Sticky home score up' }).click();
+    await page.waitForFunction(() => typeof window.finishScheduleScoreSave === 'function');
+
+    await page.evaluate(() => { window.location.hash = '/schedule'; });
+    await expect(page.getByRole('heading', { name: 'Schedule', exact: true })).toBeVisible();
+    await expect(tray).toHaveCount(0);
+    await page.evaluate(() => window.finishScheduleScoreSave());
+
+    await expect.poll(() => page.evaluate(() => window.__scheduleCalls.liveScoreEvents)).toEqual([
+        { teamId: 'team-1', gameId: 'game-1', payload: { homeScore: 5, awayScore: 2, previousHomeScore: 4, previousAwayScore: 2, userId: 'user-1' } }
+    ]);
+    expect(await page.evaluate(() => window.__scheduleCalls.scoreUpdates)).toEqual([
+        { teamId: 'team-1', gameId: 'game-1', payload: { homeScore: 5, awayScore: 2, scoreUpdatedBy: 'user-1' } }
+    ]);
 });
 
 test('substitution live logs survive delayed helper initialization', async ({ page, baseURL }) => {

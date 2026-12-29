@@ -147,6 +147,13 @@ vi.mock('../../apps/app/src/lib/performanceInstrumentation.ts', () => ({
     startPerformanceSpan: vi.fn(() => ({ startedAt: 0, end: vi.fn() })),
     recordCompletedPerformanceSpan: vi.fn()
 }));
+vi.mock('../../apps/app/src/lib/authService.ts', async (importOriginal) => ({
+    ...await importOriginal(),
+    capturePacketSession: (uid) => ({ uid }),
+    assertPacketSession: (session) => {
+        if (session.uid !== 'user-1') throw new Error('Unexpected fixture account');
+    }
+}));
 vi.mock('../../apps/app/src/lib/scheduleService.ts', () => scheduleMocks);
 vi.mock('../../apps/app/src/lib/gameReportService.ts', () => reportMocks);
 vi.mock('../../apps/app/src/lib/publicActions.ts', () => publicActionMocks);
@@ -954,7 +961,8 @@ describe('React app ScheduleEventDetail More tab integration', () => {
             'game-1',
             { homeScore: 5, awayScore: 2 },
             auth.user,
-            { homeScore: 4, awayScore: 2 }
+            { homeScore: 4, awayScore: 2 },
+            expect.any(Function)
         );
         await waitForText(container, 'Score autosaved and posted to live play-by-play.');
         expect(container.textContent).toContain('5-2');
