@@ -18,9 +18,13 @@ export const generator = 'scripts/build-help-workflow-html-loop.mjs';
 const workflows = `admin-ops awards-certificates choose-home-dashboard communication family-sharing fees-payments
     game-day getting-started join-team live-tracker live-watch-replay postgame registration roster schedule
     team-media team-setup track-game`.split(/\s+/);
-const chromeImports = path =>
-    [[path, './js/auth.js', 'checkAuth'], [path, './js/utils.js', 'renderHeader renderFooter']];
-export const chrome = [generator, 'help.html', ...workflows.map(name => `workflow-${name}.html`)].flatMap(chromeImports);
+const bridge = 'js/help-workflow-chrome.js';
+const chromeNames = 'checkAuth renderHeader renderFooter';
+const chromeImport = path => [path, './' + bridge, chromeNames];
+export const chrome = [
+    ...[generator, 'help.html', ...workflows.map(name => `workflow-${name}.html`)].map(chromeImport),
+    [bridge, './auth.js', 'checkAuth'], [bridge, './utils.js', 'renderHeader renderFooter']
+];
 
 export const database = [
     ...Object.entries({ 'accept-invite': 'validateAccessCode redeemParentInvite redeemHouseholdInvite redeemCoParentInvite redeemFriendInvite updateUserProfile updateTeam getTeam getUserProfile markAccessCodeAsUsed', calendar: 'getGames', 'edit-schedule': 'getTeam',
@@ -81,9 +85,13 @@ function generatorHtml(source) {
         const output = template(name);
         const html = output?.quasis?.map(({ value }, i) => {
             const call = output.expressions[i];
-            return value.cooked + (call?.type === 'CallExpression' && call.callee.name === 'standardChromeScript' ? '<script data-chrome></script>' : '');
+            const live = call?.type === 'CallExpression' && call.callee.name === 'standardChromeScript' && !call.arguments.length;
+            return value.cooked + (live ? `<script data-chrome="${call.start}"></script>` : '');
         }).join('');
-        if (!html || !JSDOM.fragment(html).querySelector('script[data-chrome]')) throw Error(`missing ${name} render site`);
+        const fragment = JSDOM.fragment(html || '');
+        const sites = fragment.querySelectorAll('script[data-chrome]');
+        if (sites.length !== 1 || !output.expressions.some(call => String(call.start) === sites[0].dataset.chrome) ||
+            fragment.querySelector('script[type="module" i]')) throw Error(`expected one ${name} render site`);
     }
     const script = template('standardChromeScript');
     if (script?.quasis?.length !== 1) throw Error('missing standardChromeScript template');
@@ -96,14 +104,36 @@ function resolve(consumer, path, kind) {
     return resolveVersionedModulePath(consumer === generator ? 'help.html' : consumer, url && !path.startsWith('.') ? './' + path : path);
 }
 
+function exactNames(node, names, kind) {
+    const field = kind === 'ImportSpecifier' ? 'imported' : 'exported';
+    // Both identifiers start at the same offset only for unaliased bindings.
+    return node?.specifiers?.every(s => s.type === kind && s[field].name === s.local.name && s[field].start === s.local.start)
+        && node.specifiers.map(s => s.local.name).join(' ') === names;
+}
+
+function checkBridge([auth, utils, output, ...extra]) {
+    for (const [node, path, names] of [[auth, './auth.js', 'checkAuth'], [utils, './utils.js', 'renderHeader renderFooter']]) {
+        if (node?.type !== 'ImportDeclaration' || node.source.value.split('?')[0] !== path ||
+            node.attributes?.length || !exactNames(node, names, 'ImportSpecifier'))
+            throw Error(`expected ordered auth.js and utils.js imports: ${path} ${names}`);
+    }
+    if (output?.type !== 'ExportNamedDeclaration' || output.source || extra.length ||
+        !exactNames(output, chromeNames, 'ExportSpecifier'))
+        throw Error(`expected only local exports after auth.js and utils.js imports: ${chromeNames}`);
+}
+
 function scan(consumer, source) {
     const edges = [];
+    const help = consumer === generator || /^(help|workflow-.*)\.html$/.test(consumer);
+    const imports = [];
     function add(kind, raw, bindings = []) {
         const path = raw.split(/[?#]/)[0];
         edges.push({ kind, raw, path, bindings, target: resolve(consumer, path, kind) });
     }
     function walk(node, parent, grand) {
         if (!node || typeof node !== 'object') return;
+        if (help && (node.type === 'ImportExpression' || node.type === 'ImportDeclaration' ||
+            (node.type?.startsWith('Export') && node.source))) imports.push(node);
         if (node.type === 'ImportDeclaration') {
             add('static', node.source.value, node.specifiers.map(s => s.imported?.name === s.local.name ? s.local.name :
                 s.type === 'ImportNamespaceSpecifier' ? '*' + s.local.name : `${s.imported?.name} as ${s.local.name}`));
@@ -116,14 +146,21 @@ function scan(consumer, source) {
         }
         for (const child of Object.values(node)) walk(child, node, parent);
     }
-    if (consumer.endsWith('.js')) walk(parseAst(source));
-    else {
+    if (consumer.endsWith('.js')) {
+        const ast = parseAst(source);
+        if (consumer === bridge) checkBridge(ast.body);
+        walk(ast);
+    } else {
         const fragment = JSDOM.fragment(consumer === generator ? generatorHtml(source) : source);
         for (const script of fragment.querySelectorAll('script[type="module" i]')) {
             if (script.hasAttribute('src')) add('src', script.getAttribute('src'));
             else walk(parseAst(script.textContent));
         }
         for (const link of fragment.querySelectorAll('link[rel~="modulepreload" i][href]')) add('preload', link.getAttribute('href'));
+        if (help && (imports.length !== 1 || imports[0].type !== 'ImportDeclaration' || imports[0].attributes?.length ||
+            !exactNames(imports[0], chromeNames, 'ImportSpecifier') ||
+            edges.some(edge => edge.kind === 'src' && !/^(?:\/js\/telemetry|\.\/js\/help-context)\.js\?v=\d+$/.test(edge.raw))))
+            throw Error(`expected only one static ${bridge} import: ${chromeNames}`);
     }
     return edges;
 }
@@ -189,7 +226,7 @@ export function checkRelease(sources, required = all, versions = current, consum
     // Keep the independent inventory and also cover new tracked workflows.
     if (required === all) {
         const extra = consumers.filter(path => /^workflow-.*\.html$/.test(path) && !chrome.some(([file]) => file === path));
-        required = [...all, ...extra.flatMap(chromeImports)];
+        required = [...all, ...extra.map(chromeImport)];
     }
     const graph = new Map(consumers.map(path => {
         const kind = path === generator ? 'template' : path.endsWith('.html') ? 'page module' : 'JS module';

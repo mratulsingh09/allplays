@@ -1,7 +1,8 @@
 import { expect, test } from '@playwright/test';
-import { readdirSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { browserSpecifier } from '../helpers/browser-release.js';
 import { assertPageBootsWithoutFatalErrors } from './helpers/boot-path.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
@@ -41,6 +42,7 @@ test.describe('help topic and workflow pages', () => {
                 skipDefaultForbiddenTexts: true,
                 requiredSelectors: ['body', 'a[href="help.html"], a[href="/help.html"], #help-page-reference-link']
             });
+            if (file === 'help.html') await expectAnonymousChrome(page);
         });
     }
 
@@ -149,6 +151,7 @@ test.describe('help topic and workflow pages', () => {
             });
 
             await expect(page.locator('#workflow-toc a').first()).toBeVisible();
+            await expectAnonymousChrome(page);
             expect(await page.locator('.help-workflow-body h2[id]').count()).toBeGreaterThan(2);
         });
     }
@@ -206,3 +209,115 @@ test.describe('help topic and workflow pages', () => {
         await expect(mobilePrerequisitesLink).not.toHaveClass(/is-active/);
     });
 });
+
+async function expectAnonymousChrome(page) {
+    await expect(page.locator('#header-container #nav-signin-desktop')).toHaveText('Sign In');
+    await expect(page.locator('#footer-container a[href="help.html"]')).toHaveText('Help Center');
+}
+
+const family = 'workflow-family-sharing.html';
+const bridge = 'js/help-workflow-chrome.js';
+const loopback = url => ['localhost', '127.0.0.1', '[::1]'].includes(new URL(url).hostname);
+
+async function traceChrome(page, baseURL) {
+    expect(loopback(baseURL)).toBe(true);
+    const urls = [bridge, 'js/auth.js', 'js/utils.js'].map(file => new URL(browserSpecifier(file, '/'), baseURL).href);
+    const [entry, auth, utils] = urls;
+    const requests = [], finished = [], errors = [];
+    const tracked = request => urls.some(url => request.url().split('?')[0] === url.split('?')[0]);
+    page.on('request', request => { if (tracked(request)) requests.push(request.url()); });
+    page.on('requestfinished', request => { if (tracked(request)) finished.push(request); });
+    page.on('pageerror', error => errors.push(error.message));
+    await page.addInitScript(() => { window.calls = []; window.expectedUser = null; });
+    await page.route(url => url.href === auth, route => route.fulfill({ contentType: 'application/javascript', body: `
+        export function checkAuth(callback) {
+            window.calls.push(['subscribe', arguments.length, typeof callback]);
+            window.deliver = callback;
+        }` }));
+    await page.route(url => url.href === utils, route => route.fulfill({ contentType: 'application/javascript', body: `
+        export function renderHeader(container, user) {
+            window.calls.push([container.id, arguments.length, user === window.expectedUser, user]);
+            container.textContent = user ? user.uid : 'anonymous';
+        }
+        export function renderFooter(container) {
+            window.calls.push([container.id, arguments.length]);
+            container.textContent = 'footer';
+        }` }));
+
+    async function verify(file, deliveries) {
+        const header = user => ['header-container', 2, true, user];
+        const calls = file === family ? [] : [header(null)];
+        calls.push(['footer-container', 1], ['subscribe', 1, 'function']);
+        async function state(label) {
+            expect(await page.evaluate(() => window.calls)).toEqual(calls);
+            await expect(page.locator('#header-container')).toHaveText(label);
+            await expect(page.locator('#footer-container')).toHaveText('footer');
+            expect(errors).toEqual([]);
+        }
+        await page.waitForLoadState();
+        expect(new URL(page.url()).pathname).toBe('/' + file);
+        await state(file === family ? '' : 'anonymous');
+        expect(requests.splice(0).sort()).toEqual([...urls].sort());
+        expect(finished.map(r => r.url()).sort()).toEqual([...urls].sort());
+        const response = await finished.find(r => r.url() === entry).response();
+        expect(response.status()).toBe(200);
+        expect(response.headers()['content-type']).toMatch(/javascript/i);
+        expect(await response.body()).toEqual(readFileSync(resolve(REPO_ROOT, bridge)));
+        finished.length = 0;
+        expect(await page.evaluate(async urls => {
+            const [api, auth, utils] = await Promise.all(urls.map(url => import(url)));
+            return [Object.keys(api), api.checkAuth === auth.checkAuth,
+                api.renderHeader === utils.renderHeader, api.renderFooter === utils.renderFooter];
+        }, urls)).toEqual([['checkAuth', 'renderFooter', 'renderHeader'], true, true, true]);
+        for (const user of deliveries) {
+            await page.evaluate(value => {
+                window.expectedUser = value;
+                window.deliver(value);
+            }, user);
+            calls.push(header(user));
+            await state(user?.uid ?? 'anonymous');
+        }
+    }
+    return { verify, entry, requests };
+}
+
+if (loopback(process.env.SMOKE_BASE_URL || 'http://127.0.0.1')) {
+    const member = { uid: 'fixture' };
+    for (const file of ['help.html', ...workflowPages]) {
+        test(`${file} loads the shared Help entry once per document`, async ({ page, baseURL }) => {
+            const { verify } = await traceChrome(page, baseURL);
+            await page.goto('/' + file);
+            await verify(file, [null, member, null]);
+            await page.setViewportSize({ width: 390, height: 844 });
+            await page.reload();
+            await verify(file, [member, null]);
+        });
+    }
+
+    for (const pending of [true, false]) {
+        test(`Help navigation isolates document callbacks (pending: ${pending})`, async ({ page, baseURL }) => {
+            const { verify } = await traceChrome(page, baseURL);
+            const context = '?context=team&teamId=team-123&role=coach';
+            await page.goto('/workflow-game-day.html' + context);
+            await verify('workflow-game-day.html', pending ? [] : [member]);
+            const previous = await page.evaluateHandle(() => window.deliver);
+            await page.locator('[data-help-back-link]').click();
+            await expect(page).toHaveURL(new URL('/help.html' + context, baseURL).href);
+            await expect(page.locator('#help-role')).toHaveValue('Coach');
+            await expect(previous.evaluate(callback => callback(null))).rejects.toThrow(/context|disposed/i);
+            await verify('help.html', [member, null]);
+        });
+    }
+
+    test('Help article remains readable through one interrupted entry load', async ({ page, baseURL }) => {
+        const { verify, entry, requests } = await traceChrome(page, baseURL);
+        await page.route(url => url.href === entry, route => route.abort(), { times: 1 });
+        await page.goto('/' + family);
+        await expect(page.locator('.help-workflow-body h2[id]')).toHaveCount(10);
+        await expect(page.locator('[data-help-back-link]')).toBeVisible();
+        expect(requests.splice(0)).toEqual([entry]);
+        expect(await page.evaluate(() => [window.calls, typeof window.deliver])).toEqual([[], 'undefined']);
+        await page.reload();
+        await verify(family, [member, null]);
+    });
+}

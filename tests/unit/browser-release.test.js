@@ -68,30 +68,108 @@ it('checks the tracked browser snapshot and all release entry points', () => {
     checkRelease(readSnapshot());
 }, 30000);
 
+const bridge = 'js/help-workflow-chrome.js', mirror = 'workflow-family-sharing.html';
+const authPath = 'js/auth.js', utils = 'js/utils.js';
+const names = 'checkAuth, renderHeader, renderFooter';
+const spec = (path, versions) => './' + browserSpecifier(path, '', versions).slice(path === bridge ? 0 : 3);
+const entry = `import { ${names} } from '${spec(bridge)}';`;
+
+it('requires one live Help initializer in both generator outputs', () => {
+    const files = { [authPath]: '', [utils]: '', ...readSnapshot([generator, bridge]) };
+    const call = '${standardChromeScript()}';
+    const parts = files[generator].split(call);
+    expect(parts).toHaveLength(3);
+    const check = text => checkRelease({ ...files, [generator]: text }, chrome.filter(([file]) => file === generator));
+    check(files[generator]);
+    expect(() => check(files[generator].replace('function standardChromeScript', 'function other'))).toThrow(/build-help.*template/);
+    for (const [i, site] of ['renderArticle', 'renderIndex'].entries()) {
+        for (const replacement of ['', `<!-- ${call} -->`, call + call]) {
+            const source = parts[0] + (i ? call : replacement) + parts[1] + (i ? replacement : call) + parts[2];
+            expect(() => check(source)).toThrow(new RegExp('build-help.*' + site));
+        }
+    }
+});
+
+it('checks the exact Help module shape, both hops and every binding', () => {
+    const files = { [authPath]: '', [utils]: '', ...readSnapshot([bridge, generator, mirror]) };
+    const required = chrome.filter(([file]) => Object.hasOwn(files, file));
+    const check = changes => checkRelease({ ...files, ...changes }, required);
+    check();
+    for (const [file, target, imports] of [[generator, bridge, names], [mirror, bridge, names],
+        [bridge, authPath, 'checkAuth'], [bridge, utils, 'renderHeader, renderFooter']]) {
+        const url = spec(target), first = imports.split(', ')[0];
+        const line = `import { ${imports} } from '${url}';`;
+        const source = files[file];
+        expect(source).toContain(line);
+        const error = new RegExp(file + '.*' + target.split('/').pop());
+        for (const bad of ['', `/*${line}*/`, line + line, `import('${url}');`, line.replace('./', '../'),
+            line.replace(imports, imports.split(', ').slice(1).join(', ')), line.replace(first, 'wrong'),
+            line.replace(imports, imports.split(', ').slice(0, -1).join(', ')),
+            line.replace(first, first + ' as other'), line.replace(first, first + ' as ' + first), line.replace(first, first + ', other'),
+            ...[url + '0', url + '&extra', url + '#fragment', url.split('?')[0]].map(value => line.replace(url, value)),
+            line + "import './extra.js';", line + "import('./extra.js');"]) {
+            expect(() => check({ [file]: source.replace(line, bad) }), bad).toThrow(error);
+        }
+        if (file !== bridge) {
+            const extra = `<script type="module">import('${browserSpecifier(authPath, './')}');</script>`;
+            expect(() => check({ [file]: source.replace('</script>', '</script>' + extra) })).toThrow(error);
+        }
+        const { [target]: omitted, ...remaining } = files;
+        expect(() => checkRelease(remaining, required.filter(([path]) => path === file))).toThrow(/missing static target/);
+    }
+    const output = `export { ${names} };`;
+    for (const bad of ['', 'export default checkAuth;', output.replace('checkAuth', 'checkAuth as other'),
+        output.replace('checkAuth', 'renderHeader as checkAuth'), output.replace(' };', " } from './other.js';"),
+        output.replace(', renderFooter', ''), output.replace('renderHeader, renderFooter', 'renderFooter, renderHeader'),
+        output + 'checkAuth();']) {
+        expect(() => check({ [bridge]: files[bridge].replace(output, bad) })).toThrow(/help-workflow-chrome.*export/);
+    }
+    const [first, second, last] = files[bridge].trim().split('\n');
+    expect(() => check({ [bridge]: [second, first, last].join('\n') })).toThrow(/help-workflow-chrome.*auth/);
+});
+
+it('discovers additional workflow mirrors in the default tracked inventory', () => {
+    const files = readSnapshot(), extra = 'workflow-extra.html';
+    const check = text => checkRelease({ [extra]: text, ...files });
+    check(files[mirror]);
+    for (const bad of ['', entry.replace(spec(bridge), spec(bridge) + '0'), entry.replace('./js/', './other/')])
+        expect(() => check(files[mirror].replace(entry, bad))).toThrow(/workflow-extra.*help-workflow-chrome/);
+}, 30000);
+
 it('requires both templates and every mirror even during a coordinated update', () => {
     const admin = entries.find(([path]) => path === 'admin.html');
     const files = readSnapshot([...new Set(chrome.map(([path]) => path)), 'admin.html']);
-    const mirror = 'workflow-family-sharing.html', utils = 'js/utils.js';
     const snapshot = { ...Object.fromEntries(Object.keys(current).map(path => [path, ''])), ...files };
     const check = (changes, versions) => checkRelease({ ...snapshot, ...changes }, [...chrome, admin], versions);
-    for (const pattern of [/import .*auth\.js.*/, /import .*utils\.js.*/, /\$\{standardChromeScript\(\)\}/, /\$\{standardChromeScript\(\)\}(?=\s*<script>\s*const manifest)/]) {
-        expect(() => check({ [generator]: files[generator].replace(pattern, '') })).toThrow(/build-help/);
-    }
-    const commented = files[generator].replace('${standardChromeScript()}', '<!-- ${standardChromeScript()} -->');
-    expect(() => check({ [generator]: commented })).toThrow(/build-help.*renderArticle/);
     const { 'js/admin.js': leaf, ...withoutEntry } = snapshot;
     expect(() => checkRelease(withoutEntry, [admin])).toThrow(/admin.html.*missing src.*js\/admin/);
     expect(() => check({ 'admin.html': '' })).toThrow(/admin.html.*src/);
     expect(() => check({ 'admin.html': files['admin.html'].replace('src="js/', 'src="./js/') })).toThrow(/admin.html.*src/);
-    expect(() => check({ [mirror]: files[mirror].replace('renderHeader, renderFooter', 'renderHeader') })).toThrow(/family-sharing.*utils/);
     const { [mirror]: removed, ...withoutMirror } = snapshot;
     expect(() => checkRelease(withoutMirror, chrome)).toThrow(/family-sharing.*missing/);
-    expect(() => check({ [mirror]: files[mirror].replace(/import .*auth\.js.*/, '') })).toThrow(/family-sharing.*auth/);
-    const versions = { ...current, [utils]: String(Number(current[utils]) + 1) };
-    const updated = Object.fromEntries(Object.entries(files).map(([path, text]) =>
-        [path, text.replaceAll(browserSpecifier(utils), browserSpecifier(utils, '', versions))]));
-    expect(() => check({ ...updated, [mirror]: files[mirror] }, versions)).toThrow(/family-sharing.*utils/);
     expect(() => readSnapshot([mirror], () => { throw Error('unreadable'); })).toThrow(/family-sharing/);
-    check(updated, versions);
     check({ [mirror]: readSnapshot([mirror])[mirror] });
+    const { [bridge]: omitted, ...partial } = current;
+    for (const bad of [partial, { ...current, [bridge]: '0' }])
+        expect(() => releaseVersion(db, bad)).toThrow(bridge);
+    const bump = (path, delta) => String(Number(current[path]) + delta);
+    const bridgeOnly = { ...current, [bridge]: bump(bridge, 1) };
+    const versions = { ...bridgeOnly, [authPath]: bump(authPath, 2), [utils]: bump(utils, 3) };
+    const update = versions => Object.fromEntries(Object.entries(files).map(([path, text]) =>
+        [path, [bridge, authPath, utils].reduce((s, key) => s.replaceAll(spec(key), spec(key, versions)), text)]));
+    check(update(bridgeOnly), bridgeOnly);
+    const rollback = { ...bridgeOnly, [utils]: '443412' };
+    const previous = update(bridgeOnly);
+    previous[bridge] = previous[bridge].replace(spec(utils), spec(utils).replace(/\d+$/, rollback[utils]));
+    expect(() => check(previous, rollback)).toThrow('js/utils.js: expected release >= 443413');
+    const updated = update(versions);
+    check(updated, versions);
+    expect(() => check(updated)).toThrow(/help-workflow-chrome/);
+    for (const row of chrome) {
+        const [path, relative] = row;
+        const target = path === bridge ? 'js/' + relative.slice(2) : bridge;
+        const stale = updated[path].replace(spec(target, versions), spec(target));
+        const sources = { ...snapshot, ...updated, [path]: stale };
+        expect(() => checkRelease(sources, [row], versions, [path])).toThrow(new RegExp(path + '.*' + relative.slice(2)));
+    }
 }, 30000);

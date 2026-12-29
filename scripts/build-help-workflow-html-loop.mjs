@@ -201,8 +201,7 @@ function legacyTailwindLink() {
 
 function standardChromeScript() {
     return `<script type="module">
-      import { checkAuth } from './js/auth.js?v=4433242';
-      import { renderHeader, renderFooter } from './js/utils.js?v=443413';
+      import { checkAuth, renderHeader, renderFooter } from './js/help-workflow-chrome.js?v=1';
       renderHeader(document.getElementById('header-container'), null);
       renderFooter(document.getElementById('footer-container'));
       checkAuth((user) => {
