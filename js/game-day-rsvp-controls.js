@@ -15,12 +15,18 @@ export function createGameDayRsvpController({
     let editNumber = 0;
     let readNumber = 0;
     let feedbackTimer;
+    let needsReconciliation = false;
 
-    function beginRefresh() {
+    function beginRefresh(options) {
         const edit = editNumber;
         const read = ++readNumber;
         const isCurrent = () => edit === editNumber && read === readNumber;
-        return { isCurrent, finished: (async () => loadRsvps(isCurrent))() };
+        const finished = (async () => {
+            const loaded = await loadRsvps(isCurrent, options);
+            if (isCurrent() && loaded === true) needsReconciliation = false;
+            return loaded;
+        })();
+        return { isCurrent, finished };
     }
 
     function renderRsvpPanel() {
@@ -97,6 +103,7 @@ export function createGameDayRsvpController({
         // Invalidate reads before the write starts, not just when it settles.
         ++readNumber;
         let isCurrent = () => edit === editNumber;
+        let writeSucceeded = false;
         if (feedbackTimer !== undefined) clearTimeoutFn(feedbackTimer);
         feedbackTimer = undefined;
 
@@ -110,6 +117,8 @@ export function createGameDayRsvpController({
                 response
             });
             if (edit !== editNumber) return;
+            writeSucceeded = true;
+            needsReconciliation = true;
             const refresh = beginRefresh();
             isCurrent = refresh.isCurrent;
             const reloadSucceeded = await refresh.finished;
@@ -125,6 +134,16 @@ export function createGameDayRsvpController({
             if (!isCurrent()) return;
             consoleRef.error('setCoachPlayerRsvp error', err);
             if (statusEl) statusEl.textContent = 'Save failed';
+            // A newer tap can invalidate the read for an acknowledged write.
+            // Re-read under the current edit without changing its failure feedback.
+            if (!writeSucceeded && needsReconciliation) {
+                const refresh = beginRefresh({ preservePanelOnError: true });
+                try {
+                    await refresh.finished;
+                } catch (error) {
+                    if (refresh.isCurrent()) consoleRef.error('RSVP reconciliation error', error);
+                }
+            }
         }
     }
 

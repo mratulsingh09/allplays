@@ -673,6 +673,39 @@ for (const width of [390, 1280]) {
     });
 }
 
+test('reconciles an earlier committed RSVP after the latest write fails', async ({ page, baseURL }) => {
+    await startRsvpScenario(page, baseURL);
+    const panel = page.locator('#rsvp-panel');
+    const status = page.locator('#coach-rsvp-status');
+    await expect(panel).toContainText('No Response (2)');
+
+    await control(page, 'hold', 'read', 'older-read');
+    await rsvpButton(page, 'p1', 'Going').click();
+    await waitForHold(page, 'older-read');
+
+    await control(page, 'hold', 'write', 'denied');
+    await rsvpButton(page, 'p2', 'Maybe').click();
+    await waitForHold(page, 'denied');
+    await control(page, 'hold', 'read', 'reconcile');
+    await control(page, 'release', 'denied', 'permission-denied');
+    await expect(status).toHaveText('Save failed');
+
+    await control(page, 'release', 'older-read');
+    await expect(panel).toContainText('No Response (2)');
+    await waitForHold(page, 'reconcile');
+    await control(page, 'release', 'reconcile');
+    await expect(rsvpButton(page, 'p1', 'Going')).toHaveClass(/bg-green-600/);
+    await expect(panel).toContainText('No Response (1)');
+    await expect(status).toHaveText('Save failed');
+    expect(await calls(page, 'write')).toHaveLength(2);
+    expect(await calls(page, 'read')).toHaveLength(3);
+
+    await page.locator('#mode-btn-gameday').click();
+    await page.locator('#gd-stats-btn').click();
+    await expect(page.locator('#stats-player-table')).toContainText('P1');
+    await expect(page.locator('#stats-player-table')).not.toContainText('P2');
+});
+
 test('shows current write and read failures without retry or rollback', async ({ page, baseURL }) => {
     await startRsvpScenario(page, baseURL);
     const panel = page.locator('#rsvp-panel');
