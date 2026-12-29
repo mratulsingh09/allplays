@@ -662,6 +662,29 @@ test('D3: implicit fouls requires the literal key in both report projections', a
   }
 });
 
+test('D3: implicit fouls selects only literal player keys even when another row adds the column', async () => {
+  const { resolveReportStatColumns } = await import('../../js/game-report-stats.js');
+  const h = harness();
+  const statsMap = { a: { Fouls: 7 }, b: { fouls: 2 }, c: { FOULS: 5, reb: 0 } };
+  for (const [id, stats] of Object.entries(statsMap)) {
+    h.records.set(publicStats + '/' + id, [{ stats }, h.version]);
+  }
+  const config = { name: 'Config', columns: ['PTS', 'REB'] };
+  h.records.set(catalog + '/a', [config, h.version]);
+  const { statKeys } = resolveReportStatColumns({ statsMap, resolvedConfig: config });
+  assert.deepEqual(statKeys, ['pts', 'reb', 'fouls']);
+  assert.deepEqual(Object.values(statsMap).map((stats) => stats[statKeys[2]]), [undefined, 2, undefined]);
+  assert.deepEqual((await h.begin()).players, [
+    { playerId: 'b', stats: { fouls: 2 }, didNotPlay: false, timeMs: null },
+    { playerId: 'c', stats: { reb: 0 }, didNotPlay: false, timeMs: null }
+  ]);
+
+  h.records.set(catalog + '/a', [{ ...config, columns: [...config.columns, 'Fouls'] }, h.version]);
+  assert.deepEqual((await h.begin()).players, Object.entries(statsMap).map(([playerId, stats]) =>
+    ({ playerId, stats, didNotPlay: false, timeMs: null })));
+  assert.deepEqual(h.writes, []);
+});
+
 test('D3: blank acronyms retain report definition policy and duplicate checks', async () => {
   const { normalizeStatTrackerConfig } = await import('../../js/stat-leaderboards.js');
   const points = { label: ' Points ', acronym: '   ' };

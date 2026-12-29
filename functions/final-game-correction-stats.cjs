@@ -88,7 +88,7 @@ function publicTargets(config, docs) {
       safeKey(column) && allowed(slug(column)) && allowed(id) ? { winner, aliases: keys } : null);
   }
   if (implicitFouls && !choices.has('fouls') && allowed('fouls')) {
-    choices.set('fouls', { winner: 'fouls', aliases: groups[4] });
+    choices.set('fouls', { winner: 'fouls', aliases: groups[4], exact: true });
   }
   return choices;
 }
@@ -143,7 +143,8 @@ function selectStatTargets(game, team, [catalog, publicRows, privateRows, teamDo
     }
     for (const { kind, doc, key, value, eligible, id } of leaves) {
       const def = config?.definitions.get(id);
-      const selectedPublic = publicKeys.get(id)?.winner === key.toLowerCase();
+      const choice = publicKeys.get(id);
+      const selectedPublic = choice?.winner === (choice?.exact ? key : key.toLowerCase());
       if (!safeKey(key) || !count(value) || !eligible || colliding.has(id) ||
           config?.duplicates.has(id) || def?.derived || frequencies.get(family(id)) !== 1) continue;
       if (kind === 'public' ? selectedPublic : def && (kind === 'team' ? def.team : !def.team && def.private)) {
