@@ -60,16 +60,21 @@ function productionTeam(overrides = {}) {
   };
 }
 
-function createHarness({ teams = { 'team-1': productionTeam() }, users = {}, games = {}, rsvps = {} } = {}) {
-  const makeError = (code, message) => Object.assign(new Error(message), { code });
-  const handler = createDelegatedTeamContextHandler({
-    loadTeam: async (teamId) => teams[teamId] || null,
-    loadUser: async (uid) => users[uid] || {},
-    loadGame: async (teamId, gameId) => games[`${teamId}/${gameId}`] || null,
-    loadRsvp: async (teamId, gameId, uid) => rsvps[`${teamId}/${gameId}/${uid}`] || null,
-    makeError
+function createHarness({
+  teams = { 'team-1': productionTeam() }, users = {}, games = {}, rsvps = {},
+  onRead = () => {}
+} = {}) {
+  const observe = (name, load) => async (...args) => {
+    await onRead(name, ...args);
+    return load(...args);
+  };
+  return createDelegatedTeamContextHandler({
+    loadTeam: observe('team', (teamId) => teams[teamId] || null),
+    loadUser: observe('user', (uid) => users[uid] || {}),
+    loadGame: observe('game', (teamId, gameId) => games[`${teamId}/${gameId}`] || null),
+    loadRsvp: observe('rsvp', (teamId, gameId, uid) => rsvps[`${teamId}/${gameId}/${uid}`] || null),
+    makeError: (code, message) => Object.assign(new Error(message), { code })
   });
-  return handler;
 }
 
 function context(uid, email = `${uid}@example.com`, { emailVerified } = {}) {
@@ -433,3 +438,186 @@ test('delegated team context projects excludePlayingTime only when enabled on th
   assert.equal(enabled.excludePlayingTime, true);
   assert.equal(Object.hasOwn(disabled, 'excludePlayingTime'), false);
 });
+
+const teamId = 'team-1';
+const finalGame = { status: 'final' };
+const scheduledGame = { status: 'scheduled' };
+const games = { 'team-1/final': finalGame, 'team-1/scheduled': scheduledGame };
+const confirmed = { status: 'yes' };
+const parent = { parentTeamIds: [teamId] };
+const verified = { emailVerified: true };
+const roundTrip = (value) => JSON.parse(JSON.stringify(value));
+
+function oldProjection(team, user, { auth: { uid, token } }, game, rsvp) {
+  const access = resolveDelegatedAccess({
+    uid, teamId, user, team, game, rsvp,
+    email: token.email?.trim().toLowerCase() || '', emailVerified: token.email_verified === true
+  });
+  return { item: serializeDelegatedTeamContext(teamId, team, uid, access) };
+}
+
+for (const [label, viewer, manager, user = {}, overrides = {}] of [
+  ['UID owner', context('owner-1', null), true],
+  ['profile admin', context('admin-1'), true, { isAdmin: true }],
+  ['verified full assistant', context('assistant-1', 'ADMIN@example.com', verified), true],
+  ['raw mixed-case single-space admin', context('assistant-1', 'ADMIN@example.com', verified), true, undefined,
+    { adminEmails: ['ADMIN@example.com '] }],
+  ['legacy owner with absent ID', context('legacy-owner', 'OWNER@example.com', verified), true, undefined, { ownerId: undefined }],
+  ['legacy owner with empty ID', context('legacy-owner', 'OWNER@example.com', verified), true, undefined, { ownerId: '' }],
+  ['unverified admin', context('assistant-1', 'admin@example.com', { emailVerified: false }), false],
+  ['missing verification', context('assistant-1', 'admin@example.com'), false],
+  ['normalization-only admin', context('assistant-1', 'ADMIN@example.com', verified), false, undefined,
+    { adminEmails: ['ADMIN@example.com  '] }],
+  ['platform admin', context('platform-1'), false, { isPlatformAdmin: true }],
+  ['parent with conflicting legacy aliases', context('parent-1', 'owner@example.com', verified), false, parent,
+    { ownerId: '', ownerEmailLower: 'other@example.com' }],
+  ['parent with null owner ID', context('parent-2', 'owner@example.com', verified), false, parent, { ownerId: null }],
+  ['selected helper with nonboolean admin flag', context('scorekeeper-1'), false, { isAdmin: 'true' }],
+  ['limited assistant', context('limited-1'), false],
+  ['scorekeeper', context('scorekeeper-1'), false],
+  ['videographer', context('videographer-1'), false],
+  ['stream volunteer', context('streamer-1', undefined, verified), false],
+  ['media volunteer', context('media-1'), false],
+  ['confirmed-only helper', context('confirmed-1'), false]
+]) {
+  test(`returns only the game-scoped manager boolean in addition to the old projection for ${label}`, async () => {
+    const team = productionTeam({
+      excludePlayingTime: true,
+      recordedReplayPaywallEnabled: false,
+      ...overrides
+    });
+    if (overrides.ownerId === undefined && Object.hasOwn(overrides, 'ownerId')) delete team.ownerId;
+    team.teamPermissions.scorekeeping.memberIds.push('limited-1', 'unrelated-scorekeeper');
+    team.teamPermissions.streaming = { mode: 'all_confirmed', memberIds: [] };
+    team.streamVolunteerEmails.push('streamer-1@example.com');
+    const { uid } = viewer.auth;
+    for (const [gameId, game] of Object.entries({ final: finalGame, scheduled: scheduledGame })) {
+      if (label === 'confirmed-only helper' && game === finalGame) continue;
+      const reads = [];
+      const handler = createHarness({
+        teams: { [teamId]: team }, users: Object.keys(user).length ? { [uid]: user } : {}, games,
+        rsvps: { [`${teamId}/${gameId}/${uid}`]: confirmed },
+        onRead: (...args) => reads.push(args)
+      });
+      const result = roundTrip(await handler({
+        teamId, gameId, classicStatsManager: !manager, delegatedAccess: { classicStatsManager: !manager }
+      }, viewer));
+      assert.equal(result.item.delegatedAccess.classicStatsManager, manager);
+      delete result.item.delegatedAccess.classicStatsManager;
+      assert.deepEqual(result, roundTrip(oldProjection(team, user, viewer, game, confirmed)));
+      assertNoProhibitedFields(result);
+      for (const privateValue of ['unrelated-scorekeeper', 'unrelated-media-user', 'private@example.com', 'secret-token']) {
+        assert.equal(JSON.stringify(result).includes(privateValue), false);
+      }
+      assert.deepEqual(reads, [['team', teamId], ['user', uid], ['game', teamId, gameId], ['rsvp', teamId, gameId, uid]]);
+    }
+  });
+}
+
+test('team-only responses retain the exact projection and load only team and viewer', async () => {
+  for (const [uid, user] of [['owner-1', {}], ['parent-1', parent], ['scorekeeper-1', {}]]) {
+    const team = productionTeam();
+    const reads = [];
+    const handler = createHarness({ teams: { [teamId]: team }, users: { [uid]: user }, onRead: (...args) => reads.push(args) });
+    for (const scope of [{}, { gameId: null }, { gameId: '' }]) {
+      const result = await handler({ teamId, ...scope }, context(uid));
+      const expected = oldProjection(team, user, context(uid), null, null);
+      assert.equal(Object.hasOwn(result.item.delegatedAccess, 'classicStatsManager'), false);
+      assert.deepEqual(result, expected);
+      assert.deepEqual(roundTrip(result), roundTrip(expected));
+      assert.deepEqual(reads.splice(0), [['team', teamId], ['user', uid]]);
+    }
+  }
+});
+
+test('preserves game-scoped validation, not-found and denial outcomes', async () => {
+  const team = productionTeam({ streamAccessMode: 'confirmed_members' });
+  const reads = [];
+  const handler = createHarness({
+    teams: { [teamId]: team }, games, onRead: (...args) => reads.push(args),
+    rsvps: { 'team-1/final/confirmed-1': confirmed }
+  });
+  for (const [data, auth, code, readCount] of [
+    [{ teamId, gameId: 'final' }, {}, 'unauthenticated', 0],
+    [{ teamId: 'bad/team', gameId: 'final' }, context('owner-1'), 'invalid-argument', 0],
+    [{ teamId, gameId: ' ' }, context('owner-1'), 'invalid-argument', 0],
+    [{ teamId: 'missing', gameId: 'final' }, context('owner-1'), 'not-found', 2],
+    [{ teamId, gameId: 'missing' }, context('owner-1'), 'not-found', 4],
+    ...['player-1', 'other-coach', 'newcomer', 'confirmed-1'].map(uid =>
+      [{ teamId, gameId: 'final' }, context(uid), 'permission-denied', 4])
+  ]) {
+    await assert.rejects(handler(data, auth), error => error.code === code && !Object.hasOwn(error, 'item'));
+    assert.equal(reads.splice(0).length, readCount);
+  }
+});
+
+test('retries fresh reads after any required loader rejects', async () => {
+  for (const failingRead of ['team', 'user', 'game', 'rsvp']) {
+    const users = { 'viewer-1': { isAdmin: true } };
+    const failure = new Error('synthetic read failure');
+    let fail = true;
+    const handler = createHarness({
+      games, users, onRead: name => { if (fail && name === failingRead) throw failure; }
+    });
+    const request = { teamId, gameId: 'final' };
+    await assert.rejects(handler(request, context('viewer-1')), error => error === failure && !Object.hasOwn(error, 'item'));
+    fail = false;
+    users['viewer-1'] = parent;
+    const result = await handler(request, context('viewer-1'));
+    assert.equal(result.item.delegatedAccess.full, false);
+    assert.equal(result.item.delegatedAccess.classicStatsManager, false);
+  }
+});
+
+for (const reject of [false, true]) {
+  for (const secondFirst of [false, true]) {
+    test(`isolates overlapping requests when the first RSVP ${reject ? 'rejects' : 'resolves'} and the second finishes ${secondFirst ? 'first' : 'last'}`, async () => {
+      const failure = new Error('synthetic RSVP read failure');
+      const team = productionTeam({ streamAccessMode: 'confirmed_members' });
+      const holds = { final: Promise.withResolvers(), scheduled: Promise.withResolvers() };
+      const entered = { final: Promise.withResolvers(), scheduled: Promise.withResolvers() };
+      const handler = createHarness({
+        teams: { [teamId]: team }, games, rsvps: { 'team-1/scheduled/helper-1': confirmed },
+        onRead(name, _teamId, gameId) {
+          if (name !== 'rsvp') return;
+          entered[gameId].resolve();
+          return holds[gameId].promise;
+        }
+      });
+      const owner = context('owner-1', null);
+      const helper = context('helper-1');
+      let firstSettled = false;
+      const first = handler({ teamId, gameId: 'final' }, owner).then(
+        value => { firstSettled = true; return { value }; },
+        error => { firstSettled = true; return { error }; }
+      );
+      await entered.final.promise;
+      const second = handler({ teamId, gameId: 'scheduled' }, helper);
+      await entered.scheduled.promise;
+      if (secondFirst) {
+        holds.scheduled.resolve();
+        await second;
+      } else {
+        // Drain runnable work while both RSVP reads remain held.
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      assert.equal(firstSettled, false);
+      if (reject) holds.final.reject(failure);
+      else holds.final.resolve();
+      const firstOutcome = await first;
+      holds.scheduled.resolve();
+      assert.deepEqual(await second, withManagerBit(oldProjection(team, {}, helper, scheduledGame, confirmed), false));
+      if (reject) {
+        assert.deepEqual(firstOutcome, { error: failure });
+        assert.equal(Object.hasOwn(firstOutcome.error, 'item'), false);
+      } else {
+        assert.deepEqual(firstOutcome, { value: withManagerBit(oldProjection(team, {}, owner, finalGame, null), true) });
+      }
+    });
+  }
+}
+
+function withManagerBit(projection, manager) {
+  projection.item.delegatedAccess.classicStatsManager = manager;
+  return projection;
+}
