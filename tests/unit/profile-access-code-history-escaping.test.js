@@ -1,3 +1,4 @@
+import { releaseVersion } from '../helpers/browser-release.js';
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 
@@ -9,7 +10,7 @@ describe('profile access code history escaping', () => {
     it('escapes stored invite contact fields before rendering history with innerHTML', () => {
         const source = readProfilePage();
 
-        expect(source).toContain("import { renderHeader, renderFooter, escapeHtml } from './js/utils.js?v=443413';");
+        expect(source).toContain(`import { renderHeader, renderFooter, escapeHtml } from './js/utils.js?v=${releaseVersion('js/utils.js')}';`);
         expect(source).toContain('const escapedEmail = escapeHtml(code.email);');
         expect(source).toContain('const escapedPhone = escapeHtml(code.phone);');
         expect(source).toContain('<span class="font-medium break-all">${escapedEmail}</span>');

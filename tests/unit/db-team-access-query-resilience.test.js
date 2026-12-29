@@ -1,3 +1,4 @@
+import { browserSpecifier } from '../helpers/browser-release.js';
 import { createRequire } from 'node:module';
 import { getTeamScorePair } from '../../js/season-record.js';
 import { createOverlayState } from '../../js/live-game-overlay-model.js';
@@ -105,7 +106,7 @@ const {
   getTeams,
   getUserTeamsWithAccess,
   getUserProfile
-} = await import('../../js/db.js?v=4433238');
+} = await import(browserSpecifier('js/db.js', '../../'));
 
 describe('team access query resilience', () => {
   beforeEach(() => {
@@ -185,13 +186,16 @@ describe('team access query resilience', () => {
 
   it('bounds managed-team discovery to an explicit timeoutMs instead of hanging indefinitely', async () => {
     vi.useFakeTimers();
+    const hedge = vi.spyOn(globalThis, 'fetch').mockReturnValue(new Promise(() => {}));
     try {
       firebaseMocks.listManagedTeams.mockReturnValue(new Promise(() => {})); // never resolves
       const resultPromise = getUserTeamsWithAccess('owner-1', 'coach@example.com', { timeoutMs: 10000 });
       const assertion = expect(resultPromise).rejects.toThrow('Managed team discovery timed out.');
       await vi.advanceTimersByTimeAsync(10000);
       await assertion;
+      expect(hedge).toHaveBeenCalledOnce();
     } finally {
+      hedge.mockRestore();
       vi.useRealTimers();
     }
   });

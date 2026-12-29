@@ -1,3 +1,4 @@
+import { releaseVersion } from '../helpers/browser-release.js';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -352,9 +353,9 @@ describe('pages bundle staging', () => {
             .map((match) => match[1]);
 
         expect(dbModuleKeys).toHaveLength(40);
-        expect(new Set(dbModuleKeys)).toEqual(new Set(['4433238']));
+        expect(new Set(dbModuleKeys)).toEqual(new Set([releaseVersion('js/db.js')]));
         expect(fs.readFileSync(path.join(destinationDir, 'js', 'team-fees-admin.js'), 'utf8')).toContain(
-            "import('./db.js?v=4433238')"
+            `import('./db.js?v=${releaseVersion('js/db.js')}')`
         );
         expect(fs.readFileSync(path.join(destinationDir, 'team.html'), 'utf8')).toContain(
             'getPublicTeamCalendarEvents, getConfigs'

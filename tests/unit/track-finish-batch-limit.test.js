@@ -1,3 +1,4 @@
+import { releaseVersion } from '../helpers/browser-release.js';
 import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
@@ -614,7 +615,7 @@ describe('standard tracker finish batch limits', () => {
         const helperAwaitIndex = source.indexOf('await commitStandardTrackerFinishData({', saveAndCompleteIndex);
         const catchIndex = source.indexOf('} catch (error) {', helperAwaitIndex);
 
-        expect(source).toContain("import { commitStandardTrackerFinishData, resetStandardTrackerData } from './track-finish.js?v=9';");
+        expect(source).toContain(`import { commitStandardTrackerFinishData, resetStandardTrackerData } from './track-finish.js?v=${releaseVersion('js/track-finish.js')}';`);
         expect(helperAwaitIndex).toBeGreaterThan(saveAndCompleteIndex);
         expect(source.indexOf('includeTimeMs: true', helperAwaitIndex)).toBeGreaterThan(helperAwaitIndex);
         expect(source.indexOf('const batch = writeBatch(db);', saveAndCompleteIndex)).toBe(-1);
@@ -624,7 +625,7 @@ describe('standard tracker finish batch limits', () => {
     it('wires the production track.html submit path through the tested finish helper before success-only side effects', () => {
         const source = readFileSync(new URL('../../track.html', import.meta.url), 'utf8');
 
-        expect(source).toContain("import { commitStandardTrackerFinishData, resetStandardTrackerData } from './js/track-finish.js?v=9';");
+        expect(source).toContain(`import { commitStandardTrackerFinishData, resetStandardTrackerData } from './js/track-finish.js?v=${releaseVersion('js/track-finish.js')}';`);
         expect(source).toContain('await commitStandardTrackerFinishData({');
         expect(source).toContain('gameState.playerParticipationByPlayerId[doc.id]');
 

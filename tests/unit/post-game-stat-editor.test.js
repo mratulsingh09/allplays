@@ -1,3 +1,4 @@
+import { releaseVersion } from '../helpers/browser-release.js';
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 
@@ -93,7 +94,7 @@ describe('post-game stat editor helpers', () => {
             { fieldName: 'coacheffort', label: 'Coach Effort' },
             { fieldName: 'fouls', label: 'FOULS' }
         ]));
-        expect(gameHtml).toContain("import { resolveLiveStatConfig } from './js/live-game-state.js?v=85';");
+        expect(gameHtml).toContain(`import { resolveLiveStatConfig } from './js/live-game-state.js?v=${releaseVersion('js/live-game-state.js')}';`);
     });
 
     it('builds an absolute stat payload and zeroes the row when a player did not play', () => {
@@ -255,7 +256,7 @@ describe('post-game stat editor helpers', () => {
         expect(pageSource).toContain('id="stats-save-next-btn"');
         expect(pageSource).toContain('resolvePostGameEditorDidNotPlay');
         expect(pageSource).toContain('setCompletedGamePlayerStats');
-        expect(pageSource).toContain("from './js/db.js?v=4433238'");
+        expect(pageSource).toContain(`from './js/db.js?v=${releaseVersion('js/db.js')}'`);
         expect(dbSource).toContain('participated: !didNotPlay');
         expect(dbSource).toContain("participationStatus: didNotPlay ? 'did-not-appear' : (statsPayload.participationStatus || 'appeared')");
         expect(dbSource).toContain('transaction.delete(privateDocRef);');

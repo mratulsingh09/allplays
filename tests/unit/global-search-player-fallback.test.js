@@ -1,3 +1,4 @@
+import { releaseVersion } from '../helpers/browser-release.js';
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -6,7 +7,7 @@ const source = readFileSync(resolve(process.cwd(), 'js/global-search.js'), 'utf8
 
 describe('legacy global player search scoping', () => {
     it('uses bounded public team discovery instead of bootstrapping the full catalog', () => {
-        expect(source).toContain("import { discoverPublicTeams } from './db.js?v=4433238';");
+        expect(source).toContain(`import { discoverPublicTeams } from './db.js?v=${releaseVersion('js/db.js')}';`);
         expect(source).not.toContain('import { getTeams }');
         expect(source).toContain('const teamSearchQueryLimit = 20;');
         expect(source).toContain('if (q.length < 2) {');

@@ -1,3 +1,4 @@
+import { releaseVersion } from '../helpers/browser-release.js';
 import { describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import { JSDOM } from 'jsdom';
@@ -61,7 +62,7 @@ describe('admin dashboard statistics scope', () => {
 
         const adminHtml = fs.readFileSync('admin.html', 'utf8');
 
-        expect(adminJs).toContain("import { checkAuth } from './auth.js?v=4433242';");
+        expect(adminJs).toContain(`import { checkAuth } from './auth.js?v=${releaseVersion('js/auth.js')}';`);
         expect(adminJs).not.toContain("import { checkAuth } from './auth.js?v=55';");
         expect(adminJs).toContain('loadInitialAdminBootstrap({');
         expect(adminJs).toContain('getTeamsPage: getAdminTeamsPage');

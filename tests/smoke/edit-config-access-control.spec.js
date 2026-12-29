@@ -1,3 +1,5 @@
+import { browserSpecifier } from '../helpers/browser-release.js';
+import { openConfig } from './browser-release-routes.js';
 import { test, expect } from '@playwright/test';
 
 const UTILS_STUB = `
@@ -150,8 +152,6 @@ async function mockDependencies(page, { user, team }) {
     await page.route(/\/js\/utils\.js(?:\?v=\d+)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: UTILS_STUB }));
     await page.route('**/js/auth.js?v=*', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: buildAuthStub(user) }));
     await page.route(/\/js\/team-admin-banner\.js(?:\?v=\d+)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: TEAM_ADMIN_BANNER_STUB }));
-    await page.route('**/js/stat-leaderboards.js?v=4', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: STAT_LEADERBOARDS_STUB }));
-    await page.route('**/js/stat-config-presets.js?v=4', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: STAT_CONFIG_PRESETS_STUB }));
 }
 
 test('team coach with case-different auth email can open stat config editor with real access checks', async ({ page, baseURL }) => {
@@ -169,7 +169,7 @@ test('team coach with case-different auth email can open stat config editor with
         }
     });
 
-    await page.goto(`${baseURL}/edit-config.html#teamId=team-a`, { waitUntil: 'domcontentloaded' });
+    await openConfig(page, baseURL, STAT_LEADERBOARDS_STUB, STAT_CONFIG_PRESETS_STUB);
 
     await expect(page).toHaveURL(/edit-config\.html#teamId=team-a$/);
     await expect(page.locator('#team-name-display')).toHaveText('Team A');
@@ -193,7 +193,7 @@ test('platform admin outside owner and adminEmails can open stat config editor w
         }
     });
 
-    await page.goto(`${baseURL}/edit-config.html#teamId=team-a`, { waitUntil: 'domcontentloaded' });
+    await openConfig(page, baseURL, STAT_LEADERBOARDS_STUB, STAT_CONFIG_PRESETS_STUB);
 
     await expect(page).toHaveURL(/edit-config\.html#teamId=team-a$/);
     await expect(page.locator('#team-name-display')).toHaveText('Team A');
@@ -222,7 +222,7 @@ test('legacy-normalized coach is denied and redirected by real stat config acces
         await dialog.accept();
     });
 
-    await page.goto(`${baseURL}/edit-config.html#teamId=team-a`, { waitUntil: 'domcontentloaded' });
+    await openConfig(page, baseURL, STAT_LEADERBOARDS_STUB, STAT_CONFIG_PRESETS_STUB);
 
     await expect(page).toHaveURL(/dashboard\.html$/);
     await expect(page.locator('h1')).toHaveText('Dashboard');
@@ -250,9 +250,56 @@ test('non-owner non-admin user absent from adminEmails is denied by real stat co
         await dialog.accept();
     });
 
-    await page.goto(`${baseURL}/edit-config.html#teamId=team-a`, { waitUntil: 'domcontentloaded' });
+    await openConfig(page, baseURL, STAT_LEADERBOARDS_STUB, STAT_CONFIG_PRESETS_STUB);
 
     await expect(page).toHaveURL(/index\.html$/);
     await expect(page.locator('h1')).toHaveText('Home');
     expect(dialogs).toEqual(['Team not found or access denied.']);
+});
+
+test('signed-out editors return to sign in', async ({ page, baseURL }) => {
+    await mockDependencies(page, { user: null, team: null });
+    await page.route('**/app/', route => route.fulfill({ contentType: 'text/html', body: '<h1>Sign in</h1>' }));
+    await openConfig(page, baseURL, STAT_LEADERBOARDS_STUB, STAT_CONFIG_PRESETS_STUB);
+    await expect(page).toHaveURL(/\/app\/#\/auth$/);
+    await expect(page.locator('h1')).toHaveText('Sign in');
+});
+
+test('only completed exact stat fixtures from this document count', async ({ page }) => {
+    const base = 'http://127.0.0.1:4173/sub', preset = browserSpecifier('js/stat-config-presets.js');
+    const board = browserSpecifier('js/stat-leaderboards.js'), bare = board.split('?')[0];
+    let paths = [board, preset];
+    await page.route(base + '/**', route => route.fulfill(route.request().isNavigationRequest()
+        ? { contentType: 'text/html', body: `<script>window.loaded = Promise.all(${JSON.stringify(paths)}.map(p => import('./' + p).then(m => m.id, () => null)))</script>` }
+        : { contentType: 'application/javascript', body: 'export const id = 0' }));
+    const open = navigate => openConfig(page, base, 'export const id = 1', 'export const id = 2', navigate, 800);
+    const reload = () => page.reload({ waitUntil: 'domcontentloaded' });
+    const old = page.waitForRequest(base + '/' + board);
+    await open();
+    expect(await page.evaluate(() => window.loaded)).toEqual([1, 2]);
+    await open(reload);
+    expect(await page.evaluate(() => window.loaded)).toEqual([1, 2]);
+    paths = [preset, bare, bare + '?v=1', board + '0', board + '-old', board + '&x', 'wrong/' + board, bare + '?x=4'];
+    await expect(open(reload)).rejects.toThrow(/completed stat/);
+    expect(await page.evaluate(() => window.loaded)).toEqual([2, 0, 0, 0, 0, 0, 0, 0]);
+    paths = [board, preset];
+    await expect(open(async () => {
+        await reload();
+        await page.evaluate(() => window.loaded);
+        paths = [preset];
+        await reload();
+    })).rejects.toThrow(/completed stat/);
+    for (const mode of ['abort', 'hold', 'fallback']) {
+        let held; paths = [board, preset];
+        await expect(open(async () => {
+            await page.evaluate(path => fetch(path).then(r => r.text()), board);
+            await page.route(base + '/' + board, route => {
+                if (mode === 'hold') { held = route; return; }
+                return mode === 'abort' ? route.abort() : route.fulfill({ contentType: 'application/javascript', body: '' });
+            }, { times: 1 });
+            await reload();
+            page.emit('requestfinished', await old);
+        })).rejects.toThrow(/completed stat/);
+        if (mode === 'hold') await held.abort();
+    }
 });
