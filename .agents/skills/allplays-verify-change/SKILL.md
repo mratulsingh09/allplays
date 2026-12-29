@@ -32,6 +32,7 @@ ALL PLAYS has no repository-wide numeric coverage threshold; green runs do not p
 | Reads of editable published data | Publish to A, save a draft for B without publishing, then republish. Before and after republishing, check draft, live and historical results separately with and without recipient filters. |
 | Bounded lists | Verify a fully populated valid list saves at the limit and fails with one extra item. Use the emulator when rules enforce the limit. |
 | Navigation tests | A pathname change does not prove React rendered the destination. Await a destination-only DOM marker with findBy or waitFor before checking shared text, making synchronous presence or absence assertions, or settling a mocked observer. Keep exact route, loading, denial and destination assertions. |
+| Emulator coverage | Prefer a relevant existing emulator suite with matching isolation over editing the shared `package.json` test list. After a registration conflict, compare the merged script with both parents, then run the combined suite and confirm each added or moved case runs exactly once. |
 | Any bug fix | A regression test that **fails before the fix** and **passes after** |
 
 ## Step-by-Step Verification Workflow
