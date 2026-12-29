@@ -78,6 +78,7 @@ export function buildFinishCompletionPlan({
   currentPeriod = '',
   currentClock = '',
   summary = '',
+  reportSummary,
   sendEmail = false,
   teamId,
   gameId,
@@ -205,7 +206,7 @@ export function buildFinishCompletionPlan({
     scoreOrientation: isSharedMirror ? 'team-opponent' : 'venue',
     homeScore: isHome === false && !isSharedMirror ? finalAway : finalHome,
     awayScore: isHome === false && !isSharedMirror ? finalHome : finalAway,
-    summary,
+    ...(typeof reportSummary === 'string' ? { summary: reportSummary.trim() ? reportSummary : '' } : {}),
     status: 'completed',
     liveStatus: 'completed',
     opponentStats: buildOpponentStatsSnapshotFromEntries({
@@ -247,6 +248,7 @@ export function buildFinishCompletionPlan({
     eventWrites,
     aggregatedStatsWrites,
     gameUpdate,
+    updateReportSummary: typeof reportSummary === 'string',
     navigation
   };
 }

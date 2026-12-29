@@ -665,3 +665,116 @@ for (const [file, sport, title, sendEmail = false] of [
         });
     }
 }
+
+for (const [width, choice, replay] of [[390, 'preserve'], [1280, 'replace'], [390, 'clear'],
+    [1280, 'replace', 'manual'], [390, 'preserve', 'timer']]) {
+    test(`Basketball Live report: ${choice} at ${width}px${replay ? ` with ${replay} replay` : ''}`, async ({ page, baseURL }, testInfo) => {
+        await page.setViewportSize({ width, height: 850 });
+        await installScenario(page, { scorekeeping: true, opponent: 'Visiting Basketball Club with a long name' });
+        // Use the real Finish and epoch writer with a local transaction fixture.
+        await page.route(/\/js\/firebase\.js\?v=\d+$/, route => route.fulfill({
+            contentType: 'application/javascript',
+            body: FIREBASE_STUB.replace("throw new Error('Unexpected transaction in boot-only fixture');", `
+                return arguments[1]({
+                    get: async () => ({ data: () => JSON.parse(localStorage.savedGame) }),
+                    set() {}, delete() {},
+                    update(_ref, patch) {
+                        if (window.failFinish) throw Object.assign(new Error('offline'), { code: 'unavailable' });
+                        localStorage.lastFinishPatch = JSON.stringify(patch);
+                        localStorage.savedGame = JSON.stringify({ ...JSON.parse(localStorage.savedGame), ...patch });
+                    }
+                });
+            `)
+        }));
+        await page.route(/\/js\/firebase-ai\.js\?v=\d+$/, route => route.fulfill({
+            contentType: 'application/javascript',
+            body: `export class GoogleAIBackend {}
+                export function getAI() {}
+                export function getGenerativeModel() {
+                    return { generateContent: () => new Promise((resolve, reject) => {
+                        window.releaseSummary = () => resolve({ response: { text: () => 'Late AI' } });
+                        window.rejectSummary = () => reject(new Error('Late AI error'));
+                    }) };
+                }`
+        }));
+        await page.addInitScript(({ retry }) => {
+            localStorage.savedGame ||= JSON.stringify({ summary: 'Previous report' });
+            window.failFinish = retry;
+            if (retry) Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
+        }, { retry: Boolean(replay) });
+        // Stop navigation here to inspect the exact game update from the previous page.
+        await page.route('**/game.html', route => route.fulfill({ contentType: 'text/html', body: '<title>Final</title>' }));
+        await page.goto(`${baseURL}${TRACKERS[2].path}`);
+        await expect(page.locator('#game-subtitle')).toContainText('Visiting Basketball Club');
+        await page.getByRole('button', { name: 'Finish', exact: true }).click();
+        const draft = page.getByRole('textbox', { name: 'Game Summary' });
+        const publish = page.getByRole('checkbox', { name: 'Update Match Report summary' });
+        const save = page.getByRole('button', { name: 'Save & Complete' });
+        await expect(publish).not.toBeChecked();
+        const replacement = '  First line\nSecond line  ';
+        const newerReport = '  Another tab\nLatest report  ';
+        await page.getByRole('button', { name: 'AI Summary', exact: true }).click();
+        await expect.poll(() => page.evaluate(() => typeof window.releaseSummary)).toBe('function');
+        if (choice !== 'clear') {
+            await draft.fill(replacement);
+            await expect(publish).toBeChecked();
+        }
+        if (choice === 'clear' || choice === 'preserve') {
+            await publish.focus();
+            await page.keyboard.press('Space');
+            await expect(publish).toBeFocused();
+        }
+        await page.evaluate(({ report, reject }) => {
+            if (reject) window.rejectSummary();
+            else window.releaseSummary();
+            localStorage.savedGame = JSON.stringify({ summary: report });
+        }, { report: newerReport, reject: choice === 'replace' });
+        await expect(draft).toHaveValue(choice === 'clear' ? '' : replacement);
+        await expect(publish).toBeChecked({ checked: choice !== 'preserve' });
+        await page.getByRole('button', { name: 'Live', exact: true }).click();
+        await page.getByRole('button', { name: 'Finish', exact: true }).click();
+        await expect(publish).toBeChecked({ checked: choice !== 'preserve' });
+        if (choice === 'preserve') {
+            await page.getByRole('button', { name: 'Email Recap', exact: true }).click();
+            await expect(page.locator('#email-text')).toContainText(replacement.trim());
+        }
+        await page.screenshot({ path: testInfo.outputPath('finish-summary.png') });
+        await save.click();
+        if (replay) {
+            const retry = page.getByRole('button', { name: 'Retry Finalization Sync' });
+            await expect(retry).toBeVisible();
+            const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('liveTrackerPendingFinish:team-1:game-1')));
+            expect(stored.finishPlan.updateReportSummary).toBe(choice === 'replace');
+            if (choice === 'preserve') expect(stored.finishPlan.gameUpdate).not.toHaveProperty('summary');
+            // Accept Continue if the local tracker session finished persisting before reload.
+            page.once('dialog', dialog => dialog.accept());
+            await page.reload();
+            await expect(page.locator('#game-subtitle')).toContainText('Visiting Basketball Club');
+            await page.getByRole('button', { name: 'Finish', exact: true }).click();
+            await expect(page.getByText('Retry uses the saved finish.')).toBeVisible();
+            await expect(draft).toBeDisabled();
+            await expect(publish).toBeDisabled();
+            await expect(page.getByRole('button', { name: 'AI Summary', exact: true })).toBeDisabled();
+            await expect(page.getByRole('button', { name: 'Retry Finalization Sync' })).toBeVisible();
+            await page.evaluate((mode) => {
+                if (mode === 'timer') {
+                    Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
+                    window.dispatchEvent(new Event('online'));
+                }
+                window.failFinish = false;
+            }, replay);
+            if (replay === 'manual') await retry.click();
+            await expect(page.getByRole('button', { name: 'Finalization Synced' })).toBeDisabled();
+        } else {
+            await expect(page).toHaveURL(/\/game\.html#/);
+        }
+        const { patch, saved } = await page.evaluate(() => ({
+            patch: JSON.parse(localStorage.lastFinishPatch),
+            saved: JSON.parse(localStorage.savedGame)
+        }));
+        expect(patch).toMatchObject({ homeScore: 0, awayScore: 0, status: 'completed', liveStatus: 'completed' });
+        expect(patch).not.toHaveProperty('updateReportSummary');
+        if (choice === 'preserve') expect(patch).not.toHaveProperty('summary');
+        expect(saved.summary).toBe(choice === 'preserve' ? newerReport : choice === 'clear' ? '' : replacement);
+    });
+}

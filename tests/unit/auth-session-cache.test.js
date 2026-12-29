@@ -456,11 +456,11 @@ describe('checkAuth session cache, background refresh, and security invariants',
         expect(start).toBeGreaterThan(-1);
         expect(end).toBeGreaterThan(start);
         const init = vi.fn(async () => {});
-        new Function('checkAuth', 'init', 'getUserProfile', 'renderHeader', 'document', `
+        new Function('checkAuth', 'init', 'getUserProfile', 'renderHeader', 'document', 'resetFinishSummary', `
             let currentUser, currentUserProfile, isInitPending;
             const saveBtn = {};
             ${source.slice(start, end)}
-        `)(checkAuth, init, async () => ({}), vi.fn(), { getElementById: vi.fn() });
+        `)(checkAuth, init, async () => ({}), vi.fn(), { getElementById: vi.fn() }, vi.fn());
 
         const loading = signIn(user);
         await vi.waitFor(() => expect(dbMocks.getUserProfile).toHaveBeenCalledTimes(1));

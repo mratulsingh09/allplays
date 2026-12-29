@@ -18,7 +18,7 @@ const minimum = Object.freeze({
 export const current = Object.freeze({
     'js/db.js': '4433238', 'js/auth.js': '4433242', 'js/utils.js': '443413',
     'js/admin.js': '443384', 'js/badge-controller.js': '9', 'js/certificates/studio.js': '443407',
-    'js/live-game.js': '443406', 'js/live-game-overlay.js': '112', 'js/live-tracker.js': '443363',
+    'js/live-game.js': '443406', 'js/live-game-overlay.js': '112', 'js/live-tracker.js': '443364',
     'js/team-fees-admin.js': '443403', 'js/team-media.js': '44566', 'js/track-basketball.js': '443359',
     'js/tracking-items-admin.js': '443401', 'js/team-staff-permissions.js': '443386', 'js/team-admin-banner.js': '443388',
     'js/global-search.js': '443394', 'js/live-game-state.js': '85', 'js/track-finish.js': '9',

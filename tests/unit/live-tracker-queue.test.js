@@ -66,11 +66,12 @@ describe('live tracker queue persistence', () => {
       version: 1,
       queuedAt: 123,
       finishPlan: {
+        updateReportSummary: true,
         finalHome: 10,
         finalAway: 8,
         eventWrites: [{ data: { text: 'Bucket' } }],
         aggregatedStatsWrites: [],
-        gameUpdate: { homeScore: 10, awayScore: 8, status: 'completed' }
+        gameUpdate: { homeScore: 10, awayScore: 8, status: 'completed', summary: '' }
       }
     };
 
@@ -80,6 +81,38 @@ describe('live tracker queue persistence', () => {
     writePersistedLiveTrackerPendingFinish(storage, 'team-1', 'game-9', null);
     expect(storage.removeItem).toHaveBeenCalledWith('liveTrackerPendingFinish:team-1:game-9');
     expect(readPersistedLiveTrackerPendingFinish(storage, 'team-1', 'game-9')).toBeNull();
+  });
+
+  it.each([
+    [undefined, ''], [undefined, 'Old report'], [false, 'Old report'],
+    [1, 'Old report'], ['true', 'Old report'], [true, undefined], [true, 9],
+    [true, ''], [true, '  First\nSecond  ']
+  ])('replays only explicit string summaries (marker %j, value %j)', (marker, summary) => {
+    const storage = createStorage();
+    const otherWrites = {
+      homeScore: 10, awayScore: 8, status: 'completed', liveStatus: 'completed'
+    };
+    const envelope = { version: 1, queuedAt: 123, finishPlan: {
+      updateReportSummary: marker,
+      statsEpoch: 'epoch',
+      eventWrites: [{ data: { eventId: 'finish-log-000001' } }],
+      aggregatedStatsWrites: [{ playerId: 'p1', data: { pts: 2 }, privateData: { effort: 1 } }],
+      gameUpdate: { ...otherWrites, summary }
+    } };
+    const allowed = marker === true && typeof summary === 'string';
+    const expected = {
+      ...envelope, finishPlan: {
+        ...envelope.finishPlan, updateReportSummary: allowed,
+        gameUpdate: allowed ? { ...otherWrites, summary } : otherWrites
+      }
+    };
+    const save = value => writePersistedLiveTrackerPendingFinish(storage, 'team-1', 'game-9', value);
+    const load = () => readPersistedLiveTrackerPendingFinish(storage, 'team-1', 'game-9');
+    save(envelope);
+    expect(load()).toEqual(expected);
+    expect(envelope.finishPlan.gameUpdate).toHaveProperty('summary', summary);
+    save(load());
+    expect(load()).toEqual(expected);
   });
 
   it('ignores malformed pending finalization payloads', () => {
