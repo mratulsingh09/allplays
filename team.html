@@ -343,27 +343,27 @@
 
     <script type="module">
         import { boundedMap } from './js/bounded-map.js?v=1';
-        import * as teamDatabase from './js/db.js?v=4433232';
+        import * as teamDatabase from './js/db.js?v=4433233';
         const { getTeam, getPlayers, getGames, getPublicTeamCalendarEvents, getConfigs, getTrackedCalendarEventUids, getUnreadChatCounts, getUserProfile, getAllUsers, saveTeamAvailabilityPreferences, grantScorekeeperAccess, revokeScorekeeperAccess, grantStreamScoreAccess, revokeStreamScoreAccess, getRsvps, getMyRsvps, getRsvpSummaries, submitRsvp, getMyRsvp, getLocalAttractionSponsors, getAdSpaceSponsors, postChatMessage, getPublicTrackingItems, getPlayerTrackingStatuses } = teamDatabase;
         import { normalizeExternalWebsiteUrl, selectRotatingSponsor } from './js/local-attractions.js?v=2';
-        import { renderHeader, renderFooter, getUrlParams, formatDate, formatShortDate, formatTime, fetchAndParseCalendar, extractOpponent, isPracticeEvent, isTrackedCalendarEvent, expandRecurrence, escapeHtml, shareOrCopy } from './js/utils.js?v=443407';
+        import { renderHeader, renderFooter, getUrlParams, formatDate, formatShortDate, formatTime, fetchAndParseCalendar, extractOpponent, isPracticeEvent, isTrackedCalendarEvent, expandRecurrence, escapeHtml, shareOrCopy } from './js/utils.js?v=443408';
         import { buildGameReportShareUrl, buildGameWatchShareUrl } from './js/game-share-links.js?v=2';
         import { fetchLeagueStandings } from './js/league-standings.js?v=1';
         import { computeNativeStandings } from './js/native-standings.js?v=1';
         import { computeTournamentPoolStandings } from './js/tournament-standings.js?v=4';
         import { aggregateSeasonStatsByPlayerId, buildPlayerLeaderboardSnapshot, selectAnalyticsConfig } from './js/stat-leaderboards.js?v=4';
         import { calculateSeasonRecord, listSeasonLabels } from './js/season-record.js';
-        import { checkAuth } from './js/auth.js?v=4433236';
+        import { checkAuth } from './js/auth.js?v=4433237';
         import { collection, getDocs, orderBy, query, where } from "./js/firebase.js?v=4433199";
         import { db, functions, httpsCallable } from './js/firebase.js?v=4433199';
-        import { renderTeamAdminBanner, getTeamAccessInfo } from './js/team-admin-banner.js?v=443382';
+        import { renderTeamAdminBanner, getTeamAccessInfo } from './js/team-admin-banner.js?v=443383';
         import { getVisibleRosterFieldValues } from './js/roster-field-privacy.js';
         import { buildAvailabilityNoteRows, formatAvailabilityCutoff, isAvailabilityLocked, normalizeAvailabilityPreferences } from './js/availability-preferences.js?v=1';
         import { buildAvailabilityReminderRecipients, buildRsvpReminderMessage } from './js/schedule-notifications.js?v=7';
         import { readTeamPremiumEntitlement, renderPremiumGateState } from './js/premium-entitlements.js?v=12';
         import { renderTeamPassCard } from './js/team-pass.js?v=44353';
         import { getVisiblePlayerTrackingSummary } from './js/player-tracking-summary.js?v=1';
-        import { renderTeamStaffPermissionsSection } from './js/team-staff-permissions.js?v=443380';
+        import { renderTeamStaffPermissionsSection } from './js/team-staff-permissions.js?v=443381';
         import { getDefaultSchedulePrintOptions, printSchedule, promptSchedulePrintOptions } from './js/schedule-print.js?v=2';
         import { getGameReplayLifecycle } from './js/game-replay-video.js?v=3';
         import { hasReplayVideoEvidence } from './js/schedule-watch-cta.js?v=4';
@@ -371,7 +371,7 @@
         import { buildDiamondReportPlayers, loadCompleteDiamondManagerStats } from './js/diamond-manager-stats.js?v=5';
         import { buildDiamondStatsCsv, downloadDiamondStatsCsv, getDiamondStatsExportFilename } from './js/diamond-stat-export.js?v=7';
         import { isPlayingTimeExcluded } from './js/playing-time-visibility.js?v=1';
-        import { renderAvatarMarkup, renderTeamPerformanceGraphs } from './js/public-page-ux.js?v=19';
+        import { renderAvatarMarkup, renderTeamPerformanceGraphs } from './js/public-page-ux.js?v=20';
         import { prependTeamBanner } from './js/team-banner.js?v=1';
 
         renderFooter(document.getElementById('footer-container'));
@@ -2689,7 +2689,7 @@
                     <div class="bg-white rounded-2xl ap-card-shadow hover:shadow-lg transition p-5 border border-gray-200/90">
                         <div class="flex items-center justify-between mb-3">
                             <div class="flex flex-col gap-1">
-                                <h3 id="season-record-title" class="text-xs font-bold text-gray-500 uppercase tracking-wider">Season Record (${seasonFilterLabel})</h3>
+                                <h3 id="season-record-title" class="text-xs font-bold text-gray-500 uppercase tracking-wider">Season Record (${escapeHtml(seasonFilterLabel)})</h3>
                                 <select id="season-record-filter" class="text-xs border border-gray-200 rounded-lg px-2 py-0.5 text-gray-700 bg-gray-50">
                                     ${seasonLabels.map((label) => `<option value="${escapeHtml(label)}" ${label === seasonFilterLabel ? 'selected' : ''}>${escapeHtml(label)}</option>`).join('')}
                                 </select>
@@ -2788,7 +2788,7 @@
                         if (!isCurrentLoad() || !body.isConnected) return;
                         try {
                             const [{ teamScorePreviews }, { renderVideoCards }, { inferSeasonLabelFromGame }] = await Promise.all([
-                                import('./js/player-replay.js?v=23'), import('./js/video-gallery.js?v=19'),
+                                import('./js/player-replay.js?v=24'), import('./js/video-gallery.js?v=20'),
                                 import('./js/season-record.js')
                             ]);
                             await ensureInitialConfigLoaded();

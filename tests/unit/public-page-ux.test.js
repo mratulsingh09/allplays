@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
+import { calculateSeasonRecord, listSeasonLabels } from '../../js/season-record.js';
 import {
     cleanPlayByPlayText,
     filterMeaningfulOpponentPlayers,
@@ -151,6 +152,30 @@ describe('public-page-ux helpers', () => {
         });
         expect(chartHtml).toContain('aria-label="1 wins, 0 losses, 0 ties"');
         expect(chartHtml).toContain('3-1');
+    });
+
+    it('renders the initial season heading as text and updates it from the selected key', () => {
+        const html = readFileSync(new URL('../../team.html', import.meta.url), 'utf8');
+        expect(html).toContain('Season Record (${escapeHtml(seasonFilterLabel)})</h3>');
+        expect(html).toContain('titleEl.textContent = `Season Record (${selectedSeason})`;');
+    });
+
+    it('uses the original season keys for records and graphs, with year fallback for blank or missing labels', () => {
+        const label = `Winter 2 < 3 & 4 > 1 "&amp;" 'A'`;
+        const win = { status: 'completed', homeScore: 4, awayScore: 1, date: '2020-07-01T12:00:00-07:00' };
+        const games = [
+            { ...win, seasonLabel: `  ${label}  ` },
+            { ...win, seasonLabel: 'Summer' },
+            { ...win, homeScore: 0 },
+            { ...win, seasonLabel: '  ', homeScore: 1 }
+        ];
+        expect(listSeasonLabels(games)).toEqual([label, 'Summer', '2020']);
+        expect(listSeasonLabels([])).toEqual([]);
+        for (const [seasonLabel, wins, losses, ties] of [[label, 1, 0, 0], ['Summer', 1, 0, 0], ['2020', 0, 1, 1]]) {
+            expect(calculateSeasonRecord(games, { seasonLabel })).toEqual({ wins, losses, ties });
+            expect(renderTeamPerformanceGraphs({ games, seasonLabel }))
+                .toContain(`aria-label="${wins} wins, ${losses} losses, ${ties} ties"`);
+        }
     });
 
     it('filters team performance graphs to the selected season and excludes exhibition games', () => {
