@@ -19,6 +19,7 @@ describe('live tracker finish completion plan', () => {
       currentPeriod: 'Q4',
       currentClock: '00:00',
       summary: 'Closed well in the final minute.',
+      reportSummary: 'Closed well in the final minute.',
       sendEmail: false,
       teamId: 'team-1',
       gameId: 'game-9',

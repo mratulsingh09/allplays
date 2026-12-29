@@ -6,6 +6,7 @@ import { getTeamScorePair } from './season-record.js';
 import { getTeam, getGameDayTeamContext, getTeams, getGame, getPlayers, getConfigs, updateGame, collection, getDocs, query, subscribeLiveChat, postLiveChatMessage, setGameLiveStatus } from './db.js?v=4433238';
 import { db } from './firebase.js?v=4433199';
 import { getUrlParams, escapeHtml } from './utils.js?v=443413';
+import { createFinishSummaryDraft } from './track-finish-summary.js?v=1';
 import { checkAuth } from './auth.js?v=4433242';
 import { writeBatch, doc, setDoc, addDoc, onSnapshot, serverTimestamp, runTransaction } from './firebase.js?v=4433199';
 import { getAI, getGenerativeModel, GoogleAIBackend } from './firebase-ai.js?v=1';
@@ -22,7 +23,7 @@ import { buildVideoTimestampMetadata, hasConfiguredLiveStream } from './live-str
 import { resolveLiveStatConfig, resolveLiveStatColumns } from './live-game-state.js?v=85';
 import { getDefaultLivePeriod, getSportPeriodLabels } from './live-sport-config.js?v=1';
 import { resolveSafeProfilePhotoWriteUrl } from './safe-image-url.js?v=1';
-import { buildOpponentStatsSnapshotFromEntries } from './live-tracker-finish.js?v=8';
+import { buildOpponentStatsSnapshotFromEntries } from './live-tracker-finish.js?v=9';
 import {
   readPersistedLiveTrackerQueue,
   writePersistedLiveTrackerQueue,
@@ -30,8 +31,8 @@ import {
   writePersistedLiveTrackerPendingFinish,
   readPersistedLiveTrackerState,
   writePersistedLiveTrackerState
-} from './live-tracker-queue.js?v=1';
-import { commitFinishPlan, isTransientFinalizationFailure, runSaveAndCompleteWorkflow } from './live-tracker-save-complete.js?v=8';
+} from './live-tracker-queue.js?v=2';
+import { commitFinishPlan, isTransientFinalizationFailure, runSaveAndCompleteWorkflow } from './live-tracker-save-complete.js?v=9';
 import { appendExcludePlayingTimeAiInstruction, filterPlayingTimeStatColumns, isPlayingTimeExcluded } from './playing-time-visibility.js?v=1';
 
 let currentTeamId = null;
@@ -48,6 +49,8 @@ let opponentRosterSelected = new Set();
 let allTeamsCache = null;
 let isFinishing = false;
 const finishSubmissionLock = { active: false };
+let pendingFinishSubmission;
+let finishRetryInProgress = false;
 let allowNavigation = false;
 
 function statDefaults(columns) {
@@ -268,14 +271,17 @@ function persistPendingFinalization() {
 }
 
 function restorePendingFinalization() {
+  pendingFinishSubmission = undefined;
   liveState.pendingFinish = readPersistedLiveTrackerPendingFinish(window.localStorage, currentTeamId, currentGameId);
   liveState.finishRetryAttempt = 0;
+  renderFinishSummaryControls();
   if (liveState.pendingFinish && window.navigator?.onLine !== false) {
     schedulePendingFinalizationRetry({ resetBackoff: true });
   }
 }
 
-function queuePendingFinalization(finishPlan, error) {
+function queuePendingFinalization(finishPlan, error, submitted) {
+  pendingFinishSubmission = submitted;
   liveState.pendingFinish = {
     version: 1,
     queuedAt: Date.now(),
@@ -286,7 +292,8 @@ function queuePendingFinalization(finishPlan, error) {
       finalAway: finishPlan.finalAway,
       eventWrites: finishPlan.eventWrites,
       aggregatedStatsWrites: finishPlan.aggregatedStatsWrites,
-      gameUpdate: finishPlan.gameUpdate
+      gameUpdate: finishPlan.gameUpdate,
+      updateReportSummary: finishPlan.updateReportSummary
     }
   };
   liveState.finishRetryAttempt = 0;
@@ -296,6 +303,7 @@ function queuePendingFinalization(finishPlan, error) {
 }
 
 function clearPendingFinalization() {
+  pendingFinishSubmission = undefined;
   liveState.pendingFinish = null;
   liveState.finishRetryAttempt = 0;
   if (liveState.finishRetryTimeout) {
@@ -465,6 +473,8 @@ const els = {
   homeFinal: q('#home-final'),
   awayFinal: q('#away-final'),
   notesFinal: q('#notes-final'),
+  updateReportSummary: q('#finish-update-report-summary'),
+  finishSummaryStatus: q('#finish-summary-status'),
   finishPeriod: q('#finish-period'),
   finishClock: q('#finish-clock'),
   finishAI: q('#finish-ai'),
@@ -672,11 +682,29 @@ function renderVideoTimestampStatus() {
   els.videoTimestampStatus.classList.add('border-amber-200', 'bg-amber-50', 'text-amber-700');
 }
 
+const finishSummaryDraft = createFinishSummaryDraft(els.notesFinal, els.updateReportSummary);
+
+function renderFinishSummaryControls() {
+  const queued = Boolean(liveState.pendingFinish);
+  const disabled = queued || finishSubmissionLock.active || isFinishing;
+  els.notesFinal.disabled = disabled;
+  els.updateReportSummary.disabled = disabled;
+  els.finishAI.disabled = disabled;
+  els.finishSummaryStatus.textContent = queued ? 'Retry uses the saved finish.' : '';
+}
+
+function resetFinishSummary() {
+  finishSummaryDraft.reset();
+  els.aiSummaryText.textContent = '';
+  els.aiSummaryOutput.classList.add('hidden');
+}
+
 function renderFinishSyncControls() {
-  if (!els.finishSave) return;
+  renderFinishSummaryControls();
+  if (!els.finishSave || isFinishing) return;
   if (liveState.pendingFinish) {
     els.finishSave.textContent = 'Retry Finalization Sync';
-    els.finishSave.disabled = Boolean(finishSubmissionLock.active);
+    els.finishSave.disabled = finishSubmissionLock.active || finishRetryInProgress;
     return;
   }
   if (!finishSubmissionLock.active && els.finishSave.textContent !== 'Save & Complete') {
@@ -1341,7 +1369,7 @@ function appendGameNote(text, type = 'text') {
   const clean = normalizeGameNoteText(text);
   if (!clean) return false;
   if (els.notesFinal) {
-    els.notesFinal.value = appendGameSummaryLine(els.notesFinal.value, clean);
+    finishSummaryDraft.setAutomatic(appendGameSummaryLine(els.notesFinal.value, clean));
   }
   const logText = buildGameNoteLogText(clean, type);
   if (logText) {
@@ -1535,9 +1563,14 @@ async function syncPendingFinalizationNow() {
     return { skipped: true };
   }
 
+  const pending = liveState.pendingFinish;
+  const submitted = pendingFinishSubmission;
+  const uid = currentUser?.uid;
+  const isCurrent = () => liveState.pendingFinish === pending && currentUser?.uid === uid;
   await drainPendingLiveEventQueue();
+  if (!isCurrent()) return { skipped: true };
   await commitFinishPlan({
-    finishPlan: liveState.pendingFinish.finishPlan,
+    finishPlan: pending.finishPlan,
     db,
     currentTeamId,
     currentGameId,
@@ -1547,10 +1580,14 @@ async function syncPendingFinalizationNow() {
     persistFinishWrites,
     persistStats: persistFinishStats
   });
+  if (!isCurrent()) return { skipped: true };
+  if (submitted) finishSummaryDraft.consume(submitted);
   await endLiveBroadcast();
+  if (!isCurrent()) return { skipped: true };
   clearPendingFinalization();
   clearLocalTrackerState();
   isFinishing = true;
+  renderFinishSummaryControls();
   if (els.finishSave) {
     els.finishSave.textContent = 'Finalization Synced';
     els.finishSave.disabled = true;
@@ -1559,7 +1596,8 @@ async function syncPendingFinalizationNow() {
 }
 
 async function retryPendingFinalizationNow({ resetBackoff = false } = {}) {
-  if (!liveState.pendingFinish) return;
+  const pending = liveState.pendingFinish;
+  if (!pending || finishRetryInProgress || finishSubmissionLock.active) return;
   if (resetBackoff) {
     liveState.finishRetryAttempt = 0;
     if (liveState.finishRetryTimeout) {
@@ -1568,9 +1606,12 @@ async function retryPendingFinalizationNow({ resetBackoff = false } = {}) {
     }
   }
 
+  finishRetryInProgress = true;
+  renderFinishSyncControls();
   try {
     await syncPendingFinalizationNow();
   } catch (error) {
+    if (liveState.pendingFinish !== pending) return;
     console.warn('Pending finalization sync failed:', error);
     if (liveState.pendingFinish) {
       liveState.pendingFinish.lastError = error?.message || '';
@@ -1590,6 +1631,9 @@ async function retryPendingFinalizationNow({ resetBackoff = false } = {}) {
       persistPendingFinalization();
     }
     schedulePendingFinalizationRetry();
+  } finally {
+    finishRetryInProgress = false;
+    renderFinishSyncControls();
   }
 }
 
@@ -1906,6 +1950,13 @@ function renderFinish() {
 }
 
 async function generateAISummary() {
+  if (finishSubmissionLock.active || liveState.pendingFinish || isFinishing) return;
+  const request = finishSummaryDraft.startAI((cancelled) => {
+    if (cancelled) {
+      els.aiSummaryText.textContent = '';
+      els.aiSummaryOutput.classList.add('hidden');
+    }
+  });
   els.aiSummaryText.textContent = 'Generating AI summary…';
   els.aiSummaryOutput.classList.remove('hidden');
 
@@ -1974,12 +2025,15 @@ Write the match report now:`, excludePlayingTime);
     const ai = getAI(firebaseApp, { backend: new GoogleAIBackend() });
     const model = getGenerativeModel(ai, { model: "gemini-2.5-flash" });
     const result = await model.generateContent(prompt);
+    if (!request.isCurrent()) return;
     const text = result.response.text();
 
+    if (!request.accept(text)) return;
     els.aiSummaryText.textContent = text;
-    els.notesFinal.value = text;
     addLog('AI summary generated');
   } catch (error) {
+    if (!request.isCurrent()) return;
+    request.finish();
     console.error('AI summary error:', error);
     els.aiSummaryText.textContent = `Error generating AI summary: ${error.message}`;
   }
@@ -2080,12 +2134,13 @@ async function saveAndComplete() {
     return;
   }
 
-  const result = await runSaveAndCompleteWorkflow({
+  const submission = runSaveAndCompleteWorkflow({
     finishSubmissionLock,
     finishButton: els.finishSave,
     homeFinalInput: els.homeFinal,
     awayFinalInput: els.awayFinal,
     notesFinalInput: els.notesFinal,
+    finishSummaryDraft,
     finishSendEmailInput: els.finishSendEmail,
     state,
     currentTeam,
@@ -2111,15 +2166,17 @@ async function saveAndComplete() {
     beforeFinalizationCommit: async () => {
       await drainPendingLiveEventQueue();
     },
-    onCommitFailure: ({ error, finishPlan }) => {
+    onCommitFailure: ({ error, finishPlan, submitted }) => {
       if (!isTransientFinalizationFailure(error)) {
         return { pending: false };
       }
-      queuePendingFinalization(finishPlan, error);
+      queuePendingFinalization(finishPlan, error, submitted);
       addLog('Finalization saved locally. It will sync when connection returns.');
       return { pending: true };
     }
   });
+  renderFinishSummaryControls();
+  const result = await submission.finally(renderFinishSummaryControls);
   if (!result?.pending && !result?.error && !result?.skipped) {
     clearLocalTrackerState();
   }
@@ -2226,6 +2283,7 @@ async function startStop() {
           getDocs
         });
         Object.assign(currentGame, resetPatch);
+        resetFinishSummary();
         await broadcastResetEvent('Tracker reset before restart. Live viewer state cleared.');
       }
     }
@@ -3044,7 +3102,9 @@ function playerName(id) {
 }
 
 checkAuth(async (user) => {
+  if (currentUser?.uid !== user?.uid) resetFinishSummary();
   if (!user) {
+    currentUser = null;
     window.location.href = '/app/#/auth';
     return;
   }
@@ -3058,6 +3118,7 @@ async function init() {
     window.location.href = 'dashboard.html';
     return;
   }
+  if (currentTeamId !== teamId || currentGameId !== gameId) resetFinishSummary();
   currentTeamId = teamId;
   currentGameId = gameId;
   restorePendingEventQueue();
@@ -3235,6 +3296,7 @@ async function init() {
           getDocs
         });
         Object.assign(currentGame, resetPatch);
+        resetFinishSummary();
         state.home = 0;
         state.away = 0;
         state.opp = [];

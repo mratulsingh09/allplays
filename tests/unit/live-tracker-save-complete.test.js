@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
-import { commitFinishPlan, isTransientFinalizationFailure, runSaveAndCompleteWorkflow } from '../../js/live-tracker-save-complete.js';
+import { addFinishPlanWritesToBatch, commitFinishPlan, isTransientFinalizationFailure, runSaveAndCompleteWorkflow } from '../../js/live-tracker-save-complete.js';
+import { buildFinishCompletionPlan } from '../../js/live-tracker-finish.js';
 import { hasPlayerProfileParticipation } from '../../js/player-profile-stats.js';
 
 function buildDocRef(...args) {
@@ -51,6 +52,7 @@ function buildHarness({ commitControl } = {}) {
     homeFinalInput: { value: '44' },
     awayFinalInput: { value: '41' },
     notesFinalInput: { value: 'Closed well in the final minute.' },
+    finishSummaryDraft: { submit: () => ({ summary: 'Closed well in the final minute.' }), consume: () => {} },
     finishSendEmailInput: { checked: true },
     state: {
       home: 5,
@@ -336,6 +338,7 @@ describe('live tracker save-and-complete workflow', () => {
     });
     expect(onCommitFailure).toHaveBeenCalledWith({
       error: offlineError,
+      submitted: { summary: 'Closed well in the final minute.' },
       finishPlan: expect.objectContaining({
         finalHome: 44,
         finalAway: 41,
@@ -361,10 +364,17 @@ describe('live tracker save-and-complete workflow', () => {
       gameUpdate: {
         homeScore: 2,
         awayScore: 0,
-        status: 'completed'
+        status: 'completed',
+        summary: 'Stale legacy summary'
       }
     };
 
+    const directBatch = harness.context.createBatch();
+    addFinishPlanWritesToBatch({ ...harness.context, finishPlan, batch: directBatch });
+    expect(directBatch.update.mock.calls[0][1]).not.toHaveProperty('summary');
+    harness.updateCalls.length = 0;
+    harness.setCalls.length = 0;
+    harness.batches.length = 0;
     await commitFinishPlan({
       finishPlan,
       db: harness.context.db,
@@ -403,3 +413,42 @@ describe('live tracker save-and-complete workflow', () => {
     ]);
   });
 });
+
+it.each([undefined, '  New report\nSecond line  ', ''])(
+  'keeps the report choice (%j) separate from email through reconciliation and the epoch write',
+  async (reportSummary) => {
+    const { context } = buildHarness();
+    context.notesFinalInput.value = '  Email draft  ';
+    context.homeFinalInput.value = '5';
+    context.awayFinalInput.value = '2';
+    // Force the workflow down its rebuild path without changing live-score policy.
+    context.buildFinishCompletionPlan = vi.fn(buildFinishCompletionPlan).mockImplementationOnce(args => {
+      const plan = buildFinishCompletionPlan(args);
+      return { ...plan, scoreReconciliation: { ...plan.scoreReconciliation, mismatch: true } };
+    });
+    context.finishSummaryDraft = {
+      submit: vi.fn(() => ({ revision: 1, summary: reportSummary })),
+      consume: vi.fn()
+    };
+    let saved = { summary: 'Original report' };
+    context.beforeFinalizationCommit = async () => { saved.summary = '  Newer\nreport  '; };
+    context.persistFinishWrites = vi.fn(async ([{ kind, data }]) => {
+      if (kind !== 'update') return;
+      expect(Object.hasOwn(data, 'summary')).toBe(reportSummary !== undefined);
+      Object.assign(saved, data);
+    });
+    const result = await runSaveAndCompleteWorkflow(context);
+    expect(result.error).toBeUndefined();
+    expect(saved).toMatchObject({
+      summary: reportSummary ?? '  Newer\nreport  ',
+      homeScore: 5, awayScore: 2, status: 'completed', liveStatus: 'completed'
+    });
+    expect(context.buildFinishCompletionPlan).toHaveBeenCalledTimes(2);
+    expect(context.generateEmailBody).toHaveBeenLastCalledWith(5, 2, 'Email draft', expect.any(Array));
+    expect(context.finishSummaryDraft.submit).toHaveBeenCalledTimes(1);
+    expect(context.persistFinishWrites.mock.calls[0][0].map(write => write.ref.path.split('/').at(-1))).toEqual([
+      'finish-log-000001', 'finish-log-000002', 'finish-log-000003', 'finish-log-000004'
+    ]);
+    expect(context.finishSummaryDraft.consume).toHaveBeenCalledWith({ revision: 1, summary: reportSummary });
+  }
+);

@@ -1,4 +1,5 @@
 import * as statVisibility from '../../js/stat-leaderboards.js';
+import { createFinishSummaryDraft } from '../../js/track-finish-summary.js';
 import * as liveAggregateStats from '../../js/live-aggregate-stats.js';
 import * as liveAggregatePersistence from '../../js/live-aggregate-persistence.js';
 import { getTeamScorePair } from '../../js/season-record.js';
@@ -148,6 +149,7 @@ function buildModuleSource(source = readFileSync(new URL('../../js/live-tracker.
   source = source.replace(/import[^;]+from '\.\/live-aggregate-stats\.js[^']*';/, 'const { getLiveStatsEpoch, readLiveStatsForWrite } = deps.liveAggregateStats;')
     .replace(/import[^;]+from '\.\/live-aggregate-persistence\.js[^']*';/, 'const { persistLiveAggregateSnapshot, persistLiveEpochWrites, clearResetPrivateStats } = deps.liveAggregatePersistence;');
   let rewritten = source.replace("import { getTeamScorePair } from './season-record.js';", `const getTeamScorePair = ${getTeamScorePair.toString()};`);
+  rewritten = replaceNamedImportByModulePath(rewritten, './track-finish-summary.js', 'const { createFinishSummaryDraft } = deps;');
   rewritten = replaceNamedImportByModulePath(
     rewritten,
     './db.js',
@@ -358,6 +360,7 @@ async function bootLiveTracker({
     firebaseApp: {
       getApp: () => ({})
     },
+    createFinishSummaryDraft,
     liveTrackerNotes: {
       isVoiceRecognitionSupported: () => false,
       normalizeGameNoteText: text => text,

@@ -59,7 +59,7 @@ function makeHarness(page) {
         isFootballTrackingConfig: () => false, generateAIMatchReport: noop,
         stopActiveVoiceRecognition: noop, pauseTimer: noop, addLog: noop,
         getGame: async () => ({}), finishSubmissionLock: { active: false },
-        finishSummaryDraft: !live && createFinishSummaryDraft(notes, get('update-report-summary')),
+        finishSummaryDraft: createFinishSummaryDraft(notes, get(live ? 'finish-update-report-summary' : 'update-report-summary')),
         writeBatch: () => ({ update: noop, commit: advance }),
         persistLiveEpochWrites: ({ writes }) => write(writes[0].ref, writes[0].data),
         getDocs: async () => ({ docs: [] }),
@@ -83,6 +83,7 @@ function makeHarness(page) {
             + section(script, 'const modal = document.getElementById(\'finish-modal\');', "        document.getElementById('startBtn').addEventListener")
         : section(script, 'const els = {', '\n};') + '\n};\n'
             + section(script, 'function setTab(', 'function renderHeader(')
+            + (live ? section(script, 'function renderFinishSummaryControls(', 'function resetFinishSummary(') : '')
             + section(script, 'function renderFinish(', 'async function generateAISummary(')
             + section(script, 'function generateEmailBody(', 'async function saveAndComplete(')
             + section(script, 'async function saveAndComplete(', 'function copyEmailToClipboard(')
@@ -93,6 +94,7 @@ function makeHarness(page) {
 
     const submitButton = modal ? get('finish-form').querySelector('[type=submit]') : get('finish-save');
     const hooks = new Function(...Object.keys(bindings), `
+        let pendingFinishSubmission;
         let isFinishing = false, trackerBusy = false, trackerNeedsReload = false;
         const q = selector => document.querySelector(selector);
         const setTrackerBusy = active => { trackerBusy = active; };
@@ -204,7 +206,7 @@ describe.each(['track-live', 'track-basketball', 'live-tracker'])('%s Finish ema
         expect(h.write).toHaveBeenCalledExactlyOnceWith('teams/team-test/games/game-test', expect.objectContaining({
             homeScore: 4, awayScore: 1, status: 'completed'
         }));
-        expect(h.write.mock.calls[0][1].summary).toBe(choice === 'untouched' ? (live ? '' : undefined) : summary);
+        expect(h.write.mock.calls[0][1].summary).toBe(choice === 'untouched' ? undefined : summary);
         if (choice === 'selected') {
             assertDraft(h, modal ? loginAddress : teamAddress);
         } else {

@@ -102,6 +102,14 @@ export function writePersistedLiveTrackerQueue(storage, teamId, gameId, queue) {
   }
 }
 
+// Older queued attempts recorded recap text, not consent to publish it.
+export function normalizeLiveTrackerFinishPlan(plan) {
+  const gameUpdate = { ...plan.gameUpdate };
+  const updateReportSummary = plan.updateReportSummary === true && typeof gameUpdate.summary === 'string';
+  if (!updateReportSummary) delete gameUpdate.summary;
+  return { ...plan, updateReportSummary, gameUpdate };
+}
+
 export function readPersistedLiveTrackerPendingFinish(storage, teamId, gameId) {
   const key = buildLiveTrackerPendingFinishStorageKey(teamId, gameId);
   if (!key || !storage || typeof storage.getItem !== 'function') return null;
@@ -112,7 +120,7 @@ export function readPersistedLiveTrackerPendingFinish(storage, teamId, gameId) {
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return null;
     if (!parsed.finishPlan || typeof parsed.finishPlan !== 'object') return null;
-    return parsed;
+    return { ...parsed, finishPlan: normalizeLiveTrackerFinishPlan(parsed.finishPlan) };
   } catch (error) {
     console.warn('Failed to restore pending live tracker finalization:', error);
     return null;
