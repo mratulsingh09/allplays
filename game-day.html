@@ -440,13 +440,13 @@
                     <div class="flex gap-4 items-center">
                         <div class="flex-1">
                             <label class="text-xs text-gray-500 block mb-1">Our Team</label>
-                            <input type="number" id="wrapup-home-score" min="0"
+                            <input type="number" id="wrapup-home-score" autocomplete="off" min="0"
                                 class="w-full border border-gray-200 rounded-lg px-3 py-2 text-lg font-bold text-center focus:outline-none focus:ring-2 focus:ring-primary-300">
                         </div>
                         <div class="text-2xl font-bold text-gray-400">:</div>
                         <div class="flex-1">
                             <label class="text-xs text-gray-500 block mb-1">Opponent</label>
-                            <input type="number" id="wrapup-away-score" min="0"
+                            <input type="number" id="wrapup-away-score" autocomplete="off" min="0"
                                 class="w-full border border-gray-200 rounded-lg px-3 py-2 text-lg font-bold text-center focus:outline-none focus:ring-2 focus:ring-primary-300">
                         </div>
                     </div>
@@ -455,7 +455,7 @@
                 <!-- Post-game notes -->
                 <div class="mb-6">
                     <div class="text-sm font-semibold text-gray-700 mb-2">Post-Game Notes</div>
-                    <textarea id="post-game-notes" rows="4"
+                    <textarea id="post-game-notes" autocomplete="off" rows="4"
                         class="w-full border border-gray-200 rounded-lg p-3 text-sm focus:outline-none focus:ring-2 focus:ring-primary-300 resize-none"
                         placeholder="What went well? What to improve? Key moments…"></textarea>
                 </div>
@@ -3108,6 +3108,11 @@ Respond ONLY with valid JSON.`;
                 </div>
             </div>`;
         }
+
+        // Reinitialize an open Wrap-Up restored from the browser back-forward cache.
+        window.addEventListener('pageshow', (event) => {
+            if (event.persisted && isWrapupOpen()) window.location.reload();
+        });
 
         // Cleanup on page unload
         window.addEventListener('beforeunload', () => {
