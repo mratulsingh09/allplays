@@ -548,6 +548,7 @@ const { createOfficialTeamDiscoveryHandler } = require('./official-team-discover
 const { createStatConfigManagementHandlers } = require('./stat-config-management-core.cjs');
 const {
   createDelegatedTeamContextHandler,
+  createListGameDayCandidatesHandler,
   resolveDelegatedAccess
 } = require('./delegated-team-context-core.cjs');
 const { createDiamondScorebookHandlers } = require('./diamond-scorebook-handlers.cjs');
@@ -21355,6 +21356,25 @@ exports.deleteStatConfig = functions.https.onCall(statConfigManagementHandlers.d
 exports.resetTeamStatConfigs = functions.https.onCall(statConfigManagementHandlers.resetTeamStatConfigs);
 
 exports.getDelegatedTeamContext = functions.https.onCall(delegatedTeamContextHandler);
+exports.listGameDayCandidates = functions.https.onCall(createListGameDayCandidatesHandler({
+  withSnapshot: (teamId, read) => firestore.runTransaction(async (transaction) => {
+    const teamRef = firestore.doc(`teams/${teamId}`);
+    return read({
+      loadTeam: async () => (await transaction.get(teamRef)).data(),
+      loadUser: async (uid) => (await transaction.get(firestore.doc(`users/${uid}`))).data(),
+      loadGames: async () => {
+        const games = await transaction.get(teamRef.collection('games').select('type', 'date', 'status', 'liveStatus'));
+        return games.docs.map((doc) => ({ id: doc.id, fields: doc.data() }));
+      },
+      loadRsvps: async (ids, uid) => {
+        const refs = ids.map(id => teamRef.collection('games').doc(id).collection('rsvps').doc(uid));
+        const snapshots = await transaction.getAll(...refs, { fieldMask: ['response', 'status'] });
+        return snapshots.map(snapshot => snapshot.data());
+      }
+    });
+  }, { readOnly: true }),
+  makeError: (code, message) => new functions.https.HttpsError(code, message)
+}));
 
 // No minimum instances: a minimum-bill increase needs `firebase deploy --force`,
 // which the production workflow deliberately refuses for the full fleet.
