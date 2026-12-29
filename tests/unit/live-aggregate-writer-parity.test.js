@@ -2,28 +2,9 @@ import { buildTrackStatsheetApplyPlan } from '../../js/track-statsheet-apply.js'
 import { commitStandardTrackerFinishData } from '../../js/track-finish.js';
 import { it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { runInNewContext } from 'node:vm';
 import { createLiveStatsReplacementBatch, persistLiveAggregateSnapshot } from '../../js/live-aggregate-persistence.js';
-import { getLiveStatsEpoch, liveStatsMetadata, readLiveStatsForWrite, applyLiveAggregateTotals } from '../../js/live-aggregate-stats.js';
-import { splitPlayerStatsByVisibility } from '../../js/stat-leaderboards.js';
-
-function storeFixture(game = { liveResetAt: 1000 }) {
-    const gameRef = { path: 'teams/t/games/g' };
-    const publicRef = { path: `${gameRef.path}/aggregatedStats/p` };
-    const privateRef = { path: `${gameRef.path}/privatePlayerStats/p` };
-    const rows = new Map([[gameRef.path, game]]);
-    const runTransaction = async (_db, callback) => {
-        const writes = [];
-        await callback({
-            get: async ref => { expect(writes).toHaveLength(0); return { data: () => structuredClone(rows.get(ref.path)) }; },
-            set: (ref, data) => writes.push(() => rows.set(ref.path, structuredClone(data))),
-            delete: ref => writes.push(() => rows.delete(ref.path)),
-            update: (ref, data) => writes.push(() => rows.set(ref.path, { ...rows.get(ref.path), ...structuredClone(data) }))
-        });
-        writes.forEach(write => write());
-    };
-    return { gameRef, publicRef, privateRef, rows, runTransaction, db: {} };
-}
+import { readLiveStatsForWrite, applyLiveAggregateTotals } from '../../js/live-aggregate-stats.js';
+import { dbWriter, storeFixture } from '../fixtures/completed-game-writer.js';
 
 it('statsheet replacement establishes a new epoch, rejects old live finish and reopens public/private totals', async () => {
     const f = storeFixture();
@@ -69,17 +50,6 @@ it('does not silently overwrite ambiguous private history during a delayed live 
     expect(f.rows.get(f.privateRef.path).stats.effort).toBe(17);
 });
 
-function dbWriter(name, f) {
-    const source = readFileSync(new URL('../../js/db.js', import.meta.url), 'utf8');
-    const start = source.indexOf(`export async function ${name}(`);
-    const end = source.indexOf('\nexport ', start + 1);
-    expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
-    const body = source.slice(start, end).replace('export ', '');
-    return runInNewContext(`${body}\n${name}`, { ...f, splitPlayerStatsByVisibility,
-        getLiveStatsEpoch, liveStatsMetadata, readLiveStatsForWrite,
-        getGameDocRef: () => f.gameRef, doc: (_db, path, id) => ({ path: `${path}/${id}` }) });
-}
-
 it('post-game edits replace both maps with current epoch and reject an older editor after reset', async () => {
     const f = storeFixture(); const save = dbWriter('setCompletedGamePlayerStats', f);
     const payload = { expectedEpoch: 'time:1000', stats: { pts: 12, effort: 7 },
@@ -93,10 +63,12 @@ it('post-game edits replace both maps with current epoch and reject an older edi
 
 it('legacy private increments preserve private epoch without creating a public secret', async () => {
     const f = storeFixture(); const increment = dbWriter('updatePlayerStats', f);
+    f.rows.set(f.privateRef.path, { stats: { effort: 1, hustle: 8 }, liveStatsVersion: 1, liveStatsEpoch: 'time:1000', source: 'fixture' });
     await increment('t', 'g', 'p', 'effort', 2, 'P', '1', { statTrackerConfig: {
         statDefinitions: [{ id: 'effort', scope: 'player', visibility: 'private' }] } });
     expect(f.rows.has(f.publicRef.path)).toBe(false);
-    expect(f.rows.get(f.privateRef.path)).toMatchObject({ stats: { effort: 2 }, liveStatsEpoch: 'time:1000' });
+    expect(f.rows.get(f.privateRef.path)).toMatchObject({ stats: { effort: 3, hustle: 8 }, liveStatsVersion: 1, liveStatsEpoch: 'time:1000', source: 'fixture' });
+    expect(f.committed[0].options.mergeFields).toContain('stats');
 });
 
 
@@ -111,10 +83,108 @@ it('statsheet private columns remain private through standard reopen and finish'
     await batch.commit();
     const game = f.rows.get(f.gameRef.path);
     const reopened = { ...readLiveStatsForWrite(f.rows.get(f.publicRef.path), game), ...readLiveStatsForWrite(f.rows.get(f.privateRef.path), game) };
-    await commitStandardTrackerFinishData({ ...f, doc: (_db, path, id) => ({ path: `${path}/${id}` }), teamId: 't', gameId: 'g', expectedEpoch: 'id:sheet',
+    await commitStandardTrackerFinishData({ ...f, doc: (_db, path, id) => ({ path: `${path}/${id}` }), teamId: 't', gameId: 'g', expectedEpoch: 'id:sheet', currentUserUid: 'coach-1', serverTimestamp: () => 'server timestamp',
         players: [{ id: 'p', name: 'P' }], playerStatsByPlayerId: { p: reopened }, columns: config.columns, statTrackerConfig: config });
     expect(f.rows.get(f.privateRef.path).stats.pts).toBe(12);
     expect(f.rows.get(f.publicRef.path).stats).not.toHaveProperty('pts');
     const standard = readFileSync(new URL('../../track.html', import.meta.url), 'utf8');
     expect(standard).toContain('...readLiveStatsForWrite(row.data(), currentGame)');
+});
+
+const splitConfig = { statDefinitions: [
+    { id: 'effort', scope: 'player', visibility: 'private' }
+] };
+
+it('completed player writes replace exact documents, preserve private zero and delete only the empty split', async () => {
+    const f = storeFixture({});
+    const save = dbWriter('setCompletedGamePlayerStats', f);
+    const payload = { expectedEpoch: '', statTrackerConfig: splitConfig, actorUid: 'synthetic',
+        playerName: 'P', playerNumber: '3', timeMs: '540000', stats: { pts: 14, reb: 6, effort: 9 } };
+    const base = { playerName: 'P', playerNumber: '3', timeMs: 540000, didNotPlay: false, participated: true,
+        participationStatus: 'appeared', participationSource: 'post-game-stat-editor', liveStatsVersion: 1, liveStatsEpoch: '' };
+    const expectSplit = (meta, publicStats, privateStats) => {
+        expect(f.rows.get(f.publicRef.path)).toEqual({ ...meta, stats: publicStats });
+        expect(f.rows.get(f.privateRef.path)).toEqual({ ...meta, stats: privateStats });
+        expect(f.committed.slice(-2).map(({ kind, path }) => [kind, path])).toEqual([
+            ['set', 'teams/t/games/g/aggregatedStats/p'], ['set', 'teams/t/games/g/privatePlayerStats/p']
+        ]);
+    };
+    await save('t', 'g', 'p', payload);
+    expectSplit(base, { pts: 14, reb: 6 }, { effort: 9 });
+    f.rows.get(f.publicRef.path).old = true;
+    f.rows.get(f.privateRef.path).stats.old = 4;
+    f.rows.get(f.privateRef.path).old = true;
+    await save('t', 'g', 'p', { ...payload, didNotPlay: true, stats: { pts: 2, effort: 0 } });
+    expectSplit({ ...base, didNotPlay: true, participated: false, participationStatus: 'did-not-appear',
+        participationSource: '' }, { pts: 2 }, { effort: 0 });
+
+    const other = f.publicRef.path + '2';
+    f.rows.set(other, { stats: { pts: 99 } });
+    for (const prior of [{ stats: { effort: 0 } }, {}, undefined]) {
+        if (prior) f.rows.set(f.privateRef.path, prior);
+        else f.rows.delete(f.privateRef.path);
+        await save('t', 'g', 'p', { ...payload, stats: { pts: 3 } });
+        expect(f.rows.get(f.publicRef.path)).toEqual({ ...base, stats: { pts: 3 } });
+        expect(f.snapshot(f.privateRef).exists()).toBe(false);
+        expect(f.committed.at(-1)).toMatchObject({ kind: 'delete', path: f.privateRef.path });
+        expect(f.rows.get(other)).toEqual({ stats: { pts: 99 } });
+    }
+});
+
+it('completed player retries discard staged writes and reject stale, invalid or failed commits atomically', async () => {
+    const f = storeFixture(), save = dbWriter('setCompletedGamePlayerStats', f);
+    const payload = { expectedEpoch: 'time:1000', statTrackerConfig: splitConfig, stats: { pts: 4, effort: 0 } };
+    f.hooks.retry = () => expect(f.snapshot(f.publicRef).exists()).toBe(false);
+    await save('t', 'g', 'p', payload);
+    expect(f.staged.map(batch => batch.length)).toEqual([2, 2]);
+    expect(f.committed).toEqual(f.staged[1]);
+    const pair = () => [f.snapshot(f.publicRef).data(), f.snapshot(f.privateRef).data()];
+    const saved = pair();
+    const other = f.publicRef.path + '2';
+    f.hooks.retry = () => {
+        expect(pair()).toEqual(saved);
+        f.rows.set(f.gameRef.path, { liveResetAt: 2000 });
+        f.rows.set(other, { stats: { pts: 22 } });
+    };
+    await expect(save('t', 'g', 'p', { ...payload, stats: { pts: 99 } })).rejects.toThrow('reset changed');
+    expect(f.staged.at(-1).map(write => write.kind)).toEqual(['set', 'delete']);
+    const current = { ...payload, expectedEpoch: 'time:2000', stats: { pts: 99, effort: 17 } };
+    f.hooks.beforeCommit = () => { throw new Error('rejected'); };
+    await expect(save('t', 'g', 'p', current)).rejects.toThrow('rejected');
+    expect(f.staged.at(-1).map(write => write.kind)).toEqual(['set', 'set']);
+    for (const expectedEpoch of [undefined, 2000]) {
+        await expect(save('t', 'g', 'p', { ...current, expectedEpoch })).rejects.toThrow('Missing player totals reset epoch');
+    }
+    expect(pair()).toEqual(saved);
+    expect(f.committed).toHaveLength(2);
+    expect(f.rows.get(other)).toEqual({ stats: { pts: 22 } });
+    delete f.hooks.beforeCommit;
+    await save('t', 'g', 'p', current);
+    expect(pair().map(row => row.liveStatsEpoch)).toEqual(['time:2000', 'time:2000']);
+});
+
+it('completed team writes distinguish absence, merge counts and preserve metadata when clearing or rejecting', async () => {
+    const f = storeFixture(), save = dbWriter('setCompletedGameTeamStats', f);
+    const snapshot = () => f.snapshot(f.teamRef);
+    expect(snapshot().exists()).toBe(false);
+    expect(snapshot().data()).toBeUndefined();
+    await save('t', 'g', { stats: { rebounds: 33, turnovers: 8 } });
+    expect(snapshot().data()).toEqual({ stats: { rebounds: 33, turnovers: 8 }, updatedAt: 1 });
+    f.rows.get(f.teamRef.path).source = 'fixture';
+    await save('t', 'g', { stats: { turnovers: 0 } });
+    expect(snapshot().data()).toEqual({ stats: { rebounds: 33, turnovers: 0 }, updatedAt: 2, source: 'fixture' });
+    f.hooks.beforeCommit = () => { throw new Error('rejected'); };
+    const prior = snapshot().data();
+    await expect(save('t', 'g', { stats: { rebounds: 1 } })).rejects.toThrow('rejected');
+    expect(snapshot().data()).toEqual(prior);
+    delete f.hooks.beforeCommit;
+    await save('t', 'g', { stats: {} });
+    expect(snapshot().exists()).toBe(true);
+    expect(snapshot().data()).toEqual({ stats: {}, updatedAt: 3, source: 'fixture' });
+    snapshot().data().stats.turnovers = 9;
+    expect(snapshot().data().stats).toEqual({});
+    delete f.rows.get(f.teamRef.path).stats;
+    await save('t', 'g');
+    expect(snapshot().data()).toEqual({ stats: {}, updatedAt: 4, source: 'fixture' });
+    expect(f.committed.map(({ path }) => path)).toEqual(Array(4).fill('teams/t/games/g/teamStats/team'));
 });

@@ -19,7 +19,7 @@
     <title>Team Details - ALL PLAYS</title>
     <link rel="preconnect" href="https://www.google.com">
     <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
-    <link rel="modulepreload" href="./js/firebase.js?v=4433197">
+    <link rel="modulepreload" href="./js/firebase.js?v=4433199">
     <link rel="modulepreload" href="./js/vendor/firebase-auth.js">
     <link rel="modulepreload" href="./js/vendor/firebase-firestore.js">
     <link rel="stylesheet" href="css/tailwind.generated.css?v=1">
@@ -31,7 +31,7 @@
 <body class="bg-white text-gray-900 antialiased">
     <!-- Start App Check while the page modules load: reads wait on its first token.
          Keep this inside body. reCAPTCHA setup fails when document.body is missing. -->
-    <script type="module" async src="./js/firebase.js?v=4433197"></script>
+    <script type="module" async src="./js/firebase.js?v=4433199"></script>
     <div id="header-container"></div>
 
     <main>
@@ -146,6 +146,7 @@
                                     <button id="schedule-filter-availability" class="px-2.5 py-1 text-xs font-semibold rounded-full border border-gray-200 bg-white text-gray-600 hover:bg-gray-100">Availability</button>
                                     <button id="schedule-filter-recent-results" class="px-2.5 py-1 text-xs font-semibold rounded-full border border-gray-200 bg-white text-gray-600 hover:bg-gray-100">Recent Results</button>
                                     <button id="schedule-filter-past-events" class="px-2.5 py-1 text-xs font-semibold rounded-full border border-gray-200 bg-white text-gray-600 hover:bg-gray-100">Past Events</button>
+                                    <button type="button" id="schedule-filter-cancelled" class="px-2.5 py-1 text-xs font-semibold rounded-full border border-gray-200 bg-white text-gray-600 hover:bg-gray-100">Cancelled</button>
                                 </div>
                             </div>
                             <div id="schedule-calendar-nav" class="hidden px-6 py-3 border-b border-gray-100 bg-white flex items-center justify-center gap-4">
@@ -342,35 +343,36 @@
 
     <script type="module">
         import { boundedMap } from './js/bounded-map.js?v=1';
-        import * as teamDatabase from './js/db.js?v=4433223';
+        import * as teamDatabase from './js/db.js?v=4433238';
         const { getTeam, getPlayers, getGames, getPublicTeamCalendarEvents, getConfigs, getTrackedCalendarEventUids, getUnreadChatCounts, getUserProfile, getAllUsers, saveTeamAvailabilityPreferences, grantScorekeeperAccess, revokeScorekeeperAccess, grantStreamScoreAccess, revokeStreamScoreAccess, getRsvps, getMyRsvps, getRsvpSummaries, submitRsvp, getMyRsvp, getLocalAttractionSponsors, getAdSpaceSponsors, postChatMessage, getPublicTrackingItems, getPlayerTrackingStatuses } = teamDatabase;
         import { normalizeExternalWebsiteUrl, selectRotatingSponsor } from './js/local-attractions.js?v=2';
-        import { renderHeader, renderFooter, getUrlParams, formatDate, formatShortDate, formatTime, fetchAndParseCalendar, extractOpponent, isPracticeEvent, isTrackedCalendarEvent, expandRecurrence, escapeHtml, shareOrCopy } from './js/utils.js?v=443399';
+        import { renderHeader, renderFooter, getUrlParams, formatDate, formatShortDate, formatTime, fetchAndParseCalendar, extractOpponent, isPracticeEvent, isTrackedCalendarEvent, expandRecurrence, escapeHtml, shareOrCopy } from './js/utils.js?v=443413';
         import { buildGameReportShareUrl, buildGameWatchShareUrl } from './js/game-share-links.js?v=2';
         import { fetchLeagueStandings } from './js/league-standings.js?v=1';
         import { computeNativeStandings } from './js/native-standings.js?v=1';
         import { computeTournamentPoolStandings } from './js/tournament-standings.js?v=4';
         import { aggregateSeasonStatsByPlayerId, buildPlayerLeaderboardSnapshot, selectAnalyticsConfig } from './js/stat-leaderboards.js?v=4';
         import { calculateSeasonRecord, listSeasonLabels } from './js/season-record.js';
-        import { checkAuth } from './js/auth.js?v=4433228';
-        import { collection, getDocs, orderBy, query, where } from "./js/firebase.js?v=4433197";
-        import { db, functions, httpsCallable } from './js/firebase.js?v=4433197';
-        import { renderTeamAdminBanner, getTeamAccessInfo } from './js/team-admin-banner.js?v=443374';
+        import { checkAuth } from './js/auth.js?v=4433242';
+        import { collection, getDocs, orderBy, query, where } from "./js/firebase.js?v=4433199";
+        import { db, functions, httpsCallable } from './js/firebase.js?v=4433199';
+        import { renderTeamAdminBanner, getTeamAccessInfo } from './js/team-admin-banner.js?v=443388';
         import { getVisibleRosterFieldValues } from './js/roster-field-privacy.js';
         import { buildAvailabilityNoteRows, formatAvailabilityCutoff, isAvailabilityLocked, normalizeAvailabilityPreferences } from './js/availability-preferences.js?v=1';
         import { buildAvailabilityReminderRecipients, buildRsvpReminderMessage } from './js/schedule-notifications.js?v=7';
-        import { readTeamPremiumEntitlement, renderPremiumGateState } from './js/premium-entitlements.js?v=10';
-        import { renderTeamPassCard } from './js/team-pass.js?v=44351';
+        import { readTeamPremiumEntitlement, renderPremiumGateState } from './js/premium-entitlements.js?v=12';
+        import { renderTeamPassCard } from './js/team-pass.js?v=44353';
         import { getVisiblePlayerTrackingSummary } from './js/player-tracking-summary.js?v=1';
-        import { renderTeamStaffPermissionsSection } from './js/team-staff-permissions.js?v=443372';
+        import { renderTeamStaffPermissionsSection } from './js/team-staff-permissions.js?v=443386';
         import { getDefaultSchedulePrintOptions, printSchedule, promptSchedulePrintOptions } from './js/schedule-print.js?v=2';
         import { getGameReplayLifecycle } from './js/game-replay-video.js?v=3';
+        import { mapLink } from './js/schedule-map.js';
         import { hasReplayVideoEvidence } from './js/schedule-watch-cta.js?v=4';
         import { aggregateCoverageAwareSeasonStats, aggregateCoverageAwareTeamStats, getActivationPinnedDiamondStatCatalog, getCoverageAwareStatValue, getDiamondPublicPlayerStatsCollectionPath, hasMixedActivationPinnedDiamondStatIds, isDiamondV2Game, prepareDiamondStatDocumentForSeason, resolveDiamondManagerStatDocuments, resolveDiamondManagerTeamStatDocument, resolveDiamondPublicStatDocuments, resolveDiamondPublicTeamStatDocument, resolveDiamondStatConfigsForGames } from './js/diamond-stat-presentation.js?v=7';
         import { buildDiamondReportPlayers, loadCompleteDiamondManagerStats } from './js/diamond-manager-stats.js?v=5';
         import { buildDiamondStatsCsv, downloadDiamondStatsCsv, getDiamondStatsExportFilename } from './js/diamond-stat-export.js?v=7';
         import { isPlayingTimeExcluded } from './js/playing-time-visibility.js?v=1';
-        import { renderAvatarMarkup, renderTeamPerformanceGraphs } from './js/public-page-ux.js?v=9';
+        import { renderAvatarMarkup, renderTeamPerformanceGraphs } from './js/public-page-ux.js?v=25';
         import { prependTeamBanner } from './js/team-banner.js?v=1';
 
         renderFooter(document.getElementById('footer-container'));
@@ -413,6 +415,7 @@
         let adSpaceSponsors = [];
         let scheduleViewFilter = 'recent-and-upcoming';
         let scheduleViewMode = 'list';
+        let activeDayModal = null;
         let scheduleCalendarMonth = new Date().getMonth();
         let scheduleCalendarYear = new Date().getFullYear();
         let seasonFilterLabel = String(new Date().getFullYear());
@@ -476,7 +479,8 @@
                 'schedule-filter-upcoming-practices',
                 'schedule-filter-availability',
                 'schedule-filter-recent-results',
-                'schedule-filter-past-events'
+                'schedule-filter-past-events',
+                'schedule-filter-cancelled'
             ].forEach((id) => {
                 const control = document.getElementById(id);
                 if (control) control.disabled = !enabled;
@@ -1541,11 +1545,6 @@
             }
         }
 
-        function mapLink(locationText) {
-            if (!locationText) return null;
-            return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(locationText)}`;
-        }
-
         function streamLinkHtml(team) {
             if (team.twitchChannel) {
                 return `<a class="inline-flex items-center gap-1 text-sm text-purple-600 hover:text-purple-700 font-medium transition" target="_blank" rel="noopener noreferrer" href="https://twitch.tv/${encodeURIComponent(team.twitchChannel)}">
@@ -1994,7 +1993,7 @@
             const cutoff = new Date(now.getTime() - 3 * 60 * 60 * 1000);
             const upcomingEvents = allEvents
                 .filter(event => {
-                    if (event.type === 'db' && event.status === 'completed') return false;
+                    if (isCompletedScheduleGame(event) || (event.type === 'db' && event.status === 'completed')) return false;
                     if (event.isCancelled) return false;
                     if (event.isPractice && !showPractices) return false;
                     return event.date > cutoff;
@@ -2667,10 +2666,11 @@
                 updatePublicGamesFeedButton(team, dbGames);
 
                 const initialDbSchedulePreview = dbGames
-                    .filter((game) => game && !game.isCancelled && !game.deleted && !game.isDeleted && game.date)
+                    .filter((game) => game && !isDbScheduleCancelled(game) && !game.deleted && !game.isDeleted && game.date)
                     .map((game) => ({
                         type: 'db',
                         status: String(game.status || '').trim().toLowerCase(),
+                        liveStatus: game.liveStatus,
                         isPractice: game.type === 'practice',
                         isCancelled: false,
                         date: game.date?.toDate ? game.date.toDate() : new Date(game.date),
@@ -2687,7 +2687,7 @@
                     <div class="bg-white rounded-2xl ap-card-shadow hover:shadow-lg transition p-5 border border-gray-200/90">
                         <div class="flex items-center justify-between mb-3">
                             <div class="flex flex-col gap-1">
-                                <h3 id="season-record-title" class="text-xs font-bold text-gray-500 uppercase tracking-wider">Season Record (${seasonFilterLabel})</h3>
+                                <h3 id="season-record-title" class="text-xs font-bold text-gray-500 uppercase tracking-wider">Season Record (${escapeHtml(seasonFilterLabel)})</h3>
                                 <select id="season-record-filter" class="text-xs border border-gray-200 rounded-lg px-2 py-0.5 text-gray-700 bg-gray-50">
                                     ${seasonLabels.map((label) => `<option value="${escapeHtml(label)}" ${label === seasonFilterLabel ? 'selected' : ''}>${escapeHtml(label)}</option>`).join('')}
                                 </select>
@@ -2786,7 +2786,7 @@
                         if (!isCurrentLoad() || !body.isConnected) return;
                         try {
                             const [{ teamScorePreviews }, { renderVideoCards }, { inferSeasonLabelFromGame }] = await Promise.all([
-                                import('./js/player-replay.js?v=10'), import('./js/video-gallery.js?v=6'),
+                                import('./js/player-replay.js?v=29'), import('./js/video-gallery.js?v=25'),
                                 import('./js/season-record.js')
                             ]);
                             await ensureInitialConfigLoaded();
@@ -2927,6 +2927,15 @@
                         return 'T';
                     });
 
+                    // Match the scoring units used by app Insights.
+                    const scoringSport = String(team.sport || '').trim().toLowerCase();
+                    let scoringUnit = 'Point';
+                    if (['soccer', 'hockey', 'lacrosse', 'field hockey', 'water polo'].includes(scoringSport)) {
+                        scoringUnit = 'Goal';
+                    } else if (['baseball', 'softball', 'cricket'].includes(scoringSport)) {
+                        scoringUnit = 'Run';
+                    }
+
                     // Calculate scoring stats
                     let totalGoalsFor = 0;
                     let totalGoalsAgainst = 0;
@@ -2990,7 +2999,7 @@
                                 <div class="space-y-4">
                                     <div>
                                         <div class="flex justify-between items-center mb-2">
-                                            <span class="text-sm font-semibold text-gray-700">Goals Per Game</span>
+                                            <span class="text-sm font-semibold text-gray-700">${scoringUnit}s Per Game</span>
                                             <span class="text-lg font-bold text-green-600">${avgGoalsFor}</span>
                                         </div>
                                         <div class="w-full bg-gray-200 rounded-full h-3">
@@ -3000,7 +3009,7 @@
                                     </div>
                                     <div>
                                         <div class="flex justify-between items-center mb-2">
-                                            <span class="text-sm font-semibold text-gray-700">Goals Conceded</span>
+                                            <span class="text-sm font-semibold text-gray-700">${scoringUnit}s Conceded</span>
                                             <span class="text-lg font-bold text-red-600">${avgGoalsAgainst}</span>
                                         </div>
                                         <div class="w-full bg-gray-200 rounded-full h-3">
@@ -3010,7 +3019,7 @@
                                     </div>
                                     <div class="pt-4 border-t border-gray-200">
                                         <div class="flex justify-between items-center">
-                                            <span class="text-sm font-semibold text-gray-700">Goal Differential</span>
+                                            <span class="text-sm font-semibold text-gray-700">${scoringUnit} Differential</span>
                                             <span class="text-xl font-bold ${goalDifferential >= 0 ? 'text-green-600' : 'text-red-600'}">
                                                 ${goalDifferential >= 0 ? '+' : ''}${goalDifferential}
                                             </span>
@@ -3192,6 +3201,16 @@
             };
         }
 
+        function isDbScheduleCancelled(game) {
+            const isCancelledStatus = (value) => {
+                const status = String(value || '').trim().toLowerCase();
+                return status === 'cancelled' || status === 'canceled';
+            };
+            return game.isCancelled === true
+                || isCancelledStatus(game.status)
+                || isCancelledStatus(game.liveStatus);
+        }
+
         async function getAllEvents(team, dbGames) {
             const context = arguments[2] || Object.freeze({
                 teamId: currentTeamId,
@@ -3322,13 +3341,9 @@
                 const isPractice = game.type === 'practice';
                 const status = String(game.status || '').trim().toLowerCase();
                 const liveStatus = String(game.liveStatus || '').trim().toLowerCase();
-                const isCancelled = game.isCancelled === true
+                const isCancelled = isDbScheduleCancelled(game)
                     || game.deleted === true
-                    || game.isDeleted === true
-                    || status === 'cancelled'
-                    || status === 'canceled'
-                    || liveStatus === 'cancelled'
-                    || liveStatus === 'canceled';
+                    || game.isDeleted === true;
                 let availabilityNotes = [];
                 let myRsvp = null;
                 if (canSeeTeamNotes) {
@@ -3397,6 +3412,25 @@
             return true;
         }
 
+        function isCompletedScheduleGame(event) {
+            return event.type === 'db' && !event.isPractice && !isDbScheduleCancelled(event)
+                && [event.status, event.liveStatus].some(value => {
+                    const status = String(value || '').trim().toLowerCase();
+                    return status === 'completed' || status === 'final';
+                });
+        }
+
+        function getDistinctCompletedScheduleGames(events) {
+            const seen = new Set();
+            return events.filter(isCompletedScheduleGame).sort((a, b) => b.date - a.date).filter(event => {
+                const id = event.id || event.gameId;
+                if (!id) return true;
+                if (seen.has(id)) return false;
+                seen.add(id);
+                return true;
+            });
+        }
+
         function getFilteredScheduleEvents() {
             const now = new Date();
             const cutoff = new Date(now.getTime() - 3 * 60 * 60 * 1000);
@@ -3408,14 +3442,12 @@
 
             let filtered = events;
             if (scheduleViewFilter === 'recent-and-upcoming') {
-                const recentCompleted = events
-                    .filter((event) => event.type === 'db' && !event.isPractice && !event.isCancelled && event.status === 'completed')
-                    .sort((a, b) => b.date - a.date)
-                    .slice(0, 3);
-                const completedIds = new Set(recentCompleted.map((event) => event.id || event.gameId).filter(Boolean));
+                const completed = getDistinctCompletedScheduleGames(events);
+                const recentCompleted = completed.slice(0, 3);
+                const completedIds = new Set(completed.map((event) => event.id || event.gameId).filter(Boolean));
                 const upcoming = events
                     .filter((event) => {
-                        if (event.isCancelled || event.status === 'completed') return false;
+                        if (event.isCancelled || event.status === 'completed' || isCompletedScheduleGame(event)) return false;
                         if (!(event.date >= cutoff)) return false;
                         const eventId = event.id || event.gameId;
                         if (eventId && completedIds.has(eventId)) return false;
@@ -3425,14 +3457,10 @@
                 return [...recentCompleted, ...upcoming];
             }
             if (scheduleViewFilter === 'recent-results') {
-                filtered = events
-                    .filter((event) => event.type === 'db' && !event.isPractice && event.status === 'completed')
-                    .sort((a, b) => b.date - a.date)
-                    .slice(0, 5);
-                return filtered;
+                return getDistinctCompletedScheduleGames(events).slice(0, 5);
             }
             if (scheduleViewFilter === 'upcoming-games') {
-                filtered = events.filter((event) => !event.isPractice && event.date >= cutoff && !event.isCancelled);
+                filtered = events.filter((event) => !event.isPractice && event.date >= cutoff && !event.isCancelled && !isCompletedScheduleGame(event));
                 return filtered.sort((a, b) => a.date - b.date);
             }
             if (scheduleViewFilter === 'upcoming-practices') {
@@ -3440,16 +3468,20 @@
                 return filtered.sort((a, b) => a.date - b.date);
             }
             if (scheduleViewFilter === 'all-upcoming') {
-                filtered = events.filter((event) => event.date >= cutoff && !event.isCancelled && event.status !== 'completed');
+                filtered = events.filter((event) => event.date >= cutoff && !event.isCancelled && event.status !== 'completed' && !isCompletedScheduleGame(event));
                 return filtered.sort((a, b) => a.date - b.date);
             }
             if (scheduleViewFilter === 'availability') {
-                filtered = events.filter((event) => event.type === 'db' && event.date >= cutoff && !event.isCancelled);
+                filtered = events.filter((event) => event.type === 'db' && event.date >= cutoff && !event.isCancelled && !isCompletedScheduleGame(event));
                 return filtered.sort((a, b) => a.date - b.date);
             }
             if (scheduleViewFilter === 'past-events') {
-                filtered = events.filter((event) => event.date < cutoff || event.isCancelled);
+                filtered = events.filter((event) => event.date < cutoff || isCompletedScheduleGame(event));
                 return filtered.sort((a, b) => b.date - a.date);
+            }
+
+            if (scheduleViewFilter === 'cancelled') {
+                return events.filter((event) => event.isCancelled).sort((a, b) => b.date - a.date);
             }
 
             return events.sort((a, b) => a.date - b.date);
@@ -3466,6 +3498,10 @@
             const navEl = document.getElementById('schedule-calendar-nav');
 
             if (!scheduleList || !calEl || !navEl) return;
+            if (activeDayModal) {
+                const { year, month, day } = activeDayModal;
+                openScheduleDayModal(year, month, day);
+            }
 
             if (scheduleViewMode === 'calendar') {
                 scheduleList.classList.add('hidden');
@@ -3504,7 +3540,7 @@
                         <svg class="w-16 h-16 text-gray-300 mx-auto mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"></path>
                         </svg>
-                        <p class="text-gray-500">No ${filterLabel} right now.</p>
+                        <p class="text-gray-500">${scheduleViewFilter === 'cancelled' ? 'No cancelled events.' : `No ${filterLabel} right now.`}</p>
                     </div>
                 `;
                 return;
@@ -3512,14 +3548,14 @@
 
             let renderedCompletedHeader = false;
             let renderedUpcomingHeader = false;
-            const totalCompletedCount = (allScheduleEvents || []).filter(
-                (ev) => ev.type === 'db' && !ev.isPractice && !ev.isCancelled && ev.status === 'completed'
-            ).length;
+            const totalCompletedCount = scheduleViewFilter === 'recent-and-upcoming'
+                ? getDistinctCompletedScheduleGames(allScheduleEvents || []).length
+                : 0;
 
             scheduleList.innerHTML = events.map((event, index) => {
                 let sectionDivider = '';
                 if (scheduleViewFilter === 'recent-and-upcoming') {
-                    const isCompletedRow = event.type === 'db' && !event.isPractice && event.status === 'completed';
+                    const isCompletedRow = isCompletedScheduleGame(event);
                     if (isCompletedRow && !renderedCompletedHeader) {
                         renderedCompletedHeader = true;
                         sectionDivider = `
@@ -3618,18 +3654,23 @@
             container.innerHTML = html;
         }
 
+        function hasFiniteScheduleScore(event) {
+            return Number.isFinite(event.homeScore) && Number.isFinite(event.awayScore);
+        }
+
         function renderModalEvent(event) {
+            const isCompleted = isCompletedScheduleGame(event);
             return `
                 <div class="border border-gray-200 rounded-xl p-4 mb-3 ${event.isCancelled ? 'opacity-60' : ''}">
                     <div class="flex items-center gap-2 mb-2 flex-wrap">
                         <span class="text-xs font-semibold px-2 py-0.5 rounded-full ${event.isPractice ? 'bg-amber-100 text-amber-800' : 'bg-primary-100 text-primary-800'}">${event.isPractice ? 'Practice' : 'Game'}</span>
-                        ${event.status === 'completed' && !event.isPractice ? '<span class="text-xs font-semibold px-2 py-0.5 rounded-full bg-gray-100 text-gray-700">Final</span>' : ''}
+                        ${isCompleted ? '<span class="text-xs font-semibold px-2 py-0.5 rounded-full bg-gray-100 text-gray-700">Final</span>' : ''}
                         ${event.isCancelled ? '<span class="text-xs font-semibold px-2 py-0.5 rounded-full bg-red-100 text-red-700">Cancelled</span>' : ''}
                     </div>
                     <div class="text-sm text-gray-500">${formatDate(event.date)} • ${formatTime(event.date)}</div>
                     <div class="font-bold text-gray-900 mt-1">${event.isPractice ? escapeHtml(event.opponent || 'Practice') : `vs. ${escapeHtml(event.opponent || 'Opponent')}`}</div>
                     <div class="text-sm text-gray-600 mt-1">${escapeHtml(event.location || 'TBD')}</div>
-                    ${event.status === 'completed' && !event.isPractice && typeof event.homeScore === 'number' && typeof event.awayScore === 'number'
+                    ${isCompleted && hasFiniteScheduleScore(event)
                         ? `<div class="mt-2 text-sm font-semibold text-gray-800">Score: ${event.homeScore} - ${event.awayScore}</div>`
                         : ''}
                 </div>
@@ -3643,6 +3684,7 @@
             const contentEl = document.getElementById('schedule-day-modal-content');
             const modalEl = document.getElementById('schedule-day-modal');
             if (!titleEl || !contentEl || !modalEl) return;
+            activeDayModal = { year, month, day };
 
             const dayStart = new Date(year, month, day, 0, 0, 0);
             const dayEnd = new Date(year, month, day, 23, 59, 59);
@@ -3656,6 +3698,7 @@
         }
 
         function closeScheduleDayModal({ clearContent = false } = {}) {
+            activeDayModal = null;
             document.getElementById('schedule-day-modal')?.classList.add('hidden');
             if (clearContent) {
                 const title = document.getElementById('schedule-day-modal-title');
@@ -3701,17 +3744,19 @@
 
         function setScheduleFilter(next) {
             scheduleViewFilter = next || 'recent-and-upcoming';
-            const ids = ['recent-and-upcoming', 'recent-results', 'upcoming-games', 'upcoming-practices', 'all-upcoming', 'availability', 'past-events'];
+            const ids = ['recent-and-upcoming', 'recent-results', 'upcoming-games', 'upcoming-practices', 'all-upcoming', 'availability', 'past-events', 'cancelled'];
             ids.forEach((id) => {
                 const btn = document.getElementById(`schedule-filter-${id}`);
                 if (!btn) return;
                 const active = id === scheduleViewFilter;
+                btn.setAttribute('aria-pressed', String(active));
                 btn.className = `px-3 py-1 text-xs font-semibold rounded-full border transition ${active ? 'border-primary-600 bg-primary-600 text-white shadow-sm' : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-100'}`;
             });
             renderScheduleFromControls();
         }
 
         function renderCalendarEvent(event) {
+            const locationHref = mapLink(event.location);
             const isPractice = event.isPractice;
             const isCancelled = event.isCancelled;
             const isUpcoming = !isCancelled && event.date > new Date(Date.now() - 3 * 60 * 60 * 1000);
@@ -3739,8 +3784,8 @@
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z"></path>
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z"></path>
                                     </svg>
-                                    ${mapLink(event.location)
-                    ? `<a class="hover:text-primary-600 transition truncate" target="_blank" rel="noopener noreferrer" href="${mapLink(event.location)}">${escapeHtml(event.location)}</a>`
+                                    ${locationHref
+                    ? `<a class="hover:text-primary-600 transition truncate" target="_blank" rel="noopener noreferrer" href="${escapeHtml(locationHref)}">${escapeHtml(event.location)}</a>`
                     : `<span class="truncate">${escapeHtml(event.location)}</span>`
                 }
                                 </div>
@@ -3752,16 +3797,10 @@
         }
 
         function renderDbGame(game) {
+            const locationHref = mapLink(game.location);
             const isPractice = !!game.isPractice;
-            const normalizedStatus = String(game.status || '').trim().toLowerCase();
             const normalizedLiveStatus = String(game.liveStatus || '').trim().toLowerCase();
-            const isCancelled = game.isCancelled === true
-                || game.deleted === true
-                || game.isDeleted === true
-                || normalizedStatus === 'cancelled'
-                || normalizedStatus === 'canceled'
-                || normalizedLiveStatus === 'cancelled'
-                || normalizedLiveStatus === 'canceled';
+            const isCancelled = isDbScheduleCancelled(game) || game.deleted === true || game.isDeleted === true;
             const finalStatuses = new Set(['completed', 'final']);
             // `type` is a local schedule-source discriminator (`db`/`calendar`), not
             // the persisted game document type consumed by the replay lifecycle.
@@ -3772,13 +3811,14 @@
             const hasReplayLifecycle = !isPractice && lifecycle.isCompleted;
             const hasReplayPlayback = hasReplayLifecycle
                 && (finalStatuses.has(normalizedLiveStatus) || hasReplayVideoEvidence(game));
-            const isCompleted = hasReplayLifecycle;
-            const isLive = !isPractice && lifecycle.isActiveLive && !isCancelled;
+            const isCompleted = !isCancelled && isCompletedScheduleGame({ ...game, type: 'db' });
+            const isLive = !isPractice && lifecycle.isActiveLive && !isCancelled && !isCompleted;
             const gameDate = game.date?.toDate ? game.date.toDate() : new Date(game.date);
             const isUpcoming = !isCancelled && !isCompleted && gameDate > new Date();
-            const won = isCompleted && game.homeScore > game.awayScore;
-            const lost = isCompleted && game.homeScore < game.awayScore;
-            const tied = isCompleted && game.homeScore === game.awayScore;
+            const hasFinalScore = isCompleted && hasFiniteScheduleScore(game);
+            const won = hasFinalScore && game.homeScore > game.awayScore;
+            const lost = hasFinalScore && game.homeScore < game.awayScore;
+            const tied = hasFinalScore && game.homeScore === game.awayScore;
             const borderAccentClass = isCancelled
                 ? 'border-gray-400'
                 : (won ? 'border-green-500' : (lost ? 'border-red-500' : (tied ? 'border-yellow-500' : 'border-primary-500')));
@@ -3792,8 +3832,8 @@
                                     ${isCancelled
                     ? '<span class="text-xs bg-red-100 text-red-800 px-2.5 py-0.5 rounded-full font-semibold">Cancelled</span>'
                     : (isCompleted
-                        ? `<span class="text-xs ${won ? 'bg-green-100 text-green-800' : (lost ? 'bg-red-100 text-red-800' : 'bg-yellow-100 text-yellow-800')} px-2.5 py-0.5 rounded-full font-semibold">
-                                            ${won ? 'W' : (lost ? 'L' : 'T')}
+                        ? `<span class="text-xs ${won ? 'bg-green-100 text-green-800' : (lost ? 'bg-red-100 text-red-800' : (tied ? 'bg-yellow-100 text-yellow-800' : 'bg-gray-100 text-gray-600'))} px-2.5 py-0.5 rounded-full font-semibold">
+                                            ${won ? 'W' : (lost ? 'L' : (tied ? 'T' : 'Final'))}
                                           </span>`
                         : (isUpcoming
                             ? `<span class="text-xs bg-primary-100 text-primary-800 px-2.5 py-0.5 rounded-full font-semibold">Upcoming</span>`
@@ -3812,8 +3852,8 @@
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z"></path>
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z"></path>
                                     </svg>
-                                    ${mapLink(game.location)
-                    ? `<a class="hover:text-primary-600 transition truncate" target="_blank" rel="noopener noreferrer" href="${mapLink(game.location)}">${escapeHtml(game.location)}</a>`
+                                    ${locationHref
+                    ? `<a class="hover:text-primary-600 transition truncate" target="_blank" rel="noopener noreferrer" href="${escapeHtml(locationHref)}">${escapeHtml(game.location)}</a>`
                     : `<span class="truncate">${escapeHtml(game.location)}</span>`
                 }
                                 </div>
@@ -3854,7 +3894,7 @@
                                       </div>
                                     </div>
                                 ` : ''}
-                                ${isCompleted
+                                ${hasFinalScore
                     ? `<div class="flex items-center gap-2 text-center">
                                         <div class="bg-gradient-to-br from-gray-50 to-white px-4 py-2 rounded-lg border border-gray-200 shadow-sm">
                                             <div class="text-2xl md:text-3xl font-bold font-mono ${won ? 'text-green-600' : 'text-gray-900'}">${game.homeScore}</div>
@@ -3863,8 +3903,9 @@
                                         <div class="bg-gradient-to-br from-gray-50 to-white px-4 py-2 rounded-lg border border-gray-200 shadow-sm">
                                             <div class="text-2xl md:text-3xl font-bold font-mono ${lost ? 'text-red-600' : 'text-gray-700'}">${game.awayScore}</div>
                                         </div>
-                                      </div>
-                                      <a href="game.html#teamId=${currentTeamId}&gameId=${game.realGameId || game.gameId || game.id}"
+                                      </div>` : ''}
+                                ${hasReplayLifecycle
+                    ? `<a href="game.html#teamId=${currentTeamId}&gameId=${game.realGameId || game.gameId || game.id}"
                                          class="inline-flex items-center gap-1 text-sm text-primary-600 hover:text-primary-700 transition font-medium">
                                         <span>View Report</span>
                                         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -4211,7 +4252,7 @@
             if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) return;
             openScheduleDayModal(year, month, day);
         });
-        ['recent-and-upcoming', 'recent-results', 'upcoming-games', 'upcoming-practices', 'all-upcoming', 'availability', 'past-events'].forEach((id) => {
+        ['recent-and-upcoming', 'recent-results', 'upcoming-games', 'upcoming-practices', 'all-upcoming', 'availability', 'past-events', 'cancelled'].forEach((id) => {
             document.getElementById(`schedule-filter-${id}`)?.addEventListener('click', () => setScheduleFilter(id));
         });
 

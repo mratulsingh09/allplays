@@ -30,8 +30,8 @@ describe('RSVP summary recompute is non-blocking', () => {
 
     it('submitRsvp returns immediately after the write without awaiting the summary', () => {
         const fn = getFunctionSource(dbSource, 'export async function submitRsvp(');
-        expect(fn).toContain('refreshGameRsvpSummaryInBackground(teamId, gameId)');
-        expect(fn.indexOf('await commitFamilyRsvpWrite({')).toBeLessThan(fn.indexOf('refreshGameRsvpSummaryInBackground(teamId, gameId)'));
+        expect(fn).toContain('refreshGameRsvpSummaryInBackground(teamId, gameId, { active })');
+        expect(fn.indexOf('await commitFamilyRsvpWrite({')).toBeLessThan(fn.indexOf('refreshGameRsvpSummaryInBackground(teamId, gameId, { active })'));
         // The blocking pattern (awaiting the summary before returning) is gone.
         expect(fn).not.toContain('await computeRsvpSummary');
         expect(fn).not.toContain('return summary;');
@@ -39,7 +39,7 @@ describe('RSVP summary recompute is non-blocking', () => {
 
     it('submitRsvpForPlayer returns immediately after the write without awaiting the summary', () => {
         const fn = getFunctionSource(dbSource, 'export async function submitRsvpForPlayer(');
-        expect(fn).toContain('refreshGameRsvpSummaryInBackground(teamId, gameId, { freshRoster: true })');
+        expect(fn).toContain('refreshGameRsvpSummaryInBackground(teamId, gameId, { freshRoster: true, active })');
         expect(fn).not.toContain('await computeRsvpSummary');
         expect(fn).not.toContain('return summary;');
     });

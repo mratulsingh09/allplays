@@ -1,3 +1,4 @@
+import highlightDestinations from '../fixtures/athlete-highlight-destinations.json';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import {
@@ -39,7 +40,7 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('stored image URL rules en
             projectId: `allplays-stored-xss-media-${Date.now()}`,
             firestore: { rules }
         });
-    }, 30000);
+    }, 60000);
 
     beforeEach(async () => {
         await testEnv.clearFirestore();
@@ -302,4 +303,108 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('stored image URL rules en
         }));
         await assertSucceeds(updateDoc(legacyRef, { diagramUrls: [trustedDiagram] }));
     });
+
+    it('enforces safe HTTP/HTTPS clip URLs and bounds on athleteProfiles create and update while preserving public/private reads (#4911)', async () => {
+        const db = testEnv.authenticatedContext('owner-1', {
+            email: 'owner@example.com',
+            email_verified: true
+        }).firestore();
+        const anonDb = testEnv.unauthenticatedContext().firestore();
+
+        const validRef = doc(db, 'athleteProfiles/profile-valid');
+        await assertSucceeds(setDoc(validRef, {
+            parentUserId: 'owner-1',
+            privacy: 'public',
+            clips: []
+        }));
+        await assertSucceeds(updateDoc(validRef, {
+            clips: [
+                { source: 'external', mediaType: 'link', title: 'Hudl Highlight', url: 'https://www.hudl.com/video/123' },
+                { source: 'upload', mediaType: 'video', title: 'Hosted Clip', url: trustedDiagram }
+            ]
+        }));
+        await assertSucceeds(getDoc(doc(anonDb, 'athleteProfiles/profile-valid')));
+
+        const privateRef = doc(db, 'athleteProfiles/profile-private');
+        await assertSucceeds(setDoc(privateRef, {
+            parentUserId: 'owner-1',
+            privacy: 'private'
+        }));
+        await assertFails(getDoc(doc(anonDb, 'athleteProfiles/profile-private')));
+
+        await assertSucceeds(updateDoc(validRef, {
+            clips: Array(10).fill({ source: 'upload', mediaType: 'video', title: 'a'.repeat(160), label: '', url: trustedDiagram })
+        }));
+        for (const invalid of [{ title: 'a'.repeat(161) }, { label: 1 }, { source: 'game' }, { mediaType: 'other' }]) {
+            await assertFails(updateDoc(validRef, { clips: [{ url: trustedDiagram, ...invalid }] }));
+        }
+
+        const unsafeUrls = [
+            'http://invalid..example/path',
+            'https://[2001:::1]/clip',
+            'https://[1:2:3:4:5:6:7:8:9]/clip',
+            'https://[2001:db8::1]:65536/clip',
+            'https://user@[2001:db8::1]/clip',
+            'https://example.com/path\u0085text',
+            'https://example.com:65536/',
+            'https://example.com/' + 'a'.repeat(2048),
+            'javascript:alert(1)',
+            'data:text/html,<script>alert(1)</script>',
+            '//evil.example/clip',
+            'https://user:pass@evil.example/clip',
+            'https://example.com/clip\nnewline',
+            'ftp://example.com/clip.mp4'
+        ];
+        for (const [idx, badUrl] of unsafeUrls.entries()) {
+            await assertFails(setDoc(doc(db, `athleteProfiles/profile-bad-create-${idx}`), {
+                parentUserId: 'owner-1',
+                privacy: 'public',
+                clips: [{ source: 'external', mediaType: 'link', title: 'Bad', url: badUrl }]
+            }));
+            await assertFails(updateDoc(validRef, {
+                clips: [{ source: 'upload', mediaType: 'video', title: 'Bad Update', url: badUrl }]
+            }));
+        }
+
+        await assertFails(updateDoc(validRef, {
+            clips: Array.from({ length: 11 }, (_, i) => ({
+                source: 'external',
+                mediaType: 'link',
+                title: `Clip ${i}`,
+                url: `https://example.com/clip-${i}`
+            }))
+        }));
+    });
+
+    it('round-trips existing athleteProfiles highlights on create and a bio-only update', async () => {
+        const db = testEnv.authenticatedContext('owner-1', {
+            email: 'owner@example.com', email_verified: true
+        }).firestore();
+        const anonDb = testEnv.unauthenticatedContext().firestore();
+        const existingLinks = [
+            'https://media.example.test/watch?id=123',
+            "https://media.example.test/coach's-picks/goal.mp4",
+            'https://video.example.test/highlights/niños.mp4',
+            'https://[2001:db8::1]/clip',
+            'http://[::]:8080/clip',
+            'https://[1:2:3:4:5:6:7:8]/clip',
+            'https://[::ffff:192.0.2.1]/clip'
+        ];
+        const legacy = doc(db, 'athleteProfiles/legacy-links');
+        const clips = existingLinks.map(url => ({ url, source: 'external', mediaType: 'link' }));
+        await assertSucceeds(setDoc(legacy, { parentUserId: 'owner-1', privacy: 'public', clips }));
+        await assertSucceeds(updateDoc(legacy, { bio: { summary: 'Updated bio' } }));
+        await assertSucceeds(updateDoc(legacy, {
+            clips: clips.map(clip => ({ ...clip, url: new URL(clip.url).href }))
+        }));
+        const reloaded = await assertSucceeds(getDoc(doc(anonDb, 'athleteProfiles/legacy-links')));
+        expect(reloaded.data().clips.map(clip => clip.url)).toEqual(existingLinks.map(url => new URL(url).href));
+        const canonicalClips = highlightDestinations.map(({ destination: url }) => ({ url, title: 'a'.repeat(160), label: 'b'.repeat(160) }));
+        const canonical = doc(db, 'athleteProfiles/canonical-links');
+        await assertSucceeds(setDoc(canonical, { parentUserId: 'owner-1', privacy: 'public', clips: canonicalClips }));
+        await assertSucceeds(updateDoc(canonical, { bio: { summary: 'Updated bio' } }));
+        const canonicalReloaded = await assertSucceeds(getDoc(doc(anonDb, 'athleteProfiles/canonical-links')));
+        expect(canonicalReloaded.data().clips).toEqual(canonicalClips);
+        await assertSucceeds(updateDoc(legacy, { clips: Array(10).fill({ url: existingLinks[3] }) }));
+    }, 15000);
 });

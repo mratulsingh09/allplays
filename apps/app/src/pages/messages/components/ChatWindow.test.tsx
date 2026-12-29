@@ -5,7 +5,7 @@ import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { APP_BACK_DISMISS_EVENT } from '../../../lib/nativeBackButton';
-import { findExistingDirectConversationId, getChatThreadHeading, getDirectConversationLookupIds, getReverseDirectConversationId, Sheet, sendLazyAllPlaysChatAnswer } from './ChatWindow';
+import { activeDirectPeer, findExistingDirectConversationId, getChatThreadHeading, getDirectConversationLookupIds, getReverseDirectConversationId, Sheet, sendLazyAllPlaysChatAnswer } from './ChatWindow';
 
 const chatAiServiceMocks = vi.hoisted(() => ({
   sendAllPlaysChatAnswer: vi.fn()
@@ -169,6 +169,17 @@ describe('Chat composer audience lifecycle', () => {
     expect(storedHeading).toEqual(draftHeading);
   });
 
+  it('identifies only the active one-to-one audience, never a fallback or group', () => {
+    const direct = { id: 'dm', type: 'direct' as const, participantIds: ['user:peer', 'me'] };
+    expect(activeDirectPeer('me', 'dm', direct, 'full_team', [])).toBe('peer');
+    expect(activeDirectPeer('me', 'other', direct, 'individuals', ['user:peer'])).toBeUndefined();
+    expect(activeDirectPeer('me', 'dm', { ...direct, type: 'group' }, 'full_team', [])).toBeUndefined();
+    expect(activeDirectPeer('me', 'dm', { ...direct, participantIds: ['other', 'peer'] }, 'full_team', [])).toBeUndefined();
+    expect(activeDirectPeer('me', '', null, 'individuals', ['user:peer'])).toBe('peer');
+    expect(activeDirectPeer('me', '', null, 'full_team', [])).toBeUndefined();
+    expect(activeDirectPeer('me', '', null, 'individuals', ['user:peer', 'user:other'])).toBeUndefined();
+  });
+
   it('reuses a direct conversation that the friend originally started', () => {
     const conversations = [{
       id: 'direct_friend-2__user%3Acurrent-1',
@@ -189,9 +200,12 @@ describe('Chat composer audience lifecycle', () => {
     expect(getReverseDirectConversationId('current-1', 'user:friend-2'))
       .toBe('direct_friend-2__user%3Acurrent-1');
     expect(getDirectConversationLookupIds('current-1', 'user:friend-2')).toEqual([
+      'direct_current-1__friend-2',
       'direct_current-1__user%3Afriend-2',
       'direct_friend-2__user%3Acurrent-1'
     ]);
+    expect(getDirectConversationLookupIds('friend-2', 'user:current-1')[0])
+      .toBe('direct_current-1__friend-2');
     expect(findExistingDirectConversationId(conversations, 'current-1', 'user:missing-4')).toBe('');
   });
 

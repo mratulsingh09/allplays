@@ -615,20 +615,20 @@
     <div id="footer-container"></div>
 
     <script type="module">
-        import { createTeam, updateTeam, getTeam, getUserProfile, getUserTeamsWithAccess, getPlayers, getPlayerPrivateProfile, copySelectedPlayersForTeamRollover, uploadTeamPhoto, deleteLegacyImageUpload, addConfig, getUnreadChatCount, inviteAdmin, addTeamAdminEmail, getTeamAccessCodes, getConfigs, getGames, updateGame, getRegistrationSources, syncRegistrationProvider } from './js/db.js?v=4433223';
+        import { createTeam, updateTeam, getTeam, getUserProfile, getUserTeamsWithAccess, getPlayers, getPlayerPrivateProfile, copySelectedPlayersForTeamRollover, uploadTeamPhoto, deleteLegacyImageUpload, addConfig, getUnreadChatCount, inviteAdmin, addTeamAdminEmail, getTeamAccessCodes, getConfigs, getGames, updateGame, getRegistrationSources, syncRegistrationProvider } from './js/db.js?v=4433238';
         import { validateProfilePhotoFile } from './js/profile-photo-paths.js?v=3';
         import { getDefaultDiamondStatConfigForSport, getDefaultStatConfigForSport } from './js/stat-config-presets.js?v=4';
         import { buildTeamSportConfigMigrationPlan } from './js/team-stat-config-migration.js?v=4';
-        import { renderHeader, renderFooter, getUrlParams, escapeHtml } from './js/utils.js?v=443399';
-        import { checkAuth, sendInviteEmail } from './js/auth.js?v=4433228';
-        import { renderTeamAdminBanner } from './js/team-admin-banner.js?v=443374';
+        import { renderHeader, renderFooter, getUrlParams, escapeHtml } from './js/utils.js?v=443413';
+        import { checkAuth, sendInviteEmail } from './js/auth.js?v=4433242';
+        import { renderTeamAdminBanner } from './js/team-admin-banner.js?v=443388';
         import { normalizeYouTubeEmbedUrl } from './js/live-stream-utils.js?v=2';
         import { hasFullTeamAccess, normalizeAdminEmailList, normalizeStreamVolunteerEmailList, normalizeTeamPermissions } from './js/team-access.js?v=44339';
         import { processPendingAdminInvites, buildAdminInviteFollowUp, inviteExistingTeamAdmin, loadPendingAdminInviteEmails, loadPendingAdminInvites, resendPendingAdminInvite } from './js/edit-team-admin-invites.js?v=7';
         import { buildRolloverAccessPreview, buildStaffAdminRolloverUpdate } from './js/rollover-access.js?v=1';
         import { buildRosterRolloverPreviewRows } from './js/roster-rollover-preview.js?v=1';
         import { buildAppJoinUrl } from './js/join-code.js?v=3';
-        import { configureDiamondTeamForSport } from './js/diamond-scorebook-client.js?v=6';
+        import { configureDiamondTeamForSport } from './js/diamond-scorebook-client.js?v=8';
         import { listDiamondRulesProfilesForSport } from './js/diamond-rules-profiles.js?v=2';
         import { isDiamondScorebookUiEnabled } from './js/launch-features.js?v=3';
 
@@ -847,6 +847,21 @@
                 throw new Error('Clipboard unavailable');
             }
             return true;
+        }
+
+        // Same-origin freshness signal only; the app still discovers teams from Firestore.
+        function retireCreatorAppCaches(ownerId) {
+            if (!ownerId) return;
+            let storage;
+            try { storage = window.localStorage; } catch { return; }
+            for (const prefix of ['parent-schedule-scope', 'teams-summary-bootstrap', 'app-schedule-summary', 'home-secondary']) {
+                try {
+                    storage.removeItem('allplays:appDataCache:' + encodeURIComponent(prefix + ':' + ownerId));
+                } catch { /* Best effort; the revision still fences stale entries. */ }
+            }
+            try {
+                storage.setItem('allplays:team-create-revision:' + encodeURIComponent(ownerId), crypto.randomUUID());
+            } catch { /* Cache storage never decides whether the save succeeded. */ }
         }
 
         function updateTeamIdPanel(teamId) {
@@ -2477,6 +2492,7 @@
                 } else {
                     const newTeamId = await createTeam(teamData);
                     currentTeamId = newTeamId;
+                    retireCreatorAppCaches(teamData.ownerId);
                     updateTeamIdPanel(newTeamId);
                     console.log('Created team with ID:', newTeamId);
                     console.log('Team sport:', teamData.sport);

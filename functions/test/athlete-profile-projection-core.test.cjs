@@ -1,6 +1,8 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { buildDeletionAuditId } = require('../account-deletion-core.cjs');
+const { buildDiamondPrivateNoteAuthDeleteBarrierId } = require('../diamond-private-note-core.cjs');
 const test = require('node:test');
 const {
   ATHLETE_PROFILE_PROJECTION_BOUNDARY_CONTROL_PATH,
@@ -36,7 +38,7 @@ function clone(value) {
   return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, clone(entry)]));
 }
 
-function makeFirestore(seed = {}) {
+function makeFirestore(seed = {}, hooks = {}) {
   const state = new Map(Object.entries(seed).map(([path, value]) => [path, clone(value)]));
   const isDelete = (value) => value?.__op === 'delete';
 
@@ -69,14 +71,20 @@ function makeFirestore(seed = {}) {
     async runTransaction(operation) {
       const writes = [];
       const transaction = {
-        get: (ref) => ref.get(),
+        get: (ref) => hooks.read ? hooks.read(ref) : ref.get(),
         set(ref, value, options) {
           writes.push(() => applyWrite(ref.path, value, options || {}));
         }
       };
       const result = await operation(transaction);
+      if (hooks.beforeCommit?.(state, writes.length)) return this.runTransaction(operation);
       writes.forEach((write) => write());
+      hooks.committedWrites = (hooks.committedWrites || 0) + writes.length;
       return result;
+    },
+    reset(path, value) {
+      if (value === undefined) state.delete(path);
+      else state.set(path, value);
     },
     snapshot(path) {
       return clone(state.get(path));
@@ -169,7 +177,7 @@ function mutationReceiptFor(request) {
   return getAthleteProfileProjectionMutationRecord(request);
 }
 
-function makeHandler({ seed = {}, authUsers = {}, assertSensitiveWrite = async () => {} } = {}) {
+function makeHandler({ seed = {}, authUsers = {}, hooks, assertSensitiveWrite = async () => {} } = {}) {
   const firestore = makeFirestore({
     [REPLAY_ARCHIVE_MIGRATION_CONTROL_PATH]: readyMigrationControl(),
     [ATHLETE_PROFILE_PROJECTION_BOUNDARY_CONTROL_PATH]: readyProfileBoundary(),
@@ -178,7 +186,7 @@ function makeHandler({ seed = {}, authUsers = {}, assertSensitiveWrite = async (
       mediaUploadReservation: true
     },
     ...seed
-  });
+  }, hooks);
   const auth = {
     async getUser(uid) {
       if (Object.prototype.hasOwnProperty.call(authUsers, uid)) {
@@ -625,4 +633,135 @@ test('a misbound mutation receipt fails closed instead of authorizing reconcilia
     code: 'failed-precondition',
     message: 'The athlete profile mutation receipt is unavailable for safe reconciliation.'
   });
+});
+
+test('profile writer validates manual clips before persisting or reserving identities', async () => {
+  const { handler, firestore } = makeHandler();
+  const clip = { source: 'upload', mediaType: 'video', url: 'https://media.example.test/play.mp4' };
+  for (const clips of [
+    [{ ...clip, url: 'javascript:alert(1)' }],
+    [{ ...clip, url: 'https://user@media.example.test/play' }],
+    [{ ...clip, url: 'https:/media.example.test/play' }],
+    [{ ...clip, url: 'https://media.example.test/play\n' }],
+    [{ ...clip, url: 'https://media.example.test/' + 'a'.repeat(2048) }],
+    [{ ...clip, title: 'a'.repeat(161) }],
+    [{ ...clip, source: 'game' }],
+    [{ ...clip, mediaType: 'other' }],
+    Array(11).fill(clip)
+  ]) {
+    await assert.rejects(handler(requestFor(baseProfile({ clips })), context()), { code: 'invalid-argument' });
+  }
+  assert.equal(firestore.snapshot('athleteProfiles/profile-1').clips, undefined);
+  await handler(requestFor(baseProfile({ clips: Array(10).fill(clip) })), context());
+  assert.equal(firestore.snapshot('athleteProfiles/profile-1').clips.length, 10);
+});
+
+test('profile writer preserves existing valid link destinations on a bio edit', async () => {
+  const links = [
+    'https://media.example.test/watch?id=123',
+    "https://media.example.test/coach's-picks/goal.mp4",
+    'https://video.example.test/highlights/niños.mp4',
+    'https://[2001:db8::1]/clip'
+  ];
+  const highlightDestinations = require('../../tests/fixtures/athlete-highlight-destinations.json');
+  const clips = links.map(url => ({ url, source: 'external', mediaType: 'link' }));
+  const canonicalClips = highlightDestinations.map(({ destination: url }) => ({ url, source: 'external', mediaType: 'link' }));
+  const { handler, firestore } = makeHandler();
+  await handler(requestFor(baseProfile({ clips, bio: { summary: 'Updated bio' } })), context());
+  const stored = firestore.snapshot('athleteProfiles/profile-1');
+  assert.deepEqual(stored.clips, clips);
+  assert.equal(stored.bio.summary, 'Updated bio');
+  await handler(requestFor(baseProfile({ clips: canonicalClips, bio: { summary: 'Second bio' } }), {
+    mutationId: '22222222-2222-4222-8222-222222222222'
+  }), context());
+  assert.deepEqual(firestore.snapshot('athleteProfiles/profile-1').clips, canonicalClips);
+});
+
+test('generated clips allow replay-only entries but reject invalid media in matching summaries', () => {
+  const input = (url) => {
+    const gameClips = [{ id: 'generated', url }];
+    return requestFor(baseProfile({ gameClips, seasons: [{ ...baseProfile().seasons[0], gameClips }] }));
+  };
+  assert.doesNotThrow(() => normalizeAthleteProfileProjectionInput(input('')));
+  assert.throws(() => normalizeAthleteProfileProjectionInput(input('data:text/html,invalid')), { code: 'invalid-argument' });
+});
+
+test('saved visibility is not reopened by the upload marker; malformed and false reservations fail closed', async () => {
+  for (const [existing, privacy] of [
+    [{ athlete: {}, privacy: 'public' }, 'private'],
+    [{ athlete: {}, privacy: 'private' }, 'public'],
+    [{ athlete: {} }, 'public'],
+    ...[null, '', ' public ', false].map((privacy) => [{ athlete: {}, privacy }, 'public']),
+    [{ clips: [] }, 'public'],
+    [{ privacy: 'public' }, 'public']
+  ]) {
+    const path = 'athleteProfiles/profile-1';
+    const stored = { parentUserId: 'parent-1', mediaUploadReservation: true, ...existing };
+    const { handler, firestore } = makeHandler({ seed: { [path]: stored } });
+    const request = requestFor(baseProfile({ privacy }));
+    await assert.rejects(handler(request, context()), { code: 'failed-precondition' });
+    assert.deepEqual(firestore.snapshot(path), stored);
+    assert.equal(firestore.snapshot(mutationReceiptFor(request).path), undefined);
+  }
+});
+
+test('projection finalizes real reservations and rechecks privacy and deletion even on exact replay', async () => {
+  const path = 'athleteProfiles/profile-1';
+  const operation = 'athleteProfilePrivacyOperations/profile-1';
+  const deletion = 'accountDeletionRequests/parent-1';
+  for (const ready of [false, true]) for (const transactional of [false, true]) {
+    for (const privacy of ['public', 'private']) {
+      const hooks = {};
+      const { handler, firestore } = makeHandler({ hooks, seed: {
+        ...(!ready && { [REPLAY_ARCHIVE_MIGRATION_CONTROL_PATH]: undefined,
+          [ATHLETE_PROFILE_PROJECTION_BOUNDARY_CONTROL_PATH]: undefined }),
+        [path]: { parentUserId: 'parent-1', mediaUploadReservation: true, updatedAt: 1,
+          ...(transactional && { privacy: 'private', createdAt: 1 }) }
+      } });
+      const first = requestFor(baseProfile({ privacy }));
+      const edit = requestFor(baseProfile({ privacy, athlete: { name: 'Sample', headline: 'Edit' } }),
+        { mutationId: 'second' });
+      const fresh = { ...edit, mutationId: 'third' };
+      const headers = new Map();
+      await handler(first, { ...context(), rawRequest: { res: { set: headers.set.bind(headers) } } });
+      assert.match(headers.get('Cache-Control'), /private, no-store/);
+      const createdAt = firestore.snapshot(path).createdAt;
+      const edited = await handler(edit, context());
+      const saved = firestore.snapshot(path);
+      assert.equal(saved.privacy, privacy);
+      assert.equal(saved.mediaUploadReservation, undefined);
+      assert.deepEqual(saved.createdAt, createdAt);
+      assert.equal(hooks.committedWrites, ready ? 8 : 4);
+      assert.deepEqual(await handler(edit, context()), edited);
+      await assert.rejects(handler(first, context()), { code: 'failed-precondition' });
+      for (const [marker, value] of [
+        [path, { ...saved, mediaHold: false }], [path, { ...saved, mediaHold: null }],
+        [operation, {}], [operation, { expiresAt: 0 }],
+        ...['queued', 'processing', 'failed'].map((status) => [deletion, { status }]),
+        ['accountDiamondPrivateNoteAuthDeleteBarriers/' + buildDiamondPrivateNoteAuthDeleteBarrierId('parent-1'), {}],
+        ['accountDeletionAudit/' + buildDeletionAuditId('parent-1'), {}]
+      ]) {
+        for (const request of [edit, fresh]) {
+          hooks.beforeCommit = (state) => {
+            delete hooks.beforeCommit;
+            state.set(marker, value);
+            return true;
+          };
+          await assert.rejects(handler(request, context()), {
+            code: 'failed-precondition', message: 'Reload the saved profile and try again.'
+          });
+          await assert.rejects(handler(request, context('other-parent')), { code: 'permission-denied' });
+          firestore.reset(marker, marker === path ? saved : undefined);
+        }
+      }
+      assert.deepEqual(firestore.snapshot(path), saved);
+      assert.equal(hooks.committedWrites, ready ? 8 : 4);
+      for (const failure of [() => ({}), () => { throw Object.assign(new Error('hidden'), { code: 'failed-precondition' }); }]) {
+        hooks.read = (ref) => ref.path === deletion ? failure() : ref.get();
+        await assert.rejects(handler(edit, context()), {
+          code: 'unavailable', message: 'Athlete profile save failed. Try again.'
+        });
+      }
+    }
+  }
 });

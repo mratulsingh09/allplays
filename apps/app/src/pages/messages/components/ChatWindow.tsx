@@ -1,5 +1,5 @@
 import { ChangeEvent, FormEvent, Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   Archive,
   BellOff,
@@ -171,16 +171,16 @@ const allTargetOptions: Array<{ value: ChatTargetType; label: string; descriptio
 const STAFF_CONVERSATION_PLACEHOLDER_ID = '__staff_conversation__';
 const CANONICAL_STAFF_CONVERSATION_ID = 'group_role%3Astaff';
 
-function isStaffOnlyConversation(conversation?: ChatConversation | null) {
-  return conversation?.id === CANONICAL_STAFF_CONVERSATION_ID && isStaffConversation(conversation);
+const STAFF_ACCESS_ERROR = "We couldn't open this conversation. Your team access may have changed.";
+
+function isStaffEntry(id: string) {
+  return normalizeConversationId(id) === CANONICAL_STAFF_CONVERSATION_ID || id === STAFF_CONVERSATION_PLACEHOLDER_ID;
 }
 
 function getStaffConversationErrorMessage(error: unknown) {
-  const safeMessage = getChatMessagesErrorMessage(error);
-  const rawMessage = error instanceof Error ? error.message.trim() : '';
-  return rawMessage && safeMessage === rawMessage
-    ? 'Unable to open staff chat. Please try again.'
-    : safeMessage;
+  return getChatMessagesErrorMessage(error) === STAFF_ACCESS_ERROR
+    ? STAFF_ACCESS_ERROR
+    : 'Unable to open staff chat. Please try again.';
 }
 
 export async function sendLazyAllPlaysChatAnswer(input: Parameters<typeof sendAllPlaysChatAnswer>[0]) {
@@ -279,6 +279,26 @@ function getUserParticipantId(participantId: unknown) {
   return normalizedId.includes(':') ? '' : normalizedId;
 }
 
+// Identify the effective audience, not a requested compose URL or fallback heading.
+export function activeDirectPeer(
+  viewer: string,
+  conversationId: string,
+  conversation: ChatConversation | null,
+  target: ChatTargetType,
+  recipients: string[]
+) {
+  if (!viewer) return undefined;
+  if (isDefaultTeamConversation(conversationId)) {
+    if (target !== 'individuals' || recipients.length !== 1) return undefined;
+    const peer = getUserParticipantId(recipients[0]);
+    return peer && peer !== viewer ? peer : undefined;
+  }
+  if (conversation?.id !== conversationId || conversation.type !== 'direct') return undefined;
+  const ids = (conversation.participantIds || []).map(getUserParticipantId);
+  if (ids.length !== 2 || !ids.includes(viewer)) return undefined;
+  return ids.find((id) => id && id !== viewer);
+}
+
 export function getChatThreadHeading({
   conversation,
   currentUserId,
@@ -349,6 +369,7 @@ export function getDirectConversationLookupIds(currentUserId: string, recipientI
   const recipientParticipantId = getUserParticipantId(recipientId);
   if (!currentParticipantId || !recipientParticipantId || currentParticipantId === recipientParticipantId) return [];
   return [
+    [currentParticipantId, recipientParticipantId],
     [currentParticipantId, `user:${recipientParticipantId}`],
     [recipientParticipantId, `user:${currentParticipantId}`]
   ].map((participantIds) => {
@@ -357,7 +378,7 @@ export function getDirectConversationLookupIds(currentUserId: string, recipientI
 }
 
 export function getReverseDirectConversationId(currentUserId: string, recipientId: string) {
-  return getDirectConversationLookupIds(currentUserId, recipientId)[1] || '';
+  return getDirectConversationLookupIds(currentUserId, recipientId)[2] || '';
 }
 
 export function ChatWindow({
@@ -380,6 +401,7 @@ export function ChatWindow({
   embedded?: boolean;
 }) {
   const navigate = useNavigate();
+  const location = useLocation();
   const { isDesktopWeb } = useShellLayout();
   const [recipientOptions, setRecipientOptions] = useState<ChatRecipientOption[]>([]);
   const [recipientOptionsLoading, setRecipientOptionsLoading] = useState(false);
@@ -440,11 +462,17 @@ export function ChatWindow({
   const [composerCursorPosition, setComposerCursorPosition] = useState<number | undefined>(undefined);
   const [messageViewportState, setMessageViewportState] = useState({ scrollTop: 0, viewportHeight: 0 });
   const [measuredMessageHeights, setMeasuredMessageHeights] = useState<Record<string, number>>({});
-  const [staffRepairState, setStaffRepairState] = useState<{
-    key: string;
-    status: 'idle' | 'repairing' | 'ready' | 'error';
-    error: string | null;
-  }>({ key: '', status: 'idle', error: null });
+  const staffAttemptRef = useRef<{ fromPicker: boolean } | null>(null);
+  const [staffOpening, setStaffOpening] = useState<{
+    scope: object;
+    status: 'opening' | 'retrying' | 'error';
+    error?: string;
+  } | null>(null);
+  const [staffReadyScope, setStaffReadyScope] = useState<object | null>(null);
+  const cancelStaffOpen = useCallback(() => {
+    staffAttemptRef.current = null;
+    setStaffOpening(null);
+  }, []);
   const messagesRef = useRef<HTMLDivElement | null>(null);
   const messagesContentRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -461,6 +489,11 @@ export function ChatWindow({
   const recipientOptionsPromiseRef = useRef<Promise<ChatRecipientOption[]> | null>(null);
   const recipientOptionsRequestIdRef = useRef(0);
   const currentTeamIdRef = useRef(teamId);
+  const viewerId = auth.user?.uid;
+  const currentSendPrincipalRef = useRef({ teamId, viewerId });
+  useLayoutEffect(() => {
+    currentSendPrincipalRef.current = { teamId, viewerId };
+  }, [teamId, viewerId]);
   const programmaticScrollRef = useRef(false);
   const mountedRef = useRef(true);
   const scheduledViewportFrameRef = useRef<number | null>(null);
@@ -480,7 +513,8 @@ export function ChatWindow({
 
   const resetChatSelectionState = useCallback(() => {
     setStatus(null);
-    setStaffRepairState({ key: '', status: 'idle', error: null });
+    cancelStaffOpen();
+    setStaffReadyScope(null);
     recipientOptionsPromiseRef.current = null;
     recipientOptionsRequestIdRef.current += 1;
     setRecipientOptions([]);
@@ -490,7 +524,7 @@ export function ChatWindow({
     pendingScrollRef.current = true;
     stickToLatestRef.current = true;
     setShowJumpToLatest(false);
-  }, []);
+  }, [cancelStaffOpen]);
 
   const {
     team,
@@ -504,7 +538,7 @@ export function ChatWindow({
     error: teamError,
     retryContext,
     reloadConversations,
-    switchConversation: switchChatConversation
+    switchConversation: selectChatConversation
   } = useChatTeam({
     teamId,
     user: auth.user,
@@ -528,18 +562,43 @@ export function ChatWindow({
     selectedRecipientTarget,
     selectedRecipientIds
   };
-  const activeConversationForRepair = conversations.find((conversation) => conversation.id === effectiveConversationId) || null;
-  const activeConversationIsStaff = effectiveConversationId === CANONICAL_STAFF_CONVERSATION_ID
-    || isStaffOnlyConversation(activeConversationForRepair);
-  const activeStaffRepairKey = `${teamId}:${effectiveConversationId}`;
-  const activeStaffRepairError = activeConversationIsStaff
-    && staffRepairState.key === activeStaffRepairKey
-    && staffRepairState.status === 'error'
-    ? staffRepairState.error
-    : null;
-  const staffConversationReady = !activeConversationIsStaff || (
-    staffRepairState.key === activeStaffRepairKey && staffRepairState.status === 'ready'
-  );
+  const activeConversationIsStaff = isStaffEntry(effectiveConversationId);
+  const user = auth.user;
+  const verifiedEmail = user?.emailVerified === true ? user.email?.trim().toLowerCase() : '';
+  const ownerEmails = new Set([team?.ownerEmailLower, team?.ownerEmail]
+    .map((email) => String(email || '').trim().toLowerCase()).filter(Boolean));
+  const canOpenStaff = Boolean(user?.uid && team && (
+    team.ownerId === user.uid || auth.profile?.isAdmin === true || user.isAdmin === true
+    || user.roles?.includes('platformAdmin')
+    || (canModerate && verifiedEmail && (
+      (!String(team.ownerId || '').trim() && ownerEmails.size === 1 && ownerEmails.has(verifiedEmail))
+      || team.adminEmails?.some((email: string) => email.toLowerCase() === verifiedEmail)
+    ))
+  ));
+  const { key: routeKey } = location;
+  const uid = user?.uid;
+  const email = user?.email;
+  // A new scope object also distinguishes leaving and returning to the same view.
+  const staffScope = useMemo(() => ({
+    routeKey, uid, email, teamId, preferredConversationId, canOpenStaff, isPaneVisible, loadingContext, teamError
+  }), [routeKey, uid, email, teamId, preferredConversationId, canOpenStaff, isPaneVisible, loadingContext, teamError]);
+  const staffSelectionScope = useMemo(() => ({ staffScope, effectiveConversationId }), [staffScope, effectiveConversationId]);
+  const currentStaffOpening = staffOpening?.scope === staffSelectionScope ? staffOpening : null;
+  const staffBusy = currentStaffOpening?.status === 'opening' || currentStaffOpening?.status === 'retrying';
+  const staffOpenError = currentStaffOpening?.error;
+  const staffConversationReady = !activeConversationIsStaff || (canOpenStaff && staffReadyScope === staffScope);
+
+  useLayoutEffect(() => {
+    setStaffOpening(null);
+    if (!activeConversationIsStaff) setStaffReadyScope(null);
+    return () => { staffAttemptRef.current = null; };
+  }, [activeConversationIsStaff, staffSelectionScope]);
+
+  const switchChatConversation = useCallback((id: string) => {
+    if (!selectChatConversation(id)) return false;
+    cancelStaffOpen();
+    return true;
+  }, [cancelStaffOpen, selectChatConversation]);
 
   useEffect(() => {
     if (!actionMessageId) return undefined;
@@ -561,51 +620,6 @@ export function ChatWindow({
       document.removeEventListener('keydown', dismissMessageActionsOnEscape);
     };
   }, [actionMessageId]);
-
-  const repairStaffConversation = useCallback(async (requestedConversationId = CANONICAL_STAFF_CONVERSATION_ID) => {
-    if (!auth.user || !team) return null;
-    const requestedKey = `${teamId}:${requestedConversationId}`;
-    setStatus(null);
-    setStaffRepairState({ key: requestedKey, status: 'repairing', error: null });
-    try {
-      const staffConversation = await ensureStaffChatConversation(teamId, auth.user, conversations);
-      setConversations((current) => {
-        const withoutLegacyStaffConversations = current.filter((conversation) => (
-          !isStaffOnlyConversation(conversation) || conversation.id === staffConversation.id
-        ));
-        return withoutLegacyStaffConversations.some((conversation) => conversation.id === staffConversation.id)
-          ? withoutLegacyStaffConversations.map((conversation) => conversation.id === staffConversation.id ? staffConversation : conversation)
-          : [...withoutLegacyStaffConversations, staffConversation];
-      });
-      setStaffRepairState({
-        key: `${teamId}:${staffConversation.id}`,
-        status: 'ready',
-        error: null
-      });
-      return staffConversation;
-    } catch (error) {
-      const errorMessage = getStaffConversationErrorMessage(error);
-      setStaffRepairState({
-        key: requestedKey,
-        status: 'error',
-        error: errorMessage
-      });
-      setStatus({ tone: 'error', message: errorMessage });
-      return null;
-    }
-  }, [auth.user, conversations, setConversations, team, teamId]);
-
-  useEffect(() => {
-    if (!activeConversationIsStaff || loadingContext || !auth.user || !team) return;
-    if (staffRepairState.key === activeStaffRepairKey && (
-      staffRepairState.status === 'repairing' || staffRepairState.status === 'ready' || staffRepairState.status === 'error'
-    )) return;
-    void repairStaffConversation(effectiveConversationId).then((staffConversation) => {
-      if (staffConversation && staffConversation.id !== effectiveConversationId) {
-        switchChatConversation(staffConversation.id);
-      }
-    });
-  }, [activeConversationIsStaff, activeStaffRepairKey, auth.user, effectiveConversationId, loadingContext, repairStaffConversation, staffRepairState.key, staffRepairState.status, switchChatConversation, team]);
 
   const handleBeforeLiveUpdate = useCallback(() => isNearBottom(messagesRef.current), []);
   const handleLiveUpdateState = useCallback(({ isInitialSnapshot, wasNearBottom }: { isInitialSnapshot: boolean; wasNearBottom: boolean }) => {
@@ -691,8 +705,11 @@ export function ChatWindow({
     viewportHeight: messageViewportState.viewportHeight,
     preferTopWindow: olderMessages.length > 0 && messageViewportState.scrollTop <= 0
   }), [messageLayout, messageViewportState.scrollTop, messageViewportState.viewportHeight, olderMessages.length, visibleMessages]);
-  const error = teamError || activeStaffRepairError || messagesError;
-  const canRetryMessagesError = Boolean((activeStaffRepairError || messagesError) && !teamError);
+  const deniedStaffSelection = activeConversationIsStaff && !canOpenStaff;
+  const error = teamError || (deniedStaffSelection ? STAFF_ACCESS_ERROR : null)
+    || (activeConversationIsStaff ? staffOpenError : null)
+    || (staffConversationReady && !(activeConversationIsStaff && staffBusy) ? messagesError : null);
+  const canRetryMessagesError = !teamError && !deniedStaffSelection;
 
   const handleMessageRowHeightChange = useCallback((messageId: string, height: number) => {
     if (!messageId || !Number.isFinite(height) || height <= 0) return;
@@ -716,21 +733,19 @@ export function ChatWindow({
   }, [messages, optimisticMessages]);
 
   const selectedConversation = useMemo(() => (
-    conversations.find((conversation) => conversation.id === effectiveConversationId) || conversations[0] || null
-  ), [conversations, effectiveConversationId]);
+    conversations.find((conversation) => conversation.id === effectiveConversationId) || (!activeConversationIsStaff ? conversations[0] : null) || null
+  ), [activeConversationIsStaff, conversations, effectiveConversationId]);
   const conversationSheetConversations = useMemo<ChatConversation[]>(() => {
-    if (!canModerate || conversations.some((conversation) => isStaffOnlyConversation(conversation))) {
-      return conversations;
-    }
-    const staffPlaceholderConversation = {
+    if (!canOpenStaff) return conversations.filter((conversation) => !isStaffEntry(conversation.id));
+    if (conversations.some((conversation) => isStaffEntry(conversation.id))) return conversations;
+    return [...conversations, {
       id: STAFF_CONVERSATION_PLACEHOLDER_ID,
       type: 'group',
       name: 'Staff only',
       participantIds: [],
       participantRoles: ['staff']
-    } satisfies ChatConversation;
-    return [...conversations, staffPlaceholderConversation];
-  }, [canModerate, conversations]);
+    }];
+  }, [canOpenStaff, conversations]);
   const audienceMetadata = useMemo(() => buildChatAudienceMetadata({
     selectedConversation,
     selectedConversationId: effectiveConversationId,
@@ -795,7 +810,7 @@ export function ChatWindow({
     initialRecipient,
     teamName
   }), [auth.user?.uid, initialRecipient, recipientOptions, selectedConversation, selectedRecipientIds, selectedRecipientTarget, teamName]);
-  const composerDisabled = showConversationSheet
+  const composerDisabled = !staffConversationReady || showConversationSheet
     || showAudienceSheet
     || showMediaGallery
     || showAttachSheet
@@ -1370,7 +1385,7 @@ export function ChatWindow({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clearScheduledScrollToLatest]);
 
-  const switchConversation = (conversationId: string) => {
+  const switchConversation = useCallback((conversationId: string) => {
     const nextConversationId = normalizeConversationId(conversationId);
     if (!conversationId || nextConversationId === effectiveConversationId) return;
     pendingScrollRef.current = true;
@@ -1378,10 +1393,9 @@ export function ChatWindow({
     setShowJumpToLatest(false);
     if (!switchChatConversation(conversationId)) return;
     composerDraftsRef.current.set(activeComposerDraftKeyRef.current, {
-      text,
-      filePreviews: [...filePreviews],
-      selectedRecipientTarget,
-      selectedRecipientIds: [...selectedRecipientIds]
+      ...latestComposerDraftRef.current,
+      filePreviews: [...latestComposerDraftRef.current.filePreviews],
+      selectedRecipientIds: [...latestComposerDraftRef.current.selectedRecipientIds]
     });
     const nextDraftKey = getChatComposerDraftKey(teamId, nextConversationId);
     const nextDraft = composerDraftsRef.current.get(nextDraftKey) || {
@@ -1399,49 +1413,77 @@ export function ChatWindow({
     setComposerCursorPosition(undefined);
     setActionMessageId('');
     closeConversationSheet();
+  }, [closeConversationSheet, effectiveConversationId, switchChatConversation, teamId]);
+
+  const openStaffConversation = useCallback(async (intent: 'select' | 'auto' | 'retry', fromPicker = false) => {
+    if (staffAttemptRef.current || !user || !canOpenStaff || !isPaneVisible || loadingContext || teamError) return;
+    const attempt = { fromPicker };
+    staffAttemptRef.current = attempt;
+    setStaffOpening({ scope: staffSelectionScope, status: intent === 'retry' ? 'retrying' : 'opening' });
+    const previousStaff = conversations.find(({ id }) => id === CANONICAL_STAFF_CONVERSATION_ID);
+    try {
+      const staffConversation = await ensureStaffChatConversation(teamId, user, conversations);
+      if (staffAttemptRef.current !== attempt) return;
+      setConversations((current) => {
+        const existing = current.find(({ id }) => id === staffConversation.id);
+        if (!existing) return [...current, staffConversation];
+        if (existing !== previousStaff || existing === staffConversation) return current;
+        return current.map((row) => row === existing ? staffConversation : row);
+      });
+      setStaffReadyScope(staffScope);
+      setStaffOpening(null);
+      if (effectiveConversationId !== staffConversation.id) {
+        switchConversation(staffConversation.id);
+      } else if (intent === 'select') {
+        closeConversationSheet();
+      } else if (intent === 'retry' && staffConversationReady) {
+        retryMessages();
+      }
+    } catch (error) {
+      if (staffAttemptRef.current !== attempt) return;
+      setStaffOpening({ scope: staffSelectionScope, status: 'error', error: getStaffConversationErrorMessage(error) });
+    } finally {
+      if (staffAttemptRef.current === attempt) staffAttemptRef.current = null;
+    }
+  }, [canOpenStaff, closeConversationSheet, conversations, effectiveConversationId, isPaneVisible, loadingContext,
+    retryMessages, setConversations, staffConversationReady, staffScope, staffSelectionScope, switchConversation, teamError, teamId, user]);
+
+  useEffect(() => {
+    if (!activeConversationIsStaff || staffConversationReady || currentStaffOpening) return;
+    // Effect replay can cancel the scheduled open before it reaches the service.
+    let cancelled = false;
+    queueMicrotask(() => { if (!cancelled) void openStaffConversation('auto'); });
+    return () => { cancelled = true; };
+  }, [activeConversationIsStaff, currentStaffOpening, openStaffConversation, staffConversationReady]);
+
+  const handleConversationSelect = (conversationId: string, fromPicker = false) => {
+    if (isStaffEntry(conversationId)) {
+      void openStaffConversation('select', fromPicker);
+    } else {
+      switchConversation(conversationId);
+    }
   };
 
-  const ensureAndSwitchStaffConversation = async () => {
-    if (!auth.user || !team) return;
-    const staffConversation = await repairStaffConversation(
-      activeConversationIsStaff ? effectiveConversationId : CANONICAL_STAFF_CONVERSATION_ID
-    );
-    if (!staffConversation) return;
-    if (selectedConversationId !== staffConversation.id) {
-      switchConversation(staffConversation.id);
-    }
+  const handleCloseConversationSheet = () => {
+    if (staffAttemptRef.current?.fromPicker) cancelStaffOpen();
     closeConversationSheet();
   };
-
-  const handleConversationSelect = (conversationId: string) => {
-    const conversation = conversations.find((item) => item.id === conversationId);
-    if (conversationId === STAFF_CONVERSATION_PLACEHOLDER_ID || isStaffOnlyConversation(conversation)) {
-      void ensureAndSwitchStaffConversation();
-      return;
-    }
-    switchConversation(conversationId);
-  };
+  useLayoutEffect(() => {
+    if (!showConversationSheet && staffAttemptRef.current?.fromPicker) cancelStaffOpen();
+  }, [cancelStaffOpen, showConversationSheet]);
 
   const handleBackFromError = () => {
-    if (messagesError && !teamError && !isDefaultTeamConversation(effectiveConversationId)) {
+    cancelStaffOpen();
+    if ((activeConversationIsStaff || messagesError) && !teamError && !isDefaultTeamConversation(effectiveConversationId)) {
       switchConversation(DEFAULT_TEAM_CONVERSATION_ID);
       return;
     }
     navigate('/messages');
   };
 
-  const handleRetryMessages = async () => {
-    if (!activeConversationIsStaff) {
-      retryMessages();
-      return;
-    }
-    const staffConversation = await repairStaffConversation(effectiveConversationId);
-    if (!staffConversation) return;
-    if (staffConversation.id !== effectiveConversationId) {
-      switchConversation(staffConversation.id);
-      return;
-    }
-    retryMessages();
+  const handleRetryMessages = () => {
+    if (activeConversationIsStaff) void openStaffConversation('retry');
+    else retryMessages();
   };
 
   const handleAudienceTargetChange = async (target: ChatTargetType) => {
@@ -1565,7 +1607,17 @@ export function ChatWindow({
         },
         skipInteractionTiming: true
       });
-      if (result.createdConversation) {
+      if (result.createdConversation?.type === 'direct') {
+        const principal = currentSendPrincipalRef.current;
+        if (!mountedRef.current || principal.teamId !== teamId || principal.viewerId !== request.user.uid) return;
+        // The authorized send already returned the exact record. A recent-page
+        // refresh can omit it, leaving the selected thread without its audience.
+        const conversation = result.createdConversation;
+        setConversations((current) => [
+          ...current.filter((candidate) => candidate.id !== conversation.id),
+          conversation
+        ]);
+      } else if (result.createdConversation) {
         await reloadConversations();
       }
       const resultConversationId = normalizeConversationId(result.conversationId);
@@ -1575,7 +1627,15 @@ export function ChatWindow({
           : candidate
       )));
       if (resultConversationId !== effectiveConversationId) {
-        setSelectedConversationId(resultConversationId);
+        if (result.createdConversation?.type === 'direct') {
+          // Only a committed selection change invalidates Staff only here:
+          // a late direct send can be ignored by this guarded updater.
+          setSelectedConversationId((current) => normalizeConversationId(current) === request.selectedConversationId
+            ? resultConversationId : current);
+        } else {
+          cancelStaffOpen();
+          setSelectedConversationId(resultConversationId);
+        }
       }
 
       if (result.wantsAi) {
@@ -1616,7 +1676,7 @@ export function ChatWindow({
       setPendingSendCount((current) => Math.max(0, current - 1));
       setComposerNotice('');
     }
-  }, [effectiveConversationId, reloadConversations, setSelectedConversationId, teamId]);
+  }, [cancelStaffOpen, effectiveConversationId, reloadConversations, setConversations, setSelectedConversationId, teamId]);
 
   const enqueueChatSend = useCallback((request: PendingChatSendRequest) => {
     setPendingSendCount((current) => current + 1);
@@ -1645,7 +1705,7 @@ export function ChatWindow({
 
   const handleSend = async (event?: FormEvent) => {
     event?.preventDefault();
-    if (!auth.user || !team) return;
+    if (!auth.user || !team || !staffConversationReady) return;
     const trimmed = text.trim();
     const files = filePreviews.map((preview) => preview.file);
     if (!trimmed && !files.length) return;
@@ -1915,8 +1975,10 @@ export function ChatWindow({
   const handleDelete = useCallback(async (message: ChatMessage) => {
     setActionMessageId('');
     if (!window.confirm('Delete this message?')) return;
+    setStatus(null);
     try {
       await deleteTeamChatMessage(teamId, message.id, effectiveConversationId);
+      setStatus({ tone: 'success', message: 'Message deleted.' });
     } catch (deleteError: any) {
       setStatus({ tone: 'error', message: deleteError?.message || 'Failed to delete message.' });
     }
@@ -1944,10 +2006,10 @@ export function ChatWindow({
     return <MessagesPageSkeleton embedded={embedded} />;
   }
 
-  if (error) {
+  if (error || currentStaffOpening?.status === 'retrying') {
     return (
       <section className={`chat-window app-card p-5 ${embedded ? 'chat-window-embedded' : ''}`}>
-        <div className="text-base font-black text-rose-700">{error}</div>
+        {error ? <div role="alert" className="text-base font-black text-rose-700">{error}</div> : null}
         <div className="mt-4 flex flex-wrap gap-2">
           {teamError ? (
             <button type="button" className="primary-button" onClick={retryContext}>
@@ -1955,7 +2017,7 @@ export function ChatWindow({
               Retry
             </button>
           ) : canRetryMessagesError ? (
-            <button type="button" className="primary-button" onClick={() => { void handleRetryMessages(); }}>
+            <button type="button" className="primary-button" onClick={handleRetryMessages} disabled={staffBusy} aria-busy={staffBusy}>
               <RefreshCw className="h-4 w-4" aria-hidden="true" />
               Retry
             </button>
@@ -1967,11 +2029,20 @@ export function ChatWindow({
   }
 
   return (
-    <div className={`chat-window ${embedded ? 'chat-window-embedded' : 'chat-window-mobile'}`}>
+    <div
+      className={`chat-window ${embedded ? 'chat-window-embedded' : 'chat-window-mobile'}`}
+      data-direct-peer={loadingContext || loadingMessages ? undefined : activeDirectPeer(
+        auth.user?.uid || '', effectiveConversationId, selectedConversation, selectedRecipientTarget, selectedRecipientIds
+      )}
+      data-chat-team={teamId}
+      data-chat-viewer={auth.user?.uid}
+      data-chat-thread={isDefaultTeamConversation(effectiveConversationId) ? 'draft' : 'existing'}
+      data-chat-conversation={isDefaultTeamConversation(effectiveConversationId) ? undefined : effectiveConversationId}
+    >
       <section className={`chat-topbar ${embedded ? 'rounded-xl' : 'safe-top sticky top-0'} ${!embedded && !isDesktopWeb ? 'pr-28' : ''} z-20 border border-gray-200 bg-white/95 px-3 py-3 shadow-app backdrop-blur`}>
         <div className="flex items-center gap-2">
           {!embedded ? (
-            <Link to="/messages" className="ghost-button !h-10 !min-h-10 !w-10 !p-0" aria-label="Back to messages">
+            <Link to="/messages" onClick={cancelStaffOpen} className="ghost-button !h-10 !min-h-10 !w-10 !p-0" aria-label="Back to messages">
               <ChevronLeft className="h-5 w-5" aria-hidden="true" />
             </Link>
           ) : null}
@@ -2010,8 +2081,9 @@ export function ChatWindow({
 
         {isDesktopWeb ? (
           <div className="mt-3 flex gap-2 overflow-x-auto pb-1">
-            {conversations.map((conversation) => {
+            {conversationSheetConversations.map((conversation) => {
               const active = conversation.id === effectiveConversationId;
+              const label = getConversationDisplayName(conversation, team || {});
               return (
                 <button
                   key={conversation.id}
@@ -2020,8 +2092,12 @@ export function ChatWindow({
                     active ? 'bg-primary-600 text-white' : 'bg-gray-100 text-gray-700 hover:bg-primary-50 hover:text-primary-700'
                   }`}
                   onClick={() => handleConversationSelect(conversation.id)}
+                  aria-label={`Switch to ${label}`}
+                  aria-pressed={active}
+                  disabled={staffBusy && isStaffEntry(conversation.id)}
+                  aria-busy={staffBusy && isStaffEntry(conversation.id)}
                 >
-                  {getConversationDisplayName(conversation, team || {})}
+                  {label}
                 </button>
               );
             })}
@@ -2049,6 +2125,8 @@ export function ChatWindow({
                   onClick={() => handleConversationSelect(conversation.id)}
                   aria-label={`Switch to ${label}`}
                   aria-pressed={active}
+                  disabled={staffBusy && isStaffEntry(conversation.id)}
+                  aria-busy={staffBusy && isStaffEntry(conversation.id)}
                 >
                   {label}
                 </button>
@@ -2058,6 +2136,7 @@ export function ChatWindow({
         ) : null}
       </section>
 
+      {staffOpenError && !showConversationSheet ? <div role="alert" className="px-3 py-2 text-sm font-bold text-rose-700">{staffOpenError}</div> : null}
       {status ? <StatusBanner status={status} onClose={() => setStatus(null)} /> : null}
 
       <section className="chat-body app-card">
@@ -2072,7 +2151,7 @@ export function ChatWindow({
 
         <div ref={messagesRef} className="chat-messages-scroll" onScroll={handleMessagesScroll}>
           <div ref={messagesContentRef} className="chat-messages-content">
-            {loadingMessages ? (
+            {loadingMessages || !staffConversationReady ? (
               <div className="flex min-h-64 items-center justify-center text-sm font-bold text-gray-500">
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
                 Loading messages...
@@ -2153,8 +2232,10 @@ export function ChatWindow({
           conversations={conversationSheetConversations}
           team={team || {}}
           selectedConversationId={effectiveConversationId}
-          onSelect={handleConversationSelect}
-          onClose={closeConversationSheet}
+          staffBusy={staffBusy}
+          staffError={staffOpenError}
+          onSelect={(id) => handleConversationSelect(id, true)}
+          onClose={handleCloseConversationSheet}
         />
       ) : null}
 
@@ -2595,7 +2676,7 @@ const MessageBubble = memo(function MessageBubble({
   }
 
   return (
-    <div className={`message-bubble group flex items-end gap-2 ${isOwn ? 'justify-end' : 'justify-start'}`}>
+    <div data-message-owner={isOwn ? 'self' : 'other'} className={`message-bubble group flex items-end gap-2 ${isOwn ? 'justify-end' : 'justify-start'}`}>
       {!isOwn ? <MessageAvatar message={message} label={senderLabel} /> : null}
       <div className={`relative max-w-[74%] ${isOwn ? 'items-end' : 'items-start'}`}>
         <div className={`mb-1 flex items-center gap-2 text-[11px] font-bold text-gray-500 ${isOwn ? 'justify-end' : 'justify-start'}`}>
@@ -2921,17 +3002,22 @@ function ConversationSheet({
   conversations,
   team,
   selectedConversationId,
+  staffBusy,
+  staffError,
   onSelect,
   onClose
 }: {
   conversations: ChatConversation[];
   team: Record<string, any>;
   selectedConversationId: string;
+  staffBusy: boolean;
+  staffError?: string;
   onSelect: (conversationId: string) => void;
   onClose: () => void;
 }) {
   return (
     <Sheet title="Conversations" onClose={onClose}>
+      {staffError ? <div role="alert" className="mb-2 text-sm font-bold text-rose-700">{staffError}</div> : null}
       <div className="space-y-2">
         {conversations.map((conversation) => {
           const active = isSelectedConversation(conversation.id, selectedConversationId);
@@ -2944,6 +3030,8 @@ function ConversationSheet({
                 active ? 'border-primary-200 bg-primary-50' : 'border-gray-200 bg-white'
               }`}
               onClick={() => onSelect(conversation.id)}
+              disabled={staffBusy && isStaffEntry(conversation.id)}
+              aria-busy={staffBusy && isStaffEntry(conversation.id)}
             >
               <MessageCircle className={`h-5 w-5 flex-none ${active ? 'text-primary-600' : 'text-gray-400'}`} aria-hidden="true" />
               <span className="min-w-0 flex-1">

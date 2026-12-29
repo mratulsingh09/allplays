@@ -1,3 +1,5 @@
+import { safeAthleteClipUrl } from './adapters/legacyAthleteClips';
+import { isActiveGameForLive } from './youtubeReplay';
 import { playerActions } from './adapters/legacyPlayerReplay';
 import {
   collectRosterParentContacts,
@@ -874,9 +876,9 @@ export async function loadParentPlayerDetail(user: AuthUser | null, teamId: stri
     .filter((event) => event.type === 'game' && event.isDbGame)
     .sort((a, b) => b.date.getTime() - a.date.getTime());
   const reportGameEvents = new Set(recentGameEvents.filter((event) => isLiveScheduleEvent(event) || isPastOrCompleted(event)).slice(0, 6));
-  // Live stats are reportable, but must not count toward payouts or displace a prior game.
+  // A live game stays out of payouts until finalized, even after its live label expires.
   const incentiveGameEvents = new Set(
-    recentGameEvents.filter((event) => !isLiveScheduleEvent(event) && isPastOrCompleted(event)).slice(0, 6)
+    recentGameEvents.filter((event) => isEligibleForGameIncentives(event)).slice(0, 6)
   );
   const gameEventsToLoad = recentGameEvents.filter((event) => reportGameEvents.has(event) || incentiveGameEvents.has(event));
   const authoritativeGames = access.isTeamStaff ? await getGames(resolvedTeamId).catch(() => []) : [];
@@ -2574,23 +2576,10 @@ export async function saveParentAthleteProfileDraft({
 }
 
 export function normalizeAthleteProfileHighlightClipUrl(value: unknown) {
-  const trimmed = String(value || '').trim();
-  if (!trimmed) {
-    throw new Error('Enter a highlight clip link.');
-  }
-
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new Error('Enter a valid http or https highlight clip link.');
-    }
-    return parsed.toString();
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('http or https')) {
-      throw error;
-    }
-    throw new Error('Enter a valid highlight clip link.');
-  }
+  if (!value) throw new Error('Enter a highlight clip link.');
+  const url = safeAthleteClipUrl(value);
+  if (!url) throw new Error('Enter a valid highlight clip link using http or https.');
+  return url;
 }
 
 function createLocalId(prefix: string) {
@@ -2639,7 +2628,8 @@ function buildUploadedHighlightClip(upload: { id: string; file: File; title: str
 }
 
 function buildAthleteProfileHighlightClips(rawClips: unknown, uploadedClips: Array<Record<string, any>>) {
-  const uploadsById = new Map(uploadedClips.map((clip) => [String(clip.id || '').trim(), clip]));
+  const uploads: typeof uploadedClips = uploadedClips.map((clip) => ({ ...clip, url: normalizeAthleteProfileHighlightClipUrl(clip.url) }));
+  const uploadsById = new Map(uploads.map((clip) => [String(clip.id || '').trim(), clip]));
   const consumedUploadIds = new Set<string>();
   const clips: Array<Record<string, any>> = [];
 
@@ -2663,7 +2653,7 @@ function buildAthleteProfileHighlightClips(rawClips: unknown, uploadedClips: Arr
     }
   });
 
-  uploadedClips.forEach((clip) => {
+  uploads.forEach((clip) => {
     const clipId = String(clip.id || '').trim();
     if (!consumedUploadIds.has(clipId)) {
       clips.push(clip);
@@ -2675,9 +2665,8 @@ function buildAthleteProfileHighlightClips(rawClips: unknown, uploadedClips: Arr
 
 function normalizeAthleteProfileHighlightClipDraft(clip: AthleteProfileHighlightClipDraft, index: number) {
   const source = clip.source === 'upload' ? 'upload' : 'external';
-  const rawUrl = String(clip.url || '').trim();
-  if (!rawUrl) return null;
-  const url = source === 'external' ? normalizeAthleteProfileHighlightClipUrl(rawUrl) : rawUrl;
+  if (!clip.url && !clip.storagePath) return null;
+  const url = normalizeAthleteProfileHighlightClipUrl(clip.url);
 
   return {
     id: String(clip.id || '').trim() || createLocalId(`clip_${index + 1}`),
@@ -3261,11 +3250,15 @@ function isPastOrCompleted(event: ParentScheduleEvent) {
   );
 }
 
-// A game is live when either its status or its liveStatus says so. Live games
-// carry stats already (the live tracker writes them as play happens), so they
-// belong in stat rows alongside completed games — just labelled live, not
-// recent (#5319). The same check covers raw game records, which also carry
-// liveHasData.
+// Payouts use stored lifecycle, not the live display window. Deferred stats
+// can exist on scheduled games, but older records may have no lifecycle fields.
+function isEligibleForGameIncentives(event: ParentScheduleEvent) {
+  const statuses = [event.status, event.liveStatus].map((value) => String(value || '').trim().toLowerCase());
+  if (statuses.some((status) => ['live', 'in_progress', 'in-progress'].includes(status))) return false;
+  if (statuses.some((status) => status === 'completed' || status === 'final')) return true;
+  return !statuses.includes('scheduled') && isPastOrCompleted(event);
+}
+
 function isLiveScheduleEvent(event: ParentScheduleEvent | Record<string, any>) {
-  return String(event?.status || '').toLowerCase() === 'live' || String(event?.liveStatus || '').toLowerCase() === 'live';
+  return isActiveGameForLive(event);
 }

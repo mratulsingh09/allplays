@@ -441,6 +441,38 @@ describe('Home', () => {
     cleanup();
   });
 
+  it.each(['summary', 'secondary', 'offline'])('ignores obsolete %s work and coalesces cross-tab notifications', async (stage) => {
+    const key = 'allplays:team-create-revision:' + signedInAuth.user!.uid;
+    let finish!: () => void;
+    const pending = new Promise((resolve, reject) => {
+      finish = () => stage === 'offline' ? reject(new Error('offline')) : resolve(
+        stage === 'summary' ? { home: baseHome, schedule: [] } : baseHome
+      );
+    });
+    const loader = stage === 'secondary' ? homeServiceMocks.loadParentHomeWithSecondaryData
+      : homeServiceMocks.loadParentHomeSummaryBootstrap;
+    loader.mockReturnValueOnce(pending);
+    const view = renderHome(signedInAuth);
+    try {
+      await waitFor(() => expect(loader).toHaveBeenCalledTimes(1));
+      localStorage.setItem(key, 'new');
+      await act(async () => finish());
+      expect(homeServiceMocks.loadParentHomeWithSecondaryData).toHaveBeenCalledTimes(stage === 'secondary' ? 1 : 0);
+      expect(screen.queryByText(/Unable to load Home/)).toBeNull();
+
+      const notify = () => window.dispatchEvent(new StorageEvent('storage', { key, newValue: 'old' }));
+      await act(async () => { notify(); notify(); });
+      expect(homeServiceMocks.loadParentHomeSummaryBootstrap).toHaveBeenCalledTimes(2);
+      expect(homeServiceMocks.loadParentHomeSummaryBootstrap.mock.lastCall?.[1].force).toBe(true);
+      view.unmount();
+      localStorage.setItem(key, 'newer');
+      notify();
+      expect(homeServiceMocks.loadParentHomeSummaryBootstrap).toHaveBeenCalledTimes(2);
+    } finally {
+      localStorage.removeItem(key);
+    }
+  });
+
   it('records first meaningful render when the Home summary is available', async () => {
     let resolveBootstrap!: (value: { home: typeof baseHome; schedule: [] }) => void;
     let resolveSecondary!: (value: typeof baseHome) => void;
@@ -2118,7 +2150,11 @@ describe('Home', () => {
       expect(socialServiceMocks.loadSocialHome).toHaveBeenCalledTimes(1);
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Accept' }));
+    const accept = screen.getByRole('button', { name: 'Accept' });
+    expect(accept.closest('[data-friends-viewer]')?.getAttribute('data-friends-viewer')).toBe('parent-1');
+    expect(accept.closest('[data-friend-user]')?.getAttribute('data-friend-user')).toBe('friend-1');
+    expect(accept.closest('[data-friend-key]')?.getAttribute('data-friend-key')).toBe('friendship-1');
+    fireEvent.click(accept);
 
     await waitFor(() => {
       expect(socialServiceMocks.respondToFriendRequest).toHaveBeenCalledWith('friendship-1', 'accepted');

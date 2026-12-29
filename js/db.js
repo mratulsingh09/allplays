@@ -35,7 +35,7 @@ import {
     uploadBytes,
     getDownloadURL,
     deleteObject
-} from './firebase.js?v=4433197';
+} from './firebase.js?v=4433199';
 import { getPrimaryAppCheckHeaders } from './firebase-app-check-rest.js?v=2';
 import { imageStorage, ensureImageAuth, requireImageAuth } from './firebase-images.js?v=18';
 import { uploadBytesResumable } from './vendor/firebase-storage.js';
@@ -97,8 +97,9 @@ import {
     createSharedScheduleId,
     buildMirroredGamePayload,
     buildSharedScheduleSourceUpdate,
-    buildSharedScheduleDetachUpdate
-} from './shared-schedule-sync.js?v=3';
+    buildSharedScheduleDetachUpdate,
+    createFinalSchedulePairWriter
+} from './shared-schedule-sync.js?v=7';
 import { normalizeTeamNotificationPreferences } from './notification-preferences.js?v=1';
 import { normalizeAdSpaceSponsors, normalizeLocalAttractionSponsors } from './local-attractions.js?v=2';
 import { generateJoinCode, normalizeJoinCode } from './join-code.js?v=3';
@@ -111,12 +112,15 @@ import {
     projectSharedGameForTeam
 } from './shared-games.js?v=2';
 import {
+    MAX_ATHLETE_PROFILE_CLIPS,
+    MAX_ATHLETE_PROFILE_CLIP_TEXT_LENGTH,
+    normalizeAthleteProfileClipUrl,
     normalizeAthleteProfileDraft,
     collectAthleteProfileMediaCleanupPaths,
     summarizeAthleteProfileCareer,
     collectAthleteGameClipsForPlayer
-} from './athlete-profile-utils.js?v=4';
-import { loadCompleteAthleteProfileSeasonStats } from './diamond-legacy-game-context.js?v=3';
+} from './athlete-profile-utils.js?v=9';
+import { loadCompleteAthleteProfileSeasonStats } from './diamond-legacy-game-context.js?v=5';
 import {
     DIAMOND_PLAYER_STAT_CATALOG,
     resolveDiamondPublicTeamStatDocument
@@ -131,7 +135,7 @@ import {
     FRIEND_INVITE_TYPE,
     buildFriendInviteAccessCodeData
 } from './friend-invite.js?v=2';
-import { commitCertificateDefaults } from './certificates/persistence.js?v=9';
+import { commitCertificateDefaults } from './certificates/persistence.js?v=11';
 
 export async function normalizeParentScopeLinks(parentLinks = []) {
     // Dedupe first (no I/O) so every remaining link is fetched exactly once.
@@ -268,7 +272,7 @@ import { buildOfficiatingNotificationRecord } from './officiating-notifications.
 import {
     getTeamEmailAttachmentTotalBytes,
     normalizeTeamEmailAttachments
-} from './team-email-attachments.js?v=11';
+} from './team-email-attachments.js?v=13';
 export {
     TEAM_EMAIL_ATTACHMENT_LIMIT_BYTES,
     assertTeamEmailAttachmentLimit,
@@ -277,7 +281,7 @@ export {
     getTeamEmailDraft,
     normalizeTeamEmailAttachments,
     uploadTeamEmailAttachment
-} from './team-email-attachments.js?v=11';
+} from './team-email-attachments.js?v=13';
 // import { getAI, getGenerativeModel, GoogleAIBackend } from 'https://www.gstatic.com/firebasejs/12.6.0/firebase-vertexai.js';
 export { collection, getDocs, deleteDoc, query };
 const limitQuery = limit;
@@ -333,6 +337,26 @@ export function normalizeOfficialDraft(draft = {}) {
 
 function getTeamGameDocRef(teamId, gameId) {
     return doc(db, 'teams', teamId, 'games', gameId);
+}
+
+let finalSchedulePairWriter;
+
+function getFinalSchedulePairWriter() {
+    return finalSchedulePairWriter ??= createFinalSchedulePairWriter({
+        currentUser: () => auth.currentUser,
+        gameRef: getTeamGameDocRef,
+        transact: (operation) => runTransaction(db, operation),
+        Timestamp,
+        deleteField
+    });
+}
+
+export async function openFinalSchedulePair(teamId, gameId) {
+    return getFinalSchedulePairWriter().openFinalSchedulePair(teamId, gameId);
+}
+
+export async function saveFinalSchedulePair(baseline, patch) {
+    return getFinalSchedulePairWriter().saveFinalSchedulePair(baseline, patch);
 }
 
 function getTeamGameCollectionRef(teamId) {
@@ -825,7 +849,7 @@ export async function uploadStatSheetPhoto(teamId, gameId, file, options = {}) {
         : downloadURL;
 }
 
-import { resolveZip } from './utils.js?v=443399'; // Import resolveZip
+import { resolveZip } from './utils.js?v=443413'; // Import resolveZip
 
 function normalizePublicTeamSearchValue(value, { uppercase = false } = {}) {
     const normalized = String(value || '').trim();
@@ -1148,8 +1172,27 @@ function isPublicProjectionTransportFallbackError(error) {
     );
 }
 
+// Evidence belongs to this returned snapshot, not the document data or a fallback.
+function notifyCanonicalRead(onCanonicalRead, snapshot, expectedPath) {
+    if (typeof onCanonicalRead !== 'function') return;
+    try {
+        const path = snapshot.ref?.path;
+        if (!path || path !== expectedPath) return;
+        onCanonicalRead({
+            path,
+            metadata: {
+                fromCache: snapshot.metadata?.fromCache,
+                hasPendingWrites: snapshot.metadata?.hasPendingWrites
+            }
+        });
+    } catch {
+        // An observer cannot change the result or trigger the read's error handling.
+    }
+}
+
 export async function getTeam(teamId, options = {}) {
     const includeInactive = !!options.includeInactive;
+    const onCanonicalRead = options.onCanonicalRead;
     const readPublicProfile = async () => {
         const callable = httpsCallable(functions, 'getPublicTeamProfile');
         try {
@@ -1181,6 +1224,7 @@ export async function getTeam(teamId, options = {}) {
         if (!docSnap.exists()) return null;
         const team = { id: docSnap.id, ...docSnap.data() };
         if (!includeInactive && !isTeamActive(team)) return null;
+        notifyCanonicalRead(onCanonicalRead, docSnap, `teams/${teamId}`);
         return team;
     } catch (error) {
         if (!isPermissionDeniedError(error)) throw error;
@@ -2123,10 +2167,14 @@ export async function getParentTeams(userId, options = {}) {
 }
 
 // User profiles
-export async function getUserProfile(userId) {
+export async function getUserProfile(userId, options = {}) {
+    const onCanonicalRead = options?.onCanonicalRead;
     const docRef = doc(db, "users", userId);
     const snap = await getDoc(docRef);
-    return snap.exists() ? snap.data() : null;
+    if (!snap.exists()) return null;
+    const profile = snap.data();
+    if (profile != null) notifyCanonicalRead(onCanonicalRead, snap, `users/${userId}`);
+    return profile;
 }
 
 function compactPublicProfileString(value) {
@@ -3837,51 +3885,27 @@ export async function rejectTeamRegistration(teamId, formId, registrationId, dec
 }
 
 /**
- * Remove a parent link from both the player document and user profile.
- * Updates player.parents array and user.parentOf/parentTeamIds.
+ * Atomically remove a parent link from the player's private profile and user grants
+ * via the server-authoritative removeParentFromPlayer callable.
  */
 export async function removeParentFromPlayer(teamId, playerId, parentUserId) {
-    // 1. Update player doc
-    const playerRef = doc(db, `teams/${teamId}/players`, playerId);
-    const snap = await getDoc(playerRef);
-    if (snap.exists()) {
-        const data = snap.data() || {};
-        const parents = Array.isArray(data.parents) ? data.parents : [];
-        const updatedParents = parents.filter(p => p.userId !== parentUserId);
-        await updateDoc(playerRef, {
-            parents: updatedParents,
-            updatedAt: Timestamp.now()
-        });
+    const normalizedTeamId = typeof teamId === 'string' ? teamId.trim() : '';
+    const normalizedPlayerId = typeof playerId === 'string' ? playerId.trim() : '';
+    const normalizedParentUserId = typeof parentUserId === 'string' ? parentUserId.trim() : '';
+    if (!normalizedTeamId || !normalizedPlayerId || !normalizedParentUserId) {
+        throw new Error('teamId, playerId, and parentUserId are required to remove a parent connection.');
     }
-
-    // 2. Update user profile (parentOf and parentTeamIds)
-    const userRef = doc(db, "users", parentUserId);
-    const userSnap = await getDoc(userRef);
-    if (userSnap.exists()) {
-        const userData = userSnap.data() || {};
-        const parentOf = Array.isArray(userData.parentOf) ? userData.parentOf : [];
-
-        // Remove the specific parent link
-        const updatedParentOf = parentOf.filter(
-            p => !(p.teamId === teamId && p.playerId === playerId)
-        );
-
-        // Rebuild parentTeamIds from remaining parentOf entries
-        const updatedParentTeamIds = [...new Set(updatedParentOf.map(p => p.teamId).filter(Boolean))];
-        const updatedParentPlayerKeys = [...new Set(
-            updatedParentOf
-                .map(p => (p?.teamId && p?.playerId ? `${p.teamId}::${p.playerId}` : null))
-                .filter(Boolean)
-        )];
-
-        await updateDoc(userRef, {
-            parentOf: updatedParentOf,
-            parentTeamIds: updatedParentTeamIds,
-            parentPlayerKeys: updatedParentPlayerKeys,
-            updatedAt: Timestamp.now()
-        });
-        await syncPublicUserProfile(parentUserId);
+    const callable = httpsCallable(functions, 'removeParentFromPlayer');
+    const response = await callable({
+        teamId: normalizedTeamId,
+        playerId: normalizedPlayerId,
+        parentUserId: normalizedParentUserId
+    });
+    const data = response?.data;
+    if (!data || data.ok !== true) {
+        throw new Error('Parent connection removal could not be confirmed.');
     }
+    return data;
 }
 
 function sortParentMembershipRequests(requests = []) {
@@ -3900,7 +3924,8 @@ function getCurrentUserIdentity() {
     };
 }
 
-export async function createParentMembershipRequest(teamId, playerId, relation = 'Parent') {
+export async function createParentMembershipRequest(teamId, playerId, relation = 'Parent', { active = () => true } = {}) {
+    const requester = auth.currentUser;
     const identity = getCurrentUserIdentity();
     if (!identity.userId) {
         throw new Error('You must be signed in to request parent access');
@@ -3909,11 +3934,18 @@ export async function createParentMembershipRequest(teamId, playerId, relation =
         throw new Error('Team and player are required');
     }
 
+    const assertActive = () => {
+        if (!active() || auth.currentUser !== requester || requester.uid !== identity.userId) {
+            throw new Error('The signed-in account changed before the request was submitted');
+        }
+    };
+    assertActive();
     const [team, players, profile] = await Promise.all([
         getTeam(teamId),
         getPlayers(teamId),
         getUserProfile(identity.userId)
     ]);
+    assertActive();
     const player = (players || []).find((entry) => entry.id === playerId);
 
     if (!team || !player) {
@@ -3930,6 +3962,7 @@ export async function createParentMembershipRequest(teamId, playerId, relation =
     const requestId = buildParentMembershipRequestId(identity.userId, playerId);
     const requestRef = doc(db, `teams/${teamId}/membershipRequests`, requestId);
     const existingSnap = await getDoc(requestRef);
+    assertActive();
     if (existingSnap.exists()) {
         const existingData = existingSnap.data() || {};
         if (existingData.status === 'pending') {
@@ -4739,10 +4772,15 @@ export async function getAggregatedStatsForGames(teamId, gameIds) {
     return totalsByPlayer;
 }
 
+// Keep the SDK snapshot intact so callers can distinguish missing data from an unverified read.
+export async function getTeamStatsForGameSnapshot(teamId, gameId) {
+    const docRef = doc(db, `${getGameDocRef(teamId, gameId).path}/teamStats`, 'team');
+    return getDoc(docRef);
+}
+
 export async function getTeamStatsForGame(teamId, gameId) {
     try {
-        const docRef = doc(db, `${getGameDocRef(teamId, gameId).path}/teamStats`, 'team');
-        const docSnap = await getDoc(docRef);
+        const docSnap = await getTeamStatsForGameSnapshot(teamId, gameId);
         if (!docSnap.exists()) return {};
         const data = docSnap.data() || {};
         return data.stats || {};
@@ -4779,6 +4817,7 @@ export async function getAggregatedStatsDocumentForPlayer(teamId, gameId, player
 }
 
 export async function getGame(teamId, gameId, options = {}) {
+    const onCanonicalRead = options?.onCanonicalRead;
     let preferredProjectionError = null;
     if (options?.preferPublicProjection === true) {
         try {
@@ -4828,10 +4867,12 @@ export async function getGame(teamId, gameId, options = {}) {
                 isSharedGame: true
             });
         }
-        return markCanonicalGameProjectionProvenance({
+        const game = markCanonicalGameProjectionProvenance({
             id: docSnap.id,
             ...data
         });
+        notifyCanonicalRead(onCanonicalRead, docSnap, `teams/${teamId}/games/${gameId}`);
+        return game;
     } else {
         return null;
     }
@@ -7644,6 +7685,21 @@ export async function getAthleteProfile(profileId) {
 }
 
 export async function saveAthleteProfile(userId, draft, options = {}) {
+    // Do not let normalization silently drop media and schedule its Storage cleanup.
+    const clips = Array.isArray(draft?.clips) ? draft.clips : [];
+    if (clips.length > MAX_ATHLETE_PROFILE_CLIPS) {
+        throw new Error('Save at most ' + MAX_ATHLETE_PROFILE_CLIPS + ' highlight clips.');
+    }
+    if (clips.some((clip) => (clip?.url || clip?.storagePath) && !normalizeAthleteProfileClipUrl(clip.url))) {
+        throw new Error('Fix or remove invalid highlight clip links before saving.');
+    }
+    for (const [index, clip] of clips.entries()) {
+        for (const [field, name] of [['title', 'title'], ['label', 'note']]) {
+            if (String(clip?.[field] || '').trim().length > MAX_ATHLETE_PROFILE_CLIP_TEXT_LENGTH) {
+                throw new Error(`Highlight clip ${index + 1} ${name} must be at most ${MAX_ATHLETE_PROFILE_CLIP_TEXT_LENGTH} characters.`);
+            }
+        }
+    }
     const userProfile = await getUserProfile(userId);
     const parentLinks = Array.isArray(userProfile?.parentOf) ? userProfile.parentOf : [];
     const allowedSeasons = resolveAllowedAthleteSeasonLinks(parentLinks);
@@ -10500,11 +10556,16 @@ async function mergeRsvpNotesForExistingRsvps(teamId, gameId, rsvps = []) {
     return mergeRsvpNotesIntoRsvps(rsvps, notes);
 }
 
-async function writeRsvpNote(teamId, gameId, rsvpId, { userId, displayName, playerIds, response, note, respondedAt }) {
+function assertActiveSave(active) {
+    if (active && !active()) throw new Error('Sign-in changed before the save finished.');
+}
+
+async function writeRsvpNote(teamId, gameId, rsvpId, { userId, displayName, playerIds, response, note, respondedAt }, active) {
     const visibility = await loadTeamRsvpNoteVisibility(teamId);
     const noteRef = doc(db, `teams/${teamId}/games/${gameId}/rsvpNotes`, rsvpId);
     const normalizedPlayerIds = uniqueNonEmptyIds(playerIds);
     const primaryPlayerId = normalizedPlayerIds.length === 1 ? normalizedPlayerIds[0] : null;
+    assertActiveSave(active);
     await setDoc(noteRef, {
         userId,
         parentEmail: deleteField(),
@@ -10603,9 +10664,9 @@ async function assertAvailabilityOpen(teamId, gameId) {
 // denormalization and self-heals on the next submit/read).
 function refreshGameRsvpSummaryInBackground(teamId, gameId, options = {}) {
     Promise.resolve()
-        .then(() => computeRsvpSummary(teamId, gameId, options))
+        .then(() => options.active && !options.active() ? null : computeRsvpSummary(teamId, gameId, options))
         .then((summary) => {
-            if (!summary) return undefined;
+            if (!summary || (options.active && !options.active())) return undefined;
             return updateDoc(doc(db, `teams/${teamId}/games`, gameId), { rsvpSummary: summary })
                 .catch((err) => {
                     if (err?.code !== 'permission-denied' && err?.code !== 'not-found') {
@@ -10620,7 +10681,7 @@ function refreshGameRsvpSummaryInBackground(teamId, gameId, options = {}) {
         });
 }
 
-export async function submitRsvp(teamId, gameId, userId, { displayName, playerIds, response, note }) {
+export async function submitRsvp(teamId, gameId, userId, { displayName, playerIds, response, note, active }) {
     await assertAvailabilityOpen(teamId, gameId);
     const authUid = auth.currentUser?.uid || null;
     if (userId && authUid && userId !== authUid) {
@@ -10647,6 +10708,7 @@ export async function submitRsvp(teamId, gameId, userId, { displayName, playerId
 
     if (normalizedPlayerIds.length > 1) {
         const visibility = await loadTeamRsvpNoteVisibility(teamId);
+        assertActiveSave(active);
         await commitFamilyRsvpWrite({
             db,
             writeBatch,
@@ -10664,6 +10726,7 @@ export async function submitRsvp(teamId, gameId, userId, { displayName, playerId
             }
         });
     } else {
+        assertActiveSave(active);
         await setDoc(rsvpRef, rsvpPayload);
         await writeRsvpNote(teamId, gameId, effectiveUserId, {
             userId: effectiveUserId,
@@ -10672,7 +10735,7 @@ export async function submitRsvp(teamId, gameId, userId, { displayName, playerId
             response,
             note,
             respondedAt
-        });
+        }, active);
     }
 
     // Best effort: aggregate summary if caller can read RSVPs.
@@ -10680,12 +10743,12 @@ export async function submitRsvp(teamId, gameId, userId, { displayName, playerId
     // depending on team linkage state in profile claims/data.
     // Denormalized summary refresh runs in the background so the RSVP resolves
     // as soon as the write lands (a slow summary must not time out the save).
-    refreshGameRsvpSummaryInBackground(teamId, gameId);
+    refreshGameRsvpSummaryInBackground(teamId, gameId, { active });
 
     return null;
 }
 
-export async function submitRsvpForPlayer(teamId, gameId, userId, { displayName, playerId, response, note, skipAvailabilityCutoff = false }) {
+export async function submitRsvpForPlayer(teamId, gameId, userId, { displayName, playerId, response, note, skipAvailabilityCutoff = false, active }) {
     if (!skipAvailabilityCutoff) {
         await assertAvailabilityOpen(teamId, gameId);
     }
@@ -10706,6 +10769,7 @@ export async function submitRsvpForPlayer(teamId, gameId, userId, { displayName,
     const docId = buildCoachOverrideRsvpDocId(effectiveUserId, normalizedPlayerId);
     const rsvpRef = doc(db, `teams/${teamId}/games/${gameId}/rsvps`, docId);
     const respondedAt = Timestamp.now();
+    assertActiveSave(active);
     await setDoc(rsvpRef, {
         userId: effectiveUserId,
         displayName: normalizeRsvpDisplayName(displayName),
@@ -10722,9 +10786,10 @@ export async function submitRsvpForPlayer(teamId, gameId, userId, { displayName,
         response,
         note,
         respondedAt
-    });
+    }, active);
     if (docId !== effectiveUserId) {
         const legacyRsvpRef = doc(db, `teams/${teamId}/games/${gameId}/rsvps`, effectiveUserId);
+        assertActiveSave(active);
         let legacySnap = null;
         try {
             legacySnap = await getDoc(legacyRsvpRef);
@@ -10732,13 +10797,14 @@ export async function submitRsvpForPlayer(teamId, gameId, userId, { displayName,
             if (err?.code !== 'permission-denied') throw err;
         }
         if (legacySnap?.exists() && shouldDeleteLegacyRsvpForOverride(legacySnap.data(), normalizedPlayerId)) {
+            assertActiveSave(active);
             await deleteDoc(legacyRsvpRef);
         }
     }
 
     // Refresh the denormalized summary in the background (fresh roster) so the
     // RSVP write resolves immediately instead of blocking on the recompute.
-    refreshGameRsvpSummaryInBackground(teamId, gameId, { freshRoster: true });
+    refreshGameRsvpSummaryInBackground(teamId, gameId, { freshRoster: true, active });
 
     return null;
 }
@@ -10981,6 +11047,7 @@ export async function createRideOffer(teamId, gameId, payload = {}, options = {}
         : 'to';
 
     const note = typeof payload.note === 'string' ? payload.note.trim() : '';
+    assertActiveSave(options?.active);
     const offerRef = await addDoc(collection(db, `teams/${teamId}/games/${targetGameId}/rideOffers`), {
         driverUserId: user.uid,
         driverName: payload.driverName || user.displayName || user.email || 'Parent Driver',
@@ -11027,7 +11094,9 @@ export async function requestRideSpot(teamId, gameId, offerId, payload = {}) {
     const requestRef = doc(db, `teams/${teamId}/games/${gameId}/rideOffers/${offerId}/requests`, requestId);
 
     return runTransaction(db, async (tx) => {
+        assertActiveSave(payload.active);
         const [offerSnap, existingRequestSnap] = await Promise.all([tx.get(offerRef), tx.get(requestRef)]);
+        assertActiveSave(payload.active);
         if (!offerSnap.exists()) throw new Error('Ride offer not found.');
 
         const offer = offerSnap.data() || {};
@@ -11075,7 +11144,7 @@ export async function requestRideSpot(teamId, gameId, offerId, payload = {}) {
 /**
  * Driver/admin updates request status with seat-capacity protection.
  */
-export async function updateRideRequestStatus(teamId, gameId, offerId, requestId, nextStatus) {
+export async function updateRideRequestStatus(teamId, gameId, offerId, requestId, nextStatus, { active } = {}) {
     const requestRef = doc(db, `teams/${teamId}/games/${gameId}/rideOffers/${offerId}/requests`, requestId);
     const offerRef = doc(db, `teams/${teamId}/games/${gameId}/rideOffers`, offerId);
     const normalizedNextStatus = normalizeRideRequestStatus(nextStatus);
@@ -11084,7 +11153,9 @@ export async function updateRideRequestStatus(teamId, gameId, offerId, requestId
     }
 
     return runTransaction(db, async (tx) => {
+        assertActiveSave(active);
         const [offerSnap, requestSnap] = await Promise.all([tx.get(offerRef), tx.get(requestRef)]);
+        assertActiveSave(active);
         if (!offerSnap.exists()) throw new Error('Ride offer not found.');
         if (!requestSnap.exists()) throw new Error('Ride request not found.');
 
@@ -11119,12 +11190,14 @@ export async function closeRideOffer(teamId, gameId, offerId, status = RIDE_OFFE
     });
 }
 
-export async function cancelRideRequest(teamId, gameId, offerId, requestId) {
+export async function cancelRideRequest(teamId, gameId, offerId, requestId, { active } = {}) {
     const requestRef = doc(db, `teams/${teamId}/games/${gameId}/rideOffers/${offerId}/requests`, requestId);
     const offerRef = doc(db, `teams/${teamId}/games/${gameId}/rideOffers`, offerId);
 
     return runTransaction(db, async (tx) => {
+        assertActiveSave(active);
         const [offerSnap, requestSnap] = await Promise.all([tx.get(offerRef), tx.get(requestRef)]);
+        assertActiveSave(active);
         if (!requestSnap.exists()) return;
         const offer = offerSnap.exists() ? (offerSnap.data() || {}) : null;
         const request = requestSnap.data() || {};
@@ -11203,7 +11276,7 @@ export async function getPlayerTrackingStatuses(teamId, playerIds = []) {
  * Claim an open assignment slot on behalf of the signed-in parent.
  * Fails if the slot is already claimed by someone else.
  */
-export async function claimAssignmentSlot(teamId, gameId, role, { name } = {}) {
+export async function claimAssignmentSlot(teamId, gameId, role, { name, active } = {}) {
     const user = auth.currentUser;
     if (!user?.uid) throw new Error('You must be signed in to claim a slot.');
     const trimmedRole = (role || '').toString().trim();
@@ -11214,7 +11287,9 @@ export async function claimAssignmentSlot(teamId, gameId, role, { name } = {}) {
     const claimRef = doc(db, `teams/${teamId}/games/${gameId}/assignmentClaims`, trimmedRole);
 
     await runTransaction(db, async (tx) => {
+        assertActiveSave(active);
         const snap = await tx.get(claimRef);
+        assertActiveSave(active);
         if (snap.exists()) throw new Error('This slot has already been claimed.');
         tx.set(claimRef, {
             claimedByUserId: user.uid,
@@ -11229,7 +11304,7 @@ export async function claimAssignmentSlot(teamId, gameId, role, { name } = {}) {
  * Parents may only release their own claim; admins may release any claim
  * (enforced by Firestore rules).
  */
-export async function releaseAssignmentClaim(teamId, gameId, role) {
+export async function releaseAssignmentClaim(teamId, gameId, role, { active } = {}) {
     const user = auth.currentUser;
     if (!user?.uid) throw new Error('You must be signed in to release a claim.');
     const trimmedRole = (role || '').toString().trim();
@@ -11238,6 +11313,7 @@ export async function releaseAssignmentClaim(teamId, gameId, role) {
     const claimRef = doc(db, `teams/${teamId}/games/${gameId}/assignmentClaims`, trimmedRole);
     const snap = await getDoc(claimRef);
     if (!snap.exists()) return;
+    assertActiveSave(active);
     await deleteDoc(claimRef);
 }
 

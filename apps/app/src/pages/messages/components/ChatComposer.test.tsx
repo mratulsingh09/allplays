@@ -99,7 +99,7 @@ describe('Chat Composer', () => {
         expect(props.onTextChange).not.toHaveBeenCalled();
     });
 
-    it('defers moderator audience and email actions behind one staff action', () => {
+    it('retains audience and Team Email in Staff actions', () => {
         const props = renderComposer();
 
         expect(screen.queryByText('Audience: Everyone')).toBeNull();
@@ -127,9 +127,60 @@ describe('Chat Composer', () => {
         expect(screen.queryByRole('menu', { name: 'Staff actions' })).toBeNull();
     });
 
+    it.each(['', 'draft'])('opens Team Email without submitting or changing chat text (%j)', (chatText) => {
+        const props = renderComposer({ text: chatText });
+        const announcement = screen.getByRole('button', {
+            name: 'New announcement',
+            description: 'Opens Team Email'
+        });
+        const staffActions = screen.getByRole('button', { name: 'Open staff actions' });
+        if (chatText) fireEvent.click(staffActions);
+
+        expect(announcement.getAttribute('type')).toBe('button');
+        fireEvent.click(announcement);
+
+        expect(props.onTeamEmail).toHaveBeenCalledTimes(1);
+        expect(props.onSubmit).not.toHaveBeenCalled();
+        expect(props.onTextChange).not.toHaveBeenCalled();
+        expect((screen.getByPlaceholderText('Message Bears') as HTMLTextAreaElement).value).toBe(chatText);
+        expect(staffActions.getAttribute('aria-expanded')).toBe('false');
+        expect(screen.queryByRole('menu', { name: 'Staff actions' })).toBeNull();
+    });
+
+    it('does not open an announcement with the composer disabled', () => {
+        const props = renderComposer({ disabled: true });
+        const announcement = screen.getByRole('button', { name: 'New announcement' }) as HTMLButtonElement;
+
+        expect(announcement.disabled).toBe(true);
+        fireEvent.click(announcement);
+
+        expect(props.onTeamEmail).not.toHaveBeenCalled();
+        expect(props.onSubmit).not.toHaveBeenCalled();
+    });
+
+    it('keeps the Team Email menu option where only email is available', () => {
+        const props = renderComposer({ canModerate: false });
+
+        expect(screen.queryByRole('button', { name: 'New announcement' })).toBeNull();
+        fireEvent.click(screen.getByRole('button', { name: 'Open staff actions' }));
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Team Email' }));
+
+        expect(props.onTeamEmail).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not offer announcements when only moderation is available', () => {
+        renderComposer({ canSendTeamEmail: false });
+
+        expect(screen.queryByRole('button', { name: 'New announcement' })).toBeNull();
+        fireEvent.click(screen.getByRole('button', { name: 'Open staff actions' }));
+        expect(screen.queryByRole('menuitem', { name: 'Team Email' })).toBeNull();
+        expect(screen.getByRole('menuitem', { name: /Message audience/ })).toBeTruthy();
+    });
+
     it('does not expose staff actions without moderator permissions', () => {
         renderComposer({ canModerate: false, canSendTeamEmail: false });
 
+        expect(screen.queryByRole('button', { name: 'New announcement' })).toBeNull();
         expect(screen.queryByRole('button', { name: 'Open staff actions' })).toBeNull();
         expect(screen.queryByRole('menu', { name: 'Staff actions' })).toBeNull();
     });

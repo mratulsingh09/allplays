@@ -1,6 +1,7 @@
 import type { AuthUser } from './types';
 import { formatLongDate, formatShortDate, formatTimeOfDay } from './datetime';
 import type { ReplayArchiveState, YouTubeReplayVideo } from './youtubeReplay';
+import { isActiveGameForLive } from './youtubeReplay';
 
 export type ParentScheduleFilter = 'upcoming-all' | 'upcoming-games' | 'upcoming-practices' | 'availability' | 'recent-results' | 'past-all';
 export type ScheduleViewMode = 'list' | 'compact' | 'calendar' | 'packets';
@@ -379,13 +380,24 @@ function formatLiveClockMs(clockMs: number) {
   return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 }
 
-export function getLiveClockViewModel(event: Pick<ParentScheduleEvent, 'type' | 'liveStatus' | 'liveClockMs' | 'liveClockRunning' | 'liveClockPeriod' | 'liveClockUpdatedAt'>, now: Date = new Date()): LiveClockViewModel | null {
+/**
+ * Display-side "is this game live right now" (#5321): a live/in-progress
+ * status string counts only inside the scheduled window (see
+ * isLiveGameTimeWindowCurrent). A future game stamped live by an early score
+ * or stat write is not live yet; a stale live stamp long after the scheduled
+ * start is not live either.
+ */
+export function isScheduleEventLiveNow(event: Pick<ParentScheduleEvent, 'status' | 'liveStatus' | 'date'>, now: Date = new Date()): boolean {
+  return isActiveGameForLive(event, now);
+}
+
+export function getLiveClockViewModel(event: Pick<ParentScheduleEvent, 'type' | 'liveStatus' | 'status' | 'date' | 'liveClockMs' | 'liveClockRunning' | 'liveClockPeriod' | 'liveClockUpdatedAt'> & { liveStartedAt?: unknown }, now: Date = new Date()): LiveClockViewModel | null {
   if (event.type !== 'game') return null;
   const clockMs = normalizeLiveClockMs(event.liveClockMs);
   const period = String(event.liveClockPeriod || '').trim();
   const hasClockData = clockMs !== null;
-  const isLive = String(event.liveStatus || '').toLowerCase() === 'live';
-  if (!hasClockData && !period) return null;
+  const isLive = isScheduleEventLiveNow(event, now);
+  if (!clockMs && event.liveClockRunning !== true) return null;
 
   let displayClockMs = clockMs ?? 0;
   const updatedAtMs = event.liveClockUpdatedAt instanceof Date ? event.liveClockUpdatedAt.getTime() : NaN;
@@ -1219,7 +1231,7 @@ export function formatRideDirection(direction: unknown) {
   return 'To event';
 }
 
-function isCompletedScheduleEvent(event: Pick<ParentScheduleEvent, 'status' | 'liveStatus'>) {
+export function isCompletedScheduleEvent(event: Pick<ParentScheduleEvent, 'status' | 'liveStatus'>) {
   const status = String(event.status || '').toLowerCase();
   const liveStatus = String(event.liveStatus || '').toLowerCase();
   return status === 'completed' || status === 'final' || liveStatus === 'completed' || liveStatus === 'final';
@@ -1287,7 +1299,11 @@ export function filterParentScheduleEvents(
   }
 
   if (filter === 'past-all') {
-    visible = applyRange(visible.filter((event) => event.date < cutoff), 'past');
+    visible = applyRange(visible.filter((event) => event.date < cutoff || (
+      event.isDbGame && event.type === 'game' && !event.isCancelled
+      && ![event.status, event.liveStatus].some((value) => /^cancell?ed$/i.test(String(value || '').trim()))
+      && isCompletedScheduleEvent(event)
+    )), 'past');
     return visible.sort((a, b) => b.date.getTime() - a.date.getTime());
   }
 

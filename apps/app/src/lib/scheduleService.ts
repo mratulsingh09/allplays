@@ -10,6 +10,7 @@ import {
   getGame,
   getGames,
   getPracticePacketCompletions,
+  validPacketId,
   getPracticeSession,
   getPracticeSessionByEvent,
   getPracticeSessions,
@@ -114,7 +115,8 @@ import {
   playerListsParent,
   profileHasParentScope
 } from './parentAccessScope';
-import { firebaseAuth, getNativeAuthIdToken } from './authService';
+import { assertPacketSession, capturePacketSession, firebaseAuth, getNativeAuthIdToken, type PacketSession } from './authService';
+import { nativePackets, sdkPackets } from './parentPacketTransport';
 import { callNativeFirebaseFunction } from './nativeCallable';
 import { startUxTimer } from './uxTiming';
 import { isNativeRuntime } from './nativeRuntime';
@@ -158,6 +160,7 @@ import {
   isTeamScheduleGameId,
   parseRecurringPracticeOccurrenceId,
 } from './scheduleLogic';
+import { getLiveScoreBlockReason, isFinalGame, LiveScorePublishingClosedError } from './liveScoreEligibility';
 export { parseRecurringPracticeOccurrenceId } from './scheduleLogic';
 import type { AutoFilledLineupPlayer, GamePlanPublishPayloadInput, LineupPlayerRsvpStatus } from './gameDayLineupPublish';
 import { DEFAULT_TEAM_CONVERSATION_ID } from './chatLogic';
@@ -169,6 +172,7 @@ import { mapFirestoreDocument, mapScheduleEventDocument, mapScheduleEventDocumen
 import type { FirestoreDecodedDocument, FirestoreDocument as NativeFirestoreDocument, ScheduleEventFirestoreRecord } from './firestore/types';
 import type { AuthUser } from './types';
 import {
+  isLiveGameTimeWindowCurrent, LIVE_STATUS_PRE_START_GRACE_MS, toLiveStatusDate,
   getReplayArchiveState,
   getReplayTimestampComponents,
   hasReplayArchiveEvidence,
@@ -1124,18 +1128,20 @@ async function getNativeHeaders(requestUrl: string, forceRefresh = false) {
   }, requestUrl);
 }
 
-async function nativeFirestoreRequest(path: string, init: RequestInit = {}) {
+async function nativeFirestoreRequest(path: string, init: RequestInit = {}, assertCurrent?: () => void) {
   const url = `${getFirestoreBaseUrl()}${path}`;
   const runRequest = async () => {
     const method = String(init.method || 'GET').toUpperCase();
     const isReadOnly = method === 'GET' || path.includes(':runQuery');
-    const execute = async (forceRefresh: boolean) => withTimeout(fetch(url, {
-      ...init,
-      headers: {
-        ...(await getNativeHeaders(url, forceRefresh)),
-        ...(init.headers || {})
-      }
-    }), 'Firestore REST request');
+    const execute = async (forceRefresh: boolean) => {
+      assertCurrent?.();
+      const headers = await getNativeHeaders(url, forceRefresh);
+      assertCurrent?.();
+      return withTimeout(fetch(url, {
+        ...init,
+        headers: { ...headers, ...(init.headers || {}) }
+      }), 'Firestore REST request');
+    };
     let response = await execute(!isReadOnly);
     if (response.status === 401) {
       response = await execute(true);
@@ -1147,7 +1153,7 @@ async function nativeFirestoreRequest(path: string, init: RequestInit = {}) {
     }
     return payload;
   };
-  return shouldDedupNativeRestRequest(path, init)
+  return !assertCurrent && shouldDedupNativeRestRequest(path, init)
     ? loadDedupedNativeRestRequest(getNativeRestDedupKey(url, init), runRequest)
     : runRequest();
 }
@@ -1606,16 +1612,16 @@ function buildFirestoreFields(data: Record<string, unknown>) {
   }, {});
 }
 
-async function nativeCommitWrites(writes: Record<string, unknown>[]) {
+async function nativeCommitWrites(writes: Record<string, unknown>[], assertCurrent?: () => void) {
   return nativeFirestoreRequest(':commit', {
     method: 'POST',
     body: JSON.stringify({ writes })
-  });
+  }, assertCurrent);
 }
 
-async function nativeGetDocumentSnapshot(path: string): Promise<NativeDocumentSnapshot> {
+async function nativeGetDocumentSnapshot(path: string, assertCurrent?: () => void): Promise<NativeDocumentSnapshot> {
   try {
-    const payload = await nativeFirestoreRequest(`/${path}`) as NativeFirestoreDocument & { updateTime?: string };
+    const payload = await nativeFirestoreRequest(`/${path}`, {}, assertCurrent) as NativeFirestoreDocument & { updateTime?: string };
     return {
       exists: true,
       updateTime: typeof payload?.updateTime === 'string' ? payload.updateTime : null,
@@ -4872,7 +4878,7 @@ async function buildTeamSchedule(
           endDate: game.endDate || game.end || game.endTime || null,
           location: game.location || 'TBD',
           locationDetail: game.locationDetail || null,
-          opponent: game.opponent || 'TBD',
+          opponent: game.opponent || (type === 'game' && game.opponentTeamName) || 'TBD',
           opponentTeamId: game.opponentTeamId || null,
           opponentTeamName: game.opponentTeamName || game.awayTeamName || null,
           opponentTeamPhoto: game.opponentTeamPhoto || null,
@@ -5193,7 +5199,7 @@ async function buildTargetedTeamScheduleEvent(
     endDate: game.endDate || game.end || game.endTime || null,
     location: game.location || 'TBD',
     locationDetail: game.locationDetail || null,
-    opponent: game.opponent || 'TBD',
+    opponent: game.opponent || (type === 'game' && game.opponentTeamName) || 'TBD',
     opponentTeamId: game.opponentTeamId || null,
     opponentTeamName: game.opponentTeamName || game.awayTeamName || null,
     opponentTeamPhoto: game.opponentTeamPhoto || null,
@@ -5214,6 +5220,11 @@ async function buildTargetedTeamScheduleEvent(
     liveClockUpdatedAt: game.liveClockUpdatedAt || null,
     homeScore: game.homeScore ?? null,
     awayScore: game.awayScore ?? null,
+    ...(isPractice ? {} : {
+      postGameNotes: game.postGameNotes || null,
+      summary: game.summary || null,
+      practiceFeedItems: Array.isArray(game.practiceFeedItems) ? game.practiceFeedItems : []
+    }),
     videoUrl: game.videoUrl || null,
     replayVideo: game.replayVideo || null,
     rawReplayState: game.rawReplayState,
@@ -6818,6 +6829,16 @@ export async function updateLiveGameClockState(teamId: string, gameId: string, c
   const periods = buildLiveGameClockPeriods({ ...(clock.currentGame || {}), liveClockPeriod: clock.liveClockPeriod });
   const requestedPeriod = compactString(clock.liveClockPeriod) || compactString(clock.currentGame?.liveClockPeriod) || compactString(clock.currentGame?.period) || periods[0] || 'H1';
   const period = periods.includes(requestedPeriod) ? requestedPeriod : periods[0] || requestedPeriod;
+  // The flip decision sees the incoming clock state (#5321): starting the
+  // clock is the clock-started signal, so a start inside the pre-start grace
+  // window flips the game live, while a start well before the game only
+  // persists the clock state.
+  const effectiveGameForLiveFlip = {
+    ...(clock.currentGame || {}),
+    ...(clock.liveClockMs !== undefined ? { liveClockMs: clock.liveClockMs } : {}),
+    ...(clock.liveClockRunning !== undefined ? { liveClockRunning: clock.liveClockRunning } : {}),
+    ...(clock.liveClockPeriod !== undefined && clock.liveClockPeriod !== null ? { liveClockPeriod: clock.liveClockPeriod } : {})
+  };
   const payload: Record<string, unknown> = {
     liveClockMs: normalizeClockMs(clock.liveClockMs),
     liveClockRunning: clock.liveClockRunning === true,
@@ -6825,7 +6846,7 @@ export async function updateLiveGameClockState(teamId: string, gameId: string, c
     liveClockUpdatedAt: now,
     liveClockUpdatedBy: user.uid,
     period,
-    ...buildLiveTrackingGamePatch(clock.currentGame, user, now)
+    ...buildLiveTrackingGamePatch(effectiveGameForLiveFlip, user, now)
   };
 
   try {
@@ -6848,34 +6869,42 @@ function getLiveEventClockMs(game: Record<string, any> | null | undefined) {
   return resolveLiveGameClockSnapshot(game).effectiveClockMs;
 }
 
-function isFinalLiveTrackingStatus(value: unknown) {
-  const normalized = String(value || '').trim().toLowerCase();
-  return normalized === 'completed' || normalized === 'final';
+function assertGameAllowsLivePublishing(game: Record<string, any> | null | undefined) {
+  const reason = getLiveScoreBlockReason({
+    status: game?.status,
+    liveStatus: game?.liveStatus,
+    date: toLiveStatusDate(game?.date) ?? undefined
+  });
+  if (reason) throw new LiveScorePublishingClosedError(reason);
 }
 
-// Games are only ever live for a few hours; reject live publishing once a game's
-// scheduled date is well past so a stray late score update can't flip a stale game
-// to liveStatus: 'live' and leave it stuck there (#2022). Finalizing still happens
-// through Game Wrapup (completeGameWrapupForApp writes liveStatus: 'completed').
-const liveTrackingMaxStalenessMs = 3 * 24 * 60 * 60 * 1000;
+// Legacy score writes set liveStartedAt even when the clock never ran.
+export function isLiveClockStarted(game: Record<string, any> | null | undefined): boolean {
+  return game?.liveClockRunning === true || normalizeClockMs(game?.liveClockMs ?? game?.gameClockMs) > 0;
+}
 
-function assertGameAllowsLivePublishing(game: Record<string, any> | null | undefined) {
-  if (isFinalLiveTrackingStatus(game?.status) || isFinalLiveTrackingStatus(game?.liveStatus)) {
-    throw new Error('Live play-by-play is unavailable after the game is final.');
-  }
-  if (game?.date) {
-    const scheduledDate = toEventDate(game.date);
-    if (!Number.isNaN(scheduledDate.getTime()) && Date.now() - scheduledDate.getTime() > liveTrackingMaxStalenessMs) {
-      throw new Error('Live play-by-play is unavailable for past games. Use Game Wrapup to set the final score.');
-    }
-  }
+export function gameAllowsLiveFlip(game: Record<string, any> | null | undefined, now: Date = new Date()): boolean {
+  return Boolean(game && !isFinalGame(game)
+    && toLiveStatusDate(game.date) && isLiveGameTimeWindowCurrent(game.date, now) && isLiveClockStarted(game));
 }
 
 function buildLiveTrackingGamePatch(game: Record<string, any> | null | undefined, _user: AuthUser, now: Date) {
-  const payload: Record<string, unknown> = {};
-  if (game?.liveStatus !== 'live') {
-    payload.liveStatus = 'live';
+  if (!game || !isLiveGameTimeWindowCurrent(game.date, now)) return {};
+  const storedLive = String(game?.liveStatus || '').trim().toLowerCase() === 'live';
+  if (storedLive) {
+    // Already live: only canonicalize a padded/cased stored status, without
+    // re-stamping liveStartedAt (#5321).
+    const payload: Record<string, unknown> = {};
+    if (game?.liveStatus !== 'live') {
+      payload.liveStatus = 'live';
+    }
+    if (game?.liveHasData !== true) {
+      payload.liveHasData = true;
+    }
+    return payload;
   }
+  if (!gameAllowsLiveFlip(game, now)) return {};
+  const payload: Record<string, unknown> = { liveStatus: 'live' };
   if (game?.liveHasData !== true) {
     payload.liveHasData = true;
   }
@@ -6885,21 +6914,80 @@ function buildLiveTrackingGamePatch(game: Record<string, any> | null | undefined
   return payload;
 }
 
+/**
+ * The live status a publish actually committed (#5321): 'live' when the game
+ * was already live or this publish flipped it, otherwise null so callers do
+ * not treat a deferred flip as a live game.
+ */
+function resolveCommittedLiveStatus(game: Record<string, any> | null | undefined, liveGamePatch: Record<string, unknown>, now: Date): { liveStatus: 'live' } | null {
+  if (!isLiveGameTimeWindowCurrent(game?.date, now)) return null;
+  if (liveGamePatch.liveStatus === 'live') return { liveStatus: 'live' };
+  if (String(game?.liveStatus || '').trim().toLowerCase() === 'live') return { liveStatus: 'live' };
+  return null;
+}
+
+// Only unambiguously premature stamps are safe to clear. Old games may need wrapup.
+export function isGameLiveStatusStuck(game: Record<string, any> | null | undefined, now: Date = new Date()): boolean {
+  if (!game || game.status !== 'scheduled' || String(game.liveStatus).trim().toLowerCase() !== 'live') return false;
+  if ((game.type !== undefined && game.type !== 'game') || game.isCancelled || game.cancelled || game.deleted || game.isDeleted
+    || game.trackingEngine === 'diamond-v2' || game.badgeScoreControl || isLiveClockStarted(game)) return false;
+  const start = toLiveStatusDate(game.date);
+  return Boolean(start && start.getTime() - now.getTime() > LIVE_STATUS_PRE_START_GRACE_MS);
+}
+
+export async function repairStuckLiveGameStatusForApp(teamId: string, gameId: string, game: Record<string, any> | null | undefined, user: AuthUser): Promise<boolean> {
+  if (!teamId || !gameId || !user?.uid || !game?.isTeamAdmin || !isGameLiveStatusStuck(game)) return false;
+  const session = capturePacketSession(user.uid);
+  const assertCurrent = () => assertPacketSession(session);
+  assertCurrent();
+  const path = `teams/${teamId}/games/${gameId}`;
+  const patch = { liveStatus: 'scheduled', liveStartedAt: null };
+  if (isNativeRuntime()) {
+    const snapshot = await nativeGetDocumentSnapshot(`teams/${encodeURIComponent(teamId)}/games/${encodeURIComponent(gameId)}`, assertCurrent);
+    assertCurrent();
+    if (!snapshot.updateTime || !isGameLiveStatusStuck(snapshot.document)) return false;
+    try {
+      await nativeCommitWrites([{
+        update: { name: getFirestoreDocumentName(path), fields: buildFirestoreFields(patch) },
+        updateMask: { fieldPaths: Object.keys(patch) },
+        currentDocument: { updateTime: snapshot.updateTime }
+      }], assertCurrent);
+      assertCurrent();
+      return true;
+    } catch (error) {
+      if (isNativeConflictError(error)) return false;
+      throw error;
+    }
+  }
+  return withTimeout(runTransaction(db, async (transaction: any) => {
+    assertCurrent();
+    const ref = doc(db, path);
+    const snapshot = await transaction.get(ref);
+    assertCurrent();
+    if (!snapshot.exists() || !isGameLiveStatusStuck(snapshot.data())) return false;
+    transaction.set(ref, patch, { merge: true });
+    return true;
+  }), 'Live status repair');
+}
+
 async function runNativeScoreUpdatePublish(
   teamId: string,
   gameId: string,
   score: GameScoreSnapshot,
   user: AuthUser,
   previousScore?: Partial<GameScoreSnapshot> | null,
-  createdAt = new Date()
+  createdAt = new Date(),
+  assertCurrent?: () => void
 ) {
   const gamePath = `teams/${encodeURIComponent(teamId)}/games/${encodeURIComponent(gameId)}`;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      const snapshot = await nativeGetDocumentSnapshot(gamePath);
+      const snapshot = await nativeGetDocumentSnapshot(gamePath, assertCurrent);
+      assertCurrent?.();
       const currentGame = (snapshot.document || {}) as Record<string, unknown>;
       assertGameAllowsLivePublishing(currentGame);
-      const liveGamePatch = buildLiveTrackingGamePatch(currentGame, user, createdAt);
+      const lifecycleNow = new Date();
+      const liveGamePatch = buildLiveTrackingGamePatch(currentGame, user, lifecycleNow);
       const payload = {
         eventId: createAppLiveEventId(),
         type: 'score_update',
@@ -6940,7 +7028,8 @@ async function runNativeScoreUpdatePublish(
           },
           currentDocument: { exists: false }
         }
-      ]);
+      ], assertCurrent);
+      assertCurrent?.();
       updateLocalLiveGameSnapshot(teamId, gameId, (local) => ({
         ...local,
         homeScore: payload.homeScore,
@@ -6949,7 +7038,7 @@ async function runNativeScoreUpdatePublish(
       invalidateParentScheduleCaches(user, { teamId, id: gameId });
       return {
         ...payload,
-        committedLifecycle: { liveStatus: 'live' as const }
+        committedLifecycle: resolveCommittedLiveStatus(currentGame, liveGamePatch, lifecycleNow)
       };
     } catch (error) {
       if (isNativeConflictError(error) && attempt < 2) continue;
@@ -7014,7 +7103,7 @@ async function flushPendingLivePublishQueue() {
   return livePublishQueueFlushPromise;
 }
 
-export async function publishLiveScoreUpdateEvent(teamId: string, gameId: string, score: GameScoreSnapshot, user: AuthUser, previousScore?: Partial<GameScoreSnapshot> | null) {
+export async function publishLiveScoreUpdateEvent(teamId: string, gameId: string, score: GameScoreSnapshot, user: AuthUser, previousScore?: Partial<GameScoreSnapshot> | null, assertCurrent?: () => void) {
   if (!teamId || !gameId) {
     throw new Error('A scheduled game is required before posting live play-by-play.');
   }
@@ -7022,26 +7111,32 @@ export async function publishLiveScoreUpdateEvent(teamId: string, gameId: string
     throw new Error('Sign in before posting live play-by-play.');
   }
 
+  assertCurrent?.();
   ensureLivePublishQueueFlushListener();
   const lockKey = `score-update:${teamId}:${gameId}`;
   return withLivePublishLock(lockKey, async () => {
+    assertCurrent?.();
     if (isNativeRuntime()) {
       await flushPendingLivePublishQueue().catch(() => undefined);
     }
 
+    assertCurrent?.();
     const createdAt = new Date();
     try {
       if (isNativeRuntime()) {
-        return await runNativeScoreUpdatePublish(teamId, gameId, score, user, previousScore, createdAt);
+        return await runNativeScoreUpdatePublish(teamId, gameId, score, user, previousScore, createdAt, assertCurrent);
       }
 
       const gamePath = `teams/${teamId}/games/${gameId}`;
-      const payload = await withTimeout(runTransaction(db, async (transaction: any) => {
+      const { payload, committedLifecycle } = await withTimeout(runTransaction(db, async (transaction: any) => {
+        assertCurrent?.();
         const gameRef = doc(db, gamePath);
         const gameSnap = await transaction.get(gameRef);
+        assertCurrent?.();
         const gameData = (gameSnap.exists?.() ? gameSnap.data() || {} : {}) as Record<string, unknown>;
         assertGameAllowsLivePublishing(gameData);
-        const liveGamePatch = buildLiveTrackingGamePatch(gameData, user, createdAt);
+        const lifecycleNow = new Date();
+        const liveGamePatch = buildLiveTrackingGamePatch(gameData, user, lifecycleNow);
         const nextPayload = {
           eventId: createAppLiveEventId(),
           type: 'score_update',
@@ -7064,8 +7159,9 @@ export async function publishLiveScoreUpdateEvent(teamId: string, gameId: string
           ...liveGamePatch
         }, { merge: true });
         transaction.set(doc(db, `${gamePath}/liveEvents/${nextPayload.eventId}`), nextPayload);
-        return nextPayload;
-      }) as Promise<LiveScoreEventPayload>, 'Live score event');
+        return { payload: nextPayload, committedLifecycle: resolveCommittedLiveStatus(gameData, liveGamePatch, lifecycleNow) };
+      }) as Promise<{ payload: LiveScoreEventPayload; committedLifecycle: { liveStatus: 'live' } | null }>, 'Live score event');
+      assertCurrent?.();
       updateLocalLiveGameSnapshot(teamId, gameId, (local) => ({
         ...local,
         homeScore: payload.homeScore,
@@ -7074,10 +7170,11 @@ export async function publishLiveScoreUpdateEvent(teamId: string, gameId: string
       invalidateParentScheduleCaches(user, { teamId, id: gameId });
       return {
         ...payload,
-        committedLifecycle: { liveStatus: 'live' as const }
+        committedLifecycle
       };
     } catch (error) {
-      if (!isNativeRuntime()) throw error;
+      assertCurrent?.();
+      if (error instanceof LiveScorePublishingClosedError || !isNativeRuntime()) throw error;
       logScheduleWarning('Queueing native live score event publish.', 'live-score-publish-queue', error, { fallback: 'queue', teamId, gameId });
       if (!isNativeOfflineError(error)) throw error;
       const queuedOperation: PendingLivePublishOperation = {
@@ -7352,7 +7449,8 @@ async function runNativePlayerGameStatWrite(
       const existingStats = readLiveStats(statsDoc, gameDoc);
       const playerStatTotal = normalizeGameScoreValue(existingStats[statKey]) + value;
       existingStats[statKey] = playerStatTotal;
-      const liveGamePatch = buildLiveTrackingGamePatch(gameDoc, user, scoreUpdatedAt);
+      const lifecycleNow = new Date();
+      const liveGamePatch = buildLiveTrackingGamePatch(gameDoc, user, lifecycleNow);
       const liveEventId = createAppLiveEventId();
       const trackerEventId = createAppLiveEventId();
       const liveEvent = buildPlayerGameStatLiveEvent({ playerId, playerName, playerNumber, statKey, value, homeScore, awayScore, user, game: gameDoc, eventId: liveEventId });
@@ -7464,7 +7562,7 @@ async function runNativePlayerGameStatWrite(
           eventId: liveEventId,
           createdAt: scoreUpdatedAt
         },
-        committedLifecycle: { liveStatus: 'live' }
+        committedLifecycle: resolveCommittedLiveStatus(gameDoc, liveGamePatch, lifecycleNow)
       };
     } catch (error) {
       if (isNativeConflictError(error) && attempt < 2) continue;
@@ -7577,7 +7675,7 @@ export async function recordPlayerGameStat(teamId: string, gameId: string, playe
         trackerEventId,
         liveEventId,
         liveEvent,
-        committedLifecycle: { liveStatus: 'live' }
+        committedLifecycle: resolveCommittedLiveStatus(gameData, liveGamePatch, scoreUpdatedAt)
       };
     }) as Promise<PlayerGameStatResult>, 'Player game stat');
 
@@ -9250,6 +9348,198 @@ async function nativeUpsertPracticePacketCompletion(teamId: string, sessionId: s
     completedAt: new Date(),
     updatedAt: new Date()
   });
+}
+
+export type ScopedParentPracticePacket = ParentPracticePacket & { unavailableChildIds: string[] };
+type PacketTarget = Parameters<typeof sdkPackets.read>[1];
+type PacketBinding = Pick<ParentPracticePacket, 'teamId' | 'eventId' | 'sessionId'> & {
+  session: PacketSession;
+  children: Map<ParentPracticePacketChild, ParentPracticePacketChild>;
+};
+
+// Public packets are display data, not authority to choose a write destination.
+const packetBindings = new WeakMap<ScopedParentPracticePacket, PacketBinding>();
+const pendingMarks = new Map<string, Promise<PracticePacketCompletion>>();
+const uncertainMarks = new Set<string>();
+let packetGeneration = '';
+
+function markKey(s: PacketSession, t: PacketTarget) {
+  return JSON.stringify([s.uid, s.epoch, s.generation, t.teamId, t.sessionId, t.childId]);
+}
+
+function packetRefused(error: unknown) {
+  return /(^|\/)(permission-denied|unauthenticated|invalid-argument)$/i.test(String((error as { code?: unknown })?.code));
+}
+
+async function packetAccess(s: PacketSession, teamId: string, fixedRoute?: typeof sdkPackets) {
+  assertPacketSession(s);
+  let api = fixedRoute ?? (s.sdk ? sdkPackets : nativePackets);
+  let profile;
+  try {
+    profile = await api.profile(s);
+  } catch (error) {
+    assertPacketSession(s);
+    if (fixedRoute || api !== sdkPackets || !isNativeRuntime() || packetRefused(error) || !isRetryableReadTransportError(error)) throw error;
+    api = nativePackets;
+    profile = await api.profile(s);
+  } finally {
+    assertPacketSession(s);
+  }
+  if (!profile || Object.prototype.toString.call(profile) !== '[object Object]') throw Error('Invalid packet profile');
+  const array = (key: string): unknown[] => {
+    if (!Object.prototype.hasOwnProperty.call(profile, key)) return [];
+    if (!Array.isArray(profile[key])) throw Error('Invalid packet links');
+    return profile[key];
+  };
+  const links = array('parentOf'), teams = array('parentTeamIds'), keys = array('parentPlayerKeys');
+  const allows = (childId: string) => teams.includes(teamId) && keys.includes(teamId + '::' + childId) &&
+    links.some(link => !!link && typeof link === 'object' && !Array.isArray(link) &&
+      'teamId' in link && link.teamId === teamId && 'playerId' in link && link.playerId === childId);
+  return { api, allows };
+}
+
+function packetStatus(row: Record<string, unknown> | null) {
+  if (row === null) return null;
+  const { id, parentUserId, parentName, childId, childName, status, completedAt, updatedAt } = row;
+  const [result] = normalizePracticePacketCompletions([{ id, parentUserId, parentName, childId, childName, status, completedAt, updatedAt }]);
+  if (!result) throw Error('Invalid packet status');
+  return result;
+}
+
+function publishedPractice(row: ParentScheduleEvent) {
+  return row?.type === 'practice' && !!row.practiceHomePacketSummary && hasHomePacket({ homePacketContent: row.practiceHomePacket });
+}
+
+export async function loadScopedParentPracticePacket(
+  event: ParentScheduleEvent, childEvents: ParentScheduleEvent[], viewerUid: string
+): Promise<ScopedParentPracticePacket | null> {
+  if (!publishedPractice(event)) return null;
+  const { teamId, id: eventId, childId: selected, isStaffTeamScope: eventIsStaff } = event;
+  const sessionId = event.practiceSessionId ?? eventId;
+  if (!Array.isArray(childEvents) || ![viewerUid, teamId, eventId, sessionId].every(validPacketId) ||
+      (selected != null && !validPacketId(selected))) throw Error('Invalid practice packet scope.');
+  const s = capturePacketSession(viewerUid);
+  assertPacketSession(s);
+  const generation = JSON.stringify([s.uid, s.epoch, s.generation]);
+  if (generation !== packetGeneration) {
+    packetGeneration = generation;
+    pendingMarks.clear();
+    uncertainMarks.clear();
+  }
+  const rows = childEvents.filter(row => publishedPractice(row) && row.teamId === teamId && row.id === eventId &&
+    (row.practiceSessionId ?? row.id) === sessionId && validPacketId(row.childId) &&
+    !row.isStaffTeamScope && !row.childId.startsWith('staff-team-'));
+  const candidates = rows.length ? getPracticePacketChildren(rows, rows[0]) : [];
+  // Keep the display fallback out of the persisted label.
+  const names = new Map<string, string>();
+  for (const row of rows) if (!names.has(row.childId)) names.set(row.childId, row.childName || '');
+  const packet: ScopedParentPracticePacket = {
+    teamId, eventId, sessionId, title: event.title || 'Practice', date: new Date(event.date),
+    location: getScheduleLocationLabel(event), homePacket: structuredClone(event.practiceHomePacket!),
+    children: [], completions: [], unavailableChildIds: []
+  };
+  try {
+    const { api, allows } = await packetAccess(s, teamId);
+    assertPacketSession(s);
+    const children = candidates.filter(child => allows(child.id));
+    if (eventIsStaff || (selected != null && !children.some(child => child.id === selected))) return packet;
+    packet.children = children;
+    const statuses = await Promise.allSettled(children.map(async ({ id: childId }) => {
+      const target = { teamId, sessionId, childId }, key = markKey(s, target);
+      const unsettled = () => pendingMarks.has(key) || uncertainMarks.has(key);
+      const startedPending = unsettled();
+      assertPacketSession(s);
+      try {
+        const status = packetStatus(await api.read(s, target));
+        if (!status && (startedPending || unsettled())) throw Error('Unconfirmed packet status');
+        return status;
+      } finally {
+        assertPacketSession(s);
+      }
+    }));
+    assertPacketSession(s);
+    statuses.forEach((result, index) => {
+      if (result.status === 'rejected') packet.unavailableChildIds.push(children[index].id);
+      else if (result.value) packet.completions.push(result.value);
+    });
+    const bound = new Map(children.map(c => [c, { id: c.id, name: names.get(c.id)! }]));
+    packetBindings.set(packet, { session: s, teamId, eventId, sessionId, children: bound });
+    return packet;
+  } catch {
+    throw Error('Could not load practice packet. Please try again.');
+  } finally {
+    assertPacketSession(s);
+  }
+}
+
+async function saveScopedMark(s: PacketSession, target: PacketTarget, key: string, payload: Parameters<typeof sdkPackets.write>[2]) {
+  async function granted(route?: typeof sdkPackets) {
+    const { api, allows } = await packetAccess(s, target.teamId, route);
+    assertPacketSession(s);
+    if (!allows(target.childId)) throw Error('Packet access unavailable');
+    return api;
+  }
+  async function confirm(route?: typeof sdkPackets) {
+    const api = await granted(route);
+    assertPacketSession(s);
+    const row = await api.read(s, target);
+    assertPacketSession(s);
+    if (row === null) return null;
+    const status = packetStatus(row);
+    uncertainMarks.delete(key);
+    return status;
+  }
+  // Only a new explicit attempt may send after a confirmed absence.
+  if (uncertainMarks.has(key)) {
+    const found = await confirm();
+    assertPacketSession(s);
+    if (found) return found;
+  }
+  const api = await granted();
+  assertPacketSession(s);
+  try {
+    await api.write(s, target, payload);
+  } catch (error) {
+    assertPacketSession(s);
+    if (api === sdkPackets && packetRefused(error)) throw error;
+    uncertainMarks.add(key);
+    const found = await confirm(api);
+    assertPacketSession(s);
+    if (!found) throw error;
+    return found;
+  }
+  assertPacketSession(s);
+  uncertainMarks.delete(key);
+  return { ...payload, id: s.uid + '__' + target.childId, status: 'completed', completedAt: new Date(), updatedAt: new Date() };
+}
+
+export async function markScopedParentPracticePacketComplete(
+  packet: ScopedParentPracticePacket, user: AuthUser, child: ParentPracticePacketChild
+): Promise<PracticePacketCompletion> {
+  const binding = packetBindings.get(packet), bound = binding?.children.get(child);
+  if (!binding || !bound || child.id !== bound.id || user?.uid !== binding.session.uid || packet.teamId !== binding.teamId ||
+      packet.eventId !== binding.eventId || packet.sessionId !== binding.sessionId) throw Error('Invalid practice packet selection.');
+  const { session: s, teamId, sessionId } = binding;
+  assertPacketSession(s);
+  const target = { teamId, sessionId, childId: bound.id }, key = markKey(s, target);
+  const { parentUserId, parentName, childId, childName } = buildPracticePacketCompletionPayloadBase({
+    currentUserId: s.uid, currentUser: { displayName: user.displayName, email: user.email }, childId: bound.id, childName: bound.name
+  });
+  if (parentUserId !== s.uid || childId !== bound.id || typeof parentName !== 'string' ||
+      (childName !== null && typeof childName !== 'string')) throw Error('Invalid practice packet labels.');
+  let work = pendingMarks.get(key);
+  if (!work) {
+    work = Promise.resolve().then(() => saveScopedMark(s, target, key, { parentUserId, parentName, childId, childName }));
+    pendingMarks.set(key, work);
+  }
+  try {
+    return await work;
+  } catch {
+    throw Error('Could not confirm practice packet completion. Please try again.');
+  } finally {
+    if (pendingMarks.get(key) === work) pendingMarks.delete(key);
+    assertPacketSession(s);
+  }
 }
 
 export async function loadParentPracticePacket(event: ParentScheduleEvent, childEvents: ParentScheduleEvent[] = []): Promise<ParentPracticePacket | null> {

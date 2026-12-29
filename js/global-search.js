@@ -1,5 +1,5 @@
-import { escapeHtml } from './utils.js?v=443399';
-import { discoverPublicTeams } from './db.js?v=4433223';
+import { escapeHtml } from './utils.js?v=443413';
+import { discoverPublicTeams } from './db.js?v=4433238';
 import { canUserDiscoverPlayerInSearch, filterSearchableTeams } from './global-search-visibility.js?v=44336';
 import { isTeamActive } from './team-visibility.js?v=2';
 import {
@@ -17,7 +17,7 @@ import {
     where,
     orderBy,
     limit
-} from './firebase.js?v=4433197';
+} from './firebase.js?v=4433199';
 
 let cachedAccessibleTeams = null;
 let cachedAccessibleTeamsLoadedAt = 0;

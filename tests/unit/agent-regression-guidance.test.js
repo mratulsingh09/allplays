@@ -32,7 +32,7 @@ const pathAwareUploadMocks = [
 describe('agent regression guidance', () => {
     it('requires verification beyond focused tests and mocks', () => {
         const skill = readFileSync(new URL('../../.agents/skills/allplays-verify-change/SKILL.md', import.meta.url), 'utf8');
-        expect(skill).toContain('Wait for the exact destination route or a destination-only marker before checking text shared with the outgoing page. Keep both denial and destination assertions.');
+        expect(skill).toContain('A pathname change does not prove React rendered the destination. Await a destination-only DOM marker with findBy or waitFor before checking shared text, making synchronous presence or absence assertions, or settling a mocked observer. Keep exact route, loading, denial and destination assertions.');
         expect(skill).toContain('through adapters to the final saved data');
         expect(skill).toContain('trace the real writer and seed required related records');
         expect(skill).toContain('Publish to A, save a draft for B without publishing, then republish');
@@ -42,6 +42,11 @@ describe('agent regression guidance', () => {
         expect(skill).toContain('a fully populated valid list saves at the limit and fails with one extra item');
         expect(skill).toContain('Use the emulator when rules enforce the limit');
         expect(skill).toContain("each new regression's name in the normal suite output");
+        expect(skill).toContain("existing emulator suite with matching isolation");
+        expect(skill).toContain("compare the merged script with both parents");
+        expect(skill).toContain("run the combined suite and confirm each added or moved case runs exactly once");
+        expect(skill).toContain("search tests/unit contents for the old function name and source filename");
+        expect(skill).toContain("Include matching source-extraction tests in the focused run and check helper dependencies and return shapes without weakening assertions");
     });
 
     it('binds sensitive-state migrations to every reader sanitizer container', () => {

@@ -1,3 +1,5 @@
+import { calendar, checkFiles } from '../helpers/browser-release-edges.js';
+import { browserSpecifier } from '../helpers/browser-release.js';
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import {
@@ -88,12 +90,13 @@ describe('ICS recurring tracking ids', () => {
     });
 
     it('bumps utils cache tokens anywhere the new tracking exports are imported', () => {
-        expect(readEditSchedule()).toContain("./js/utils.js?v=443399");
-        expect(readParentDashboard()).toContain("./js/utils.js?v=443399");
-        expect(readFamilyPage()).toContain("./js/utils.js?v=443399");
-        expect(readTeamPage()).toContain("./js/utils.js?v=443399");
-        expect(readGamePlan()).toContain("./js/utils.js?v=443399");
-        expect(readCalendarPage()).toContain("./js/utils.js?v=443399");
+        checkFiles(calendar);
+        expect(readEditSchedule()).toContain(browserSpecifier('js/utils.js', './'));
+        expect(readParentDashboard()).toContain(browserSpecifier('js/utils.js', './'));
+        expect(readFamilyPage()).toContain(browserSpecifier('js/utils.js', './'));
+        expect(readTeamPage()).toContain(browserSpecifier('js/utils.js', './'));
+        expect(readGamePlan()).toContain(browserSpecifier('js/utils.js', './'));
+        expect(readCalendarPage()).toContain(browserSpecifier('js/utils.js', './'));
     });
 
     it('declares each calendar tracking helper only once in utils before the ICS event mapper', () => {

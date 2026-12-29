@@ -366,3 +366,26 @@ test('shared games are projected from the selected public team perspective', () 
     sharedGamePath
   );
 });
+
+test('homepage replay candidates place ordinary Final totals in venue slots without filling null', async () => {
+  const game = {
+    id: 'final', date: '2026-07-28T18:00:00Z', teamId: 'team-public',
+    status: 'completed', liveStatus: 'completed', scoreOrientation: 'venue',
+    isHome: false, homeScore: 2, awayScore: 8, teamScore: 0, notes: 'fixture-private-sentinel'
+  };
+  const getCandidates = (team, candidates) => serializePublicHomepageCandidates({
+    category: 'replays',
+    candidates,
+    getTeamIds: (row) => [row.teamId],
+    getTeam: async () => team
+  });
+  const { games, partial } = await getCandidates(publicTeam, [
+    game, { ...game, id: 'missing', homeScore: null }, { ...game, id: 'private', private: true }
+  ]);
+  assert.equal(partial, false);
+  assert.deepEqual(games.map((row) => [row.id, row.homeScore, row.awayScore, row.videoLifecycle, row.videoUrl]), [
+    ['final', 2, 0, 'completed', null], ['missing', null, 0, 'completed', null]
+  ]);
+  assert.ok(!JSON.stringify(games).includes(game.notes));
+  assert.deepEqual((await getCandidates({ ...publicTeam, isPublic: false }, [game])).games, []);
+});

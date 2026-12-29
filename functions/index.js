@@ -24,6 +24,7 @@ const {
 } = require('./team-discovery-core.cjs');
 const { createInMemoryRateLimiter, getRequestIp } = require('./rate-limit.cjs');
 const { hasTeamAdminAccess } = require('./team-admin-access-core.cjs');
+const { createFinalGameCorrection } = require('./final-game-correction.cjs');
 const checkPublicOpportunityBrowseRateLimit = createInMemoryRateLimiter({
   windowMs: 60_000,
   maxRequests: 120,
@@ -495,6 +496,12 @@ const {
   formatScheduleUpdateDate
 } = require('./schedule-notification-utils.cjs');
 const {
+  detectGameNotificationCategory,
+  normalizeScheduleStatus,
+  toNumericScore,
+  valuesDiffer
+} = require('./game-notification-core.cjs');
+const {
   normalizeOpenOfficiatingSlotClaimInput,
   normalizeOfficiatingAssignmentResponseInput,
   isEligibleOpenOfficiatingSlotParticipant,
@@ -536,11 +543,14 @@ const {
 } = require('./friend-invite-redemption-core.cjs');
 const { createRedeemAdminInviteHandler } = require('./admin-invite-redemption-core.cjs');
 const { createRedeemParentInviteHandler } = require('./parent-invite-redemption-core.cjs');
+const { createRemoveParentFromPlayerHandler } = require('./parent-link-removal-core.cjs');
 const { serializeManagedTeamDocument, serializeManagedTeamProfile } = require('./managed-team-projection-core.cjs');
+const { createListParentPracticeSessionsHandler } = require('./parent-practice-sessions-callable.cjs');
 const { createOfficialTeamDiscoveryHandler } = require('./official-team-discovery-core.cjs');
 const { createStatConfigManagementHandlers } = require('./stat-config-management-core.cjs');
 const {
   createDelegatedTeamContextHandler,
+  createListGameDayCandidatesHandler,
   resolveDelegatedAccess
 } = require('./delegated-team-context-core.cjs');
 const { createDiamondScorebookHandlers } = require('./diamond-scorebook-handlers.cjs');
@@ -636,6 +646,10 @@ const {
   cleanupAccountDiamondPrivateNotes,
   createAccountDiamondPrivateNoteAuthDeleteHandler,
   createAccountDeletionRequestHandler,
+  ACCOUNT_ATHLETE_COLLECTIONS,
+  createAccountDeletionRequestGuard,
+  createDeletedAthleteProfilePrivacyHandler,
+  deleteOwnedAthletePage,
   deleteAccountMediaStoragePages,
   deleteAccountQueryPages,
   getAccountDeletionCollectionQueries,
@@ -712,6 +726,19 @@ const assertSensitiveEmailVerified = createVerifiedEmailSensitiveActionGuard({
     functions.config()?.security?.verified_email_mode ||
     'observe'
 });
+// Activation is a separate rollout after client and history checks.
+const FINAL_GAME_CORRECTIONS_ENABLED = false;
+const finalGameCorrection = createFinalGameCorrection({
+  enabled: FINAL_GAME_CORRECTIONS_ENABLED,
+  getSigningKey: () => process.env.FINAL_GAME_CORRECTION_SIGNING_KEY,
+  getAuth: () => admin.auth(),
+  firestore,
+  HttpsError: functions.https.HttpsError,
+  assertSensitiveEmailVerified
+});
+exports.beginFinalGameCorrection = functions.https.onCall(finalGameCorrection.begin);
+exports.saveFinalGameCorrection = functions.https.onCall(finalGameCorrection.save);
+
 const createNativeWebAuthToken = createNativeWebAuthTokenHandler({
   getAuth: () => admin.auth(),
   HttpsError: functions.https.HttpsError
@@ -721,6 +748,12 @@ const listOfficialLinkedTeamIdsHandler = createOfficialTeamDiscoveryHandler({
   auth: admin.auth(),
   HttpsError: functions.https.HttpsError
 });
+const listParentPracticeSessionsHandler = (data, context) => createListParentPracticeSessionsHandler({
+  firestore,
+  FirestoreTimestamp: admin.firestore.Timestamp,
+  documentId: admin.firestore.FieldPath.documentId,
+  HttpsError: functions.https.HttpsError
+})(data, context);
 const statConfigManagementHandlers = createStatConfigManagementHandlers({
   firestore,
   auth: admin.auth(),
@@ -11642,62 +11675,6 @@ exports.syncTeamNotificationTargetsOnDeviceWrite = functions
     return null;
   });
 
-function toNumericScore(value) {
-  const num = Number(value);
-  return Number.isFinite(num) ? num : 0;
-}
-
-function normalizeComparableValue(value) {
-  if (value == null) {
-    return null;
-  }
-
-  if (typeof value?.toMillis === 'function') {
-    const millis = value.toMillis();
-    if (Number.isFinite(millis)) {
-      return { __type: 'timestamp', value: millis };
-    }
-  }
-
-  if (value instanceof Date) {
-    return { __type: 'date', value: value.getTime() };
-  }
-
-  if (Array.isArray(value)) {
-    return value.map((entry) => normalizeComparableValue(entry));
-  }
-
-  if (typeof value === 'object') {
-    return Object.keys(value)
-      .sort()
-      .reduce((normalized, key) => {
-        normalized[key] = normalizeComparableValue(value[key]);
-        return normalized;
-      }, {});
-  }
-
-  return value;
-}
-
-function valuesDiffer(beforeValue, afterValue) {
-  return JSON.stringify(normalizeComparableValue(beforeValue)) !== JSON.stringify(normalizeComparableValue(afterValue));
-}
-
-function detectGameNotificationCategory(beforeGame, afterGame) {
-  const beforeHome = toNumericScore(beforeGame?.homeScore);
-  const beforeAway = toNumericScore(beforeGame?.awayScore);
-  const afterHome = toNumericScore(afterGame?.homeScore);
-  const afterAway = toNumericScore(afterGame?.awayScore);
-  if (beforeHome !== afterHome || beforeAway !== afterAway) {
-    return 'liveScore';
-  }
-
-  const scheduleFields = ['date', 'location', 'status', 'opponent', 'title'];
-  const scheduleChanged = scheduleFields.some((field) => valuesDiffer(beforeGame?.[field] ?? null, afterGame?.[field] ?? null));
-
-  return scheduleChanged ? 'schedule' : null;
-}
-
 function buildStaffFeeNotificationDestination({ teamId, batchId = null, recipientId = null }) {
   const encodedTeamId = encodeURIComponent(teamId);
   const encodedBatchId = batchId ? encodeURIComponent(batchId) : '';
@@ -15048,10 +15025,6 @@ exports.markAllNotificationInboxRead = functions.https.onCall(async (_data, cont
 
   return { status: 'success', updatedCount: unreadSnap.size };
 });
-
-function normalizeScheduleStatus(value) {
-  return String(value || '').trim().toLowerCase();
-}
 
 function truncateNotificationBody(text, maxLength = 120) {
   const normalized = String(text || '').replace(/\s+/g, ' ').trim();
@@ -21387,10 +21360,36 @@ exports.listParentTeamFeeRecipients = functions.https.onCall(async (_data, conte
 });
 
 exports.listOfficialLinkedTeamIds = functions.https.onCall(listOfficialLinkedTeamIdsHandler);
+exports.removeParentFromPlayer = functions.https.onCall(createRemoveParentFromPlayerHandler({
+  firestore,
+  HttpsError: functions.https.HttpsError,
+  nowProvider: () => admin.firestore.FieldValue.serverTimestamp()
+}));
+exports.listParentPracticeSessions = functions.https.onCall(listParentPracticeSessionsHandler);
 exports.deleteStatConfig = functions.https.onCall(statConfigManagementHandlers.deleteStatConfig);
 exports.resetTeamStatConfigs = functions.https.onCall(statConfigManagementHandlers.resetTeamStatConfigs);
 
 exports.getDelegatedTeamContext = functions.https.onCall(delegatedTeamContextHandler);
+exports.getGameScoringPlayers = require('./game-scoring-players-callable.cjs').registerGameScoringPlayers(functions.https, firestore);
+exports.listGameDayCandidates = functions.https.onCall(createListGameDayCandidatesHandler({
+  withSnapshot: (teamId, read) => firestore.runTransaction(async (transaction) => {
+    const teamRef = firestore.doc(`teams/${teamId}`);
+    return read({
+      loadTeam: async () => (await transaction.get(teamRef)).data(),
+      loadUser: async (uid) => (await transaction.get(firestore.doc(`users/${uid}`))).data(),
+      loadGames: async () => {
+        const games = await transaction.get(teamRef.collection('games').select('type', 'date', 'status', 'liveStatus'));
+        return games.docs.map((doc) => ({ id: doc.id, fields: doc.data() }));
+      },
+      loadRsvps: async (ids, uid) => {
+        const refs = ids.map(id => teamRef.collection('games').doc(id).collection('rsvps').doc(uid));
+        const snapshots = await transaction.getAll(...refs, { fieldMask: ['response', 'status'] });
+        return snapshots.map(snapshot => snapshot.data());
+      }
+    });
+  }, { readOnly: true }),
+  makeError: (code, message) => new functions.https.HttpsError(code, message)
+}));
 
 // No minimum instances: a minimum-bill increase needs `firebase deploy --force`,
 // which the production workflow deliberately refuses for the full fleet.
@@ -22153,19 +22152,23 @@ async function deleteAccountQuery(query) {
   return deleteAccountQueryPages({ firestore, query });
 }
 
-async function deleteAccountStorage(uid, mediaQueries, profilePhotoUrls = []) {
+async function deleteAccountStorage(uid, mediaQueries, profilePhotoUrls, requireCurrent) {
   const primaryBucket = admin.storage().bucket();
   const imageBucket = admin.storage().bucket(
     process.env.IMAGE_STORAGE_BUCKET || 'game-flow-img.firebasestorage.app'
   );
   const athletePrefix = `athlete-profile-media/${uid}/`;
-  await Promise.all([
+  const prefixResults = await Promise.allSettled([
     primaryBucket.deleteFiles({ prefix: athletePrefix, force: true }),
     primaryBucket.deleteFiles({ prefix: `profile-photos/users/${uid}/`, force: true }),
     primaryBucket.deleteFiles({ prefix: `profile-photos/team-drafts/${uid}/`, force: true }),
     imageBucket.deleteFiles({ prefix: athletePrefix, force: true }),
     imageBucket.deleteFiles({ prefix: `user-photos/${uid}/`, force: true })
   ]);
+  if (prefixResults.some((result) => result.status === 'rejected')) {
+    throw new Error('Account storage cleanup failed.');
+  }
+  await requireCurrent();
   await deleteAccountMediaStoragePages({
     uid,
     queries: mediaQueries,
@@ -22362,8 +22365,17 @@ exports.processAccountDeletionRequest = functions
     const snapshot = change.after;
     const uid = context.params.uid;
     const requestRef = snapshot.ref;
-    const now = admin.firestore.Timestamp.now();
-    await requestRef.set({ status: 'processing', processingStartedAt: now, updatedAt: now }, { merge: true });
+    const guarded = createAccountDeletionRequestGuard({ firestore, snapshot, uid });
+    const claimed = await guarded((transaction) => {
+      const now = admin.firestore.Timestamp.now();
+      transaction.update(requestRef, { status: 'processing', processingStartedAt: now, updatedAt: now });
+      return true;
+    }, { claim: true });
+    if (!claimed) return null;
+    const superseded = new Error('Account deletion request is no longer current.');
+    const requireCurrent = async () => {
+      if (!await guarded()) throw superseded;
+    };
 
     try {
       const userRef = firestore.doc(`users/${uid}`);
@@ -22393,8 +22405,10 @@ exports.processAccountDeletionRequest = functions
         throw migrationError;
       }
 
+      await requireCurrent();
       await cleanupResourcePacketAccount(firestore, uid);
 
+      await requireCurrent();
       await cleanupAccountDiamondPrivateNotes({
         firestore,
         uid,
@@ -22402,6 +22416,7 @@ exports.processAccountDeletionRequest = functions
         redactedAt: admin.firestore.Timestamp.now().toDate().toISOString()
       });
 
+      await requireCurrent();
       await deleteAccountStorage(uid, [
         firestore.collectionGroup('media').where('uploadedBy', '==', uid),
         firestore.collectionGroup('mediaItems').where('uploadedBy', '==', uid),
@@ -22410,16 +22425,22 @@ exports.processAccountDeletionRequest = functions
       ], [
         userDoc.data()?.photoUrl,
         authUser?.photoURL
-      ]);
+      ], requireCurrent);
+      await requireCurrent();
       await scrubAccountTeamGrants(uid, ownerEmail, userDoc.data() || {});
+      await requireCurrent();
       await scrubAccountChatConversationMembership(uid, ownerEmail);
+      await requireCurrent();
       await scrubAccountRegistrationLinks(uid, ownerEmail);
+      await requireCurrent();
       await scrubAccountRosterParentLinks(uid, userDoc.data() || {}, authUser);
+      await requireCurrent();
       await cleanupAccountCalendarCredentials({
         firestore,
         uid,
         documentIdField: admin.firestore.FieldPath.documentId()
       });
+      await requireCurrent();
       await anonymizeAccountReplayArchiveAttribution({
         firestore,
         uid,
@@ -22431,48 +22452,75 @@ exports.processAccountDeletionRequest = functions
         `publicUserProfiles/${uid}`,
         `privateAiUsers/${uid}`
       ];
+      await requireCurrent();
       await Promise.all(directDocuments.map(async (path) => {
         const ref = firestore.doc(path);
         const doc = await ref.get();
-        if (doc.exists) await firestore.recursiveDelete(ref);
+        if (doc.exists) {
+          await requireCurrent();
+          await firestore.recursiveDelete(ref);
+        }
       }));
 
       for (const [collectionName, field, operator] of getAccountDeletionCollectionQueries()) {
-        await deleteAccountQuery(firestore.collection(collectionName).where(field, operator, uid));
+        if (Object.hasOwn(ACCOUNT_ATHLETE_COLLECTIONS, collectionName)) {
+          let size;
+          do {
+            size = await guarded((transaction) => deleteOwnedAthletePage({
+              transaction, firestore, collection: collectionName, uid
+            }));
+            if (size === null) return null;
+          } while (size > 0);
+        } else {
+          await requireCurrent();
+          await deleteAccountQuery(firestore.collection(collectionName).where(field, operator, uid));
+        }
       }
 
       for (const [collectionName, field] of getAccountDeletionCollectionGroupQueries()) {
+        await requireCurrent();
         await deleteAccountQuery(firestore.collectionGroup(collectionName).where(field, '==', uid));
       }
 
+      await requireCurrent();
       if (userDoc.exists) await firestore.recursiveDelete(userRef);
 
+      await requireCurrent();
       await admin.auth().deleteUser(uid).catch((error) => {
         if (error?.code !== 'auth/user-not-found') throw error;
       });
 
-      await firestore.doc(`accountDeletionAudit/${buildDeletionAuditId(uid)}`).set({
-        completedAt: admin.firestore.Timestamp.now(),
-        outcome: 'deleted',
-        version: 1
+      const auditRef = firestore.doc(`accountDeletionAudit/${buildDeletionAuditId(uid)}`);
+      await guarded(async (transaction) => {
+        for (const collection of Object.keys(ACCOUNT_ATHLETE_COLLECTIONS)) {
+          await deleteOwnedAthletePage({ transaction, firestore, collection, uid, checkEmpty: true });
+        }
+        transaction.set(auditRef, { completedAt: admin.firestore.Timestamp.now(), outcome: 'deleted', version: 1 });
+        transaction.delete(requestRef);
       });
-      await requestRef.delete();
     } catch (error) {
-      functions.logger.error('Account deletion processing failed.', { uid, error });
-      await requestRef.set({
-        status: 'failed',
-        updatedAt: admin.firestore.Timestamp.now(),
-        failureCode: [
-          'legacy-profile-photo-migration-required',
-          'diamond-private-note-migration-required',
-          'diamond-private-note-integrity-failed'
-        ].includes(error?.code)
-          ? error.code
-          : 'processing-failed'
-      }, { merge: true });
-      throw error;
+      if (error === superseded) return null;
+      const failed = await guarded((transaction) => {
+        transaction.update(requestRef, {
+          status: 'failed',
+          updatedAt: admin.firestore.Timestamp.now(),
+          failureCode: [
+            'legacy-profile-photo-migration-required',
+            'diamond-private-note-migration-required',
+            'diamond-private-note-integrity-failed'
+          ].includes(error?.code) ? error.code : 'processing-failed'
+        });
+        return true;
+      });
+      if (!failed) return null;
+      functions.logger.error('Account deletion processing failed.');
+      throw new Error('Account deletion processing failed. Try again.');
     }
   });
+
+exports.cleanupDeletedAthleteProfilePrivacy = functions.firestore
+  .document('athleteProfiles/{profileId}')
+  .onDelete(createDeletedAthleteProfilePrivacyHandler({ firestore }));
 
 
 // Diamond Scorebook v2 remains dark unless the server policy and team opt-in

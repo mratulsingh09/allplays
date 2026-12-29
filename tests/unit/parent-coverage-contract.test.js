@@ -87,26 +87,7 @@ function validP20Contract() {
 }
 
 function validP21Contract() {
-    const button = (name) => ({ kind: 'role', role: 'button', name, exact: true });
-    return validContract({
-        workflowId: 'P21', title: catalog.workflows[20].title, actors: ['primary'],
-        mutatesProduction: true, cleanupRequired: true,
-        steps: [
-            {
-                action: 'fill', target: { kind: 'label', name: 'Note', exact: true },
-                value: '{RUN_MARKER}', mutationId: 'ride-create'
-            },
-            { action: 'click', target: button('Create offer'), mutationId: 'ride-create', commitMutation: true },
-            { action: 'click', target: button('Close offer'), mutationId: 'ride-close', scope: '{RUN_MARKER}', commitMutation: true },
-            { action: 'click', target: button('Reopen offer'), mutationId: 'ride-reopen', scope: '{RUN_MARKER}', commitMutation: true },
-            { action: 'expectText', target: { kind: 'text', name: '{RUN_MARKER}', exact: true }, value: '{RUN_MARKER}' }
-        ],
-        cleanupSteps: [
-            { action: 'click', target: button('Close offer'), mutationId: 'ride-reopen', scope: '{RUN_MARKER}' },
-            { action: 'click', target: button('Reopen offer'), mutationId: 'ride-close', scope: '{RUN_MARKER}' },
-            { action: 'click', target: button('Cancel'), mutationId: 'ride-create', scope: '{RUN_MARKER}' }
-        ]
-    });
+    return JSON.parse(readFileSync('tests/parent-census/examples/P21.json', 'utf8'));
 }
 
 function validP23Contract() {
@@ -155,10 +136,11 @@ function validP23Contract() {
 }
 
 function validP28Contract() {
-    return validContract({
+    const contract = validContract({
         workflowId: 'P28', title: catalog.workflows[27].title, actors: ['primary', 'anonymous'],
         mutatesProduction: true, cleanupRequired: true,
         steps: [
+            { action: 'goto', actor: 'primary', route: '/parent-tools/share' },
             {
                 action: 'fill', actor: 'primary',
                 target: { kind: 'placeholder', name: 'Label, like Grandma or babysitter', exact: true },
@@ -166,7 +148,7 @@ function validP28Contract() {
             },
             {
                 action: 'click', actor: 'primary',
-                target: { kind: 'role', role: 'button', name: 'Create share', exact: true },
+                target: { kind: 'role', role: 'button', name: 'Create share link', exact: true },
                 mutationId: 'family-share', commitMutation: true
             },
             { action: 'openRunScopedShareLink', actor: 'anonymous', option: 'primary' },
@@ -181,30 +163,32 @@ function validP28Contract() {
         ],
         cleanupSteps: [{
             action: 'click', actor: 'primary',
-            target: { kind: 'role', role: 'button', name: 'Revoke share', exact: true },
+            target: { kind: 'role', role: 'button', name: 'Revoke', exact: true },
             mutationId: 'family-share', scope: '{RUN_MARKER}'
         }]
     });
+    contract.steps.pop(); // Use the two P28-specific assertions, not the generic outcome.
+    return contract;
 }
 
 function validP13Contract() {
-    const save = { kind: 'role', role: 'button', name: 'Save', exact: true };
-    const remove = { kind: 'role', role: 'button', name: 'Remove image', exact: true };
+    const save = { kind: 'role', role: 'button', name: 'Save profile', exact: true };
+    const remove = { kind: 'role', role: 'button', name: 'Remove', exact: true };
     return validContract({
         workflowId: 'P13', title: catalog.workflows[12].title, actors: ['primary'],
         mutatesProduction: true, cleanupRequired: true,
         steps: [
-            { action: 'expectHidden', target: remove },
+            { action: 'expectHidden', target: { ...remove } },
             {
-                action: 'uploadSyntheticImage', target: { kind: 'label', name: 'Profile image', exact: true },
+                action: 'uploadSyntheticImage', target: { kind: 'label', name: 'Choose photo', exact: true },
                 mutationId: 'profile-image', commitMutation: true
             },
-            { action: 'click', target: save, mutationId: 'profile-image' },
-            { action: 'expectVisible', target: remove }
+            { action: 'click', target: { ...save }, mutationId: 'profile-image' },
+            { action: 'expectVisible', target: { ...remove } }
         ],
         cleanupSteps: [
-            { action: 'click', target: remove, mutationId: 'profile-image', scope: '{RUN_MARKER}' },
-            { action: 'click', target: save, mutationId: 'profile-image' }
+            { action: 'click', target: { ...remove }, mutationId: 'profile-image' },
+            { action: 'click', target: { ...save }, mutationId: 'profile-image' }
         ]
     });
 }
@@ -222,16 +206,25 @@ describe('parent coverage contract boundary', () => {
         expect(context.actionFields.click).toContain('mutationId');
         expect(context.actionConstraints.click).toMatchObject({
             phases: ['execution', 'cleanup'],
-            target: { kinds: ['role'], roles: ['button', 'link'], exact: true }
+            target: { kinds: ['role'], roles: ['button'], exact: true }
         });
-        expect(new RegExp(
+        const p21Targets = new RegExp(
             context.mutationTargetPatterns.primary.pattern,
             context.mutationTargetPatterns.primary.flags
-        ).test('Create offer')).toBe(true);
+        );
+        expect(p21Targets.test('Offer Ride')).toBe(true);
+        expect(p21Targets.test('Save')).toBe(true);
+        expect(p21Targets.test('Close')).toBe(true);
+        expect(p21Targets.test('Reopen')).toBe(true);
+        expect(p21Targets.test('Close offer')).toBe(false);
+        expect(p21Targets.test('Create offer')).toBe(false);
         expect(context.orderedEvidence.map(({ action }) => action).filter(Boolean)).toEqual([
-            'fill', 'click', 'click', 'click', 'click'
+            'login', 'goto', 'expectVisible', 'expectVisible', 'click', 'fill', 'click', 'click',
+            'click', 'expectVisible', 'click', 'click', 'click'
         ]);
-        expect(context.reversibleClickInverses).toContainEqual(['create offer', 'cancel']);
+        expect(context.reversibleClickInverses).toContainEqual(['save', 'close']);
+        expect(context.reversibleClickInverses).toContainEqual(['close', 'reopen']);
+        expect(context.reversibleClickInverses).toContainEqual(['reopen', 'close']);
         expect(() => parentCoverageAuthoringContext('P99')).toThrow(/unknown parent coverage workflow/);
         expect(JSON.parse(JSON.stringify(context))).toEqual(context);
 
@@ -281,8 +274,18 @@ describe('parent coverage contract boundary', () => {
         const image = parentCoverageAuthoringContext('P13');
         expect(image.actionConstraints.uploadSyntheticImage).toMatchObject({
             phases: ['execution'],
-            target: { kinds: ['label', 'testId'], exact: true }
+            target: { kinds: ['label'], name: 'Choose photo', exact: true }
         });
+        const p13Targets = new RegExp(
+            image.mutationTargetPatterns.primary.pattern,
+            image.mutationTargetPatterns.primary.flags
+        );
+        expect(p13Targets.test('Choose photo')).toBe(true);
+        expect(p13Targets.test('Save profile')).toBe(true);
+        expect(p13Targets.test('Remove')).toBe(true);
+        expect(p13Targets.test('Profile image')).toBe(false);
+        expect(p13Targets.test('Remove image')).toBe(false);
+        expect(image.reversibleClickInverses).toEqual([['upload', 'remove']]);
 
         const privateAi = parentCoverageAuthoringContext('P36');
         expect(privateAi.actionConstraints.uploadSyntheticImage.target).toMatchObject({
@@ -305,6 +308,17 @@ describe('parent coverage contract boundary', () => {
             kinds: ['placeholder'],
             exact: true,
             name: 'Label, like Grandma or babysitter'
+        });
+
+        expect(familyShare.orderedEvidence[0]).toMatchObject({
+            action: 'goto', actor: 'primary', route: { pattern: /^\/parent-tools\/share$/.source, flags: '' }
+        });
+        expect(familyShare.orderedEvidence[2]).toMatchObject({
+            action: 'click', role: 'button', target: { pattern: '^Create share link$', flags: '' }
+        });
+        expect(familyShare.orderedEvidence.at(-1)).toMatchObject({
+            action: 'click', phase: 'cleanup', actor: 'primary', role: 'button',
+            target: { pattern: '^Revoke$', flags: '' }, scope: '{RUN_MARKER}'
         });
 
         const socialPost = parentCoverageAuthoringContext('P34');
@@ -472,6 +486,29 @@ describe('parent coverage contract boundary', () => {
         }, catalog, 'P28')).toThrow(/trusted P28\/fill exact locator/);
     });
 
+    it.each([
+        ['missing navigation', (c) => c.steps.shift()],
+        ['late navigation', (c) => c.steps.push(c.steps.shift())],
+        ['route suffix', (c) => { c.steps[0].route += '/extra'; }],
+        ['route query', (c) => { c.steps[0].route += '?extra=1'; }],
+        ['wrong navigation actor', (c) => { c.steps[0].actor = 'anonymous'; }],
+        ['wrong create actor', (c) => { c.steps[2].actor = 'anonymous'; }],
+        ['wrong handoff actor', (c) => { c.steps[3].actor = 'primary'; }],
+        ['missing privacy assertion', (c) => c.steps.pop()],
+        ['stale create label', (c) => { c.steps[2].target.name = 'Create share'; }],
+        ['create link instead of button', (c) => { c.steps[2].target.role = 'link'; }],
+        ['stale revoke label', (c) => { c.cleanupSteps[0].target.name = 'Revoke share'; }],
+        ['standalone modal confirmation', (c) => { c.cleanupSteps[0].target.name = 'Revoke link'; }],
+        ['unscoped cleanup', (c) => { delete c.cleanupSteps[0].scope; }],
+        ['wrong cleanup actor', (c) => { c.cleanupSteps[0].actor = 'anonymous'; }],
+        ['wrong cleanup mutation', (c) => { c.cleanupSteps[0].mutationId = 'another-share'; }],
+        ['duplicate create', (c) => c.steps.splice(3, 0, structuredClone(c.steps[2]))]
+    ])('rejects P28 with %s', (_name, change) => {
+        const contract = validP28Contract();
+        change(contract);
+        expect(() => validateContract(contract, catalog, 'P28')).toThrow();
+    });
+
     it('requires P35 to fill the exact production composer placeholder', () => {
         const contract = validContract({
             workflowId: 'P35', title: catalog.workflows[34].title, actors: ['primary'],
@@ -570,8 +607,8 @@ describe('parent coverage contract boundary', () => {
             actors: ['primary'],
             mutatesProduction: true,
             cleanupRequired: true,
-            steps: [{ action: 'click', target: { kind: 'role', role: 'button', name: 'Photo', exact: true }, mutationId: 'profile-photo' }],
-            cleanupSteps: [{ action: 'uploadSyntheticImage', target: { kind: 'label', name: 'Profile image', exact: true }, mutationId: 'profile-photo' }]
+            steps: [{ action: 'click', target: { kind: 'role', role: 'button', name: 'Save profile', exact: true }, mutationId: 'profile-photo' }],
+            cleanupSteps: [{ action: 'uploadSyntheticImage', target: { kind: 'label', name: 'Choose photo', exact: true }, mutationId: 'profile-photo' }]
         });
         expect(() => validateContract(reversible, catalog, 'P13')).toThrow(/cleanup action uploadSyntheticImage is not allowed/);
     });
@@ -978,6 +1015,54 @@ describe('parent coverage contract boundary', () => {
         }, catalog, 'P12')).toThrow(/exact mutated control|exactly match/);
     });
 
+    it.each([
+        ['stale upload locator', (c) => c.steps[1].target.name = 'Profile image'],
+        ['stale remove locator', (c) => c.steps[0].target.name = 'Remove image'],
+        ['stale save locator', (c) => c.steps[2].target.name = 'Save'],
+        ['wrong actor', (c) => { c.actors.push('peer'); c.steps[0].actor = 'peer'; }],
+        ['scoped absence', (c) => c.steps[0].scope = '{RUN_MARKER}'],
+        ['run-marker-scoped cleanup Remove', (c) => c.cleanupSteps[0].scope = '{RUN_MARKER}'],
+        ['late absence', (c) => c.steps.splice(2, 0, c.steps.shift())],
+        ['early verification', (c) => c.steps.splice(2, 0, c.steps.splice(3, 1)[0])],
+        ['duplicate upload', (c) => c.steps.splice(2, 0, structuredClone(c.steps[1]))],
+        ['missing save', (c) => c.steps.splice(2, 1)],
+        ['missing cleanup save', (c) => c.cleanupSteps.pop()],
+        ['reordered cleanup', (c) => c.cleanupSteps.reverse()]
+    ])('rejects unsafe P13 sequence: %s', (_name, change) => {
+        const contract = validP13Contract();
+        change(contract);
+        expect(() => validateContract(contract, catalog, 'P13')).toThrow();
+    });
+
+    it('keeps the run-marker scope mandatory for the P14 photo inverse', () => {
+        const label = (name) => ({ kind: 'label', name, exact: true });
+        const button = (name) => ({ kind: 'role', role: 'button', name, exact: true });
+        const name = label('Name');
+        const remove = button('Remove image');
+        const save = button('Save');
+        const mutationId = 'child-profile';
+        const contract = validContract({
+            workflowId: 'P14', title: catalog.workflows[13].title, actors: ['primary'],
+            mutatesProduction: true, cleanupRequired: true,
+            steps: [
+                { action: 'expectHidden', target: remove },
+                { action: 'rememberControl', target: name, option: 'original-name' },
+                { action: 'fill', target: name, value: '{RUN_MARKER}', mutationId },
+                { action: 'uploadSyntheticImage', target: label('Photo'), mutationId, commitMutation: true },
+                { action: 'click', target: save, mutationId },
+                { action: 'expectVisible', target: { kind: 'text', name: 'Saved', exact: true } }
+            ],
+            cleanupSteps: [
+                { action: 'click', target: remove, mutationId, scope: '{RUN_MARKER}' },
+                { action: 'restoreControl', target: name, option: 'original-name', mutationId },
+                { action: 'click', target: save, mutationId }
+            ]
+        });
+        expect(validateContract(contract, catalog, 'P14').workflowId).toBe('P14');
+        delete contract.cleanupSteps[0].scope;
+        expect(() => validateContract(contract, catalog, 'P14')).toThrow(/inverse cleanup must be bound/);
+    });
+
     it('binds uploaded and clicked mutations to a completed operation and exact entity scope', () => {
         const profileImage = validP13Contract();
         expect(validateContract(profileImage, catalog, 'P13').workflowId).toBe('P13');
@@ -986,14 +1071,14 @@ describe('parent coverage contract boundary', () => {
             cleanupSteps: profileImage.cleanupSteps.map((step, index) => index === 0
                 ? { ...step, scope: 'Existing profile image' }
                 : step)
-        }, catalog, 'P13')).toThrow(/created-entity cleanup must be scoped to the run marker/);
+        }, catalog, 'P13')).toThrow(/unscoped cleanup Remove/);
         expect(() => validateContract({
             ...profileImage,
             steps: profileImage.steps.map((step) => {
                 const { commitMutation, ...withoutCommit } = step;
                 return withoutCommit;
             })
-        }, catalog, 'P13')).toThrow(/exactly one trusted completed forward operation/);
+        }, catalog, 'P13')).toThrow(/P13 requires one primary photo sequence/);
 
         const task = validP20Contract();
         expect(() => validateContract({
@@ -1033,71 +1118,119 @@ describe('parent coverage contract boundary', () => {
 
     it('models P26 friendship request and acceptance as one bounded restoration', () => {
         const button = (name) => ({ kind: 'role', role: 'button', name, exact: true });
-        const friendship = validContract({
+        const context = parentCoverageAuthoringContext('P26');
+        expect(context.actionConstraints.fill.target).toMatchObject({
+            kinds: ['placeholder'],
+            name: 'Message',
+            exact: false
+        });
+        const friendship = {
+            ...validContract(),
             workflowId: 'P26', title: catalog.workflows[25].title, actors: ['primary', 'peer'],
             mutatesProduction: true, cleanupRequired: true,
             steps: [
-                { action: 'click', actor: 'primary', target: button('Add friend'), mutationId: 'friendship', scope: '{RUN_MARKER}', commitMutation: true },
-                { action: 'click', actor: 'peer', target: button('Accept'), mutationId: 'friendship', scope: '{RUN_MARKER}', commitMutation: true },
-                { action: 'fill', actor: 'primary', target: { kind: 'label', name: 'Message', exact: true }, value: '{RUN_MARKER}', mutationId: 'friend-message' },
-                { action: 'click', actor: 'primary', target: button('Send'), mutationId: 'friend-message', scope: '{RUN_MARKER}', commitMutation: true },
+                { action: 'login', actor: 'primary' },
+                { action: 'login', actor: 'peer' },
+                { action: 'click', actor: 'primary', target: button('Add friend'), mutationId: 'friendship', commitMutation: true },
+                { action: 'click', actor: 'peer', target: button('Accept'), mutationId: 'friendship', commitMutation: true },
+                { action: 'fill', actor: 'primary', target: { kind: 'placeholder', name: 'Message', exact: false }, value: '{RUN_MARKER}', mutationId: 'friend-message' },
+                { action: 'click', actor: 'primary', target: button('Send message'), mutationId: 'friend-message', commitMutation: true },
                 { action: 'expectText', actor: 'peer', target: { kind: 'text', name: '{RUN_MARKER}', exact: true }, value: '{RUN_MARKER}' }
             ],
             cleanupSteps: [
-                { action: 'click', actor: 'primary', target: button('Delete message'), mutationId: 'friend-message', scope: '{RUN_MARKER}' },
+                { action: 'click', actor: 'primary', target: button('Delete'), mutationId: 'friend-message', scope: '{RUN_MARKER}' },
                 { action: 'restoreFriendship', actor: 'primary', mutationId: 'friendship' }
             ]
-        });
+        };
         expect(validateContract(friendship, catalog, 'P26').workflowId).toBe('P26');
         expect(() => validateContract({
             ...friendship,
             cleanupSteps: [...friendship.cleanupSteps, friendship.cleanupSteps[1]]
         }, catalog, 'P26')).toThrow(/one actor|target-specific inverse/);
+        expect(() => validateContract({
+            ...friendship,
+            steps: friendship.steps.map((step) => step.action === 'click' && step.target?.name === 'Send message'
+                ? { ...step, target: button('Send') }
+                : step)
+        }, catalog, 'P26')).toThrow(/outside the trusted P26\/primary mutation capability/);
+        for (const [index, patch] of [
+            [2, { scope: '{RUN_MARKER}' }],
+            [2, { target: button('Remove') }],
+            [3, { actor: 'primary' }],
+            [4, { value: 'other' }],
+            [4, { target: { kind: 'label', name: 'Message', exact: true } }],
+            [5, { actor: 'peer' }],
+            [6, { target: { kind: 'text', name: 'Message', exact: true } }]
+        ]) {
+            const steps = friendship.steps.map((step, i) => i === index ? { ...step, ...patch } : step);
+            expect(() => validateContract({ ...friendship, steps }, catalog, 'P26')).toThrow();
+        }
+        for (const patch of [{ actor: 'peer' }, { scope: undefined }, { target: button('Delete message') }]) {
+            const cleanupSteps = [{ ...friendship.cleanupSteps[0], ...patch }, friendship.cleanupSteps[1]];
+            expect(() => validateContract({ ...friendship, cleanupSteps }, catalog, 'P26')).toThrow();
+        }
     });
 
     it('models a P22 ride request and owner confirmation as one cancellable lifecycle', () => {
         const button = (name) => ({ kind: 'role', role: 'button', name, exact: true });
-        const ride = validContract({
+        const route = '/schedule/{TEAM_ID}/{EVENT_ID}?section=rideshare';
+        const mutation = { mutationId: 'ride-request', scope: '{RUN_MARKER}' };
+        const status = (name) => ({ kind: 'text', name, exact: true });
+        const confirmed = 'Your request for QA Player: confirmed';
+        const ride = {
+            ...validContract(),
             workflowId: 'P22', title: catalog.workflows[21].title, actors: ['primary', 'peer'],
             mutatesProduction: true, cleanupRequired: true,
             steps: [
-                { action: 'click', actor: 'peer', target: button('Request spot'), mutationId: 'ride-request', scope: '{RUN_MARKER}', commitMutation: true },
-                { action: 'expectText', actor: 'primary', target: { kind: 'text', name: 'Ride request pending', exact: true }, value: 'pending' },
-                { action: 'click', actor: 'primary', target: button('Confirm'), mutationId: 'ride-request', scope: '{RUN_MARKER}', commitMutation: true },
-                { action: 'expectText', actor: 'peer', target: { kind: 'text', name: 'confirmed', exact: false }, value: 'confirmed' }
+                { action: 'login', actor: 'peer' },
+                { action: 'login', actor: 'primary' },
+                { action: 'goto', actor: 'peer', route },
+                { action: 'click', actor: 'peer', target: button('Request spot'), ...mutation, commitMutation: true },
+                { action: 'goto', actor: 'primary', route },
+                { action: 'expectText', actor: 'primary', target: status('pending'), scope: '{RUN_MARKER}', value: 'pending' },
+                { action: 'click', actor: 'primary', target: button('Confirm'), ...mutation, commitMutation: true },
+                { action: 'expectText', actor: 'peer', target: status(confirmed), scope: '{RUN_MARKER}', value: confirmed }
             ],
             cleanupSteps: [
-                { action: 'click', actor: 'peer', target: button('Cancel'), mutationId: 'ride-request', scope: '{RUN_MARKER}' }
+                { action: 'click', actor: 'peer', target: button('Cancel'), ...mutation }
             ]
+        };
+        expect(validateContract(ride, catalog, 'P22')).toBe(ride);
+        const authoring = parentCoverageAuthoringContext('P22');
+        expect(authoring.routes).toEqual([route]);
+        const resolved = '/schedule/qa-team/qa-event?section=rideshare';
+        expect(workflowRouteAllowed('P22', resolved, true)).toBe(true);
+        expect(workflowRouteAllowed('P22', resolved + '&extra=1', true)).toBe(false);
+        expect(workflowRouteAllowed('P22', resolved.split('?')[0], true)).toBe(false);
+        expect(authoring.allowedActions).toEqual(['login', 'goto', 'click', 'expectText']);
+        expect(authoring.actionConstraints.click.target.roles).toEqual(['button']);
+        expect(authoring.orderedEvidence.filter((step) => step.action === 'goto')).toHaveLength(2);
+
+        const update = (index, patch) => ({
+            ...ride, steps: ride.steps.map((step, i) => i === index ? { ...step, ...patch } : step)
         });
-        expect(validateContract(ride, catalog, 'P22').workflowId).toBe('P22');
-
-        const staleRequest = {
-            ...ride,
-            steps: ride.steps.map((step, index) => index === 0
-                ? { ...step, target: button('Request ride') }
-                : step)
-        };
-        expect(() => validateContract(staleRequest, catalog, 'P22'))
-            .toThrow(/outside the trusted P22\/peer mutation capability/);
-
-        const staleDecision = {
-            ...ride,
-            steps: ride.steps.map((step, index) => index === 2
-                ? { ...step, target: button('Approve') }
-                : step)
-        };
-        expect(() => validateContract(staleDecision, catalog, 'P22'))
-            .toThrow(/outside the trusted P22\/primary mutation capability/);
-
-        const staleOutcome = {
-            ...ride,
-            steps: ride.steps.map((step, index) => index === 3
-                ? { ...step, target: { kind: 'text', name: 'Approved', exact: true }, value: 'Approved' }
-                : step)
-        };
-        expect(() => validateContract(staleOutcome, catalog, 'P22'))
-            .toThrow(/ordered trusted P22 peer expectVisible\|expectText workflow behavior/);
+        const invalid = [
+            update(2, { route: route.split('?')[0] }),
+            update(4, { route: route.split('?')[0] }),
+            update(2, { route: route.replace('rideshare', 'availability') }),
+            update(4, { route: route + '&other=1' }),
+            update(2, { actor: 'primary' }),
+            update(3, { target: button('Request ride') }),
+            update(3, { target: { ...button('Request spot'), role: 'link' } }),
+            update(5, { target: status('Requests') }),
+            update(5, { target: status('1 pending · 0 confirmed') }),
+            update(5, { scope: undefined }),
+            update(5, { target: { ...status('pending'), exact: false } }),
+            update(6, { target: button('Approve') }),
+            update(7, { target: status('1/2 confirmed'), value: '1/2 confirmed' }),
+            update(7, { target: status(confirmed + ' yesterday'), value: confirmed + ' yesterday' }),
+            update(7, { value: 'confirmed' }),
+            { ...ride, steps: [...ride.steps.slice(0, 3), ride.steps[2], ...ride.steps.slice(3)] },
+            { ...ride, steps: [...ride.steps.slice(0, 3), ride.steps[3], ...ride.steps.slice(3)] },
+            { ...ride, steps: [...ride.steps, { action: 'click', actor: 'peer', target: button('Rideshare') }] },
+            { ...ride, cleanupSteps: [{ ...ride.cleanupSteps[0], target: button('Cancel ride') }] }
+        ];
+        for (const contract of invalid) expect(() => validateContract(contract, catalog, 'P22')).toThrow();
     });
 
     it('requires a distinct run-scoped inverse for every AI attachment', () => {
@@ -1144,6 +1277,38 @@ describe('parent coverage contract boundary', () => {
         }, catalog, 'P36')).toThrow(/same mutationId|trusted target-specific inverse/);
     });
 
+    it('allows optional ride settings only in the marked creation form', () => {
+        const ride = validP21Contract();
+        ride.steps.splice(5, 0,
+            { action: 'fill', target: { kind: 'label', name: 'Seats', exact: true }, value: '2', mutationId: 'ride-create' },
+            { action: 'select', target: { kind: 'label', name: 'Direction', exact: true }, option: 'To event', mutationId: 'ride-create' }
+        );
+        expect(validateContract(ride, catalog, 'P21')).toBe(ride);
+        ride.steps[5].value = '13';
+        expect(() => validateContract(ride, catalog, 'P21')).toThrow(/P21/);
+    });
+
+    it('rejects unsafe P21 routes, targets, order, evidence and extra actions', () => {
+        for (const change of [
+            (s) => { s[1].route = '/schedule/{TEAM_ID}/{EVENT_ID}'; },
+            (s) => s.splice(4, 1),
+            (s) => { s[5].value = 'prefix {RUN_MARKER}'; },
+            (s) => { s[5].mutationId = 'ride-close'; },
+            (s) => { s[6].target.role = 'link'; },
+            (s) => { [s[7], s[8]] = [s[8], s[7]]; },
+            (s, c) => { s[7].scope = c[1].scope = 'another'; },
+            (s) => { s[9].target.name = 'Your offer'; },
+            (s) => { delete s[9].scope; },
+            (s) => { s[9].target = { kind: 'text', name: 'Close', exact: true }; },
+            (s) => s.splice(5, 0, s[4]),
+            (s, c) => c.push(c[2])
+        ]) {
+            const contract = validP21Contract();
+            change(contract.steps, contract.cleanupSteps);
+            expect(() => validateContract(contract, catalog, 'P21')).toThrow();
+        }
+    });
+
     it('makes multi-operation rideshare coverage possible and unwinds it in reverse', () => {
         const rideshare = validP21Contract();
         expect(validateContract(rideshare, catalog, 'P21').workflowId).toBe('P21');
@@ -1153,10 +1318,16 @@ describe('parent coverage contract boundary', () => {
         }, catalog, 'P21')).toThrow(/unwind completed operations in reverse order/);
         expect(() => validateContract({
             ...rideshare,
-            steps: rideshare.steps.map((step) => step.action === 'click'
+            steps: rideshare.steps.map((step) => step.action === 'click' && step.mutationId
                 ? { ...step, mutationId: 'one-unsafe-group' }
                 : step)
         }, catalog, 'P21')).toThrow(/same mutationId|own completed operation|exactly one trusted completed/);
+        expect(() => validateContract({
+            ...rideshare,
+            steps: rideshare.steps.map((step) => step.mutationId === 'ride-close'
+                ? { ...step, target: { kind: 'role', role: 'button', name: 'Close offer', exact: true } }
+                : step)
+        }, catalog, 'P21')).toThrow(/outside the trusted P21\/primary mutation capability/);
     });
 
     it('requires actor-specific workflow evidence in the trusted order', () => {
@@ -1220,17 +1391,78 @@ describe('parent coverage contract boundary', () => {
         expect(() => validateContract(remembered, catalog, 'P12')).toThrow(/remembered controls must use exact/);
     });
 
-    it('requires P33 to prove a manager-only upload control is denied', () => {
-        const deniedUpload = {
-            action: 'expectUploadDenied',
-            actor: 'primary',
-            target: { kind: 'testId', name: 'Manager upload', exact: true }
+    it('requires real P33 manager boundaries, a persisted photo control and one exact inverse', () => {
+        const context = parentCoverageAuthoringContext('P33');
+        expect(context.allowedActions).not.toContain('expectUploadDenied');
+        expect(context.allowedActions).not.toContain('fill');
+        expect(context.actionConstraints.uploadSyntheticImage.target).toMatchObject({
+            kinds: ['label'], name: 'Upload photos', exact: true
+        });
+        expect(context.actionConstraints.click.phases).toEqual(['cleanup']);
+        const media = JSON.parse(readFileSync('tests/parent-census/P33.json', 'utf8'));
+        expect(validateContract(media, catalog, 'P33').workflowId).toBe('P33');
+        const { steps, cleanupSteps: [remove] } = media;
+        const upload = steps[5];
+        for (const name of ['Manager upload', 'Photo']) {
+            expect(() => assertParentCoverageStepCapability('P33', {
+                action: 'expectUploadDenied', target: { kind: 'testId', name, exact: true }
+            }, 'execution', 'primary')).toThrow();
+        }
+        expect(() => assertParentCoverageStepCapability('P33', remove, 'execution', 'primary')).toThrow();
+        expect(() => assertParentCoverageStepCapability('P33', upload, 'cleanup', 'primary')).toThrow();
+        for (const bad of [
+            ...steps.map((_, i) => steps.filter((_, index) => i !== index)),
+            [...steps, upload],
+            [...steps.slice(0, 5), { ...upload, scope: 'Other' }, steps[6]],
+            ...['{RUN_MARKER}.png', 'Photo uploaded', 'Team media'].map((name) => [
+                ...steps.slice(0, -1), { action: 'expectVisible', target: { kind: 'text', name, exact: true } }
+            ])
+        ]) expect(() => validateContract({ ...media, steps: bad }, catalog)).toThrow();
+        for (const patch of [
+            { scope: 'Existing photo' }, { scope: '{RUN_MARKER}' }, { mutationId: 'another' },
+            { target: { ...remove.target, name: 'Remove media' } },
+            { target: { ...remove.target, role: 'link' } }
+        ]) expect(() => validateContract({ ...media, cleanupSteps: [{ ...remove, ...patch }] }, catalog)).toThrow();
+    });
+
+    it('requires the exact ordered P32 parent award flow and publishes its authoring constraints', () => {
+        const context = parentCoverageAuthoringContext('P32');
+        expect(context.routes).toEqual(['/parent-tools/certificates']);
+        expect(context.actionConstraints.expectVisible.target).toEqual({
+            kinds: ['text'], name: 'Published certificates for linked players.', exact: true
+        });
+        expect(context.actionConstraints.clickAndExpectDownload.target).toEqual({
+            kinds: ['role'], roles: ['button'], name: 'Open', exact: true
+        });
+        const login = { action: 'login', actor: 'primary' };
+        const goto = { action: 'goto', actor: 'primary', route: '/parent-tools/certificates' };
+        const intro = {
+            action: 'expectVisible', actor: 'primary',
+            target: { kind: 'text', name: 'Published certificates for linked players.', exact: true }
         };
-        expect(() => assertParentCoverageStepCapability('P33', deniedUpload, 'execution', 'primary')).not.toThrow();
-        expect(() => assertParentCoverageStepCapability('P33', {
-            ...deniedUpload,
-            target: { kind: 'testId', name: 'Upload', exact: true }
-        }, 'execution', 'primary')).toThrow(/exact P33 disabled manager upload control/);
+        const open = {
+            action: 'clickAndExpectDownload', actor: 'primary',
+            target: { kind: 'role', role: 'button', name: 'Open', exact: true }
+        };
+        const certificates = validContract({
+            workflowId: 'P32', title: catalog.workflows[31].title, actors: ['primary']
+        });
+        certificates.steps = [login, goto, intro, open];
+        expect(validateContract(certificates, catalog, 'P32')).toBe(certificates);
+        for (const steps of [
+            [login, { ...goto, route: '/teams/{TEAM_ID}/certificates' }, intro, open],
+            [login, { ...goto, route: goto.route + '?certificateId={TEAM_ID}' }, intro, open],
+            [login, goto, intro],
+            [login, goto, open, intro],
+            [login, goto, { ...intro, target: { ...intro.target, name: 'Awards' } }, open],
+            [login, goto, { ...intro, target: { ...intro.target, exact: false } }, open],
+            [login, goto, intro, open, open],
+            [login, goto, intro, { ...open, target: { ...open.target, role: 'link' } }],
+            ...['View award', 'open', 'Download certificate', 'Download award', 'Download'].map((name) =>
+                [login, goto, intro, { ...open, target: { ...open.target, name } }])
+        ]) {
+            expect(() => validateContract({ ...certificates, steps }, catalog, 'P32')).toThrow(/trusted P32|P32 requires/);
+        }
     });
 
     it('keeps the run-scoped P25 notification lifecycle constructible', () => {

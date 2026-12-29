@@ -1,11 +1,13 @@
-import { Suspense, createContext, lazy, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { Suspense, createContext, lazy, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ChevronDown, ClipboardCheck, ExternalLink, FileText, Radio, RefreshCw, Share2, Users, Video, type LucideIcon } from 'lucide-react';
 import {
   cancelPracticeOccurrenceForApp,
   cancelScheduledGameForApp,
+  isGameLiveStatusStuck,
   loadScheduleStatTrackerConfigsForApp,
   loadScheduledPracticeSeriesForEdit,
+  repairStuckLiveGameStatusForApp,
   updateScheduledGameForApp,
   updateScheduledPracticeForApp,
   revertScheduledPracticeOccurrenceForApp,
@@ -30,6 +32,8 @@ import {
   type ParentPracticePacketChild,
   type ScheduleHomeScoringPlayer,
 } from '../../lib/scheduleService';
+import { assertPacketSession, capturePacketSession } from '../../lib/authService';
+import { getLiveScoreBlockReason, isFinalGame, LiveScorePublishingClosedError } from '../../lib/liveScoreEligibility';
 import type { PlayerGameStatResult, LineupDraftPreviewResult } from '../../lib/scheduleGameDayService';
 import { openPublicUrl, sharePublicUrl } from '../../lib/publicActions';
 import {
@@ -57,13 +61,14 @@ import {
   getScheduleLocationLabel,
   getScheduleTitle,
   getLiveClockViewModel,
+  isScheduleEventLiveNow,
   type ParentScheduleEvent,
   type PracticePacketCompletion,
 } from '../../lib/scheduleLogic';
 import { DEFAULT_TEAM_CONVERSATION_ID } from '../../lib/chatLogic';
 import type { LiveGameChatMessage } from '../../lib/liveGameChatService';
 import type { LiveGameReaction, LiveGameReactionType } from '../../lib/liveGameReactionsService';
-import { loadApprovedMobileVoiceNotes, type PracticeFeedItem } from '../../lib/gameWrapupService';
+import { loadApprovedMobileVoiceNotes, type GameWrapupArtifacts, type PracticeFeedItem } from '../../lib/gameWrapupService';
 import type { PracticeTimelineBlock, PracticeTimelineDrillOption } from '../../lib/practiceTimelineService';
 import type { TrackStatsheetReviewRow } from '../../lib/statsheetImportService';
 import type { AuthState } from '../../lib/types';
@@ -1317,7 +1322,7 @@ export function ScheduleGameHubSection({ auth, event, childEvents, requestedPane
   onPanelChange: (panel: GameHubPanelId | null) => void;
   onScoreUpdated: (homeScore: number, awayScore: number) => void;
   onLiveClockUpdated: (payload: Partial<ParentScheduleEvent> & { period?: string | null }) => void;
-  onWrapupCompleted: (payload: { homeScore: number; awayScore: number; postGameNotes: string; summary: string; practiceFeedItems: PracticeFeedItem[] }) => void;
+  onWrapupCompleted: (payload: { homeScore: number; awayScore: number; postGameNotes: string; summary?: string; practiceFeedItems?: PracticeFeedItem[] }) => void;
   onStatsheetImported: (payload: { homeScore: number; awayScore: number; statSheetPhotoUrl?: string | null }) => void;
   onGameCancelled: () => void;
   onPracticeOccurrenceCancelled: () => void;
@@ -1354,6 +1359,20 @@ export function ScheduleGameHubSection({ auth, event, childEvents, requestedPane
   const canCancelGame = Boolean(
     !isPractice && event.isDbGame && !event.isCancelled && event.canUpdateScore && (!isDiamondOwned || event.isTeamAdmin) && auth.user
   );
+  const repairedStuckLiveStatusRef = useRef<string | null>(null);
+  useEffect(() => {
+    // Repair path (#5321): a game stamped live by an early score/stat write
+    // shows as live before it starts. When a team admin opens the hub,
+    // reset it to scheduled once and refresh; the display guard already
+    // hides the false live label everywhere else.
+    if (!auth.user || !canUpdateScore || !event.isTeamAdmin || !event.isDbGame || isPractice) return;
+    if (repairedStuckLiveStatusRef.current === event.eventKey) return;
+    if (!isGameLiveStatusStuck(event as Record<string, any>)) return;
+    repairedStuckLiveStatusRef.current = event.eventKey;
+    void repairStuckLiveGameStatusForApp(event.teamId, event.id, event as Record<string, any>, auth.user)
+      .then((repaired) => { if (repaired) void onEventRefresh(); })
+      .catch((error) => logger.warn('Unable to repair stuck live game status.', { error }));
+  }, [auth.user, canUpdateScore, event, isPractice, onEventRefresh]);
   const isRecurringPracticeOccurrence = Boolean(isPractice && event.id.includes('__'));
   const canCancelPracticeOccurrence = Boolean(isRecurringPracticeOccurrence && event.isDbGame && !event.isCancelled && event.isTeamAdmin && auth.user);
   const canPublishLineup = Boolean(!isPractice && event.isDbGame && event.isTeamStaff && isLegacyOwned);
@@ -1594,6 +1613,7 @@ export function ScheduleGameHubSection({ auth, event, childEvents, requestedPane
           ) : null}
           {canUseLegacyScoring ? (
             <LiveScoreEditor
+              key={JSON.stringify([auth.user?.uid, event.teamId, event.id])}
               auth={auth}
               event={event}
               homePlayers={homeScoringPlayers}
@@ -2187,7 +2207,7 @@ function GameSummaryReviewPanel({ auth, event, onEventRefresh }: {
   return (
     <div className="mt-3 rounded-2xl border border-sky-200 bg-sky-50/70 p-3" data-testid="game-summary-review">
       <div className="text-xs font-black uppercase tracking-[0.04em] text-sky-700">Game summary review</div>
-      <div className="mt-1 text-sm font-semibold text-gray-950">Generate an editable draft, review it, and save it when it is ready. Saving does not complete the game.</div>
+      <div className="mt-1 text-sm font-semibold text-gray-950">Saving this summary keeps the current game status. Use Post-game wrap-up to mark the game completed.</div>
       <label className="mt-3 block text-xs font-black uppercase tracking-[0.04em] text-gray-500" htmlFor="game-summary-draft">Summary draft</label>
       <textarea
         id="game-summary-draft"
@@ -2238,7 +2258,7 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
   auth: AuthState;
   event: ParentScheduleEvent;
   onScoreUpdated: (homeScore: number, awayScore: number) => void;
-  onWrapupCompleted: (payload: { homeScore: number; awayScore: number; postGameNotes: string; summary: string; practiceFeedItems: PracticeFeedItem[] }) => void;
+  onWrapupCompleted: (payload: { homeScore: number; awayScore: number; postGameNotes: string; summary?: string; practiceFeedItems?: PracticeFeedItem[] }) => void;
 }) {
   const savedHomeScore = Math.max(0, Number(event.homeScore ?? 0));
   const savedAwayScore = Math.max(0, Number(event.awayScore ?? 0));
@@ -2252,6 +2272,7 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
   const [shouldGenerateSummary, setShouldGenerateSummary] = useState(true);
   const [shouldSendEmail, setShouldSendEmail] = useState(false);
   const [saving, setSaving] = useState(false);
+  const completionInFlight = useRef(false);
   const [sharingFinalScore, setSharingFinalScore] = useState(false);
   const [status, setStatus] = useState<{ tone: 'success' | 'warning' | 'error'; message: string } | null>(null);
 
@@ -2263,9 +2284,12 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
     setPostGameNotes(String(event.postGameNotes || ''));
     setPracticeFeedItems(Array.isArray(event.practiceFeedItems) ? event.practiceFeedItems : []);
     setSummary(String(event.summary || ''));
+  }, [event.eventKey, event.homeScore, event.awayScore, event.postGameNotes, event.summary, event.practiceFeedItems, savedHomeScore, savedAwayScore]);
+
+  useEffect(() => {
     setShouldGenerateSummary(true);
     setShouldSendEmail(false);
-  }, [event.eventKey, event.homeScore, event.awayScore, event.postGameNotes, event.summary, event.practiceFeedItems, savedHomeScore, savedAwayScore]);
+  }, [event.teamId, event.id]);
 
   const busy = saving || sharingFinalScore;
 
@@ -2325,13 +2349,13 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
   };
 
   const completeWrapup = async () => {
-    if (!auth.user) return;
+    if (!auth.user || busy || completionInFlight.current) return;
+    completionInFlight.current = true;
     const previousScore = { homeScore: persistedHomeScore, awayScore: persistedAwayScore };
     const trimmedNotes = postGameNotes.trim();
     setSaving(true);
     setStatus(null);
-    let finalSummary = String(event.summary || '');
-    let finalPracticeFeedItems = Array.isArray(event.practiceFeedItems) ? event.practiceFeedItems as PracticeFeedItem[] : [];
+    let generatedArtifacts: GameWrapupArtifacts | undefined;
     let liveBroadcastFailure = false;
 
     try {
@@ -2341,13 +2365,15 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
       setPersistedHomeScore(nextHomeScore);
       setPersistedAwayScore(nextAwayScore);
 
-      if (nextHomeScore !== previousScore.homeScore || nextAwayScore !== previousScore.awayScore) {
+      if ((nextHomeScore !== previousScore.homeScore || nextAwayScore !== previousScore.awayScore) && !getLiveScoreBlockReason(event)) {
         try {
           const { publishLiveScoreUpdateEvent } = await loadScheduleGameDayService();
           await publishLiveScoreUpdateEvent(event.teamId, event.id, { homeScore: nextHomeScore, awayScore: nextAwayScore }, auth.user, previousScore);
         } catch (publishError) {
-          liveBroadcastFailure = true;
-          logger.warn('Wrap-up score saved but live play-by-play posting failed.', { error: publishError });
+          if (!(publishError instanceof LiveScorePublishingClosedError)) {
+            liveBroadcastFailure = true;
+            logger.warn('Wrap-up score saved but live play-by-play posting failed.', { error: publishError });
+          }
         }
       }
 
@@ -2355,16 +2381,12 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
       if (shouldGenerateSummary) {
         try {
           const { generateGameWrapupArtifactsForApp } = await loadGameWrapupServiceModule();
-          const artifacts = await generateGameWrapupArtifactsForApp({
+          generatedArtifacts = await generateGameWrapupArtifactsForApp({
             teamId: event.teamId,
             gameId: event.id,
             score: { home: nextHomeScore, away: nextAwayScore },
             notes: trimmedNotes
           });
-          finalSummary = artifacts.summary;
-          finalPracticeFeedItems = artifacts.practiceFeedItems;
-          setSummary(finalSummary);
-          setPracticeFeedItems(finalPracticeFeedItems);
         } catch (aiError) {
           aiFailure = true;
           logger.warn('Wrap-up AI failed.', { error: aiError });
@@ -2378,17 +2400,21 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
         postGameNotes: trimmedNotes
       });
       const { completeGameWrapupForApp } = await loadScheduleGameDayService();
+      // Only write artifacts generated by this run; the screen may have an older snapshot.
+      const artifactPatch = generatedArtifacts ?? {};
       await completeGameWrapupForApp(event.teamId, event.id, {
         ...completionPayload,
-        summary: finalSummary,
-        practiceFeedItems: finalPracticeFeedItems
+        ...artifactPatch
       }, auth.user);
+      if (generatedArtifacts) {
+        setSummary(generatedArtifacts.summary);
+        setPracticeFeedItems(generatedArtifacts.practiceFeedItems);
+      }
       onWrapupCompleted({
         homeScore: nextHomeScore,
         awayScore: nextAwayScore,
         postGameNotes: trimmedNotes,
-        summary: finalSummary,
-        practiceFeedItems: finalPracticeFeedItems
+        ...artifactPatch
       });
 
       if (shouldSendEmail) {
@@ -2397,7 +2423,7 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
           opponentName: event.opponent || event.title || 'Opponent',
           gameDate: event.date,
           score: { home: nextHomeScore, away: nextAwayScore },
-          summary: finalSummary,
+          summary: generatedArtifacts?.summary,
           postGameNotes: trimmedNotes,
           teamNotificationEmail: event.teamNotificationEmail,
           userEmail: auth.user.email
@@ -2407,28 +2433,28 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
         }
       }
 
+      const practiceCount = generatedArtifacts?.practiceFeedItems.length ?? 0;
       setStatus({
-        tone: aiFailure || liveBroadcastFailure ? 'warning' : 'success',
-        message: aiFailure && liveBroadcastFailure
-          ? 'Wrap-up saved, but the live score post and AI analysis failed. You can retry by running wrap-up again.'
-          : liveBroadcastFailure
-            ? 'Wrap-up saved, but the live score post failed. You can retry by running wrap-up again.'
-            : aiFailure
-              ? 'Wrap-up saved. AI analysis failed, so you can retry by running wrap-up again.'
-          : shouldGenerateSummary
-            ? `Wrap-up saved with ${finalPracticeFeedItems.length} practice focus ${finalPracticeFeedItems.length === 1 ? 'item' : 'items'}.`
-            : shouldSendEmail
-              ? 'Wrap-up saved and email recap opened.'
-              : 'Wrap-up saved without AI summary.'
+        tone: liveBroadcastFailure ? 'warning' : 'success',
+        message: liveBroadcastFailure
+          ? 'Game completed. Wrap-up saved, but the live score post failed.'
+          : aiFailure
+            ? 'Game completed. Wrap-up saved.'
+            : generatedArtifacts
+              ? `Wrap-up saved with ${practiceCount} practice focus ${practiceCount === 1 ? 'item' : 'items'}.`
+              : shouldSendEmail
+                ? 'Wrap-up saved and email recap opened.'
+                : 'Wrap-up saved without AI summary.'
       });
     } catch (error: any) {
       setStatus({ tone: 'error', message: error?.message || 'Unable to complete wrap-up.' });
     } finally {
+      completionInFlight.current = false;
       setSaving(false);
     }
   };
 
-  const isCompleted = String(event.liveStatus || event.status || '').trim().toLowerCase() === 'completed';
+  const isCompleted = isFinalGame(event);
 
   return (
     <div className="mt-3 rounded-2xl border border-violet-200 bg-violet-50/70 p-3">
@@ -2483,7 +2509,7 @@ function GameWrapupPanel({ auth, event, onScoreUpdated, onWrapupCompleted }: {
         >
           {sharingFinalScore ? 'Posting to team chat' : 'Share final score to team chat'}
         </button>
-        <span className="text-xs font-semibold text-gray-500">AI failures do not block completion. Uncheck AI summary to skip it, or run wrap-up again to regenerate.</span>
+        <span className="text-xs font-semibold text-gray-500">AI summaries are optional.</span>
       </div>
 
       {status ? <div className="mt-3"><Status tone={status.tone} message={status.message} /></div> : null}
@@ -2804,6 +2830,7 @@ function GameDaySubstitutionPanel({ auth, event }: { auth: AuthState; event: Par
 const LINEUP_PICKER_RSVP_ORDER = { going: 0, maybe: 1, not_responded: 2, not_going: 3 };
 
 function GameHubLineupBuilderPanel({ auth, event, onGamePlanSaved }: { auth: AuthState; event: ParentScheduleEvent; onGamePlanSaved: (gamePlan: Record<string, any>) => void }) {
+  const publishNoticeId = useId();
   const eventRef = useRef(event);
   const [gameDayService, setGameDayService] = useState<ScheduleGameDayServiceModule | null>(null);
   const [lineupBuilderModule, setLineupBuilderModule] = useState<GameDayLineupBuilderModule | null>(null);
@@ -3049,7 +3076,7 @@ function GameHubLineupBuilderPanel({ auth, event, onGamePlanSaved }: { auth: Aut
             ))}
           </select>
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex max-w-full flex-wrap items-start gap-2">
           <button
             type="button"
             className="min-h-11 rounded-full border border-gray-200 bg-white px-4 text-sm font-black text-gray-700 shadow-sm disabled:opacity-60"
@@ -3058,14 +3085,20 @@ function GameHubLineupBuilderPanel({ auth, event, onGamePlanSaved }: { auth: Aut
           >
             {aiLoading ? 'Suggesting lineup' : 'AI suggest'}
           </button>
-          <button
-            type="button"
-            className="min-h-11 rounded-full bg-primary-600 px-4 text-sm font-black text-white shadow-sm transition hover:bg-primary-700 disabled:opacity-60"
-            onClick={publishLineup}
-            disabled={!auth.user || !hasDraft || event.isCancelled || publishing || saving}
-          >
-            {publishing ? 'Publishing lineup' : 'Publish lineup'}
-          </button>
+          <div className="flex w-48 max-w-full flex-col items-start gap-1">
+            <button
+              type="button"
+              className="min-h-11 rounded-full bg-primary-600 px-4 text-sm font-black text-white shadow-sm transition hover:bg-primary-700 disabled:opacity-60"
+              aria-describedby={publishNoticeId}
+              onClick={publishLineup}
+              disabled={!auth.user || !hasDraft || event.isCancelled || publishing || saving}
+            >
+              {publishing ? 'Publishing lineup' : 'Publish lineup'}
+            </button>
+            <p id={publishNoticeId} className="text-xs font-semibold text-gray-700">
+              Publishing posts a message to team chat.
+            </p>
+          </div>
         </div>
       </div>
       <div className="mt-3 text-sm font-semibold text-gray-700">{statusCopy}</div>
@@ -3255,8 +3288,7 @@ function LiveGameClockPanel({ auth, event, onLiveClockUpdated }: { auth: AuthSta
   const activePeriod = periods[activePeriodIndex] || clockState.period;
   const hasNextPeriod = activePeriodIndex < periods.length - 1;
   const liveClockView = getLiveClockViewModel({
-    type: event.type,
-    liveStatus: event.liveStatus,
+    ...event,
     liveClockMs: clockState.persistedClockMs,
     liveClockRunning: clockState.running,
     liveClockPeriod: activePeriod,
@@ -3392,6 +3424,11 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
   const pendingLocalSaveRef = useRef<ScoreSnapshot | null>(null);
   const autosaveTimeoutRef = useRef<number | null>(null);
   const lastAutosaveFailureRef = useRef<ScoreSnapshot | null>(null);
+  const mountedRef = useRef(false);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   useEffect(() => {
     const pendingLocalSave = pendingLocalSaveRef.current;
@@ -3442,8 +3479,12 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
     });
   };
 
-  const saveScore = useCallback(async (mode: 'manual' | 'autosave' = 'manual', scoreOverride?: ScoreSnapshot) => {
-    if (!auth.user) return;
+  const { date, status: gameStatus, liveStatus } = event;
+  // Autosave-only editor (#5321): the manual Save button was dead because the
+  // 700ms autosave cleared dirty state before it could be clicked. Scores save
+  // automatically; only a Retry button appears, after a failed autosave.
+  const saveScore = useCallback(async (scoreOverride?: ScoreSnapshot) => {
+    if (!auth.user || !mountedRef.current) return;
     const nextScore = scoreOverride || { homeScore, awayScore };
     if (nextScore.homeScore === savedHomeScore && nextScore.awayScore === savedAwayScore) return;
     if (autosaveTimeoutRef.current !== null) {
@@ -3454,35 +3495,55 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
     const previousScore = { homeScore: savedHomeScore, awayScore: savedAwayScore };
     setSaving(true);
     setStatus(null);
+    let assertCurrent: (() => void) | undefined;
+    const isCurrent = () => {
+      try {
+        assertCurrent?.();
+        return true;
+      } catch {
+        return false;
+      }
+    };
     try {
+      // Navigation can remove the editor without ending the signed-in session.
+      const session = capturePacketSession(auth.user.uid);
+      assertCurrent = () => assertPacketSession(session);
       const payload = await updateGameScore(event.teamId, event.id, nextScore, auth.user);
+      if (!isCurrent()) return;
       const nextHomeScore = Number(payload.homeScore ?? nextScore.homeScore);
       const nextAwayScore = Number(payload.awayScore ?? nextScore.awayScore);
-      pendingLocalSaveRef.current = { homeScore: nextHomeScore, awayScore: nextAwayScore };
-      lastAutosaveFailureRef.current = null;
-      onScoreUpdated(nextHomeScore, nextAwayScore);
-      if (nextHomeScore === previousScore.homeScore && nextAwayScore === previousScore.awayScore) {
-        setStatus({ tone: 'success', message: mode === 'autosave' ? 'Score autosaved.' : 'Score saved.' });
-        return;
+      if (mountedRef.current) {
+        pendingLocalSaveRef.current = { homeScore: nextHomeScore, awayScore: nextAwayScore };
+        lastAutosaveFailureRef.current = null;
+        onScoreUpdated(nextHomeScore, nextAwayScore);
       }
-      try {
-        const { publishLiveScoreUpdateEvent } = await loadScheduleGameDayService();
-        const published = await publishLiveScoreUpdateEvent(event.teamId, event.id, { homeScore: nextHomeScore, awayScore: nextAwayScore }, auth.user, previousScore);
-        if (published?.committedLifecycle?.liveStatus === 'live') onLiveStatusUpdated();
-        setStatus({ tone: 'success', message: mode === 'autosave' ? 'Score autosaved and posted to live play-by-play.' : 'Score saved and posted to live play-by-play.' });
-      } catch (publishError) {
-        logger.warn('Score saved but live play-by-play posting failed.', { error: publishError });
-        setStatus({ tone: 'warning', message: mode === 'autosave' ? 'Score autosaved. Live play-by-play post failed.' : 'Score saved. Live play-by-play post failed.' });
+      if ((nextHomeScore !== previousScore.homeScore || nextAwayScore !== previousScore.awayScore) && !getLiveScoreBlockReason({ date, status: gameStatus, liveStatus })) {
+        try {
+          const { publishLiveScoreUpdateEvent } = await loadScheduleGameDayService();
+          if (!isCurrent()) return;
+          const published = await publishLiveScoreUpdateEvent(event.teamId, event.id, { homeScore: nextHomeScore, awayScore: nextAwayScore }, auth.user, previousScore, assertCurrent);
+          if (!mountedRef.current || !isCurrent()) return;
+          if (published?.committedLifecycle?.liveStatus === 'live') onLiveStatusUpdated();
+          setStatus({ tone: 'success', message: published?.committedLifecycle ? 'Score autosaved and posted to live play-by-play.' : 'Score autosaved.' });
+          return;
+        } catch (publishError) {
+          if (!isCurrent()) return;
+          if (!(publishError instanceof LiveScorePublishingClosedError)) {
+            logger.warn('Score saved but live play-by-play posting failed.', { error: publishError });
+            if (mountedRef.current) setStatus({ tone: 'warning', message: 'Score autosaved. Live play-by-play post failed.' });
+            return;
+          }
+        }
       }
+      if (mountedRef.current) setStatus({ tone: 'success', message: 'Score autosaved.' });
     } catch (error: any) {
-      if (mode === 'autosave') {
-        lastAutosaveFailureRef.current = nextScore;
-      }
-      setStatus({ tone: 'error', message: error?.message || (mode === 'autosave' ? 'Unable to autosave score. Retry save.' : 'Unable to save score.') });
+      if (!mountedRef.current || !isCurrent()) return;
+      lastAutosaveFailureRef.current = nextScore;
+      setStatus({ tone: 'error', message: error?.message || 'Unable to autosave score.' });
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
-  }, [auth.user, awayScore, event.id, event.teamId, homeScore, onLiveStatusUpdated, onScoreUpdated, savedAwayScore, savedHomeScore]);
+  }, [auth.user, awayScore, date, event.id, event.teamId, gameStatus, homeScore, liveStatus, onLiveStatusUpdated, onScoreUpdated, savedAwayScore, savedHomeScore]);
 
   useEffect(() => {
     if (!auth.user || !dirty || saving || playerScoringId) return undefined;
@@ -3495,7 +3556,7 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
     autosaveTimeoutRef.current = window.setTimeout(() => {
       autosaveTimeoutRef.current = null;
       setAutosaveScheduled(false);
-      void saveScore('autosave', { homeScore, awayScore });
+      void saveScore({ homeScore, awayScore });
     }, autosaveDelayMs);
 
     return () => {
@@ -3507,23 +3568,24 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
     };
   }, [auth.user, awayScore, dirty, homeScore, playerScoringId, saveScore, saving]);
 
-  const manualScoreSaveLabel = status?.tone === 'error' && dirty ? 'Retry save' : (saving ? 'Saving score' : 'Save score');
+  const showRetrySave = status?.tone === 'error' && dirty;
   const scoreSaveLockNotice = 'Saving score. Taps now won’t count. Tap again when enabled.';
   const helperText = autosaveScheduled
-    ? 'Autosaving manual score change…'
-    : 'Save or undo manual score changes before recording player stats.';
-  const stickyStatusMessage = saving
+    ? 'Player stats unlock after the score saves.'
+    : 'Retry or undo score changes before recording player stats.';
+  const scoreStatusMessage = saving
     ? scoreSaveLockNotice
     : status?.message || (autosaveScheduled
-      ? 'Autosaving manual score change…'
+      ? 'Autosaving score change…'
       : dirty ? 'Unsaved score changes.' : 'Score saved.');
 
   const recordPlayerTwo = async (player: ScheduleHomeScoringPlayer) => {
-    if (!auth.user || saving || playerScoringId || dirty) return;
+    if (!auth.user || !mountedRef.current || saving || playerScoringId || dirty) return;
     setPlayerScoringId(player.id);
     setStatus(null);
     try {
       const { recordPlayerScoringStat } = await loadScheduleGameDayService();
+      if (!mountedRef.current) return;
       const result = await recordPlayerScoringStat(event.teamId, event.id, player.id, {
         statKey: 'pts',
         value: 2,
@@ -3531,6 +3593,7 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
         playerNumber: player.number,
         teamSide: event.isHome === false ? 'away' : 'home'
       }, auth.user);
+      if (!mountedRef.current) return;
       setHomeScore(result.homeScore);
       setAwayScore(result.awayScore);
       pendingLocalSaveRef.current = { homeScore: result.homeScore, awayScore: result.awayScore };
@@ -3540,11 +3603,11 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
         candidate.id === player.id ? { ...candidate, points: result.playerPoints } : candidate
       )));
       setPreviousScoreSnapshots([]);
-      setStatus({ tone: 'success', message: `${player.name} +2 recorded and posted to live play-by-play.` });
+      setStatus({ tone: 'success', message: result.committedLifecycle ? `${player.name} +2 recorded and posted to live play-by-play.` : `${player.name} +2 recorded.` });
     } catch (error: any) {
-      setStatus({ tone: 'error', message: error?.message || 'Unable to record player scoring.' });
+      if (mountedRef.current) setStatus({ tone: 'error', message: error?.message || 'Unable to record player scoring.' });
     } finally {
-      setPlayerScoringId(null);
+      if (mountedRef.current) setPlayerScoringId(null);
     }
   };
 
@@ -3561,9 +3624,6 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
       <div className="mt-3 grid gap-2 sm:grid-cols-2">
         <ScoreStepper label="Home" value={homeScore} onDecrease={() => adjust('home', -1)} onIncrease={() => adjust('home', 1)} disabled={saving || Boolean(playerScoringId)} />
         <ScoreStepper label="Away" value={awayScore} onDecrease={() => adjust('away', -1)} onIncrease={() => adjust('away', 1)} disabled={saving || Boolean(playerScoringId)} />
-      </div>
-      <div aria-live={showStickyControls ? undefined : 'polite'} className={saving ? 'mt-2 text-xs font-bold text-gray-700' : undefined}>
-        {saving ? scoreSaveLockNotice : null}
       </div>
       {hasBasketballGameTools ? <div className="mt-3 rounded-xl border border-gray-200 bg-white p-3">
         <div className="flex items-center justify-between gap-2">
@@ -3598,14 +3658,16 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
       </div> : null}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              className="primary-button min-h-11 px-4 text-sm"
-              onClick={() => void saveScore('manual')}
-              disabled={saving || Boolean(playerScoringId) || !dirty}
-            >
-              {manualScoreSaveLabel}
-            </button>
+            {showRetrySave ? (
+              <button
+                type="button"
+                className="primary-button min-h-11 px-4 text-sm"
+                onClick={() => void saveScore()}
+                disabled={saving || Boolean(playerScoringId) || !dirty}
+              >
+                Retry save
+              </button>
+            ) : null}
             {previousScoreSnapshots.length ? (
               <button
                 type="button"
@@ -3618,7 +3680,7 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
               </button>
             ) : null}
           </div>
-          {status ? <span className={`text-xs font-bold ${status.tone === 'error' ? 'text-rose-700' : status.tone === 'warning' ? 'text-amber-700' : 'text-emerald-700'}`}>{status.message}</span> : null}
+          <span aria-live={showStickyControls ? undefined : 'polite'} className={`text-xs font-bold ${saving ? 'text-gray-700' : status?.tone === 'error' ? 'text-rose-700' : status?.tone === 'warning' || dirty ? 'text-amber-700' : 'text-emerald-700'}`}>{scoreStatusMessage}</span>
         </div>
       </div>
       {showStickyControls ? <div className="mobile-live-score-tray" data-testid="mobile-live-score-tray" role="region" aria-label="Mobile live score controls">
@@ -3633,17 +3695,19 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
           </div>
           <div className="mt-2 flex min-h-11 items-center justify-between gap-2 px-1">
             <span className={`min-w-0 text-xs font-bold ${saving ? 'text-gray-700' : status?.tone === 'error' ? 'text-rose-700' : status?.tone === 'warning' || dirty ? 'text-amber-700' : 'text-emerald-700'}`} aria-live="polite">
-              {stickyStatusMessage}
+              {scoreStatusMessage}
             </span>
-            <button
-              type="button"
-              className="primary-button min-h-11 flex-none px-3 text-xs"
-              onClick={() => void saveScore('manual')}
-              disabled={saving || Boolean(playerScoringId) || !dirty}
-              aria-label={`${manualScoreSaveLabel} from sticky controls`}
-            >
-              {manualScoreSaveLabel}
-            </button>
+            {showRetrySave ? (
+              <button
+                type="button"
+                className="primary-button min-h-11 flex-none px-3 text-xs"
+                onClick={() => void saveScore()}
+                disabled={saving || Boolean(playerScoringId) || !dirty}
+                aria-label="Retry save from sticky controls"
+              >
+                Retry save
+              </button>
+            ) : null}
           </div>
         </div>
       </div> : null}
@@ -4761,7 +4825,7 @@ function getScoreLabel(event: ParentScheduleEvent) {
   const liveStatus = String(event.liveStatus || '').trim().toLowerCase();
   if (event.isCancelled || ['cancelled', 'canceled'].includes(status)
     || ['cancelled', 'canceled'].includes(liveStatus)) return '';
-  const isLive = status === 'live' || liveStatus === 'live';
+  const isLive = isScheduleEventLiveNow(event);
   const isCompleted = status === 'completed' || status === 'final' || liveStatus === 'completed' || liveStatus === 'final';
   const isPastScheduledResult = event.date.getTime() < Date.now() - pastScheduledGameScoreCutoffMs;
   if (!isLive && !isCompleted && !isPastScheduledResult) return '';

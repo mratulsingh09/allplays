@@ -22,6 +22,28 @@ function getTimestampMs(value) {
     return Number.isFinite(parsed) ? parsed : 0;
 }
 
+function readDocumentClock(game) {
+    const clockSnapshotAt = getTimestampMs(game.liveClockUpdatedAt);
+    if (!Number.isFinite(game.liveClockMs) || game.liveClockMs < 0 ||
+        typeof game.liveClockRunning !== 'boolean' ||
+        !Number.isFinite(clockSnapshotAt) || clockSnapshotAt <= 0) return null;
+    return {
+        gameClockMs: game.liveClockMs,
+        clockRunning: game.liveClockRunning,
+        clockSnapshotAt
+    };
+}
+
+function discardPreResetDocumentClock(state, resetAt) {
+    if (state.documentClock?.clockSnapshotAt < resetAt) state.documentClock = null;
+}
+
+function stopTerminalClock(state) {
+    if (['completed', 'complete', 'final', 'finished', 'cancelled', 'canceled'].includes(String(state.liveStatus || '').toLowerCase())) {
+        state.clockRunning = false;
+    }
+}
+
 function sortNewestFirst(items = []) {
     return [...items].sort((left, right) => {
         const leftTime = Number.isFinite(left.createdAtMs)
@@ -413,21 +435,44 @@ export function parseYouTubeReplayTelemetry(data) {
     };
 }
 
+function getManualScoreSide(event) {
+    // Preserve the decision (including neutral) after current scores are oriented
+    // for the scoreboard. The previous scores stay in the raw hub order.
+    if (event.manualScoreSide === 'home' || event.manualScoreSide === 'away' || event.manualScoreSide === null) {
+        return event.manualScoreSide;
+    }
+    const { previousHomeScore, previousAwayScore, homeScore, awayScore } = event;
+    if ([previousHomeScore, previousAwayScore, homeScore, awayScore].every(Number.isFinite)) {
+        const homeChanged = homeScore !== previousHomeScore;
+        const awayChanged = awayScore !== previousAwayScore;
+        return homeChanged === awayChanged ? null : homeChanged ? 'home' : 'away';
+    }
+    return typeof event.isOpponent === 'boolean' ? (event.isOpponent ? 'away' : 'home') : null;
+}
+
+function withManualScoreSide(event) {
+    return toText(event.type).toLowerCase() === 'score_update'
+        ? { ...event, manualScoreSide: getManualScoreSide(event) }
+        : event;
+}
+
 export function getOverlayEventTone(event = {}) {
     const type = toText(event.type).toLowerCase();
     const statKey = toText(event.statKey).toLowerCase();
     if (type === 'reset' || ['clock_pause', 'clock_start', 'clock_sync', 'period_change', 'undo', 'log_remove'].includes(type)) {
         return 'system';
     }
-    if (type === 'goal' || type === 'football_score' || type === 'score_update' || ['pts', 'points', 'goals'].includes(statKey)) {
+    if (type === 'score_update') return `${getManualScoreSide(event) ?? 'neutral'}-score`;
+    if (type === 'goal' || type === 'football_score' || ['pts', 'points', 'goals'].includes(statKey)) {
         return event.isOpponent ? 'away-score' : 'home-score';
     }
     return event.isOpponent ? 'away' : 'home';
 }
 
 export function normalizeOverlayEvent(event = {}, index = 0) {
+    event = withManualScoreSide(event);
     const tone = getOverlayEventTone(event);
-    const isScore = tone === 'home-score' || tone === 'away-score';
+    const isScore = tone === 'home-score' || tone === 'away-score' || tone === 'neutral-score';
     const statKey = toText(event.statKey).toLowerCase();
     const description = toText(event.description, isScore ? 'Score recorded' : 'Game update');
     return {
@@ -441,7 +486,7 @@ export function normalizeOverlayEvent(event = {}, index = 0) {
             ? undefined
             : Math.max(0, toFiniteNumber(event.gameClockMs)),
         tone,
-        label: isScore
+        label: tone === 'neutral-score' ? 'SCORE' : isScore
             ? (statKey === 'goals' || event.type === 'goal'
                 ? 'GOAL'
                 : (['pts', 'points'].includes(statKey) && toFiniteNumber(event.value) > 0
@@ -484,18 +529,64 @@ function normalizeChatMessage(message = {}, index = 0) {
     };
 }
 
+// Keep the latest raw delivery separate from the merged document and event baseline.
+export function readOverlayScoreDocument(game) {
+    if (!game) return null;
+    return {
+        homeScore: Number.isFinite(game.homeScore) ? game.homeScore : null,
+        awayScore: Number.isFinite(game.awayScore) ? game.awayScore : null,
+        completed: ['completed', 'final'].includes(toText(game.status).toLowerCase()),
+        diamond: game.trackingEngine === 'diamond-v2',
+        projected: game.isPublicProjection === true,
+        legacy: !!game.liveBaseballState && typeof game.liveBaseballState === 'object'
+            && !Array.isArray(game.liveBaseballState),
+        resetAt: getTimestampMs(game.liveResetAt),
+        resetId: normalizeResetEventId(game.liveResetEventId)
+    };
+}
+
+export function overlayScoreDocumentMatchesEpoch(doc, state) {
+    if (!doc || doc.resetAt < state.lastAcknowledgedGameResetBoundaryMs) return false;
+    if (state.pendingGameResetBoundaryMs) {
+        return doc.resetAt >= state.pendingGameResetBoundaryMs &&
+            (!state.pendingGameResetEventId || doc.resetId === state.pendingGameResetEventId);
+    }
+    // A marker and its document can name the same reset with different times.
+    const markerId = state.lastResetEventId;
+    if (markerId && doc.resetId) return doc.resetId === markerId;
+    return doc.resetAt >= Math.max(state.lastResetAt, state.lastResetEventBoundaryMs);
+}
+
+export function selectOverlayFinalScore(doc, state) {
+    if (!doc?.completed || doc.diamond || doc.homeScore === null || doc.awayScore === null) return null;
+    const resetAt = state.lastResetEventBoundaryMs || state.lastResetAt;
+    const legacy = doc.projected ? state.events.some(event =>
+        event.type === 'baseball' && toText(event.baseballAction) &&
+        (!resetAt || (event.serverCreatedAtMs > 0 && event.serverCreatedAtMs >= resetAt)) &&
+        event.trackingEngine !== 'diamond-v2' && event.source !== 'badge-score-controller' &&
+        ![event.id, event.eventId].some(id => toText(id).startsWith('app-live-'))
+    ) : doc.legacy;
+    // scoreboardNames already follows the document orientation, including venue projections.
+    return legacy ? { homeScore: doc.homeScore, awayScore: doc.awayScore } : null;
+}
+
+function managedTeamUsesAwaySlot(game) {
+    return getTeamScorePair({ ...game, homeScore: 0, awayScore: 1 }).teamScore === 1;
+}
+
 function scoreboardNames(team, game) {
-    const managed = toText(team.name || (game.isHome === false ? game.awayTeamName : game.homeTeamName), 'Home');
+    const gameManagedName = game.isHome === false ? game.awayTeamName : game.homeTeamName;
+    const managed = toText(team.name) || toText(gameManagedName, '–');
     const opponent = toText(game.opponent || game.opponentTeamName || (game.isHome === false ? game.homeTeamName : game.awayTeamName), 'Opponent');
-    const venueAway = getTeamScorePair({ ...game, homeScore: 0, awayScore: 1 }).teamScore === 1;
-    return venueAway
+    return managedTeamUsesAwaySlot(game)
         ? { homeName: opponent, awayName: managed, homePhoto: game.opponentTeamPhoto, awayPhoto: team.photoUrl }
         : { homeName: managed, awayName: opponent, homePhoto: team.photoUrl, awayPhoto: game.opponentTeamPhoto };
 }
 
 export function createOverlayState({ team = {}, game = {}, players = [], events = [], chatMessages = [] } = {}) {
     const normalizedPlayers = players.map(normalizePlayer);
-    const normalizedEvents = sortNewestFirst(events.map((event, index) => normalizeOverlayEvent(normalizeLiveEventScores(game, event), index)));
+    const normalizedEvents = sortNewestFirst(events.map((event, index) =>
+        normalizeOverlayEvent(normalizeLiveEventScores(game, withManualScoreSide(event)), index)));
     const normalizedChat = sortNewestFirst(chatMessages.map(normalizeChatMessage));
     const liveBaseline = createLiveBaseline(game);
     return {
@@ -534,18 +625,29 @@ export function createOverlayState({ team = {}, game = {}, players = [], events 
         lastRunAnnounced: 0,
         sport: game.sport || team.sport || null,
         periods: Array.isArray(game.periods) ? [...game.periods] : null,
-        liveBaseline
+        liveBaseline,
+        documentClock: readDocumentClock(game),
+        eventClockRunningAt: 0
     };
 }
 
 export function applyOverlayGame(state, game = {}, { preserveEventState = false } = {}) {
     if (!state) return state;
-    const previousBaseline = state.liveBaseline || createLiveBaseline(state.game || {}, state);
-    state.game = { ...state.game, ...game };
+    const previousGame = state.game || {};
+    const mergedGame = { ...previousGame, ...game };
+    const orderChanged = managedTeamUsesAwaySlot(previousGame) !== managedTeamUsesAwaySlot(mergedGame);
+    const savedBaseline = state.liveBaseline || createLiveBaseline(previousGame, state);
+    const crossedResetBoundary = game.liveResetAt !== undefined &&
+        getTimestampMs(game.liveResetAt) > toFiniteNumber(savedBaseline.lastResetAt);
+    const transposeScores = orderChanged && (preserveEventState || !crossedResetBoundary);
+    // Retained scores belong to teams, not slots. Incoming totals and raw
+    // events already have their own orientation and must not be transposed here.
+    const previousBaseline = transposeScores
+        ? { ...savedBaseline, homeScore: savedBaseline.awayScore, awayScore: savedBaseline.homeScore }
+        : savedBaseline;
+    state.game = mergedGame;
     const refreshedBaseline = createLiveBaseline(game, previousBaseline);
-    if (game.liveResetAt !== undefined &&
-        refreshedBaseline.lastResetAt > toFiniteNumber(previousBaseline.lastResetAt) &&
-        game.liveResetEventId === undefined) {
+    if (crossedResetBoundary && game.liveResetEventId === undefined) {
         // Older public projections do not expose reset identity. Do not carry a
         // prior epoch's identity onto a newer timestamp while enrichment retries.
         refreshedBaseline.resetEventId = '';
@@ -571,12 +673,28 @@ export function applyOverlayGame(state, game = {}, { preserveEventState = false 
             )
         }
         : refreshedBaseline;
+    const resetAt = Math.max(state.lastResetAt || 0, state.liveBaseline.lastResetAt);
+    discardPreResetDocumentClock(state, resetAt);
+    const documentClock = readDocumentClock(game);
+    if (documentClock && documentClock.clockSnapshotAt >= resetAt &&
+        documentClock.clockSnapshotAt > (state.documentClock?.clockSnapshotAt || 0)) {
+        state.documentClock = documentClock;
+    }
+
     Object.assign(state, scoreboardNames(state.team || {}, state.game));
+    if (preserveEventState && transposeScores) {
+        [state.homeScore, state.awayScore] = [state.awayScore, state.homeScore];
+    }
     if (!preserveEventState) {
-        if (game.homeScore !== undefined) state.homeScore = toFiniteNumber(game.homeScore, state.homeScore);
-        if (game.awayScore !== undefined) state.awayScore = toFiniteNumber(game.awayScore, state.awayScore);
+        if (transposeScores) {
+            state.homeScore = refreshedBaseline.homeScore;
+            state.awayScore = refreshedBaseline.awayScore;
+        } else {
+            if (game.homeScore !== undefined) state.homeScore = toFiniteNumber(game.homeScore, state.homeScore);
+            if (game.awayScore !== undefined) state.awayScore = toFiniteNumber(game.awayScore, state.awayScore);
+        }
         if (game.period) state.period = toText(game.period, state.period);
-        if (game.liveClockMs !== undefined || game.gameClockMs !== undefined) {
+        if (!state.documentClock && (game.liveClockMs !== undefined || game.gameClockMs !== undefined)) {
             state.gameClockMs = Math.max(0, toFiniteNumber(game.liveClockMs ?? game.gameClockMs, state.gameClockMs));
             state.clockSnapshotAt = getTimestampMs(game.liveClockUpdatedAt);
         }
@@ -589,13 +707,21 @@ export function applyOverlayGame(state, game = {}, { preserveEventState = false 
     if (!preserveEventState && Array.isArray(game.liveLineup?.bench)) state.bench = [...game.liveLineup.bench];
     if (game.sport) state.sport = game.sport;
     if (Array.isArray(game.periods)) state.periods = [...game.periods];
-    if (!preserveEventState && typeof game.liveClockRunning === 'boolean') {
+    if (!preserveEventState && !state.documentClock && typeof game.liveClockRunning === 'boolean') {
         state.clockRunning = game.liveClockRunning;
     }
+    if (state.documentClock &&
+        (!preserveEventState || state.documentClock.clockSnapshotAt > state.clockSnapshotAt)) {
+        Object.assign(state, state.documentClock);
+    } else if (state.documentClock?.clockSnapshotAt > (state.eventClockRunningAt || 0)) {
+        // A later play can sample elapsed time without changing run/pause.
+        state.clockRunning = state.documentClock.clockRunning;
+    }
+    stopTerminalClock(state);
     return state;
 }
 
-export function reconcileOverlayLiveEvents(state, incomingEvents = [], stateTools = {}) {
+export function reconcileOverlayLiveEvents(state, incomingEvents = [], stateTools = {}, { useDocumentClock = false } = {}) {
     if (!state) return { processedEventIds: [], newEventIds: [] };
     if (typeof stateTools.collectVisibleLiveEventsSequentially !== 'function' ||
         typeof stateTools.applyResetEventState !== 'function' ||
@@ -797,28 +923,50 @@ export function reconcileOverlayLiveEvents(state, incomingEvents = [], stateTool
         lastResetAt: resetBoundaryMs
     };
 
+    let eventClockAt = 0;
+    let eventClockRunningAt = 0;
     visibleEvents.forEach((event) => {
-        if (event.gameClockMs !== undefined) workingState.clockSnapshotAt = event.serverCreatedAtMs || event.createdAtMs || 0;
+        const eventAt = event.serverCreatedAtMs || event.createdAtMs || 0;
+        if (event.gameClockMs !== undefined) {
+            eventClockAt = eventAt;
+            workingState.clockSnapshotAt = eventClockAt;
+        }
         if (event.type === 'reset') {
             const resetAt = resetBoundaryMs || event.serverCreatedAtMs || event.createdAtMs || Date.now();
             workingState.lastResetAt = Math.max(workingState.lastResetAt || 0, resetAt);
             workingState = stateTools.applyResetEventState(workingState, event);
             workingState.eventIds = snapshotEventIds;
             workingState.clockRunning = false;
+            eventClockRunningAt = resetAt;
             return;
         }
 
         const transition = stateTools.applyViewerEventToState(workingState, event);
         workingState = transition.state;
         workingState.eventIds = snapshotEventIds;
-        if (event.type === 'clock_start') workingState.clockRunning = true;
-        if (event.type === 'clock_pause') workingState.clockRunning = false;
-        if (typeof event.liveClockRunning === 'boolean') workingState.clockRunning = event.liveClockRunning;
+        if (event.type === 'clock_start' || event.type === 'clock_pause' || typeof event.liveClockRunning === 'boolean') {
+            workingState.clockRunning = typeof event.liveClockRunning === 'boolean'
+                ? event.liveClockRunning
+                : event.type === 'clock_start';
+            eventClockRunningAt = eventAt;
+        }
     });
 
-    if (['completed', 'complete', 'final', 'finished', 'cancelled', 'canceled'].includes(String(state.liveStatus || '').toLowerCase())) {
-        workingState.clockRunning = false;
+    if (useDocumentClock) {
+        discardPreResetDocumentClock(workingState, Math.max(configuredResetBoundaryMs, resetBoundaryMs));
+        // Compare against the event clock, not the fallback baseline. Never
+        // rebuild score or other event-owned state from the clock projection.
+        workingState.eventClockRunningAt = eventClockRunningAt;
+        const documentClock = workingState.documentClock;
+        if (documentClock?.clockSnapshotAt > eventClockAt) {
+            workingState.gameClockMs = documentClock.gameClockMs;
+            workingState.clockSnapshotAt = documentClock.clockSnapshotAt;
+        }
+        if (documentClock?.clockSnapshotAt > eventClockRunningAt) {
+            workingState.clockRunning = documentClock.clockRunning;
+        }
     }
+    stopTerminalClock(workingState);
     workingState.events = sortNewestFirst(workingState.events.map(normalizeOverlayEvent));
     workingState.latestEvent = workingState.events[0] || null;
     Object.assign(state, workingState);
@@ -843,6 +991,11 @@ export function reconcileOverlayLiveEvents(state, incomingEvents = [], stateTool
     }
 
     return {
+        hasScoringHistory: visibleEvents.some(event =>
+            event.type !== 'lineup' &&
+            (!resetBoundaryMs || event.serverCreatedAtMs >= resetBoundaryMs) &&
+            (Number.isFinite(event.homeScore) || Number.isFinite(event.awayScore))
+        ),
         processedEventIds: visibleEvents.map((event) => event.id),
         newEventIds: visibleEvents.map((event) => event.id).filter((id) => !priorEventIds.has(id))
     };
@@ -859,7 +1012,7 @@ function applyEventStat(state, event) {
 export function applyOverlayEvents(state, incomingEvents = []) {
     if (!state) return state;
     incomingEvents.forEach((rawEvent, index) => {
-        rawEvent = normalizeLiveEventScores(state.game, rawEvent);
+        rawEvent = normalizeLiveEventScores(state.game, withManualScoreSide(rawEvent));
         const event = normalizeOverlayEvent(rawEvent, index);
         if (state.eventIds.has(event.id)) return;
 

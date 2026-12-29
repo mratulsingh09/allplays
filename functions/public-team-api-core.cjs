@@ -853,6 +853,10 @@ function finiteScore(value) {
   return Number.isFinite(score) && score >= 0 ? score : null;
 }
 
+function strictScore(value) {
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
 function sanitizePublicLocation(value) {
   const raw = typeof value === 'string' ? value.replace(/\r/g, '') : '';
   if (!raw.trim()) return '';
@@ -877,14 +881,20 @@ function serializePublicGame(game = {}, options = {}) {
   if (!startsAt) return null;
 
   const isHome = game?.isHome !== false;
+  const videoLifecycle = getPublicVideoLifecycle(game);
   // Diamond projections already use ledger-owned venue sides.
   const scores = game?.trackingEngine === 'diamond-v2'
     ? { teamScore: isHome ? game.homeScore : game.awayScore, opponentScore: isHome ? game.awayScore : game.homeScore }
     : getTeamScorePair(game);
-  const teamScore = finiteScore(scores.teamScore);
-  const opponentScore = finiteScore(scores.opponentScore);
+  // Ordinary Finals use the same per-side selection as the saved game report.
+  const useReportScores = videoLifecycle.isCompleted && game?.trackingEngine !== 'diamond-v2';
+  const teamScore = useReportScores
+    ? strictScore(game.teamScore ?? scores.teamScore)
+    : finiteScore(scores.teamScore);
+  const opponentScore = useReportScores
+    ? strictScore(game.opponentScore ?? scores.opponentScore)
+    : finiteScore(scores.opponentScore);
   const status = normalizeGameStatus(game);
-  const videoLifecycle = getPublicVideoLifecycle(game);
   let sourceStatus = game?.isCancelled === true
     ? 'cancelled'
     : normalizePublicLifecycleStatus(game?.status);

@@ -1,0 +1,28 @@
+{
+    "create": { "valid": true, "config": {
+        "name": "Contract Points", "baseType": "Custom", "columns": ["PTS"],
+        "statDefinitions": [{ "label": "PTS", "precision": 0 }]
+    }},
+    "legacy": { "valid": true, "config": { "columns": ["PTS"] }},
+    "empty": { "valid": true, "config": { "statDefinitions": [] }},
+    "privateOverride": { "valid": true, "config": { "columns": ["WR", "PTS"], "statDefinitions": [
+        { "label": "WR", "id": "effort", "visibility": "private" },
+        { "label": "PTS" }
+    ]}},
+    "override": { "valid": true, "config": { "columns": ["PTS"], "statDefinitions": [
+        { "label": "PTS", "visibility": "private" }
+    ]}},
+    "mixed": { "valid": true, "config": { "statDefinitions": [
+        { "label": "Rate", "acronym": "R", "formula": "PTS/MIN", "precision": 0 },
+        { "id": "total", "label": "Rate", "scope": " TEAM " }
+    ]}},
+    "equal": { "valid": true, "config": { "statDefinitions": [
+        { "id": "Ra-Te_1", "label": "Rate" },
+        { "id": " rate_1 ", "label": " Rate ", "scope": "player", "formula": null, "topStat": false }
+    ]}},
+    "conflict": { "valid": false, "config": { "statDefinitions": [
+        { "id": "Ra-Te_1", "label": "Rate" }, { "id": "rate_1", "label": "Rate", "scope": "team" }
+    ]}},
+    "underscore": { "valid": true, "config": { "statDefinitions": [{ "id": "_", "label": "" }] }},
+    "blank": { "valid": false, "config": { "statDefinitions": [{ "label": " " }] }}
+}

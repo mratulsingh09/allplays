@@ -31,6 +31,31 @@ describe('inviteRedemption', () => {
         expect(authServiceMocks.clearPendingInvite).toHaveBeenCalledTimes(1);
     });
 
+    it('does not refresh or clear pending storage for a superseded redemption', async () => {
+        let finish!: (result: object) => void;
+        authServiceMocks.redeemInviteForUser.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+        let current = true;
+        const refresh = vi.fn();
+        const attempt = redeemSignedInInvite({ userId: 'parent-1', code: 'ABCDEFGH', refresh, isCurrent: () => current });
+        current = false;
+        finish({});
+        await attempt;
+        expect(refresh).not.toHaveBeenCalled();
+        expect(authServiceMocks.clearPendingInvite).not.toHaveBeenCalled();
+    });
+
+    it('preserves pending storage that changes during refresh', async () => {
+        authServiceMocks.redeemInviteForUser.mockResolvedValueOnce({});
+        let unchanged = true;
+        await redeemSignedInInvite({
+            userId: 'parent-1',
+            code: 'ABCDEFGH',
+            refresh: async () => { unchanged = false; },
+            shouldClearPending: () => unchanged
+        });
+        expect(authServiceMocks.clearPendingInvite).not.toHaveBeenCalled();
+    });
+
     it('rejects invalid invite codes before network work', async () => {
         expect(normalizeInviteCode(' ab12cd34 ')).toBe('AB12CD34');
         expect(() => getValidatedInviteCode('abc123')).toThrow('Please enter a valid 8-character invite code.');

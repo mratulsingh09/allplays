@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { JSDOM } from 'jsdom';
+
+const { serializePublicGame } = createRequire(import.meta.url)('../../functions/public-team-api-core.cjs');
 
 function readPage(relativePath) {
     return readFileSync(new URL(`../../${relativePath}`, import.meta.url), 'utf8');
@@ -86,7 +89,7 @@ describe('scoreboard widget embed', () => {
         const source = readPage('widget-scoreboard.html');
 
         expect(source).toContain('ALL PLAYS live scoreboard');
-        expect(source).toContain("import { getTeam, getGames } from './js/db.js?v=4433223';");
+        expect(source).toContain("import { getTeam, getGames } from './js/db.js?v=4433238';");
         expect(source).toContain('const REFRESH_MS = 60000;');
         expect(source).toContain('function selectWidgetGames(games)');
         expect(source).toContain('.filter((game) => game._date && (isLive(game) || game._date >= now || (isCompleted(game) && game._date >= recentCutoff)))');
@@ -161,6 +164,59 @@ describe('scoreboard widget embed', () => {
         expect(document.getElementById('widget-games').textContent).not.toContain('Practice');
         expect(document.getElementById('widget-games').textContent).not.toContain('Cancelled');
         expect(document.getElementById('widget-games').textContent).not.toContain('Old Final');
+    });
+
+    it.each(['raw', 'projected'])('matches public opponent precedence for %s results within seven days', async (source) => {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date('2026-07-07T12:00:00Z'));
+        createWidgetDom();
+        const cases = [
+            { id: 'qa-label-gap', opponentTeamName: 'QA Opponent', expected: 'QA Opponent' },
+            { id: 'explicit', opponent: 'QA Opponents', opponentTeamName: 'QA Opponent', expected: 'QA Opponents' },
+            { id: 'null', opponent: null, opponentTeamName: 'QA Opponent', expected: 'QA Opponent' },
+            { id: 'empty', opponent: '', opponentTeamName: '<b>QA Opponent</b>', expected: '<b>QA Opponent</b>' },
+            { id: 'unknown', expected: 'TBD' },
+            { id: 'outside', hoursAgo: 169, opponent: 'Outside' }
+        ];
+        const games = cases.map(({ expected, hoursAgo = 167, ...fields }) => {
+            const raw = {
+                ...fields,
+                date: new Date(Date.now() - hoursAgo * 60 * 60 * 1000),
+                status: 'completed',
+                isHome: true,
+                homeScore: 42,
+                awayScore: 38
+            };
+            if (source === 'raw') return raw;
+
+            const projected = serializePublicGame(raw);
+            return {
+                ...projected,
+                date: projected.startsAt,
+                homeScore: projected.teamScore,
+                awayScore: projected.opponentScore
+            };
+        });
+        const harness = extractWidgetHarness({
+            getTeam: vi.fn().mockResolvedValue({ name: 'QA Falcons' }),
+            getGames: vi.fn().mockResolvedValue(games),
+            getUrlParams: () => ({ teamId: 'team 1/blue' })
+        });
+
+        harness.state.teamId = 'team 1/blue';
+        await harness.loadWidget();
+
+        for (const { id, expected } of cases) {
+            const details = document.querySelector(`a[href="game.html?teamId=team%201%2Fblue&gameId=${id}"]`);
+            if (!expected) {
+                expect(details).toBeNull();
+                continue;
+            }
+            const card = details.closest('article');
+            expect(card.querySelector('h2').textContent).toBe(`vs. ${expected}`);
+            expect(card.querySelector('h2 b')).toBeNull();
+            expect(card.textContent).toContain('42 - 38');
+        }
     });
 
     it('renders team-oriented away scores and route targets for live and completed games', async () => {

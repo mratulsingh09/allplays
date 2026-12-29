@@ -3,7 +3,7 @@ import vm from 'node:vm';
 import { describe, it, expect } from 'vitest';
 
 const html = readFileSync(new URL('../../edit-roster.html', import.meta.url), 'utf8');
-const source = html.slice(html.indexOf('        async function loadRoster()'), html.indexOf('        function handlePrintRoster()'));
+const source = html.slice(html.indexOf('        async function loadRoster('), html.indexOf('        function handlePrintRoster()'));
 
 describe('roster first render', () => {
     it('enables player actions while unrelated optional reads remain pending', async () => {
@@ -11,7 +11,8 @@ describe('roster first render', () => {
         const pending = () => new Promise(() => {});
         const context = vm.createContext({
             document: { getElementById: () => tbody, querySelectorAll: () => [] },
-            currentTeamId: 'team', rosterLoadGeneration: 0,
+            currentTeamId: 'team', rosterLoadGeneration: 0, inviteAuthRevision: 0,
+            auth: { currentUser: { uid: 'coach' } },
             currentTeam: {}, currentUser: { uid: 'coach', isAdmin: false },
             buildRosterStaffEntries: () => [], renderRosterStaffSection: () => {},
             collectRosterParentContacts: () => [], getPlayerImportSourceType: () => '',
@@ -31,7 +32,7 @@ describe('roster first render', () => {
     });
 
     it('does not put chat counts, reviews or tracking ahead of core rows', () => {
-        const init = html.slice(html.indexOf('        async function init()'), html.indexOf('        async function refreshTrackingItems()'));
+        const init = html.slice(html.indexOf('        async function init()'), html.indexOf('        async function refreshTrackingItems('));
         expect(init).not.toContain('await getUnreadChatCount');
         expect(source).not.toContain('await refreshTrackingItems');
         expect(source).not.toContain('await loadRegistrationReviews');
@@ -42,7 +43,7 @@ describe('roster first render', () => {
 
 
 describe('tracking hydration ownership', () => {
-    const refreshSource = html.slice(html.indexOf('        async function refreshTrackingItems()'), html.indexOf('        function renderTrackingItemSelect()'));
+    const refreshSource = html.slice(html.indexOf('        async function refreshTrackingItems('), html.indexOf('        function renderTrackingItemSelect()'));
 
     it('retains the newest result when refreshes resolve in reverse order', async () => {
         const resolvers = [];

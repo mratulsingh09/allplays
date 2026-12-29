@@ -1,3 +1,5 @@
+import { checkFiles, entries, shared } from '../helpers/browser-release-edges.js';
+import { releaseVersion } from '../helpers/browser-release.js';
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -8,27 +10,11 @@ function read(relativePath) {
 
 describe('player profile cache delivery', () => {
     it('bumps externally loaded entry modules whose Firebase imports changed', () => {
-        const entryModules = {
-            'admin.html': 'js/admin.js?v=443375',
-            'certificates.html': 'js/certificates/studio.js?v=443393',
-            'live-game.html': 'js/live-game.js?v=443390',
-            'live-tracker.html': 'js/live-tracker.js?v=443351',
-            'team-fees.html': 'js/team-fees-admin.js?v=443389',
-            'team-media.html': 'js/team-media.js?v=44557',
-            'track-basketball.html': 'js/track-basketball.js?v=443345',
-            'tracking-items.html': 'js/tracking-items-admin.js?v=443387'
-        };
-
-        for (const [pagePath, expectedEntryModule] of Object.entries(entryModules)) {
-            expect(read(pagePath)).toContain(expectedEntryModule);
-        }
+        checkFiles(entries);
     });
 
     it('delivers updated shared utility and nested entry-module imports', () => {
-        expect(read('js/utils.js')).toContain("import('./global-search.js?v=443380')");
-        expect(read('drills.html')).toContain('js/team-admin-banner.js?v=443374');
-        expect(read('game-day.html')).toContain('js/team-admin-banner.js?v=443374');
-        expect(read('js/certificates/studio.js')).toContain('team-admin-banner.js?v=443374');
-        expect(read('team.html')).toContain('js/team-staff-permissions.js?v=443372');
+        checkFiles(shared);
+        expect(read('js/utils.js')).toContain(`import('./global-search.js?v=${releaseVersion('js/global-search.js')}')`);
     });
 });

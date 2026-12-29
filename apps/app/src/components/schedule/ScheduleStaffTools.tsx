@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link as LinkIcon } from 'lucide-react';
 import { Modal } from '../../components/Modal';
 import {
@@ -29,6 +29,7 @@ export type ScheduleStaffToolsProps = {
   manageableTeamOptions: ParentScheduleTeamOption[];
   selectedTeamId: string;
   initialSection?: string;
+  open: boolean;
   onRefresh: () => Promise<unknown>;
   onStatusMessage: (message: string | null) => void;
   onClearError: () => void;
@@ -39,6 +40,7 @@ export function ScheduleStaffTools({
   manageableTeamOptions,
   selectedTeamId,
   initialSection = '',
+  open,
   onRefresh,
   onStatusMessage,
   onClearError
@@ -55,6 +57,8 @@ export function ScheduleStaffTools({
   const [gameTrackerConfigError, setGameTrackerConfigError] = useState<string | null>(null);
   const [tournamentForm, setTournamentForm] = useState<ScheduleTournamentCreateFormInput>(() => getDefaultScheduleTournamentForm());
   const [savingTournament, setSavingTournament] = useState(false);
+  const tournamentSaveRef = useRef<symbol | null>(null);
+  const [tournamentBackdateWarning, setTournamentBackdateWarning] = useState<ScheduleBackdateWarning | null>(null);
   const [tournamentFormError, setTournamentFormError] = useState<string | null>(null);
   const [tournamentFormFieldErrors, setTournamentFormFieldErrors] = useState<ScheduleTournamentCreateFieldErrors>({});
   const [practiceForm, setPracticeForm] = useState<SchedulePracticeFormInput>(() => getDefaultSchedulePracticeForm());
@@ -81,7 +85,6 @@ export function ScheduleStaffTools({
   const activeTrackerConfigTeamIdRef = useRef<string | null>(null);
   activeTrackerConfigTeamIdRef.current = selectedCalendarTeam?.teamId || null;
   const shouldShowManageScheduleTeamPicker = manageableTeamOptions.length > 1;
-  const previousSelectedTeamIdRef = useRef(selectedCalendarTeam?.teamId);
   const appliedPageSelectedTeamIdRef = useRef('');
 
   useEffect(() => {
@@ -114,12 +117,26 @@ export function ScheduleStaffTools({
     return () => window.cancelAnimationFrame(frame);
   }, [initialSection, selectedCalendarTeam]);
 
-  useEffect(() => {
-    if (previousSelectedTeamIdRef.current && previousSelectedTeamIdRef.current !== selectedCalendarTeam?.teamId) {
-      setScheduleStaffToolMode('menu');
-    }
-    previousSelectedTeamIdRef.current = selectedCalendarTeam?.teamId;
-  }, [selectedCalendarTeam?.teamId]);
+  const resetTournament = useCallback(() => {
+    setTournamentForm(getDefaultScheduleTournamentForm());
+    setTournamentFormError(null);
+    setTournamentFormFieldErrors({});
+    setTournamentBackdateWarning(null);
+    setScheduleStaffToolMode('menu');
+  }, []);
+
+  useLayoutEffect(() => {
+    resetTournament();
+    setSavingTournament(false);
+    return () => {
+      // A write may still finish, but it no longer owns this dialog or its refresh.
+      tournamentSaveRef.current = null;
+    };
+  }, [auth.user?.uid, selectedCalendarTeam?.teamId, open, resetTournament]);
+
+  const closeTournament = () => {
+    if (!tournamentSaveRef.current) resetTournament();
+  };
 
   const requestTrackerConfigLoad = useCallback(() => {
     if (!selectedCalendarTeam || !auth.user) return;
@@ -229,24 +246,17 @@ export function ScheduleStaffTools({
           />
           <ScheduleTournamentEntryCard
             teamName={selectedCalendarTeam.teamName}
+            disabled={savingTournament}
             onOpen={() => {
+              if (tournamentSaveRef.current) return;
               requestTrackerConfigLoad();
               setTournamentFormError(null);
-              setTournamentFormFieldErrors({});
+              setTournamentBackdateWarning(null);
               setScheduleStaffToolMode('tournament');
             }}
           />
-          {scheduleStaffToolMode === 'tournament' ? (
-            <ScheduleTournamentCreateModal
-              saving={savingTournament}
-              onClose={() => {
-                if (savingTournament) return;
-                setTournamentForm(getDefaultScheduleTournamentForm());
-                setTournamentFormError(null);
-                setTournamentFormFieldErrors({});
-                setScheduleStaffToolMode('menu');
-              }}
-            >
+          {open && scheduleStaffToolMode === 'tournament' ? (
+            <ScheduleTournamentCreateModal saving={savingTournament} onClose={closeTournament}>
               <ScheduleTournamentCreatePanel
                 teamName={selectedCalendarTeam.teamName}
                 form={tournamentForm}
@@ -254,9 +264,11 @@ export function ScheduleStaffTools({
                 saving={savingTournament}
                 error={tournamentFormError}
                 fieldErrors={tournamentFormFieldErrors}
+                backdateWarning={tournamentBackdateWarning}
                 configError={gameTrackerConfigError}
                 onStartUsing={requestTrackerConfigLoad}
                 onChange={(nextForm) => {
+                  setTournamentBackdateWarning(null);
                   setTournamentForm(nextForm);
                   if (tournamentFormError || hasScheduleTournamentFieldErrors(tournamentFormFieldErrors)) {
                     const validation = getScheduleTournamentCreateFormValidation(nextForm);
@@ -264,13 +276,9 @@ export function ScheduleStaffTools({
                     setTournamentFormFieldErrors(validation.fieldErrors);
                   }
                 }}
-                onCancel={() => {
-                  setTournamentForm(getDefaultScheduleTournamentForm());
-                  setTournamentFormError(null);
-                  setTournamentFormFieldErrors({});
-                  setScheduleStaffToolMode('menu');
-                }}
-                onSubmit={handleCreateTournament}
+                onCancel={closeTournament}
+                onSubmit={(event) => { event.preventDefault(); void handleCreateTournament(); }}
+                onConfirm={() => void handleCreateTournament(tournamentBackdateWarning?.key)}
               />
             </ScheduleTournamentCreateModal>
           ) : null}
@@ -365,20 +373,41 @@ export function ScheduleStaffTools({
     }
   };
 
-  const handleCreateTournament = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!selectedCalendarTeam || !auth.user || savingTournament) return;
+  const handleCreateTournament = async (confirmedWarningKey?: string) => {
+    if (!open || !selectedCalendarTeam || !auth.user || tournamentSaveRef.current) return;
     const validation = getScheduleTournamentCreateFormValidation(tournamentForm);
+    onStatusMessage(null);
     if (validation.formError) {
+      setTournamentBackdateWarning(null);
       setTournamentFormError(validation.formError);
       setTournamentFormFieldErrors(validation.fieldErrors);
-      onStatusMessage(null);
       return;
     }
+
+    const now = new Date();
+    const starts = tournamentForm.games.map(({ startDate }) => new Date(startDate));
+    const pastRows = starts.flatMap((start, index) => getScheduleBackdateWarning('game', start, now) ? [index] : []);
+    if (pastRows.length) {
+      const key = JSON.stringify([auth.user.uid, selectedCalendarTeam.teamId, starts.map((start) => start.getTime()), pastRows]);
+      if (confirmedWarningKey !== key) {
+        const affected = pastRows.map((index) => {
+          const when = starts[index].toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+          return `Game ${index + 1} (${when})`;
+        });
+        setTournamentBackdateWarning({
+          key,
+          message: `These games start in the past: ${affected.join('; ')}. Families won’t see them as upcoming. Check the dates before saving.`
+        });
+        return;
+      }
+    }
+
+    const save = Symbol();
+    tournamentSaveRef.current = save;
     setSavingTournament(true);
+    setTournamentBackdateWarning(null);
     setTournamentFormError(null);
     setTournamentFormFieldErrors({});
-    onStatusMessage(null);
     onClearError();
     const timer = startWorkflowTimer(WORKFLOW_TIMING.scheduleCreateTournament, {
       route: 'schedule',
@@ -386,17 +415,24 @@ export function ScheduleStaffTools({
     });
     try {
       await createScheduledTournamentBlockForApp(selectedCalendarTeam.teamId, tournamentForm, auth.user);
+      if (tournamentSaveRef.current !== save) {
+        timer.end({ refreshed: false });
+        return;
+      }
+      // Keep the form locked through refresh, and clear the persisted draft even if refresh fails.
       setTournamentForm(getDefaultScheduleTournamentForm());
-      setTournamentFormFieldErrors({});
       setScheduleStaffToolMode('menu');
       await onRefresh();
-      onStatusMessage('Tournament created and schedule refreshed.');
+      if (tournamentSaveRef.current === save) onStatusMessage('Tournament created and schedule refreshed.');
       timer.end({ refreshed: true });
     } catch (tournamentError: any) {
-      setTournamentFormError(tournamentError?.message || 'Unable to create tournament.');
+      if (tournamentSaveRef.current === save) setTournamentFormError(tournamentError?.message || 'Unable to create tournament.');
       timer.end({ error: tournamentError });
     } finally {
-      setSavingTournament(false);
+      if (tournamentSaveRef.current === save) {
+        tournamentSaveRef.current = null;
+        setSavingTournament(false);
+      }
     }
   };
 
@@ -663,13 +699,13 @@ function ScheduleGameCreatePanel({ teamName, form, configs, configsLoading, savi
   );
 }
 
-function ScheduleTournamentEntryCard({ teamName, onOpen }: { teamName: string; onOpen: () => void }) {
+function ScheduleTournamentEntryCard({ teamName, disabled, onOpen }: { teamName: string; disabled: boolean; onOpen: () => void }) {
   return (
     <section className="app-card p-3 sm:p-4" aria-label="Tournament entry point">
       <div className="app-label">Tournament scheduling</div>
       <h2 className="mt-1 text-base font-black text-gray-950">Start a new tournament block</h2>
       <p className="mt-1 text-sm font-semibold leading-6 text-gray-600">Open a tournament shell for {teamName} without creating any schedule data yet.</p>
-      <button type="button" className="primary-button mt-3" onClick={onOpen}>New tournament block</button>
+      <button type="button" className="primary-button mt-3" disabled={disabled} onClick={onOpen}>New tournament block</button>
     </section>
   );
 }
@@ -702,7 +738,7 @@ function ScheduleTournamentCreateModal({ children, saving, onClose }: { children
   );
 }
 
-function ScheduleTournamentCreatePanel({ teamName, form, configs, saving, error, fieldErrors, configError, onStartUsing, onChange, onCancel, onSubmit }: { teamName: string; form: ScheduleTournamentCreateFormInput; configs: ScheduleStatTrackerConfigOption[]; saving: boolean; error: string | null; fieldErrors: ScheduleTournamentCreateFieldErrors; configError: string | null; onStartUsing?: () => void; onChange: (form: ScheduleTournamentCreateFormInput) => void; onCancel: () => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void }) {
+function ScheduleTournamentCreatePanel({ teamName, form, configs, saving, error, fieldErrors, backdateWarning, configError, onStartUsing, onChange, onCancel, onSubmit, onConfirm }: { teamName: string; form: ScheduleTournamentCreateFormInput; configs: ScheduleStatTrackerConfigOption[]; saving: boolean; error: string | null; fieldErrors: ScheduleTournamentCreateFieldErrors; backdateWarning: ScheduleBackdateWarning | null; configError: string | null; onStartUsing?: () => void; onChange: (form: ScheduleTournamentCreateFormInput) => void; onCancel: () => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void; onConfirm: () => void }) {
   const updateField = (field: keyof Omit<ScheduleTournamentCreateFormInput, 'games'>, value: string) => onChange({ ...form, [field]: value });
   const updateGame = (gameIndex: number, field: keyof ScheduleGameFormInput, value: string | Date | boolean | null) => onChange({
     ...form,
@@ -719,46 +755,52 @@ function ScheduleTournamentCreatePanel({ teamName, form, configs, saving, error,
       <div className="app-label">Tournament scheduling</div>
       <h2 className="mt-1 text-base font-black text-gray-950">Add tournament for {teamName}</h2>
       <form className="mt-3 space-y-3" noValidate onSubmit={onSubmit}>
-        <p className="text-xs font-bold text-gray-500">Required fields are marked with <span className="text-rose-600">*</span>.</p>
-        <div className="grid gap-3 sm:grid-cols-2">
-          <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Tournament division<ScheduleRequiredHint /><input aria-label="Tournament division" className={getScheduleInputClassName(Boolean(fieldErrors.divisionName))} aria-invalid={Boolean(fieldErrors.divisionName)} required value={form.divisionName} onChange={(event) => updateField('divisionName', event.target.value)} /><ScheduleFieldError message={fieldErrors.divisionName} /></label>
-          <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Bracket<ScheduleRequiredHint /><input aria-label="Tournament bracket" className={getScheduleInputClassName(Boolean(fieldErrors.bracketName))} aria-invalid={Boolean(fieldErrors.bracketName)} required value={form.bracketName} onChange={(event) => updateField('bracketName', event.target.value)} /><ScheduleFieldError message={fieldErrors.bracketName} /></label>
-          <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Round<ScheduleRequiredHint /><input aria-label="Tournament round" className={getScheduleInputClassName(Boolean(fieldErrors.roundName))} aria-invalid={Boolean(fieldErrors.roundName)} required value={form.roundName} onChange={(event) => updateField('roundName', event.target.value)} /><ScheduleFieldError message={fieldErrors.roundName} /></label>
-          <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Pool<input aria-label="Tournament pool" className="auth-input mt-1" value={form.poolName || ''} onChange={(event) => updateField('poolName', event.target.value)} /></label>
-        </div>
+        <fieldset className="min-w-0 space-y-3" disabled={saving}>
+          <p className="text-xs font-bold text-gray-500">Required fields are marked with <span className="text-rose-600">*</span>.</p>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Tournament division<ScheduleRequiredHint /><input aria-label="Tournament division" className={getScheduleInputClassName(Boolean(fieldErrors.divisionName))} aria-invalid={Boolean(fieldErrors.divisionName)} required value={form.divisionName} onChange={(event) => updateField('divisionName', event.target.value)} /><ScheduleFieldError message={fieldErrors.divisionName} /></label>
+            <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Bracket<ScheduleRequiredHint /><input aria-label="Tournament bracket" className={getScheduleInputClassName(Boolean(fieldErrors.bracketName))} aria-invalid={Boolean(fieldErrors.bracketName)} required value={form.bracketName} onChange={(event) => updateField('bracketName', event.target.value)} /><ScheduleFieldError message={fieldErrors.bracketName} /></label>
+            <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Round<ScheduleRequiredHint /><input aria-label="Tournament round" className={getScheduleInputClassName(Boolean(fieldErrors.roundName))} aria-invalid={Boolean(fieldErrors.roundName)} required value={form.roundName} onChange={(event) => updateField('roundName', event.target.value)} /><ScheduleFieldError message={fieldErrors.roundName} /></label>
+            <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Pool<input aria-label="Tournament pool" className="auth-input mt-1" value={form.poolName || ''} onChange={(event) => updateField('poolName', event.target.value)} /></label>
+          </div>
 
-        <div className="space-y-3">
-          <ScheduleFieldError message={fieldErrors.games} />
-          {form.games.map((game, gameIndex) => {
-            const gameNumber = gameIndex + 1;
-            const gameErrors = fieldErrors.gameRows?.[gameIndex] || {};
-            return (
-              <div key={gameIndex} className="rounded-2xl border border-gray-200 bg-gray-50 p-3">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="text-sm font-black text-gray-900">Game {gameNumber}</div>
-                  {form.games.length > 1 ? (
-                    <button type="button" className="text-xs font-black text-rose-700 hover:text-rose-800 disabled:cursor-not-allowed disabled:opacity-60" aria-label={`Remove game ${gameNumber}`} disabled={saving} onClick={() => removeGame(gameIndex)}>Remove</button>
-                  ) : null}
+          <div className="space-y-3">
+            <ScheduleFieldError message={fieldErrors.games} />
+            {form.games.map((game, gameIndex) => {
+              const gameNumber = gameIndex + 1;
+              const gameErrors = fieldErrors.gameRows?.[gameIndex] || {};
+              return (
+                <div key={gameIndex} className="rounded-2xl border border-gray-200 bg-gray-50 p-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="text-sm font-black text-gray-900">Game {gameNumber}</div>
+                    {form.games.length > 1 ? (
+                      <button type="button" className="text-xs font-black text-rose-700 hover:text-rose-800 disabled:cursor-not-allowed disabled:opacity-60" aria-label={`Remove game ${gameNumber}`} disabled={saving} onClick={() => removeGame(gameIndex)}>Remove</button>
+                    ) : null}
+                  </div>
+                  <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                    <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Opponent<ScheduleRequiredHint /><input aria-label={`Game ${gameNumber} opponent`} className={getScheduleInputClassName(Boolean(gameErrors.opponent))} aria-invalid={Boolean(gameErrors.opponent)} required value={game.opponent} onChange={(event) => updateGame(gameIndex, 'opponent', event.target.value)} /><ScheduleFieldError message={gameErrors.opponent} /></label>
+                    <ScheduleLocationField label={`Game ${gameNumber} location`} value={game.location} onChange={(value) => updateGame(gameIndex, 'location', value)} />
+                    <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Starts<ScheduleRequiredHint /><input aria-label={`Game ${gameNumber} starts`} type="datetime-local" className={getScheduleInputClassName(Boolean(gameErrors.startDate))} aria-invalid={Boolean(gameErrors.startDate)} required value={toDatetimeLocalInputValue(game.startDate)} onChange={(event) => updateGame(gameIndex, 'startDate', new Date(event.target.value))} /><ScheduleFieldError message={gameErrors.startDate} /></label>
+                    <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Ends<ScheduleRequiredHint /><input aria-label={`Game ${gameNumber} ends`} type="datetime-local" className={getScheduleInputClassName(Boolean(gameErrors.endDate))} aria-invalid={Boolean(gameErrors.endDate)} required value={toDatetimeLocalInputValue(game.endDate)} onChange={(event) => updateGame(gameIndex, 'endDate', event.target.value ? new Date(event.target.value) : null)} /><ScheduleFieldError message={gameErrors.endDate} /></label>
+                    <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Arrival<input aria-label={`Game ${gameNumber} arrival`} type="datetime-local" className={getScheduleInputClassName(Boolean(gameErrors.arrivalTime))} aria-invalid={Boolean(gameErrors.arrivalTime)} value={toDatetimeLocalInputValue(game.arrivalTime)} onChange={(event) => updateGame(gameIndex, 'arrivalTime', event.target.value ? new Date(event.target.value) : null)} /><ScheduleFieldError message={gameErrors.arrivalTime} /></label>
+                    <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Home / away<select aria-label={`Game ${gameNumber} home away`} className="auth-input mt-1" value={game.isHome === false ? 'away' : game.isHome === true ? 'home' : 'neutral'} onChange={(event) => updateGame(gameIndex, 'isHome', event.target.value === 'neutral' ? null : event.target.value === 'home')}><option value="home">Home</option><option value="away">Away</option><option value="neutral">Neutral</option></select></label>
+                    <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Tracker config<select aria-label={`Game ${gameNumber} tracker config`} className="auth-input mt-1" value={game.statTrackerConfigId || ''} onChange={(event) => updateGame(gameIndex, 'statTrackerConfigId', event.target.value)}><option value="">No tracker config</option>{configs.map((config) => <option key={config.id} value={config.id}>{config.name}</option>)}</select></label>
+                  </div>
+                  <label className="mt-3 block text-xs font-bold uppercase tracking-wide text-gray-600">Notes<textarea aria-label={`Game ${gameNumber} notes`} className="auth-input mt-1 min-h-20" value={game.notes || ''} onChange={(event) => updateGame(gameIndex, 'notes', event.target.value)} /></label>
                 </div>
-                <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                  <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Opponent<ScheduleRequiredHint /><input aria-label={`Game ${gameNumber} opponent`} className={getScheduleInputClassName(Boolean(gameErrors.opponent))} aria-invalid={Boolean(gameErrors.opponent)} required value={game.opponent} onChange={(event) => updateGame(gameIndex, 'opponent', event.target.value)} /><ScheduleFieldError message={gameErrors.opponent} /></label>
-                  <ScheduleLocationField label={`Game ${gameNumber} location`} value={game.location} onChange={(value) => updateGame(gameIndex, 'location', value)} />
-                  <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Starts<ScheduleRequiredHint /><input aria-label={`Game ${gameNumber} starts`} type="datetime-local" className={getScheduleInputClassName(Boolean(gameErrors.startDate))} aria-invalid={Boolean(gameErrors.startDate)} required value={toDatetimeLocalInputValue(game.startDate)} onChange={(event) => updateGame(gameIndex, 'startDate', new Date(event.target.value))} /><ScheduleFieldError message={gameErrors.startDate} /></label>
-                  <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Ends<ScheduleRequiredHint /><input aria-label={`Game ${gameNumber} ends`} type="datetime-local" className={getScheduleInputClassName(Boolean(gameErrors.endDate))} aria-invalid={Boolean(gameErrors.endDate)} required value={toDatetimeLocalInputValue(game.endDate)} onChange={(event) => updateGame(gameIndex, 'endDate', event.target.value ? new Date(event.target.value) : null)} /><ScheduleFieldError message={gameErrors.endDate} /></label>
-                  <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Arrival<input aria-label={`Game ${gameNumber} arrival`} type="datetime-local" className={getScheduleInputClassName(Boolean(gameErrors.arrivalTime))} aria-invalid={Boolean(gameErrors.arrivalTime)} value={toDatetimeLocalInputValue(game.arrivalTime)} onChange={(event) => updateGame(gameIndex, 'arrivalTime', event.target.value ? new Date(event.target.value) : null)} /><ScheduleFieldError message={gameErrors.arrivalTime} /></label>
-                  <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Home / away<select aria-label={`Game ${gameNumber} home away`} className="auth-input mt-1" value={game.isHome === false ? 'away' : game.isHome === true ? 'home' : 'neutral'} onChange={(event) => updateGame(gameIndex, 'isHome', event.target.value === 'neutral' ? null : event.target.value === 'home')}><option value="home">Home</option><option value="away">Away</option><option value="neutral">Neutral</option></select></label>
-                  <label className="text-xs font-bold uppercase tracking-wide text-gray-600">Tracker config<select aria-label={`Game ${gameNumber} tracker config`} className="auth-input mt-1" value={game.statTrackerConfigId || ''} onChange={(event) => updateGame(gameIndex, 'statTrackerConfigId', event.target.value)}><option value="">No tracker config</option>{configs.map((config) => <option key={config.id} value={config.id}>{config.name}</option>)}</select></label>
-                </div>
-                <label className="mt-3 block text-xs font-bold uppercase tracking-wide text-gray-600">Notes<textarea aria-label={`Game ${gameNumber} notes`} className="auth-input mt-1 min-h-20" value={game.notes || ''} onChange={(event) => updateGame(gameIndex, 'notes', event.target.value)} /></label>
-              </div>
-            );
-          })}
-          <button type="button" className="secondary-button" disabled={saving} onClick={addGame}>Add another game</button>
-        </div>
+              );
+            })}
+            <button type="button" className="secondary-button" disabled={saving} onClick={addGame}>Add another game</button>
+          </div>
+        </fieldset>
+        <ScheduleBackdateWarningNotice warning={backdateWarning} />
         <div className="flex flex-wrap gap-2">
           <button type="submit" className="primary-button" disabled={saving}>{saving ? 'Creating tournament' : 'Create tournament'}</button>
           <button type="button" className="secondary-button" onClick={onCancel} disabled={saving}>Cancel</button>
         </div>
+        {backdateWarning ? (
+          <button type="button" className="primary-button max-w-full whitespace-normal" disabled={saving} onClick={onConfirm}>Create tournament anyway</button>
+        ) : null}
         {configError ? <div className="rounded-2xl border border-amber-200 bg-amber-50 px-3 py-2 text-sm font-bold text-amber-700">{configError}</div> : null}
         {error ? <div className="rounded-2xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm font-bold text-rose-700">{error}</div> : null}
       </form>

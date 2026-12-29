@@ -104,7 +104,7 @@ async function waitForTeamsRoute(page, readyLocator) {
     }).toPass({ timeout: 45000 });
 }
 
-async function mockHomePlayerModules(page, { switchableSocialTargets = false, failSocialPost = false, unsafeSocialTarget = false, failHomeAfterPreview = false, avatarUrls = {}, viewerId = 'user-1', friendLifecycle = false } = {}) {
+async function mockHomePlayerModules(page, { switchableSocialTargets = false, failSocialPost = false, unsafeSocialTarget = false, failHomeAfterPreview = false, avatarUrls = {}, viewerId = 'user-1', friendLifecycle = false, teamScheduleFixture } = {}) {
     await page.route('https://img.example.test/**', async (route) => {
         await route.fulfill({
             status: 200,
@@ -224,6 +224,8 @@ async function mockHomePlayerModules(page, { switchableSocialTargets = false, fa
                 export function rememberPendingInvite(code, type = 'parent') {
                     try { window.localStorage.setItem('pendingInvite', JSON.stringify({ code, type })); } catch {}
                 }
+                export function snapshotPendingInvite() { return null; }
+
                 export function readPendingInvite() { return { code: '', type: 'parent' }; }
                 export function clearPendingInvite() {}
                 export function getRouteForUser(user) { return user ? '/home' : '/auth'; }
@@ -577,6 +579,15 @@ async function mockHomePlayerModules(page, { switchableSocialTargets = false, fa
                 }
 
                 function scheduleEvents() {
+                    const fixture = ${JSON.stringify(teamScheduleFixture?.()) ?? 'null'};
+                    if (fixture) {
+                        return fixture.map((entry) => event({
+                            ...entry,
+                            eventKey: 'team-1::' + entry.id + '::player-1::' + entry.date + '::game',
+                            date: new Date(entry.date),
+                            endDate: new Date(entry.endDate)
+                        }));
+                    }
                     return [
                         event(),
                         event({
@@ -1898,7 +1909,7 @@ test('requested app workflows emit DB-ready view load baseline timers', async ({
                     await expect(testPage.getByText('Loading ALL PLAYS')).toBeHidden({ timeout: 3000 });
                     await expect(testPage.getByText('Loading team')).toHaveCount(0, { timeout: 3000 });
                     await expect(testPage.getByRole('heading', { name: 'Bears' })).toBeVisible({ timeout: 3000 });
-                    await expect(testPage.getByText('Team schedule')).toBeVisible({ timeout: 3000 });
+                    await expect(testPage.getByRole('heading', { name: 'Team schedule preview', exact: true })).toBeVisible({ timeout: 3000 });
                 }).toPass({ timeout: 45000 });
             }
         },
@@ -2187,6 +2198,45 @@ test('social photo quick share discards uploaded media when the post write fails
         url: 'https://img.example.test/social.png',
         storagePath: 'chat-attachments/team-1/team/user-1/social.png'
     }));
+});
+
+test('team schedule preview moves a 0–0 game to recent results only after it is final', async ({ page, baseURL }) => {
+    let liveStatus = 'live';
+    const now = Date.now();
+    const game = (id, opponent, hoursFromNow, scores = {}) => ({
+        id,
+        opponent,
+        date: new Date(now + hoursFromNow * 3600000),
+        endDate: new Date(now + (hoursFromNow + 2) * 3600000),
+        ...scores
+    });
+    const url = appUrl(baseURL, '/teams/team-1?tab=schedule');
+    await page.route('**/*', (route) =>
+        new URL(route.request().url()).origin === new URL(url).origin ? route.fallback() : route.abort()
+    );
+    await mockHomePlayerModules(page, {
+        teamScheduleFixture: () => [
+            game('game-live', 'Owls', -0.5, { liveStatus, homeScore: 0, awayScore: 0 }),
+            game('game-future-1', 'Foxes', 24),
+            game('game-future-2', 'Hawks', 48),
+            game('game-final', 'Wolves', -24, { status: 'completed', homeScore: 42, awayScore: 38 })
+        ]
+    });
+    await page.goto(url);
+
+    const upcoming = page.getByRole('heading', { name: /^Upcoming — showing/ }).locator('..');
+    const recent = page.getByRole('heading', { name: /^Recent results — showing/ }).locator('..');
+    await expect(upcoming.getByRole('heading')).toHaveText('Upcoming — showing 3 of 3');
+    await expect(upcoming.getByText('vs. Owls', { exact: true })).toHaveCount(1);
+    await expect(recent.getByRole('heading')).toHaveText('Recent results — showing 1 of 1');
+    await expect(recent.getByRole('link')).toHaveText([/vs\. Wolves.*42-38/]);
+
+    liveStatus = 'final';
+    await page.reload();
+    await expect(upcoming.getByRole('heading')).toHaveText('Upcoming — showing 2 of 2');
+    await expect(upcoming.getByText('vs. Owls', { exact: true })).toHaveCount(0);
+    await expect(recent.getByRole('heading')).toHaveText('Recent results — showing 2 of 2');
+    await expect(recent.getByRole('link')).toHaveText([/vs\. Owls.*0-0/, /vs\. Wolves.*42-38/]);
 });
 
 test('team page opens from Home data with team tools, player, and chat routes', async ({ page, baseURL }) => {

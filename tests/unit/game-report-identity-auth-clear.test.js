@@ -9,7 +9,7 @@ describe('legacy game report identity and auth-change contracts', () => {
         expect(gameSource).toContain('buildDiamondReportPlayers({ rosterPlayers: players, documents: publicStatDocuments })');
         expect(gameSource).toContain('setupSummaryControls(teamId, gameId, game, resolvedTeam, reportPlayers');
         expect(gameSource).toContain('players: reportPlayers');
-        expect(gameSource).toContain('const roster = reportPlayers.map');
+        expect(gameSource).toContain('const roster = (diamondGame ? reportPlayers : displayPlayers)');
         expect(gameSource).toContain('player.canOpenProfile === false ? {} : { playerId: player.id }');
         expect(gameSource).toContain("player.name || 'Recorded player'");
     });

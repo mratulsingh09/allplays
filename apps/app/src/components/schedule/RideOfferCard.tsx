@@ -53,7 +53,7 @@ export function RideOfferCard({
   const toggleBusy = busyAction === `offer-status-${offer.id}`;
 
   return (
-    <article className="rounded-xl border border-gray-200 bg-white p-3 shadow-sm">
+    <article data-ride-id={offer.id} data-ride-owner={Boolean(userId && isDriver)} className="rounded-xl border border-gray-200 bg-white p-3 shadow-sm">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="text-sm font-black text-gray-950">{offer.driverName || 'Driver'}</div>
@@ -63,7 +63,7 @@ export function RideOfferCard({
             <span>{seatInfo.seatsLeft} left</span>
             {offer.status !== 'open' ? <span className="font-black text-orange-700">Closed</span> : null}
           </div>
-          {offer.note ? <div className="mt-1 text-xs font-semibold italic text-gray-500">{offer.note}</div> : null}
+          {offer.note ? <div data-ride-note="" className="mt-1 text-xs font-semibold italic text-gray-500">{offer.note}</div> : null}
         </div>
         {canManage ? (
           <button

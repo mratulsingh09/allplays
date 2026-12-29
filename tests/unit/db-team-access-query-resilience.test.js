@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const firebaseMocks = vi.hoisted(() => ({
   auth: { currentUser: null },
   collection: vi.fn((_database, path) => ({ path })),
-  doc: vi.fn((_database, path, id) => ({ path: `${path}/${id}` })),
+  doc: vi.fn((_database, ...segments) => ({ path: segments.join('/') })),
   getDoc: vi.fn(),
   getDocs: vi.fn(),
   listManagedTeams: vi.fn(),
@@ -22,7 +22,7 @@ const firebaseMocks = vi.hoisted(() => ({
   onSnapshot: vi.fn()
 }));
 
-vi.mock('../../js/firebase.js?v=4433197', () => ({
+const mockFirebase = () => ({
   db: {},
   auth: firebaseMocks.auth,
   storage: {},
@@ -66,8 +66,9 @@ vi.mock('../../js/firebase.js?v=4433197', () => ({
   uploadBytes: vi.fn(),
   getDownloadURL: vi.fn(),
   deleteObject: vi.fn()
-}));
-
+});
+vi.mock('../../js/firebase.js?v=4433199', () => mockFirebase());
+vi.mock('../../js/firebase.js', () => mockFirebase());
 
 vi.mock('../../js/firebase-images.js?v=18', () => ({
   imageStorage: {},
@@ -102,8 +103,9 @@ const {
   getTeam,
   getGameDayTeamContext,
   getTeams,
-  getUserTeamsWithAccess
-} = await import('../../js/db.js?v=4433223');
+  getUserTeamsWithAccess,
+  getUserProfile
+} = await import('../../js/db.js?v=4433238');
 
 describe('team access query resilience', () => {
   beforeEach(() => {
@@ -952,6 +954,7 @@ describe('game access query resilience', () => {
   });
 
   it('hydrates direct public source-owned shared Diamond report reads without changing default private reads', async () => {
+    const onCanonicalRead = vi.fn();
     const sharedPath = 'organizations/org-1/sharedGames/shared-1';
     const gameId = `shared_${encodeURIComponent(sharedPath)}`;
     const instanceId = '00000000-0000-4000-8000-000000000001';
@@ -1012,12 +1015,13 @@ describe('game access query resilience', () => {
       firebaseMocks.auth.currentUser = { uid: `${accessRole}-1`, email: `${accessRole}@example.com` };
       firebaseMocks.getDoc.mockResolvedValue({
         id: 'shared-1',
+        ref: { path: sharedPath },
         exists: () => true,
         data: () => ({ ...directData, accessRole })
       });
       firebaseMocks.getPublicGameProjection.mockResolvedValue({ data: { item: projectedItem } });
 
-      const projected = await getGame('team-1', gameId, { exactPublicDiamondReport: true });
+      const projected = await getGame('team-1', gameId, { exactPublicDiamondReport: true, onCanonicalRead });
       expect(projected, accessRole).toEqual(expect.objectContaining({
         id: gameId,
         isPublicProjection: true,
@@ -1028,9 +1032,14 @@ describe('game access query resilience', () => {
     }
     expect(firebaseMocks.getPublicGameProjection).toHaveBeenCalledTimes(2);
 
+    firebaseMocks.getPublicGameProjection.mockResolvedValue({ data: { item: null } });
+    await expect(getGame('team-1', gameId, { exactPublicDiamondReport: true, onCanonicalRead }))
+      .rejects.toMatchObject({ code: 'allplays/diamond-public-report-unavailable' });
+
     firebaseMocks.getPublicGameProjection.mockClear();
     firebaseMocks.getDoc.mockResolvedValue({
       id: 'shared-1',
+      ref: { path: sharedPath },
       exists: () => true,
       data: () => {
         const unmarkedPublicTeamGame = { ...directData };
@@ -1039,23 +1048,24 @@ describe('game access query resilience', () => {
       }
     });
     firebaseMocks.getPublicGameProjection.mockResolvedValue({ data: { item: projectedItem } });
-    await expect(getGame('team-1', gameId, { exactPublicDiamondReport: true })).resolves.toEqual(
+    await expect(getGame('team-1', gameId, { exactPublicDiamondReport: true, onCanonicalRead })).resolves.toEqual(
       expect.objectContaining({ isPublicProjection: true, diamondProjectionComplete: true })
     );
     expect(firebaseMocks.getPublicGameProjection).toHaveBeenCalledTimes(1);
 
     firebaseMocks.getPublicGameProjection.mockResolvedValue({ data: { item: null } });
-    await expect(getGame('team-1', gameId, { exactPublicDiamondReport: true })).resolves.toEqual(
+    await expect(getGame('team-1', gameId, { exactPublicDiamondReport: true, onCanonicalRead })).resolves.toEqual(
       expect.objectContaining({ isPublicProjection: false, trackingEngine: 'diamond-v2' })
     );
 
     firebaseMocks.getPublicGameProjection.mockClear();
     firebaseMocks.getDoc.mockResolvedValue({
       id: 'shared-1',
+      ref: { path: sharedPath },
       exists: () => true,
       data: () => ({ ...directData, visibility: 'private' })
     });
-    const privateGame = await getGame('team-1', gameId, { exactPublicDiamondReport: true });
+    const privateGame = await getGame('team-1', gameId, { exactPublicDiamondReport: true, onCanonicalRead });
     expect(privateGame).toEqual(expect.objectContaining({
       isPublicProjection: false,
       visibility: 'private'
@@ -1064,15 +1074,17 @@ describe('game access query resilience', () => {
 
     firebaseMocks.getDoc.mockResolvedValue({
       id: 'shared-1',
+      ref: { path: sharedPath },
       exists: () => true,
       data: () => ({ ...directData, diamondSourceTeamId: 'team-2' })
     });
-    const foreignGame = await getGame('team-1', gameId, { exactPublicDiamondReport: true });
+    const foreignGame = await getGame('team-1', gameId, { exactPublicDiamondReport: true, onCanonicalRead });
     expect(foreignGame).toEqual(expect.objectContaining({
       isPublicProjection: false,
       diamondSourceTeamId: 'team-2'
     }));
     expect(firebaseMocks.getPublicGameProjection).not.toHaveBeenCalled();
+    expect(onCanonicalRead).not.toHaveBeenCalled();
   });
 
   it('does not trust a stored public-projection marker on a canonical game read', async () => {
@@ -1596,3 +1608,212 @@ describe('preferPublicProjection fast path for anonymous public pages', () => {
 });
 
 
+
+const fresh = { fromCache: false, hasPendingWrites: false };
+const cached = { ...fresh, fromCache: true };
+const payload = { id: 'stored-id', path: 'spoofed', metadata: fresh, status: 'completed', homeScore: 8 };
+const snapshot = (path, metadata, data = payload) => ({
+  id: 'sdk-id', exists: () => true, ref: { path }, metadata, data: () => data
+});
+const firestoreError = (code) => Object.assign(new Error(code), { code });
+const readers = [
+  ['team', getTeam, ['t'], 'teams/t', firebaseMocks.getPublicTeamProfile],
+  ['game', getGame, ['t', 'g'], 'teams/t/games/g', firebaseMocks.getPublicGameProjection],
+  ['profile', getUserProfile, ['u'], 'users/u', null]
+];
+
+describe.each(readers)('%s canonical read evidence', (kind, read, args, path, project) => {
+  const readDoc = firebaseMocks.getDoc;
+  beforeEach(() => {
+    vi.clearAllMocks();
+    readDoc.mockReset();
+    project?.mockReset();
+  });
+
+  it.each([fresh, cached, { ...fresh, hasPendingWrites: true }, { fromCache: false },
+    { hasPendingWrites: false }, {}, undefined, { fromCache: 'false', hasPendingWrites: 0 }]
+    .map((flags) => ({ flags })))('copies only SDK values: $flags', async ({ flags }) => {
+    const snap = snapshot(path, flags);
+    const metadata = { fromCache: flags?.fromCache, hasPendingWrites: flags?.hasPendingWrites };
+    const expected = kind === 'game' ? { ...payload, isPublicProjection: false } : payload;
+    readDoc.mockResolvedValue(snap);
+    await expect(read(...args)).resolves.toEqual(expected);
+    expect(readDoc).toHaveBeenCalledExactlyOnceWith({ path });
+    readDoc.mockClear();
+    const onCanonicalRead = vi.fn();
+    const first = await read(...args, { onCanonicalRead }).then((result) => {
+      const receipt = { path, metadata };
+      expect(onCanonicalRead).toHaveBeenCalledExactlyOnceWith(receipt);
+      expect(onCanonicalRead.mock.calls[0][0]).toStrictEqual(receipt);
+      return result;
+    });
+    expect(first).toEqual(expected);
+    expect(readDoc).toHaveBeenCalledExactlyOnceWith({ path });
+    const receipt = onCanonicalRead.mock.calls[0][0];
+    expect(receipt.metadata).not.toBe(snap.metadata);
+    receipt.path = 'modified';
+    receipt.metadata.fromCache = 'modified';
+    expect(first).toEqual(expected);
+    const next = vi.fn();
+    await read(...args, { onCanonicalRead: next });
+    expect(next.mock.calls[0][0]).toStrictEqual({ path, metadata });
+    if (project) expect(project).not.toHaveBeenCalled();
+    expect(firebaseMocks.onSnapshot).not.toHaveBeenCalled();
+  });
+
+  it('returns the same values without evidence for missing or unmatched snapshots', async () => {
+    const onCanonicalRead = vi.fn();
+    for (const candidate of [
+      { ...snapshot(path, fresh), exists: () => false },
+      { ...snapshot(path, fresh), ref: undefined },
+      ...['', path + '-wrong', 'other/' + path.split('/').slice(1).join('/')].map((wrong) => snapshot(wrong, fresh))
+    ]) {
+      readDoc.mockResolvedValue(candidate);
+      expect(await read(...args, { onCanonicalRead })).toEqual(await read(...args));
+    }
+    expect(onCanonicalRead).not.toHaveBeenCalled();
+    if (kind === 'team') {
+      readDoc.mockResolvedValue(snapshot(path, cached, { active: false }));
+      await expect(read(...args, { onCanonicalRead })).resolves.toBeNull();
+      expect(onCanonicalRead).not.toHaveBeenCalled();
+      await expect(read(...args, { includeInactive: true, onCanonicalRead })).resolves.toMatchObject({ active: false });
+      expect(onCanonicalRead).toHaveBeenCalledExactlyOnceWith({ path, metadata: cached });
+    } else if (kind === 'profile') {
+      readDoc.mockResolvedValue(snapshot(path, fresh, null));
+      await expect(read(...args, { onCanonicalRead })).resolves.toBeNull();
+      expect(onCanonicalRead).not.toHaveBeenCalled();
+    }
+  });
+
+  it('isolates a throwing observer and ignores nonfunctions', async () => {
+    readDoc.mockResolvedValue(snapshot(path, fresh));
+    const expected = await read(...args);
+    const onCanonicalRead = vi.fn(() => { throw firestoreError('permission-denied'); });
+    await expect(read(...args, { onCanonicalRead })).resolves.toEqual(expected);
+    expect(onCanonicalRead).toHaveBeenCalledExactlyOnceWith({ path, metadata: fresh });
+    await expect(read(...args, { onCanonicalRead: true })).resolves.toEqual(expected);
+    expect(readDoc).toHaveBeenCalledTimes(3);
+    if (project) expect(project).not.toHaveBeenCalled();
+  });
+
+  it.each(['different paths', 'same path'])('isolates overlapping calls on %s', async (scope) => {
+    const bArgs = scope === 'same path' ? args : [...args.slice(0, -1), args.at(-1) + '-b'];
+    const bPath = scope === 'same path' ? path : path + '-b';
+    const error = firestoreError('unavailable');
+    for (const scenario of ['a first', 'b first', 'a rejects']) {
+      const a = vi.fn(), b = vi.fn();
+      const options = { onCanonicalRead: a };
+      let release;
+      readDoc.mockImplementationOnce(() => new Promise((resolve, reject) => {
+        release = () => scenario === 'a rejects' ? reject(error) : resolve(snapshot(path, cached));
+      }));
+      let releaseB;
+      readDoc.mockImplementationOnce(() => new Promise((resolve) => {
+        releaseB = () => resolve(snapshot(bPath, fresh));
+      }));
+      const first = read(...args, options);
+      options.onCanonicalRead = b;
+      const second = read(...bArgs, options);
+      expect(a).not.toHaveBeenCalled();
+      expect(b).not.toHaveBeenCalled();
+      if (scenario === 'a first') {
+        release();
+        await first;
+        expect(a).toHaveBeenCalledExactlyOnceWith({ path, metadata: cached });
+        expect(b).not.toHaveBeenCalled();
+      }
+      releaseB();
+      await second;
+      expect(b).toHaveBeenCalledExactlyOnceWith({ path: bPath, metadata: fresh });
+      if (scenario !== 'a first') {
+        expect(a).not.toHaveBeenCalled();
+        release();
+        if (scenario === 'a rejects') {
+          await expect(first).rejects.toBe(error);
+          expect(a).not.toHaveBeenCalled();
+          readDoc.mockResolvedValueOnce(snapshot(path, fresh));
+          await read(...args, { onCanonicalRead: a });
+        } else await first;
+        expect(a).toHaveBeenCalledExactlyOnceWith({ path, metadata: scenario === 'a rejects' ? fresh : cached });
+      }
+      expect(b).toHaveBeenCalledExactlyOnceWith({ path: bPath, metadata: fresh });
+    }
+    expect(readDoc).toHaveBeenCalledTimes(7);
+  });
+
+  it.each([false, true])('keeps projection, null and error outcomes (preferred: %s)', async (preferPublicProjection) => {
+    const onCanonicalRead = vi.fn();
+    const options = { onCanonicalRead, preferPublicProjection };
+    const denied = firestoreError('permission-denied');
+    readDoc.mockRejectedValue(denied);
+    if (!project) {
+      await expect(read(...args, options)).rejects.toBe(denied);
+    } else {
+      const item = { id: args.at(-1), name: 'Projected' };
+      project.mockResolvedValueOnce({ data: { item } }).mockRejectedValueOnce(firestoreError('functions/not-found'));
+      await expect(read(...args, options)).resolves.toMatchObject(kind === 'game' ? { id: item.id, isPublicProjection: true } : item);
+      await expect(read(...args, options)).resolves.toBeNull();
+      const hard = firestoreError('functions/resource-exhausted');
+      project.mockRejectedValueOnce(hard);
+      await expect(read(...args, options)).rejects.toBe(hard);
+      if (kind === 'game') {
+        project.mockResolvedValueOnce({ data: { item: { ...item, id: 'mismatch' } } });
+        await expect(read(...args, options)).rejects.toMatchObject({ code: 'public-game-projection-mismatch' });
+      }
+      expect(project).toHaveBeenCalledTimes(kind === 'game' ? 4 : 3);
+      expect(readDoc).toHaveBeenCalledTimes(preferPublicProjection ? 0 : project.mock.calls.length);
+    }
+    expect(onCanonicalRead).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(!project)('uses only the direct snapshot after a preferred transport failure', async () => {
+    const transport = firestoreError('functions/internal');
+    const denied = firestoreError('permission-denied');
+    const other = firestoreError('data-loss');
+    project.mockRejectedValue(transport);
+    readDoc.mockResolvedValueOnce(snapshot(path, cached))
+      .mockResolvedValueOnce({ exists: () => false }).mockRejectedValueOnce(denied).mockRejectedValueOnce(other);
+    const onCanonicalRead = vi.fn();
+    const options = { preferPublicProjection: true, onCanonicalRead };
+    await expect(read(...args, options)).resolves.toMatchObject(payload);
+    await expect(read(...args, options)).resolves.toBeNull();
+    await expect(read(...args, options)).rejects.toBe(transport);
+    await expect(read(...args, options)).rejects.toBe(other);
+    expect(project).toHaveBeenCalledTimes(4);
+    expect(readDoc).toHaveBeenCalledTimes(4);
+    expect(onCanonicalRead).toHaveBeenCalledExactlyOnceWith({ path, metadata: cached });
+  });
+});
+
+it.each(['shared_', 'shared::'])('never signals a shared view (%s), even with a canonical-looking path', async (prefix) => {
+  const sharedPath = 'leagues/l/sharedGames/g';
+  const onCanonicalRead = vi.fn();
+  for (const [id, path] of [
+    [prefix + encodeURIComponent(sharedPath), sharedPath],
+    [prefix + 'bad', 'teams/t/games/' + prefix + 'bad']
+  ]) {
+    for (const homeTeamId of ['t', 'other']) {
+      firebaseMocks.getDoc.mockResolvedValueOnce(snapshot(path, fresh, { homeTeamId }));
+      await expect(getGame('t', id, { onCanonicalRead })).resolves.toMatchObject({
+        isSharedGame: true, isPublicProjection: false, sharedGamePath: path
+      });
+    }
+  }
+  expect(onCanonicalRead).not.toHaveBeenCalled();
+});
+
+it('preserves the app report mapper input for initial and refreshed reads', async () => {
+  const { getGame: appGetGame } = await import('../../apps/app/src/lib/adapters/legacyGameReport.ts');
+  const { mapGameReportGameRecord } = await import('../../apps/app/src/lib/firestore/mappers.ts');
+  firebaseMocks.getDoc.mockClear();
+  for (const [flags, homeScore] of [[cached, 8], [fresh, 9]]) {
+    firebaseMocks.getDoc.mockResolvedValueOnce(snapshot('teams/t/games/g', flags, {
+      status: 'completed', homeScore, awayScore: 4, isHome: true
+    }));
+    const mapped = mapGameReportGameRecord(await appGetGame('t', 'g'), 'g');
+    expect(mapped).toMatchObject({ teamScore: homeScore, status: 'completed', isPublicProjection: false });
+    expect(mapped).not.toHaveProperty('metadata');
+    expect(mapped).not.toHaveProperty('path');
+  }
+  expect(firebaseMocks.getDoc).toHaveBeenCalledTimes(2);
+});

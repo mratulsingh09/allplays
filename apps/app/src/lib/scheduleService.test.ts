@@ -1,7 +1,13 @@
+import { loadScopedParentPracticePacket as loadPacket, markScopedParentPracticePacketComplete as markPacket } from './scheduleService';
+import { decodeFirestoreFields } from './firestore/mappers';
+import { getPracticePacketCompletions } from './adapters/legacyScheduleDb';
+import { saveProfileDocument } from './profileService';
+
 import { buildGameDayRsvpBreakdown } from '@legacy/game-day-rsvp-breakdown.js';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { LiveScorePublishingClosedError } from './liveScoreEligibility';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const testDir = dirname(fileURLToPath(import.meta.url));
@@ -47,7 +53,15 @@ const mocks = vi.hoisted(() => {
   return { transactionSet, transactionGet, transactionDelete, getDoc, runTransactionMock };
 });
 
-vi.mock('./adapters/legacyScheduleDb', () => ({
+const packetIO = vi.hoisted(() => ({
+  auth: { currentUser: { uid: 'u' } }, epoch: 0, native: false, get: vi.fn(), put: vi.fn()
+}));
+vi.mock('@legacy/firebase.js?v=4433199', () => ({
+  auth: packetIO.auth, db: {}, doc: (_: unknown, ...parts: string[]) => parts.join('/')
+}));
+vi.mock('@legacy/vendor/firebase-firestore.js', () => ({ getDocFromServer: packetIO.get }));
+vi.mock('./adapters/legacyScheduleDb', async () => ({
+  ...await import('@legacy/parent-packet-completion.js'),
   db: {},
   doc: vi.fn((first: any, ...rest: any[]) => ({ path: typeof first?.path === 'string' ? [first.path, ...rest].filter(Boolean).join('/') : rest.filter(Boolean).join('/') })),
   collection: vi.fn((_db: unknown, path: string) => ({ path })),
@@ -129,10 +143,10 @@ vi.mock('./adapters/legacyScheduleDb', () => ({
   postSharedGameCancellationNotification: vi.fn(),
   updatePracticeAttendance: vi.fn(),
   updateTeam: vi.fn(),
-  upsertPracticePacketCompletion: vi.fn()
+  upsertPracticePacketCompletion: packetIO.put
 }));
 
-vi.mock('./adapters/legacyScheduleHelpers', () => ({
+vi.mock('./adapters/legacyScheduleHelpers', async () => ({
   sendPublicRsvpReminderEmails: vi.fn(),
   normalizeOfficialLinkEmail: vi.fn((value: unknown) => String(value || '').trim().toLowerCase()),
   normalizeOfficialLinkPhone: vi.fn((value: unknown) => String(value || '').replace(/\D+/g, '')),
@@ -157,7 +171,7 @@ vi.mock('./adapters/legacyScheduleHelpers', () => ({
   isPracticeEvent: vi.fn(),
   isTrackedCalendarEvent: vi.fn(),
   filterVisiblePracticeSessions: vi.fn((items) => items),
-  buildPracticePacketCompletionPayload: vi.fn(),
+  buildPracticePacketCompletionPayload: (await import('@legacy/parent-dashboard-packets.js')).buildPracticePacketCompletionPayload,
   resolveMyRsvpByChildForGame: vi.fn((_events: any[], _teamId: string, _gameId: string, rsvps: any[]) => (
     (Array.isArray(rsvps) ? rsvps : []).reduce<Record<string, string>>((acc, rsvp) => {
       if (rsvp?.playerId && rsvp?.response) acc[rsvp.playerId] = rsvp.response;
@@ -219,6 +233,11 @@ vi.mock('./profileService', () => ({
   saveProfileDocument: vi.fn()
 }));
 vi.mock('./authService', () => ({
+  capturePacketSession: (uid: string) => ({ uid, epoch: packetIO.epoch, generation: 1, sdk: !packetIO.native }),
+  assertPacketSession: (s: { uid: string; epoch: number }) => {
+    if (s.uid !== packetIO.auth.currentUser.uid || s.epoch !== packetIO.epoch) throw Error('Packet session changed');
+  },
+  packetToken: async () => 'test',
   firebaseAuth: { app: { options: { projectId: 'allplays-test' } } },
   getNativeAuthIdToken: vi.fn()
 }));
@@ -248,7 +267,7 @@ import { getCachedAppData, invalidateCachedAppData, loadCachedAppData } from './
 import { mapScheduleEventDocument, mapScheduleEventRecord } from './firestore/mappers';
 import { loadManagedTeamsFromNativeCallable, loadProfileDocument } from './profileService';
 import { getScheduleTournamentInfo } from './scheduleLogic';
-import { adjustGameScore, buildPlayerScoringLiveEvent, buildSingleGameTournamentLegacySchedulePayload, cancelScheduledGameForApp, claimOfficialAssignmentItem, createScheduledGameForApp, createScheduledPracticeForApp, createScheduledTournamentBlockForApp, createStaffRsvpAvailabilityLoader, deleteScheduledGameForApp, deleteScheduledPracticeForApp, deleteScheduledPracticeSeriesForApp, removeScheduledPracticeDateForApp, enableRsvpForImportedCalendarEvent, flushPendingLivePublishOperations, hydrateParentScheduleDetails, hydrateParentScheduleEventOptionalDetails, hydrateParentScheduleRsvps, linkGameYouTubeReplayForApp, loadAutoFilledLineupDraftPreviewForApp, loadGameDayLiveEventsForApp, loadHomeScoringPlayers, loadOfficialAssignments, loadOfficialAssignmentsAccess, loadParentPlayerSchedule, loadParentSchedule, loadTeamUpcomingCount, loadParentScheduleAssignments, loadParentScheduleChildren, loadParentScheduleEventDetail, loadParentScheduleRideOffers, loadParentScheduleScope, loadScheduledPracticeSeriesForEdit, loadStaffPracticeAttendance, loadStaffScheduleRsvpBreakdown, publishLiveScoreUpdateEvent, recordPlayerGameStat, recordPlayerScoringStat, releaseParentScheduleAssignmentClaim, removeGameReplayForApp, resolveCachedParentScheduleEvents, resolveLiveGameClockSnapshot, resolveParentGameRoute, respondToOfficialAssignmentItem, revertScheduledPracticeOccurrenceForApp, saveScheduledGameLineupDraftForApp, saveStaffPracticeAttendance, submitParentScheduleRsvp, submitParentScheduleRsvpForChildren, submitStaffScheduleRsvpOverride, TournamentBlockPartialSaveError, undoRecordedPlayerGameStat, updateGameScore, updateLiveGameClockState, updateScheduledGameForApp, updateScheduledPracticeForApp } from './scheduleService';
+import { adjustGameScore, buildPlayerScoringLiveEvent, buildSingleGameTournamentLegacySchedulePayload, cancelScheduledGameForApp, claimOfficialAssignmentItem, completeGameWrapupForApp, createScheduledGameForApp, createScheduledPracticeForApp, createScheduledTournamentBlockForApp, createStaffRsvpAvailabilityLoader, deleteScheduledGameForApp, deleteScheduledPracticeForApp, deleteScheduledPracticeSeriesForApp, removeScheduledPracticeDateForApp, enableRsvpForImportedCalendarEvent, flushPendingLivePublishOperations, hydrateParentScheduleDetails, hydrateParentScheduleEventOptionalDetails, hydrateParentScheduleRsvps, linkGameYouTubeReplayForApp, loadAutoFilledLineupDraftPreviewForApp, loadGameDayLiveEventsForApp, loadHomeScoringPlayers, loadOfficialAssignments, loadOfficialAssignmentsAccess, loadParentPlayerSchedule, loadParentSchedule, loadTeamUpcomingCount, loadParentScheduleAssignments, loadParentScheduleChildren, loadParentScheduleEventDetail, loadParentScheduleRideOffers, loadParentScheduleScope, loadScheduledPracticeSeriesForEdit, loadStaffPracticeAttendance, loadStaffScheduleRsvpBreakdown, publishLiveScoreUpdateEvent, recordPlayerGameStat, recordPlayerScoringStat, releaseParentScheduleAssignmentClaim, removeGameReplayForApp, repairStuckLiveGameStatusForApp, resolveCachedParentScheduleEvents, resolveLiveGameClockSnapshot, resolveParentGameRoute, respondToOfficialAssignmentItem, revertScheduledPracticeOccurrenceForApp, saveScheduledGameLineupDraftForApp, saveStaffPracticeAttendance, submitParentScheduleRsvp, submitParentScheduleRsvpForChildren, submitStaffScheduleRsvpOverride, TournamentBlockPartialSaveError, undoRecordedPlayerGameStat, updateGameScore, updateLiveGameClockState, updateScheduledGameForApp, updateScheduledPracticeForApp } from './scheduleService';
 
 function playerSnapshot(id: string, data: Record<string, unknown> | null) {
   return {
@@ -4448,7 +4467,7 @@ describe('live game clock state', () => {
       liveClockMs: 135432,
       liveClockRunning: true,
       liveClockPeriod: 'Q2',
-      currentGame: { liveStatus: 'scheduled' }
+      currentGame: { date: new Date(), liveStatus: 'scheduled' }
     }, { uid: 'coach-1', email: 'coach@example.com' } as any);
 
     expect(updateGame).toHaveBeenCalledWith('team-1', 'game-1', expect.objectContaining({
@@ -4514,7 +4533,7 @@ describe('live score publishing', () => {
     mocks.transactionGet.mockReset();
     mocks.transactionGet.mockResolvedValue({
       exists: () => true,
-      data: () => ({ id: 'game-1', status: 'scheduled', liveStatus: 'scheduled', liveHasData: false, period: 'Q2', liveClockMs: 321000 })
+      data: () => ({ date: new Date(), id: 'game-1', status: 'scheduled', liveStatus: 'scheduled', liveHasData: false, period: 'Q2', liveClockMs: 321000 })
     });
   });
 
@@ -4550,6 +4569,28 @@ describe('live score publishing', () => {
       gameClockMs: 321000,
       committedLifecycle: { liveStatus: 'live' }
     });
+  });
+
+  it('does not write play-by-play when the session changes during the transaction read', async () => {
+    let generation = 1;
+    const guard = (expected: number) => () => {
+      if (generation !== expected) throw new Error('Session changed');
+    };
+    const game = { exists: () => true, data: () => ({ status: 'scheduled', date: new Date() }) };
+    mocks.transactionGet.mockImplementationOnce(async () => {
+      generation += 1;
+      return game;
+    }).mockResolvedValueOnce(game);
+
+    await expect(publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 12, awayScore: 8 }, user, null, guard(1)))
+      .rejects.toThrow('Session changed');
+    expect(mocks.transactionSet).not.toHaveBeenCalled();
+    expect(invalidateCachedAppData).not.toHaveBeenCalled();
+
+    await publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 13, awayScore: 8 }, user, null, guard(2));
+    expect(mocks.transactionSet.mock.calls.filter(([ref]) => ref.path.includes('/liveEvents/'))).toEqual([
+      [expect.anything(), expect.objectContaining({ homeScore: 13, awayScore: 8 })]
+    ]);
   });
 
   it('invalidates the schedule caches after publishing a score so lists show the new score (#5326)', async () => {
@@ -4630,7 +4671,7 @@ describe('live score publishing', () => {
     mocks.transactionGet.mockReset();
     mocks.transactionGet.mockResolvedValueOnce({ exists: () => true, data: () => ({ id: 'game-1', status: 'completed', liveStatus: 'completed' }) });
 
-    await expect(publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 12, awayScore: 8 }, user)).rejects.toThrow('game is final');
+    await expect(publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 12, awayScore: 8 }, user)).rejects.toThrow(LiveScorePublishingClosedError);
     expect(mocks.transactionSet).not.toHaveBeenCalled();
   });
 
@@ -4646,6 +4687,40 @@ describe('live score publishing', () => {
     expect(mocks.transactionSet).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['2026-06-07T18:00:00.000Z', true],
+    ['2026-06-07T13:00:00.000-05:00', true],
+    ['2026-06-07T18:00:00.001+00:00', true],
+    ['2026-06-07T12:59:59.999-05:00', false],
+    ['not a date', true],
+    [undefined, true]
+  ])('checks the scheduled instant before publishing (%s)', async (date, eligible) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-06-10T18:00:00.000Z'));
+    mocks.transactionGet.mockReset().mockResolvedValueOnce({
+      exists: () => true,
+      data: () => ({ date, status: 'scheduled', liveClockRunning: true })
+    });
+    try {
+      const publish = publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 5, awayScore: 3 }, user);
+      if (eligible) {
+        await expect(publish).resolves.toMatchObject({ committedLifecycle: date && date !== 'not a date' ? { liveStatus: 'live' } : null });
+        expect(mocks.transactionSet).toHaveBeenCalledTimes(2);
+      } else {
+        await expect(publish).rejects.toThrow(LiveScorePublishingClosedError);
+        expect(mocks.transactionSet).not.toHaveBeenCalled();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('propagates ordinary web transaction errors unchanged', async () => {
+    const failure = new Error('Live event write failed.');
+    mocks.runTransactionMock.mockRejectedValueOnce(failure);
+    await expect(publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 5, awayScore: 3 }, user)).rejects.toBe(failure);
+  });
+
   it('allows live score broadcasts for a game scheduled today', async () => {
     mocks.transactionGet.mockReset();
     mocks.transactionGet.mockResolvedValue({
@@ -4658,11 +4733,162 @@ describe('live score publishing', () => {
   });
 });
 
+describe('live status flip gate (#5321)', () => {
+  const user = { uid: 'coach-1', displayName: 'Coach', email: 'coach@example.com', roles: [] } as any;
+  const now = new Date('2026-06-12T16:00:00.000Z');
+
+  function mockGameDoc(game: Record<string, unknown>) {
+    mocks.transactionGet.mockReset();
+    mocks.transactionGet.mockResolvedValue({
+      exists: () => true,
+      data: () => game
+    });
+  }
+
+  function getGameDocWrite() {
+    const call = mocks.transactionSet.mock.calls.find(([ref]: any[]) => ref?.path === 'teams/team-1/games/game-1');
+    return call?.[1] as Record<string, unknown> | undefined;
+  }
+
+  beforeEach(() => {
+    packetIO.auth.currentUser = { uid: user.uid };
+    (globalThis as any).window = { location: { protocol: 'https:' }, setTimeout, clearTimeout } as any;
+    vi.clearAllMocks();
+    capacitorCoreMock.isNativePlatform.mockReturnValue(false);
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('persists a score for a future game without stamping it live when the clock never started', async () => {
+    mockGameDoc({
+      id: 'game-1', status: 'scheduled', liveStatus: 'scheduled', liveHasData: false, period: 'Q1',
+      date: new Date('2026-06-13T18:30:00.000Z')
+    });
+
+    const result = await publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 3, awayScore: 0 }, user);
+
+    const write = getGameDocWrite();
+    expect(write).toMatchObject({ homeScore: 3, awayScore: 0 });
+    expect(write).not.toHaveProperty('liveStatus');
+    expect(write).not.toHaveProperty('liveStartedAt');
+    expect(result.committedLifecycle).toBeNull();
+    expect(mocks.transactionSet).toHaveBeenCalledWith(
+      expect.objectContaining({ path: expect.stringContaining('liveEvents/') }),
+      expect.objectContaining({ homeScore: 3, awayScore: 0 })
+    );
+  });
+
+  it('does not flip a future game live even when its clock was started early', async () => {
+    mockGameDoc({
+      id: 'game-1', status: 'scheduled', liveStatus: 'scheduled', liveHasData: false, period: 'Q1',
+      date: new Date('2026-06-13T18:30:00.000Z'), liveClockMs: 321000, liveClockRunning: false
+    });
+
+    const result = await publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 3, awayScore: 0 }, user);
+
+    expect(getGameDocWrite()).not.toHaveProperty('liveStatus');
+    expect(result.committedLifecycle).toBeNull();
+  });
+
+  it('flips a game live once it is inside the pre-start grace window and the clock started', async () => {
+    mockGameDoc({
+      id: 'game-1', status: 'scheduled', liveStatus: 'scheduled', liveHasData: false, period: 'Q1',
+      date: new Date('2026-06-12T16:30:00.000Z'), liveClockMs: 120000, liveClockRunning: true
+    });
+
+    const result = await publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 3, awayScore: 0 }, user);
+
+    expect(getGameDocWrite()).toMatchObject({ liveStatus: 'live', liveHasData: true, liveStartedAt: expect.any(Date) });
+    expect(result.committedLifecycle).toEqual({ liveStatus: 'live' });
+  });
+
+  it('persists a score inside the grace window without the live stamp when the clock never started', async () => {
+    mockGameDoc({
+      id: 'game-1', status: 'scheduled', liveStatus: 'scheduled', liveHasData: false, period: 'Q1',
+      date: new Date('2026-06-12T16:30:00.000Z')
+    });
+
+    const result = await publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 3, awayScore: 0 }, user);
+
+    expect(getGameDocWrite()).not.toHaveProperty('liveStatus');
+    expect(result.committedLifecycle).toBeNull();
+  });
+
+  it('persists a clock start for a future game without stamping it live', async () => {
+    vi.mocked(updateGame).mockResolvedValue(undefined as any);
+
+    const payload = await updateLiveGameClockState('team-1', 'game-1', {
+      liveClockMs: 0,
+      liveClockRunning: true,
+      liveClockPeriod: 'Q1',
+      currentGame: { liveStatus: 'scheduled', date: new Date('2026-06-13T18:30:00.000Z') }
+    }, user);
+
+    expect(payload).toMatchObject({ liveClockMs: 0, liveClockRunning: true, liveClockPeriod: 'Q1' });
+    expect(payload).not.toHaveProperty('liveStatus');
+    expect(vi.mocked(updateGame)).toHaveBeenCalledWith('team-1', 'game-1', expect.not.objectContaining({ liveStatus: 'live' }));
+  });
+
+  it('flips a game live when the clock is started inside the pre-start grace window', async () => {
+    vi.mocked(updateGame).mockResolvedValue(undefined as any);
+
+    const payload = await updateLiveGameClockState('team-1', 'game-1', {
+      liveClockMs: 0,
+      liveClockRunning: true,
+      liveClockPeriod: 'Q1',
+      currentGame: { liveStatus: 'scheduled', date: new Date('2026-06-12T16:30:00.000Z') }
+    }, user);
+
+    expect(payload).toMatchObject({ liveStatus: 'live', liveHasData: true, liveStartedAt: expect.any(Date) });
+  });
+
+  const early = { status: 'scheduled', liveStatus: 'live', isTeamAdmin: true, date: new Date('2026-06-13T18:30:00Z'), liveStartedAt: now };
+
+  it('repairs a future game stuck live back to scheduled', async () => {
+    mockGameDoc(early);
+    expect(await repairStuckLiveGameStatusForApp('team-1', 'game-1', early, user)).toBe(true);
+    expect(getGameDocWrite()).toEqual({ liveStatus: 'scheduled', liveStartedAt: null });
+  });
+
+  it.each([{ liveClockRunning: true }, { gameClockMs: 300000 }, { date: now }, { status: 'final' },
+    { badgeScoreControl: true }, { trackingEngine: 'diamond-v2' }, { deleted: true }])('skips changed games: %o', async (change) => {
+    mockGameDoc({ ...early, ...change });
+    expect(await repairStuckLiveGameStatusForApp('team-1', 'game-1', early, user)).toBe(false);
+    expect(getGameDocWrite()).toBeUndefined();
+  });
+
+  it('does not repair if the account changes while reading the game', async () => {
+    mocks.transactionGet.mockReset().mockImplementationOnce(async () => {
+      packetIO.epoch++;
+      return { exists: () => true, data: () => early };
+    });
+    await expect(repairStuckLiveGameStatusForApp('team-1', 'game-1', early, user))
+      .rejects.toThrow('Packet session changed');
+    expect(getGameDocWrite()).toBeUndefined();
+  });
+
+  it('does not repair as a delegated scorer', async () => {
+    expect(await repairStuckLiveGameStatusForApp('team-1', 'game-1', { ...early, isTeamAdmin: false }, user)).toBe(false);
+    expect(mocks.transactionGet).not.toHaveBeenCalled();
+  });
+
+  it('does not return a premature live stamp as committed', async () => {
+    mockGameDoc(early);
+    const result = await publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 3, awayScore: 0 }, user);
+    expect(result.committedLifecycle).toBeNull();
+  });
+});
+
 describe('native live publishing fallbacks', () => {
   const user = { uid: 'coach-1', displayName: '', email: 'coach@example.com', roles: [] };
   let localStorageState: Record<string, string>;
 
   beforeEach(() => {
+    packetIO.auth.currentUser = { uid: user.uid };
     vi.clearAllMocks();
     localStorageState = {};
     (globalThis as any).window = {
@@ -4681,6 +4907,84 @@ describe('native live publishing fallbacks', () => {
     } as any;
     (globalThis as any).fetch = vi.fn();
     vi.mocked(getNativeAuthIdToken).mockResolvedValue('native-token' as any);
+  });
+
+  it('conditions native repair on the fresh game revision', async () => {
+    const date = new Date(Date.now() + 86400000);
+    const updateTime = new Date().toISOString();
+    vi.mocked(globalThis.fetch)
+      .mockResolvedValueOnce({ ok: true, json: async () => ({
+        name: 'projects/allplays-test/databases/(default)/documents/teams/team-1/games/game-1', updateTime, fields: {
+          status: { stringValue: 'scheduled' }, liveStatus: { stringValue: 'live' },
+          date: { timestampValue: date.toISOString() }
+        }
+      }) } as any)
+      .mockResolvedValueOnce({ ok: true, json: async () => ({}) } as any);
+    expect(await repairStuckLiveGameStatusForApp('team-1', 'game-1', {
+      status: 'scheduled', liveStatus: 'live', date, isTeamAdmin: true
+    }, user as any)).toBe(true);
+    expect(JSON.parse(String(vi.mocked(globalThis.fetch).mock.calls[1][1]?.body)).writes[0]).toMatchObject({
+      currentDocument: { updateTime }, updateMask: { fieldPaths: ['liveStatus', 'liveStartedAt'] }
+    });
+  });
+
+  it.each([
+    { status: { stringValue: '  FiNaL  ' }, liveStatus: { stringValue: 'live' } },
+    { date: { timestampValue: new Date(Date.now() - 73 * 60 * 60 * 1000).toISOString() } }
+  ])('rejects a native score publish when the fresh game is closed (%j)', async (fields) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        name: 'projects/allplays-test/databases/(default)/documents/teams/team-1/games/game-1',
+        fields
+      })
+    } as Response);
+
+    try {
+      await expect(publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 12, awayScore: 8 }, user))
+        .rejects.toThrow(LiveScorePublishingClosedError);
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      expect(localStorageState['allplays.pendingLivePublishQueue.v1']).toBeUndefined();
+      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('Queueing native live score'), expect.anything());
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('still rejects a native permission error without adding to the queue', async () => {
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({
+      ok: false, status: 403,
+      json: async () => ({ error: { message: 'Permission denied.' } })
+    } as Response);
+    await expect(publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 12, awayScore: 8 }, user))
+      .rejects.toMatchObject({ message: expect.stringContaining('Permission denied.'), status: 403 });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(localStorageState['allplays.pendingLivePublishQueue.v1']).toBeUndefined();
+  });
+
+  it.each(['read succeeds', 'read fails'])('does not commit or queue native play-by-play for a retired session (%s)', async (outcome) => {
+    let current = true;
+    const assertCurrent = () => {
+      if (!current) throw new Error('Session changed');
+    };
+    vi.mocked(globalThis.fetch).mockImplementationOnce(async () => {
+      current = false;
+      if (outcome === 'read fails') throw new Error('Failed to fetch');
+      return {
+        ok: true, json: async () => ({
+          name: 'projects/allplays-test/databases/(default)/documents/teams/team-1/games/game-1',
+          updateTime: '2026-06-19T16:00:00.000Z',
+          fields: { status: { stringValue: 'scheduled' } }
+        })
+      } as Response;
+    });
+
+    await expect(publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 12, awayScore: 8 }, user, null, assertCurrent))
+      .rejects.toThrow('Session changed');
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(localStorageState['allplays.pendingLivePublishQueue.v1']).toBeUndefined();
+    expect(invalidateCachedAppData).not.toHaveBeenCalled();
   });
 
   it('publishes native live score updates from mapped Firestore documents', async () => {
@@ -4762,6 +5066,7 @@ describe('native live publishing fallbacks', () => {
             homeScore: { integerValue: '10' },
             awayScore: { integerValue: '8' },
             period: { stringValue: 'Q3' },
+            date: { timestampValue: new Date().toISOString() },
             liveClockMs: { integerValue: '245000' }
           }
         })
@@ -4852,6 +5157,7 @@ describe('native live publishing fallbacks', () => {
             homeScore: { integerValue: '10' },
             awayScore: { integerValue: '8' },
             period: { stringValue: 'Q3' },
+            date: { timestampValue: new Date().toISOString() },
             liveClockMs: { integerValue: '245000' }
           }
         })
@@ -4943,6 +5249,67 @@ describe('native live publishing fallbacks', () => {
     expect(localStorageState['allplays.pendingLivePublishQueue.v1']).toContain('score_update');
   });
 
+  it('rechecks the live window on native queue replay without changing the event time', async () => {
+    const now = new Date();
+    const queuedAt = new Date(now.getTime() - 2 * 60 * 60 * 1000).toISOString();
+    localStorageState['allplays.pendingLivePublishQueue.v1'] = JSON.stringify([{
+      id: 'pending-score-1', kind: 'score_update', teamId: 'team-1', gameId: 'game-1',
+      score: { homeScore: 3, awayScore: 0 }, user, createdAt: queuedAt
+    }]);
+    vi.mocked(globalThis.fetch)
+      .mockReset()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({
+        name: 'projects/allplays-test/databases/(default)/documents/teams/team-1/games/game-1',
+        updateTime: now.toISOString(),
+        fields: {
+          status: { stringValue: 'scheduled' },
+          date: { timestampValue: now.toISOString() },
+          liveClockRunning: { booleanValue: true }
+        }
+      }) } as any)
+      .mockResolvedValueOnce({ ok: true, json: async () => ({}) } as any)
+      .mockRejectedValue(new Error('offline'));
+
+    await publishLiveScoreUpdateEvent('team-1', 'game-2', { homeScore: 1, awayScore: 0 }, user as any);
+
+    const commit = vi.mocked(globalThis.fetch).mock.calls.find(([url]) => String(url).includes(':commit'));
+    const writes = JSON.parse(String(commit?.[1]?.body)).writes;
+    expect(writes[0].update.fields.liveStatus).toEqual({ stringValue: 'live' });
+    expect(writes[1].update.fields.createdAt).toEqual({ timestampValue: queuedAt });
+    expect(localStorageState['allplays.pendingLivePublishQueue.v1']).not.toContain('pending-score-1');
+  });
+
+  it.each(['scheduled', 'completed'])('replays a queued native score only while its game is open (%s)', async (status) => {
+    vi.mocked(globalThis.fetch).mockRejectedValueOnce(new Error('offline'));
+    const queued = await publishLiveScoreUpdateEvent('team-1', 'queued-game', { homeScore: 4, awayScore: 2 }, user);
+    expect(queued.committedLifecycle).toBeNull();
+    const queueKey = 'allplays.pendingLivePublishQueue.v1';
+    expect(JSON.parse(localStorageState[queueKey])).toHaveLength(1);
+
+    vi.mocked(globalThis.fetch).mockImplementation(async (request) => {
+      const url = String(request);
+      if (url.includes(':commit')) return { ok: true, json: async () => ({}) } as Response;
+      const gameId = url.includes('/queued-game') ? 'queued-game' : 'current-game';
+      return {
+        ok: true,
+        json: async () => ({
+          name: `projects/allplays-test/databases/(default)/documents/teams/team-1/games/${gameId}`,
+          updateTime: '2026-06-19T16:00:00.000Z',
+          fields: { status: { stringValue: gameId === 'queued-game' ? status : 'scheduled' } }
+        })
+      } as Response;
+    });
+
+    await publishLiveScoreUpdateEvent('team-1', 'current-game', { homeScore: 5, awayScore: 1 }, user);
+    const writtenEventGames = vi.mocked(globalThis.fetch).mock.calls
+      .filter(([url]) => String(url).includes(':commit'))
+      .flatMap(([, options]) => JSON.parse(String(options?.body)).writes
+        .map((write: { update: { name: string } }) => write.update.name)
+        .filter((name: string) => name.includes('/liveEvents/'))
+        .map((name: string) => name.split('/').slice(-3)[0]));
+    expect(writtenEventGames).toEqual(status === 'scheduled' ? ['queued-game', 'current-game'] : ['current-game']);
+  });
+
   it('does not claim a lifecycle write when native player stats are only queued offline', async () => {
     mocks.runTransactionMock.mockRejectedValueOnce(new Error('offline'));
 
@@ -5000,7 +5367,7 @@ describe('player-attributed live scoring', () => {
     (globalThis as any).window = { location: { protocol: 'https:' }, setTimeout, clearTimeout } as any;
     vi.clearAllMocks();
     mocks.transactionGet
-      .mockResolvedValueOnce({ exists: () => true, data: () => ({ homeScore: 10, awayScore: 8, period: 'Q3', liveClockMs: 245000, statTrackerConfigId: 'public' }) })
+      .mockResolvedValueOnce({ exists: () => true, data: () => ({ date: new Date(), homeScore: 10, awayScore: 8, period: 'Q3', liveClockMs: 245000, statTrackerConfigId: 'public' }) })
       .mockResolvedValueOnce({ exists: () => true, data: () => ({ stats: { pts: 4, reb: 1 } }) })
       .mockResolvedValueOnce({ exists: () => true, data: () => ({ statDefinitions: [] }) });
   });
@@ -7900,6 +8267,64 @@ describe('team schedule game windowing (#2034)', () => {
     vi.mocked(getDoc).mockResolvedValue(playerSnapshot('p1', { id: 'p1', name: 'Kid One', active: true }) as any);
   });
 
+  it.each([
+    ['First half.\nSecond half.', 'First half.\nSecond half.'],
+    ['', null],
+    [undefined, null]
+  ])('hydrates the targeted game summary (%j)', async (summary, expected) => {
+    vi.mocked(getGame).mockResolvedValue({
+      id: 'summary-game',
+      type: 'game',
+      date: new Date('2026-08-15T18:00:00.000Z'),
+      ...(summary === undefined ? {} : { summary })
+    } as any);
+
+    const detail = await loadParentScheduleEventDetail(parentUser, {
+      teamId: 'team-1', eventId: 'summary-game', hydrateDetails: false, expandStaffPlayers: false
+    });
+    expect(detail.events[0]?.summary).toBe(expected);
+  });
+
+  it.each([
+    [undefined, 'QA Opponent', 'QA Opponent'],
+    [null, 'QA Opponent', 'QA Opponent'],
+    ['', 'QA Opponent', 'QA Opponent'],
+    ['QA Opponents', 'QA Opponent', 'QA Opponents'],
+    [undefined, undefined, 'TBD']
+  ])('uses opponent %s and linked label %s consistently in list and exact detail', async (opponent, opponentTeamName, expected) => {
+    const game = {
+      id: 'qa-label-gap',
+      type: 'game',
+      date: new Date('2026-08-15T18:00:00.000Z'),
+      status: 'completed',
+      opponent,
+      opponentTeamName,
+      isHome: false,
+      awayTeamName: 'Team One'
+    };
+    vi.mocked(getGame).mockResolvedValue(game as any);
+    const detail = await loadParentScheduleEventDetail(parentUser, {
+      teamId: 'team-1',
+      eventId: game.id,
+      hydrateDetails: false,
+      expandStaffPlayers: false
+    });
+    expect(getGame).toHaveBeenCalledWith('team-1', game.id);
+    expect(getGames).not.toHaveBeenCalled();
+
+    vi.mocked(getGames).mockResolvedValue([game] as any);
+    const list = await loadParentSchedule(parentUser, {
+      hydrateDetails: false,
+      expandStaffPlayers: false,
+      includePastGames: true
+    });
+    for (const result of [list, detail]) {
+      expect(result.events).toEqual([
+        expect.objectContaining({ id: game.id, teamId: 'team-1', opponent: expected })
+      ]);
+    }
+  });
+
   it('windows games to a recent startDate by default', async () => {
     await loadParentSchedule(parentUser, { hydrateDetails: false, expandStaffPlayers: false });
     expect(getGames).toHaveBeenCalledTimes(1);
@@ -9340,6 +9765,51 @@ describe('deleteScheduledGameForApp / deleteScheduledPracticeForApp / deleteSche
   });
 });
 
+describe('completeGameWrapupForApp', () => {
+  it.each([[false, false], [true, false], [false, true], [true, true]])(
+    'patches only supplied fields and wrap-up attribution (native fallback: %s, generated: %s)',
+    async (nativeFallback, generated) => {
+      const user = { uid: 'staff-1' } as any;
+      const payload = {
+        homeScore: 51,
+        awayScore: 47,
+        postGameNotes: 'Synthetic wrap-up notes.',
+        status: 'completed',
+        liveStatus: 'completed',
+        ...(generated ? { summary: 'Generated recap.', practiceFeedItems: [] } : {})
+      };
+      vi.mocked(updateGame).mockClear();
+      vi.mocked(updateGame).mockResolvedValue(undefined);
+      capacitorCoreMock.isNativePlatform.mockReturnValue(nativeFallback);
+      const fetchMock = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }));
+      vi.stubGlobal('fetch', fetchMock);
+      try {
+        if (nativeFallback) {
+          vi.mocked(getNativeAuthIdToken).mockResolvedValueOnce('native-token');
+          vi.mocked(updateGame).mockRejectedValueOnce(new Error('SDK unavailable'));
+        }
+        const result = await completeGameWrapupForApp('team-1', 'game-1', payload, user);
+        expect(result).toEqual({ ...payload, wrapupUpdatedBy: user.uid, wrapupUpdatedAt: expect.any(Date) });
+        expect(updateGame).toHaveBeenCalledExactlyOnceWith('team-1', 'game-1', result);
+
+        if (!nativeFallback) {
+          expect(fetchMock).not.toHaveBeenCalled();
+          return;
+        }
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+        expect(new URL(url).searchParams.getAll('updateMask.fieldPaths').sort()).toEqual(Object.keys(result).sort());
+        expect(init.method).toBe('PATCH');
+        const { fields } = JSON.parse(String(init.body));
+        expect(Object.keys(fields).sort()).toEqual(Object.keys(result).sort());
+      } finally {
+        capacitorCoreMock.isNativePlatform.mockReturnValue(false);
+        vi.unstubAllGlobals();
+      }
+    }
+  );
+});
+
 describe('adjustGameScore', () => {
   const user = { uid: 'coach-1', displayName: 'Coach', email: 'coach@example.com', roles: [] } as any;
 
@@ -9438,5 +9908,266 @@ describe('adjustGameScore', () => {
   it('rejects when the game or user is missing', async () => {
     await expect(adjustGameScore('', 'game-1', { homeScore: 1, awayScore: 0 } as any, user)).rejects.toThrow('A scheduled game is required');
     await expect(adjustGameScore('team-1', 'game-1', { homeScore: 1, awayScore: 0 } as any, null as any)).rejects.toThrow('Sign in');
+  });
+});
+
+describe.each(['sdk', 'rest'])('scoped packet %s', route => {
+  const path = 'teams/t/practiceSessions/s/packetCompletions/', key = path + 'u__a';
+  const grant = { parentOf: ['a', 'b', 'c', 'staff-team-t'].map(playerId => ({ teamId: 't', playerId })),
+    parentTeamIds: ['t'], parentPlayerKeys: ['t::a', 't::b', 't::c', 't::staff-team-t'] };
+  const event = (childId = 'a', extra = {}): any => ({
+    id: 'e', teamId: 't', practiceSessionId: 's', childId, childName: childId, type: 'practice',
+    date: new Date(1000), practiceHomePacketSummary: '1 drill', practiceHomePacket: { blocks: [{ duration: 2 }] },
+    practicePacketCompletions: [{ childId: 'b', status: 'completed' }], isTeamAdmin: true, ...extra
+  });
+  const load = async (rows = [event()], root = event()) => (await loadPacket(root, rows, 'u'))!;
+  const user: Parameters<typeof markPacket>[1] = { uid: 'u', displayName: '', email: '', roles: ['coach', 'parent'], ...grant };
+  const mark = (p: Parameters<typeof markPacket>[0], i = 0) => markPacket(p, user, p.children[i]);
+  const done = { parentUserId: 'u', childId: 'a', status: 'completed' };
+  const docs = new Map<string, any>(), read = vi.fn(), write = vi.fn();
+  const offline = Error('offline internal detail');
+  const fields = (data: any): any => Object.fromEntries(Object.entries(data).map(([k, v]) => [k, encode(v)]));
+  const encode = (v: any): any => Array.isArray(v) ? { arrayValue: { values: v.map(encode) } } :
+    v instanceof Date ? { timestampValue: v.toISOString() } : v === null ? { nullValue: null } :
+    typeof v === 'object' ? { mapValue: { fields: fields(v) } } : { stringValue: v };
+  const request = vi.fn(async (url: string, options: RequestInit) => {
+    const name = new URL(url).pathname.slice(4), ref = name.split('/documents/')[1];
+    const data = options.body ? await write(ref, decodeFirestoreFields(JSON.parse(String(options.body)).fields)) : await read(ref);
+    return data ? new Response(JSON.stringify({ name, fields: fields(data) })) :
+      new Response(JSON.stringify({ error: { code: 404, status: 'NOT_FOUND', message: 'Document (' + name + ') not found.' } }), { status: 404 });
+  });
+  beforeEach(() => {
+    vi.clearAllMocks();
+    packetIO.epoch++;
+    packetIO.auth.currentUser = { uid: 'u' };
+    packetIO.native = route === 'rest';
+    capacitorCoreMock.isNativePlatform.mockReturnValue(true);
+    vi.stubGlobal('fetch', request);
+    docs.clear();
+    docs.set('users/u', grant);
+    read.mockReset().mockImplementation(ref => docs.get(ref) ?? null);
+    write.mockReset().mockImplementation((ref, data) => docs.set(ref, { ...docs.get(ref), ...data }).get(ref));
+    packetIO.get.mockReset().mockImplementation(async ref => {
+      const data = await read(ref);
+      return { ...playerSnapshot(ref.split('/').pop(), data), metadata: { fromCache: false, hasPendingWrites: false } };
+    });
+    packetIO.put.mockReset().mockImplementation((t, s, data) => write(
+      'teams/' + t + '/practiceSessions/' + s + '/packetCompletions/' + data.parentUserId + '__' + data.childId,
+      { ...data, status: 'completed', completedAt: new Date(), updatedAt: new Date() }));
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    capacitorCoreMock.isNativePlatform.mockReturnValue(false);
+    expect(getPracticePacketCompletions).not.toHaveBeenCalled();
+    expect(saveProfileDocument).not.toHaveBeenCalled();
+  });
+
+  it('filters before deduplication and isolates failed statuses from confirmed absence', async () => {
+    docs.set(key, { ...done, id: 'legacy', hidden: 'secret' });
+    const rows = [{ practiceSessionId: 'old' }, { teamId: 'x' }, { id: 'x' }, { isStaffTeamScope: true },
+      { type: 'game' }, { practiceHomePacket: null }].map(change => event('a', { childName: 'wrong', ...change }));
+    for (const failure of [offline, Error('permission-denied'), Error('timeout'), { ...done, childId: 'x' }]) {
+      read.mockClear().mockImplementation(ref => {
+        if (ref !== path + 'u__c') return docs.get(ref) ?? null;
+        if (failure instanceof Error) throw failure;
+        return failure;
+      });
+      const p = await load([...rows, event(), event('b'), event(), event('c'), event('staff-team-t'), event('x'), event(' a')]);
+      expect(read.mock.calls.flat()).toEqual(['users/u', key, path + 'u__b', path + 'u__c']);
+      expect(p.children).toEqual(['a', 'b', 'c'].map(id => ({ id, name: id })));
+      expect(p.completions).toEqual([{ ...done, id: 'u__a', parentName: null, childName: null }]);
+      expect(p.unavailableChildIds).toEqual(['c']);
+      expect(JSON.stringify(p)).not.toContain('secret');
+    }
+    for (const practiceSessionId of [undefined, null]) {
+      const row = event('a', { practiceSessionId });
+      expect((await load([row], row)).sessionId).toBe('e');
+      expect(read).toHaveBeenLastCalledWith(key.replace('/s/', '/e/'));
+    }
+  });
+
+  it('requires valid published scope, explicit rows and fresh links, regardless of role', async () => {
+    for (const change of [{ practiceHomePacket: { blocks: [] } }, { practiceHomePacketSummary: null }, { type: 'game' }])
+      expect(await load([], event('a', change))).toBeNull();
+    for (const field of ['teamId', 'id', 'practiceSessionId', 'childId'])
+      for (const bad of ['', ' s', '..', 'x/y']) await expect(load([], event('a', { [field]: bad }))).rejects.toThrow();
+    for (const bad of [undefined, null, {}]) await expect(loadPacket(event(), bad as never, 'u')).rejects.toThrow();
+    for (const uid of ['', ' u', 'other']) await expect(loadPacket(event(), [event()], uid)).rejects.toThrow();
+    expect(read).not.toHaveBeenCalled();
+    expect((await load([event()], event('a', { isStaffTeamScope: true }))).children).toEqual([]);
+    for (const rows of [[], [event('b')]]) expect((await load(rows)).children).toEqual([]);
+    const p = await load();
+    read.mockClear();
+    for (const field of Object.keys(grant)) {
+      docs.set('users/u', { ...grant, [field]: [] });
+      expect((await load()).children).toEqual([]);
+      await expect(mark(p)).rejects.toThrow();
+      docs.set('users/u', { ...grant, [field]: null });
+      await expect(load()).rejects.toThrow();
+    }
+    for (const role of ['admin', 'owner', 'coach', 'assistant', 'scorekeeper', 'volunteer', 'player', 'visitor']) {
+      docs.set('users/u', { ...grant, role, parentOf: [{ teamId: 't', childId: 'a' }, { teamId: 'x', playerId: 'a' }, grant.parentOf[1]] });
+      expect((await load([event(), event('b')])).children).toEqual([]);
+    }
+    docs.set('users/u', {});
+    expect((await load()).children).toEqual([]);
+    docs.clear();
+    await expect(load()).rejects.toThrow();
+    read.mockRejectedValue(offline);
+    await expect(load()).rejects.toThrow('Could not load practice packet. Please try again.');
+    expect(new Set(read.mock.calls.flat())).toEqual(new Set(['users/u']));
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  function pause(mock: typeof read) {
+    let resume!: (value: unknown) => void, start!: () => void;
+    const started = new Promise<void>(r => { start = r; });
+    mock.mockImplementationOnce(() => new Promise(resolve => { resume = resolve; start(); }));
+    return { started, resume: (v: unknown) => resume(v) };
+  }
+
+  it('binds snapshots and shares only valid same-target marks until confirmed', async () => {
+    const row = event(), label = '球'.repeat(300), who = { ...user, displayName: label };
+    read.mockResolvedValueOnce(grant).mockRejectedValueOnce(Error('permission-denied'));
+    const loading = load([row, event('b')], row);
+    row.date.setTime(0);
+    row.practiceHomePacket.blocks[0].duration = 4;
+    row.teamId = row.childName = row.childId = 'x';
+    const p = await loading, second = await load(), child = p.children[0];
+    expect(p).toMatchObject({ date: new Date(1000), homePacket: { blocks: [{ duration: 2 }] }, unavailableChildIds: ['a'] });
+    docs.set(key, { other: 'kept' });
+    docs.set(path + 'v__a', { ...done, parentUserId: 'v' });
+    const gate = pause(read), saving = markPacket(p, who, child), joined = mark(second);
+    who.uid = who.displayName = child.name = 'changed';
+    await gate.started;
+    for (const attempt of [mark({ ...p }), markPacket(p, user, { ...child }), markPacket(p, who, child), markPacket(p, user, second.children[0])])
+      await expect(attempt).rejects.toThrow();
+    child.id = 'b';
+    await expect(mark(p)).rejects.toThrow();
+    p.sessionId = 'other';
+    await expect(mark(p, 1)).rejects.toThrow();
+    expect(write).not.toHaveBeenCalled();
+    gate.resume(grant);
+    expect(await saving).toEqual(await joined);
+    const data = { parentUserId: 'u', childId: 'a', parentName: label, childName: 'a' };
+    const stored = { ...data, status: 'completed', completedAt: expect.any(Date), updatedAt: expect.any(Date) };
+    expect(write.mock.calls).toEqual([[key, stored]]);
+    expect(docs.get(key)).toEqual({ ...stored, other: 'kept' });
+    if (route === 'sdk') expect(packetIO.put.mock.calls).toEqual([['t', 's', data]]);
+    else {
+      const [url, options] = request.mock.calls.find(([, o]) => o.method === 'PATCH')!;
+      expect(new URL(url).searchParams.getAll('updateMask.fieldPaths').sort()).toEqual(Object.keys(stored).sort());
+      expect(JSON.parse(String(options.body)).fields.completedAt.timestampValue).toMatch(/Z$/);
+    }
+    const reopened = await load([event(), event('b', { childName: '' })], event('a', { childId: null }));
+    expect(reopened.completions).toEqual([{ ...stored, id: 'u__a' }]);
+    await Promise.all([mark(reopened), mark(reopened, 1)]);
+    expect(write.mock.calls.map(([k]) => k)).toEqual([key, key, path + 'u__b']);
+    expect(docs.get(key).parentName).toBe('Parent');
+    expect(docs.get(path + 'u__b').childName).toBeNull();
+    packetIO.auth.currentUser = { uid: 'v' };
+    docs.set('users/v', { ...grant, parentTeamIds: ['t', 'x'], parentOf: [...grant.parentOf, { teamId: 'x', playerId: 'a' }] });
+    const other = (await loadPacket(event(), [event()], 'v'))!;
+    expect(other.completions[0].parentUserId).toBe('v');
+    await markPacket(other, { ...user, uid: 'v' }, other.children[0]);
+    expect(write.mock.calls[3][0]).toBe(path + 'v__a');
+  });
+
+  it('rechecks uncertain merges without replaying or reporting pending absence', async () => {
+    const p = await load();
+    vi.useFakeTimers({ now: new Date('2026-01-01T03:00:00-06:00') });
+    vi.stubGlobal('window', { location: { protocol: 'https:' }, setTimeout, clearTimeout });
+    read.mockResolvedValueOnce(grant);
+    const initial = pause(read), loading = load();
+    await initial.started;
+    const late = pause(write), pending = expect(mark(p)).rejects.toThrow(/packet/i);
+    await late.started;
+    initial.resume(null);
+    expect((await loading).unavailableChildIds).toEqual(['a']);
+    expect((await load()).unavailableChildIds).toEqual(['a']);
+    read.mockResolvedValueOnce(grant);
+    const reconciliation = pause(read);
+    await vi.advanceTimersByTimeAsync(15001);
+    await reconciliation.started;
+    const joined = expect(mark(p)).rejects.toThrow(/packet/i);
+    reconciliation.resume(null);
+    await Promise.all([pending, joined]);
+    const next = await load();
+    expect(next.unavailableChildIds).toEqual(['a']);
+    read.mockResolvedValueOnce(grant).mockRejectedValueOnce(offline);
+    await expect(mark(next)).rejects.toThrow();
+    docs.set(key, done);
+    late.resume(done);
+    expect((await mark(next)).id).toBe('u__a');
+    expect(write).toHaveBeenCalledTimes(1);
+    docs.delete(key);
+    write.mockRejectedValueOnce(offline);
+    await expect(mark(p)).rejects.toThrow();
+    read.mockResolvedValueOnce(grant).mockResolvedValueOnce(null).mockResolvedValueOnce({});
+    await expect(mark(p)).rejects.toThrow();
+    expect(write).toHaveBeenCalledTimes(2);
+    write.mockImplementationOnce(() => { docs.set(key, done); throw offline; });
+    expect((await mark(p)).id).toBe('u__a');
+    expect(write).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['profile', 'status', 'grant', 'write', 'reconcile'])('retires late %s outcomes independently', async stage => {
+    for (const reject of [false, true]) for (const uid of ['', 'v', 'u']) {
+      const p = await load();
+      if (stage === 'status' || stage === 'reconcile') read.mockResolvedValueOnce(grant);
+      if (stage === 'reconcile') {
+        write.mockRejectedValueOnce(offline);
+        read.mockResolvedValueOnce(grant);
+      }
+      const old = pause(stage === 'write' ? write : read);
+      const result = expect(stage === 'profile' || stage === 'status' ? load() : mark(p)).rejects.toThrow(/session/i);
+      await old.started;
+      packetIO.epoch++;
+      packetIO.auth.currentUser = { uid };
+      await expect(mark(p)).rejects.toThrow();
+      packetIO.auth.currentUser = { uid: 'u' };
+      const fresh = await load(), gate = pause(read), saving = mark(fresh);
+      await gate.started;
+      if (reject) { gate.resume(grant); await saving; }
+      const count = write.mock.calls.length;
+      old.resume(reject ? Promise.reject(offline) : stage === 'profile' || stage === 'grant' ? grant : done);
+      await result;
+      expect(write).toHaveBeenCalledTimes(count);
+      if (!reject) {
+        const joined = mark(fresh);
+        gate.resume(grant);
+        await Promise.all([saving, joined]);
+        expect(write).toHaveBeenCalledTimes(count + 1);
+      }
+    }
+  });
+
+  if (route === 'sdk') it('selects fallback only for packaged profile transport failures', async () => {
+    const denied = Object.assign(Error('offline'), { code: 'firestore/permission-denied' });
+    const p = await load();
+    for (const error of [denied, { code: 'unauthenticated', message: 'offline' }, { code: 'invalid-argument', message: 'timeout' }, Error('invalid')]) {
+      packetIO.get.mockRejectedValueOnce(error);
+      await expect(load()).rejects.toThrow();
+    }
+    packetIO.put.mockRejectedValueOnce(denied);
+    await expect(mark(p)).rejects.toThrow();
+    await mark(p);
+    expect(packetIO.put).toHaveBeenCalledTimes(2);
+    capacitorCoreMock.isNativePlatform.mockReturnValue(false);
+    packetIO.get.mockRejectedValueOnce(offline);
+    await expect(load()).rejects.toThrow();
+    expect(request).not.toHaveBeenCalled();
+    capacitorCoreMock.isNativePlatform.mockReturnValue(true);
+    packetIO.get.mockRejectedValueOnce(offline);
+    await mark(p);
+    expect(request.mock.calls.map(([, o]) => o.method)).toEqual(['GET', 'PATCH']);
+    packetIO.get.mockRejectedValueOnce({ code: 'unavailable' });
+    const gate = pause(read), pending = expect(load()).rejects.toThrow(/session/i);
+    await gate.started;
+    packetIO.epoch++;
+    gate.resume(grant);
+    await pending;
+    expect(request).toHaveBeenCalledTimes(3);
   });
 });

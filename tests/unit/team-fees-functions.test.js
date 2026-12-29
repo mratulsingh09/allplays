@@ -693,3 +693,53 @@ describe('team fee checkout function helpers', () => {
         });
     });
 });
+
+it('denies checkout for the resulting revoked link before constructing a Stripe client', async () => {
+    const { buildUpdatedUserParentGrants } = require('../../functions/parent-link-removal-core.cjs');
+    const { changed, ...user } = buildUpdatedUserParentGrants({
+        parentOf: [{ teamId: 'team-1', playerId: 'player-1' }, { teamId: 'team-1', playerId: 'player-2' }],
+        parentPlayerKeys: ['team-1::player-1', 'team-1::player-2'],
+        parentTeamIds: ['team-1']
+    }, 'team-1', 'player-1');
+    expect(changed).toBe(true);
+    const source = readFileSync(new URL('../../functions/index.js', import.meta.url), 'utf8');
+    const start = source.indexOf('exports.createStripeTeamFeeCheckout =');
+    const end = source.indexOf('exports.refundStripeTeamFeePayment =', start);
+    const exported = {};
+    const makeCheckout = new Function(
+        'exports', 'functions', 'assertPaymentsEnabled', 'assertSensitiveEmailVerified',
+        'normalizeTeamFeeCheckoutInput', 'firestore', 'buildTeamFeeRecipientRef', 'isTeamFeeCheckoutEligible',
+        'getUserForEligibility', 'isEligibleTeamFeePayer', 'getTeamFeeBalanceCents', 'createStripeClient',
+        source.slice(start, end)
+    );
+    const recipientInput = { teamId: 'team-1', batchId: 'batch-1', recipientId: 'recipient-1' };
+    const snap = (data) => ({ get: async () => ({ exists: true, data: () => data }) });
+    const stripeCalls = [];
+    class HttpsError extends Error {
+        constructor(code, message) {
+            super(message);
+            this.code = code;
+        }
+    }
+    makeCheckout(
+        exported,
+        { https: { onCall: (handler) => handler, HttpsError } },
+        () => {},
+        async () => {},
+        normalizeTeamFeeCheckoutInput,
+        { doc: () => snap({ ownerId: 'owner' }) },
+        () => snap({
+            ...recipientInput, playerId: 'player-1', playerKey: 'team-1::player-1',
+            collectionMode: 'stripe', amountDueCents: 5000, status: 'unpaid'
+        }),
+        isTeamFeeCheckoutEligible,
+        async () => user,
+        isEligibleTeamFeePayer,
+        getTeamFeeBalanceCents,
+        () => { stripeCalls.push('create'); throw new Error('Unexpected provider access'); }
+    );
+    await expect(exported.createStripeTeamFeeCheckout(recipientInput, {
+        auth: { uid: 'parent-1', token: { email_verified: true } }
+    })).rejects.toMatchObject({ code: 'permission-denied' });
+    expect(stripeCalls).toEqual([]);
+});

@@ -4,7 +4,9 @@ import {
   buildScheduleIcs,
   canSubmitScheduleEventRsvp,
   countOpenScheduleAssignments,
+  filterParentScheduleEvents,
   getCalendarScheduleEntries,
+  getLiveClockViewModel,
   getManageableScheduleTeamOptions,
   getPracticeTitleFallback,
   getScheduleMapHref,
@@ -16,6 +18,7 @@ import {
   getWindowedCalendarScheduleEntries,
   getWindowedPracticePacketRows,
   isScheduleEventAvailabilityNeeded,
+  isScheduleEventLiveNow,
   type ParentScheduleEvent,
   type ParentScheduleTeamOption
 } from './scheduleLogic';
@@ -295,6 +298,66 @@ describe('getManageableScheduleTeamOptions', () => {
   });
 });
 
+describe('live game display guards (#5321)', () => {
+  const now = new Date('2026-11-23T18:00:00.000Z');
+
+  function buildLiveEvent(overrides: Partial<ParentScheduleEvent> = {}): ParentScheduleEvent {
+    return {
+      eventKey: 'team-1::game-1::player-1::2026-11-24T18:30:00.000Z::game',
+      id: 'game-1',
+      teamId: 'team-1',
+      teamName: 'Bears',
+      type: 'game',
+      date: new Date('2026-11-24T18:30:00.000Z'),
+      location: 'Main Gym',
+      childId: 'player-1',
+      childName: 'Pat',
+      isDbGame: true,
+      rawReplayLifecycle: { type: 'game', status: 'scheduled', liveStatus: 'live' },
+      isCancelled: false,
+      status: 'scheduled',
+      liveStatus: 'live',
+      ...overrides
+    } as ParentScheduleEvent;
+  }
+
+  it('does not count a future game stamped live as live now', () => {
+    expect(isScheduleEventLiveNow(buildLiveEvent(), now)).toBe(false);
+    expect(isScheduleEventLiveNow(buildLiveEvent({ date: new Date('2026-11-23T18:30:00.000Z') }), now)).toBe(true);
+    expect(isScheduleEventLiveNow(buildLiveEvent({ liveStatus: 'scheduled' }), now)).toBe(false);
+  });
+
+  it('does not render a defaulted H1/00:00 clock for a game that never started', () => {
+    expect(getLiveClockViewModel(buildLiveEvent(), now)).toBeNull();
+    expect(getLiveClockViewModel(buildLiveEvent({ date: now, liveClockMs: 0, liveClockPeriod: 'H1' }), now)).toBeNull();
+  });
+
+  it('renders the live clock once the clock has real data', () => {
+    const view = getLiveClockViewModel(buildLiveEvent({
+      date: new Date('2026-11-23T18:30:00.000Z'),
+      liveClockMs: 0,
+      liveClockRunning: true,
+      liveClockPeriod: 'H1',
+      liveClockUpdatedAt: now
+    }), now);
+    expect(view?.label).toBe('LIVE · H1 · 00:00');
+  });
+
+  it('renders a completed game clock without the live prefix', () => {
+    const view = getLiveClockViewModel(buildLiveEvent({
+      date: new Date('2026-11-23T18:30:00.000Z'),
+      rawReplayLifecycle: { type: 'game', status: 'completed', liveStatus: 'completed' },
+      liveStatus: 'completed',
+      status: 'completed',
+      liveClockMs: 2520000,
+      liveClockRunning: false,
+      liveClockPeriod: 'H2',
+      liveClockUpdatedAt: now
+    }), now);
+    expect(view?.label).toBe('H2 · 42:00');
+  });
+});
+
 describe('practice titles and locations (#5317)', () => {
   it('derives a dated title for an untitled or bare-titled practice', () => {
     const date = new Date('2026-06-24T18:00:00.000Z');
@@ -380,4 +443,21 @@ describe('staff-team-scope events (#5322)', () => {
     expect(buildScheduleIcs([event])).toContain('For Pat');
     expect(buildScheduleAgendaText([event])).toContain('For Pat');
   });
+});
+
+it('keeps early finals in each linked player history without changing practice or import membership', () => {
+  const now = new Date('2100-06-01T16:00:00Z');
+  const early = buildParentScheduleEvent({ status: 'scheduled', liveStatus: 'final' });
+  const rows: ParentScheduleEvent[] = [
+    early,
+    { ...early, eventKey: 'sibling', childId: 'player-2' },
+    { ...early, eventKey: 'calendar', isDbGame: false },
+    { ...early, eventKey: 'practice', type: 'practice' },
+    { ...early, eventKey: 'cancelled', isCancelled: true },
+    { ...early, eventKey: 'older-than-range', date: new Date('2100-05-01T18:00:00Z') }
+  ];
+  const select = (playerId: string) => filterParentScheduleEvents(rows, { filter: 'past-all', now, timeRange: 'week', playerId });
+  expect(select('player-1')).toEqual([early]);
+  expect(select('player-2').map((row) => row.eventKey)).toEqual(['sibling']);
+  expect(select('unrelated')).toEqual([]);
 });

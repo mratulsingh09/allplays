@@ -222,11 +222,11 @@ describe('React app Teams page', () => {
         const { container } = await renderTeams('/teams?selectedTeamId=team-staff&from=home');
 
         expect(homeMocks.loadParentTeamsSummaryBootstrap).toHaveBeenCalledWith(auth.user, {
-            force: false,
+            force: true,
             onPartial: expect.any(Function)
         });
         expect(homeMocks.loadParentHomeSummary).toHaveBeenCalledWith(auth.user, {
-            force: false,
+            force: true,
             scheduleScope: expect.objectContaining({
                 profile: expect.objectContaining({ id: 'profile-user-1' }),
                 children: expect.any(Array)

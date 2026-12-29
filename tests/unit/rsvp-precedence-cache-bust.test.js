@@ -1,3 +1,5 @@
+import { auth, calendar, checkFiles, chrome, database, entries, shared } from '../helpers/browser-release-edges.js';
+import { releaseVersion } from '../helpers/browser-release.js';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
@@ -9,71 +11,22 @@ describe('RSVP precedence cache delivery', () => {
     it('uses the public-boundary db module key and versions the indirect staff breakdown graph', () => {
         const dbSource = readRepoFile('js/db.js');
         const breakdownSource = readRepoFile('js/game-day-rsvp-breakdown.js');
-        const runtimeSources = {
-            'accept-invite.html': 'db.js?v=4433223',
-            'calendar.html': 'db.js?v=4433223',
-            'edit-schedule.html': 'db.js?v=4433223',
-            'game-day.html': 'db.js?v=4433223',
-            'login.html': 'db.js?v=4433223',
-            'parent-dashboard.html': 'db.js?v=4433223',
-            'team.html': 'db.js?v=4433223',
-            'team-chat.html': 'db.js?v=4433223',
-            'js/auth.js': 'db.js?v=4433223',
-            'profile.html': 'db.js?v=4433223',
-            'js/team-media.js': 'db.js?v=4433223'
-        };
-
-        for (const [path, expectedVersion] of Object.entries(runtimeSources)) {
-            expect(readRepoFile(path)).toContain(expectedVersion);
-        }
-        expect(dbSource).toContain("from './rsvp-summary.js?v=2';");
-        expect(dbSource).toContain("from './game-day-rsvp-breakdown.js?v=3';");
-        expect(breakdownSource).toContain("from './rsvp-summary.js?v=2';");
+        checkFiles(database);
+        expect(dbSource).toContain(`from './rsvp-summary.js?v=${releaseVersion('js/rsvp-summary.js')}';`);
+        expect(dbSource).toContain(`from './game-day-rsvp-breakdown.js?v=${releaseVersion('js/game-day-rsvp-breakdown.js')}';`);
+        expect(breakdownSource).toContain(`from './rsvp-summary.js?v=${releaseVersion('js/rsvp-summary.js')}';`);
     });
 
     it('versions every deployed auth consumer after auth adopts the fresh db key', () => {
-        const authConsumers = {
-            'scripts/build-help-workflow-html-loop.mjs': 'auth.js?v=4433228',
-            'accept-invite.html': 'auth.js?v=4433228',
-            'dashboard.html': 'auth.js?v=4433228',
-            'edit-team.html': 'auth.js?v=4433228',
-            'login.html': 'auth.js?v=4433228',
-            'profile.html': 'auth.js?v=4433228',
-            'parent-dashboard.html': 'auth.js?v=4433228',
-            'js/admin.js': 'auth.js?v=4433228',
-            'js/live-game.js': 'auth.js?v=4433228',
-            'js/live-tracker.js': 'auth.js?v=4433228',
-            'js/team-media.js': 'auth.js?v=4433228',
-            'js/utils.js': 'auth.js?v=4433228'
-        };
-
-        for (const [path, expectedVersion] of Object.entries(authConsumers)) {
-            expect(readRepoFile(path)).toContain(expectedVersion);
-        }
+        checkFiles([...auth, ...chrome]);
     });
 
     it('propagates fresh keys through cached wrapper and shared utility entry modules', () => {
-        const consumerVersions = {
-            'admin.html': 'js/admin.js?v=443375',
-            'certificates.html': 'js/certificates/studio.js?v=443393',
-            'live-game.html': 'js/live-game.js?v=443390',
-            'live-tracker.html': 'js/live-tracker.js?v=443351',
-            'team-fees.html': 'js/team-fees-admin.js?v=443389',
-            'team-media.html': 'js/team-media.js?v=44557',
-            'track-basketball.html': 'js/track-basketball.js?v=443345',
-            'tracking-items.html': 'js/tracking-items-admin.js?v=443387',
-            'team.html': 'js/team-staff-permissions.js?v=443372',
-            'game-day.html': 'js/team-admin-banner.js?v=443374'
-        };
-
-        for (const [path, expectedVersion] of Object.entries(consumerVersions)) {
-            expect(readRepoFile(path)).toContain(expectedVersion);
-        }
-
-        expect(readRepoFile('js/utils.js')).toContain("import('./global-search.js?v=443380')");
-        expect(readRepoFile('js/db.js')).toContain("from './utils.js?v=443399';");
-        expect(readRepoFile('parent-dashboard.html')).toContain('js/utils.js?v=443399');
-        expect(readRepoFile('js/live-game.js')).toContain("from './live-game-state.js?v=71';");
+        checkFiles([...entries, ...shared, ...calendar]);
+        expect(readRepoFile('js/utils.js')).toContain(`import('./global-search.js?v=${releaseVersion('js/global-search.js')}')`);
+        expect(readRepoFile('js/db.js')).toContain(`from './utils.js?v=${releaseVersion('js/utils.js')}';`);
+        expect(readRepoFile('parent-dashboard.html')).toContain(`js/utils.js?v=${releaseVersion('js/utils.js')}`);
+        expect(readRepoFile('js/live-game.js')).toContain(`from './live-game-state.js?v=${releaseVersion('js/live-game-state.js')}';`);
     });
 
     it('guards the shared utils cache key and all of its production consumers', () => {

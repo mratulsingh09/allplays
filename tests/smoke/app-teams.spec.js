@@ -361,6 +361,11 @@ async function mockTeamsModules(page, { scenario = '', managedTeam = false, rost
                     window.__rosterDeactivations.push({ teamId, playerId });
                 }
 
+                export async function deleteTeamForApp(teamId, user) {
+                    window.__deletedTeam = [teamId, user.uid];
+                    window.__teamsScenario = 'empty';
+                }
+
                 export async function loadTeamTrackingAdmin() {
                     return [];
                 }
@@ -521,7 +526,7 @@ async function mockTeamsModules(page, { scenario = '', managedTeam = false, rost
                         team: {
                             id: 'team-1',
                             currentSeasonId: 'summer-2100',
-                            ownerId: 'owner-1',
+                            ownerId: window.__teamsScenario === 'owner' ? 'user-1' : 'owner-1',
                             name: 'Bears',
                             sport: 'Basketball',
                             photoUrl: 'https://img.example.test/bears.png',
@@ -773,6 +778,14 @@ async function mockPublicTeamsBrowseModule(page, { slowSearch = false } = {}) {
                     if (searchText === 'atlanta' && cursor === 'search-page-2') {
                         return { teams: secondPage, nextCursor: null };
                     }
+                    if (searchText === 'harbor') {
+                        if (!cursor) return { teams: [], nextCursor: 'harbor-next' };
+                        await new Promise((resolve) => setTimeout(resolve, 200));
+                        if (window.__publicTeamSearchCalls.filter((call) => call.cursor === cursor).length === 1) {
+                            throw new Error('Synthetic append failure');
+                        }
+                        return { teams: firstPage, nextCursor: null };
+                    }
                     return { teams: [], nextCursor: null };
                 }
 
@@ -978,6 +991,22 @@ test.describe('mobile My Teams', () => {
         await expect(page.getByText(/^Loading teams$/)).toHaveCount(0);
     });
 
+    test('the owner can cancel or confirm team deletion from settings', async ({ page, baseURL }) => {
+        const url = appUrl(baseURL, '/teams/team-1/edit');
+        await installVisualNetworkGuard(page, url);
+        await mockTeamsModules(page, { managedTeam: true, scenario: 'owner' });
+        await page.goto(url, { waitUntil: 'domcontentloaded' });
+        const remove = page.getByRole('button', { name: 'Delete team', exact: true });
+        await remove.click();
+        const dialog = page.getByRole('dialog', { name: 'Delete Bears?' });
+        await dialog.getByRole('button', { name: 'Cancel' }).click();
+        expect(await page.evaluate(() => window.__deletedTeam)).toBeUndefined();
+        await remove.click();
+        await dialog.getByRole('button', { name: 'Delete team' }).click();
+        await expect(page).toHaveURL(/#\/teams$/);
+        expect(await page.evaluate(() => window.__deletedTeam)).toEqual(['team-1', 'user-1']);
+    });
+
     test('creates a team from the native app flow', async ({ page, baseURL }) => {
         const pageErrors = [];
         page.on('pageerror', (error) => pageErrors.push(error.message));
@@ -1074,6 +1103,39 @@ test.describe('mobile My Teams', () => {
         await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
     });
 
+    for (const width of [390, 1280]) {
+        test(`public search retries an empty partial page at ${width}px`, async ({ page, baseURL }) => {
+            await page.setViewportSize({ width, height: 844 });
+            await mockTeamsModules(page, { scenario: 'empty' });
+            await mockPublicTeamsBrowseModule(page);
+            await page.goto(appUrl(baseURL, '/teams/browse'), { waitUntil: 'domcontentloaded' });
+
+            const input = page.getByPlaceholder('Search by team, city, state, or zip');
+            await input.fill('harbor');
+            await input.press('Enter');
+            const more = page.getByRole('button', { name: 'Load more teams' });
+            const notice = page.getByRole('status').filter({ hasText: 'No matches on this page' });
+            await expect(notice).toBeVisible();
+            await expect(page.getByText(/No public teams found/)).toHaveCount(0);
+            await input.fill('unsubmitted');
+            await more.focus();
+            await expect(more).toBeFocused();
+            await more.press('Enter');
+            await expect(more).toBeDisabled();
+            await expect(page.getByText('Could not load more teams. Try again.')).toBeVisible();
+            await expect(more).toBeEnabled();
+            await more.click();
+            await expect(page.getByText('Atlanta Fire', { exact: true })).toBeVisible();
+            await expect(more).toHaveCount(0);
+            await expect(page.getByText('Could not load more teams. Try again.')).toHaveCount(0);
+            await expect.poll(() => page.evaluate(() => window.__publicTeamSearchCalls.slice(-3))).toEqual([
+                { searchText: 'harbor', cursor: null },
+                { searchText: 'harbor', cursor: 'harbor-next' },
+                { searchText: 'harbor', cursor: 'harbor-next' },
+            ]);
+        });
+    }
+
     test('shows load failures without trapping the user in loading state', async ({ page, baseURL }) => {
         await mockTeamsModules(page, { scenario: 'error' });
         await page.goto(appUrl(baseURL, '/teams?scenario=error'), { waitUntil: 'domcontentloaded' });
@@ -1095,6 +1157,7 @@ test.describe('mobile My Teams', () => {
         await page.evaluate(() => { location.hash = '/teams/team-1/edit'; });
         await expect(page.getByRole('heading', { name: 'Edit team' })).toBeVisible();
         expect.soft(await page.evaluate(() => window.__teamBootstrapOptions?.includeOverviewSchedule)).toBe(false);
+        await expect(page.getByRole('button', { name: 'Delete team' })).toHaveCount(0);
 
         await page.evaluate(() => {
             window.__teamRosterPlayerCount = 3;

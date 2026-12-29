@@ -13,35 +13,29 @@ const { createBatchedDocumentReader } = require('../public-read-efficiency-core.
 const source = readFileSync(join(__dirname, '..', 'index.js'), 'utf8');
 const firestoreIndexes = JSON.parse(readFileSync(join(__dirname, '..', '..', 'firestore.indexes.json'), 'utf8'));
 
-function loadPublicTeamDataAccess(firestore) {
+function loadPublicTeamDataAccess(firestore, bindings = {}, extra = []) {
   const constantsStart = source.indexOf('const PUBLIC_TEAM_API_MAX_ROSTER_SCAN_DOCUMENTS');
   const constantsEnd = source.indexOf('function setPublicTeamApiCorsHeaders', constantsStart);
   const playersStart = source.indexOf('async function getPublicTeamPlayers');
   const functionsEnd = source.indexOf('function sendPublicTeamApiSuccess', playersStart);
-  const implementation = [
-    source.slice(constantsStart, constantsEnd),
-    source.slice(playersStart, functionsEnd),
-    'return { getPublicTeamPlayers, getPublicTeamGames, getPublicOpponentStatKeysByGameId };'
-  ].join('\n');
-
-  return new Function(
-    'firestore',
-    'getPublicOpponentStatKeys',
-    'normalizeTeamId',
-    'isPublicProjectionItemAfterCursor',
-    'serializePublicGame',
-    'loadServerReplayProjection',
-    'createBatchedDocumentReader',
-    implementation
-  )(
+  const dependencies = {
     firestore,
     getPublicOpponentStatKeys,
     normalizeTeamId,
     isPublicProjectionItemAfterCursor,
     serializePublicGame,
-    async (game) => game,
-    createBatchedDocumentReader
-  );
+    loadServerReplayProjection: async (game) => game,
+    createBatchedDocumentReader,
+    exports: {},
+    ...bindings
+  };
+  const implementation = [
+    source.slice(constantsStart, constantsEnd),
+    source.slice(playersStart, functionsEnd),
+    ...extra,
+    'return { getPublicTeamPlayers, getPublicTeamGames, getPublicOpponentStatKeysByGameId, ...exports };'
+  ].join('\n');
+  return new Function(...Object.keys(dependencies), implementation)(...Object.values(dependencies));
 }
 
 function loadPublicTeamCalendarTrackingEvents(firestore, admin) {
@@ -90,7 +84,7 @@ function makeDoc(id, data) {
   };
 }
 
-function makeFirestore({ players = [], games = [], configs = {}, metrics = {} } = {}) {
+function makeFirestore({ players = [], games = [], configs = {}, metrics = {}, shared = [] } = {}) {
   metrics.gameLimits = [];
   metrics.gameStartAfterIds = [];
   metrics.gameDocumentsRead = 0;
@@ -138,14 +132,17 @@ function makeFirestore({ players = [], games = [], configs = {}, metrics = {} } 
         throw new Error(`Unexpected collection group: ${path}`);
       }
       const query = {
-        where() {
-          return query;
+        where(field, operator, value) {
+          if (operator !== '==') return this;
+          return { ...this, async get() {
+            return makeQuerySnapshot(shared.filter((doc) => doc.data()[field] === value));
+          } };
         },
         orderBy() {
-          return query;
+          return this;
         },
         limit() {
-          return query;
+          return this;
         },
         async get() {
           return makeQuerySnapshot([]);
@@ -451,4 +448,194 @@ test('checks that the team is still public before using cached games', () => {
   const handler = source.slice(source.indexOf('exports.getPublicTeamGamesProjection'));
   const check = handler.indexOf('await getStrictPublicTeam(teamId)');
   assert.ok(check > 0 && check < handler.indexOf('loadCachedPublicTeamGames('));
+});
+
+function between(code, start, end) {
+  const first = code.indexOf(start);
+  const last = code.indexOf(end, first + start.length);
+  assert.ok(first >= 0 && last > first, start);
+  return code.slice(first, last);
+}
+
+function loadGameEndpoints(firestore, now) {
+  const { createExpiringLoader } = require('../public-read-efficiency-core.cjs');
+  const https = { onCall: (fn) => fn, onRequest: (fn) => fn };
+  return loadPublicTeamDataAccess(firestore, {
+    ...require('../public-team-api-core.cjs'),
+    ...require('../replay-private-archive-core.cjs'),
+    ...require('../public-homepage-games-core.cjs'),
+    AUTOMATED_GAME_COPY_MARKER_FIELDS: require('../replay-structured-media-core.cjs').AUTOMATED_GAME_COPY_MARKER_FIELDS,
+    loadServerReplayProjection: undefined,
+    createExpiringLoader(options) {
+      const load = createExpiringLoader(options);
+      return (key, loader) => load(key, loader, now());
+    },
+    functions: { runWith: () => ({ https }) },
+    fetchCalendarRuntime: {},
+    publicReadCallableRuntime: {},
+    assertOpportunityRateLimit() {},
+    checkPublicOpportunityBrowseRateLimit() {},
+    checkPublicTeamApiRateLimit: () => ({ allowed: true, remaining: 1 }),
+    throwOpportunityError(code, message) {
+      throw Object.assign(new Error(message), { code });
+    }
+  }, [
+    between(source, 'const PUBLIC_TEAM_API_CACHE_CONTROL', 'const PUBLIC_TEAM_API_MAX_ROSTER_SCAN_DOCUMENTS'),
+    between(source, 'function setPublicTeamApiCorsHeaders(', 'function getReplayCompatibilityProjectionBinding('),
+    between(source, 'async function loadServerReplayProjection(', 'async function getPublicTeamPlayers('),
+    between(source, 'function decodePublicSharedGamePath(', 'function publicDiamondProjectionUnavailable('),
+    between(source, 'async function getPublicGameProjection(', 'function beginPublicHomepageGamesRequest('),
+    between(source, 'exports.publicTeamGamesV1 =', 'exports.publicTeamGamesIcs ='),
+    between(source, 'const loadCachedPublicTeamGames =', 'async function getPublicTeamCalendarTrackingEvents('),
+    between(source, 'exports.getPublicGameProjection =', 'const PUBLIC_SHARE_PREVIEW_ORIGIN')
+  ]);
+}
+
+async function loadScoreClients(httpsCallable) {
+  const read = (path) => readFileSync(join(__dirname, '../..', path), 'utf8');
+  const db = read('js/db.js');
+  const { decodeSharedGameSyntheticId } = await import('../../js/shared-games.js');
+  const legacy = new Function('httpsCallable', 'functions', 'decodeSharedGameSyntheticId', [
+    between(db, 'function mapExactPublicDiamondEnvelope(', 'async function getPublicGamesProjection('),
+    between(db, 'async function getPublicGamesProjection(', 'export async function getPublicTeamCalendarEvents('),
+    between(db, 'async function getAllPublicProjectionPages(', 'async function getRecurringPracticeMastersForDateRange('),
+    between(db, 'function toPublicProjectionDate(', 'const PUBLIC_DIAMOND_UUID_V4_PATTERN'),
+    'return { getPublicGamesProjection, getPublicGameProjection };'
+  ].join('\n'))(httpsCallable, {}, decodeSharedGameSyntheticId);
+
+  const { stripTypeScriptTypes } = require('node:module');
+  const adapter = read('apps/app/src/lib/adapters/legacyPublicTeamsDb.ts');
+  const service = read('apps/app/src/lib/publicTeamsService.ts');
+  const app = new Function('legacyHttpsCallable', 'legacyFunctions', stripTypeScriptTypes([
+    adapter.slice(adapter.indexOf('export async function getPublicTeamGamesProjection(')).replace('export async', 'async'),
+    between(service, 'function finiteNumber(', 'function publicStringList('),
+    between(service, 'function publicTournamentText(', 'type PublicTeamSearchResult'),
+  ].join('\n')) + '\nreturn { getPublicTeamGamesProjection, normalizePublicCompletedGame };')(httpsCallable, {});
+  return { ...legacy, ...app };
+}
+
+test('public score transport stays compatible across real callable, HTTP, and installed readers', async () => {
+  const date = new Date('2026-07-28T18:00:00Z');
+  const game = { date, status: 'completed', isHome: false, scoreOrientation: 'venue',
+    homeScore: 2, awayScore: 8, opponent: 'Home Club', notes: 'fixture-private-sentinel' };
+  const away = { isPublic: true, name: 'Away Club' };
+  const home = { isPublic: true, name: 'Home Club' };
+  const sharedPath = 'sharedGames/match';
+  const sharedId = 'shared_' + encodeURIComponent(sharedPath);
+  const shared = { ...makeDoc('match', {
+    ...game, homeTeamId: 'home', awayTeamId: 'team-1', homeTeamName: home.name, awayTeamName: away.name
+  }), ref: { path: sharedPath }, exists: true };
+  const fixtures = Object.entries({ final: game, explicit: { ...game, visibility: 'public' },
+    private: { ...game, private: true }, deleted: { ...game, deleted: true },
+    practice: { ...game, type: 'practice' }, incomplete: { ...game, teamScore: false },
+    'team-first': { ...game, scoreOrientation: 'team-opponent', teamScore: 0 },
+    mirror: { ...game, sharedScheduleSourceTeamId: 'mirror-source', teamScore: 0 },
+    home: { ...game, isHome: true, opponent: 'Away Club', teamScore: 0 } })
+    .map(([id, fields]) => ({ ...makeDoc(id, fields), exists: true }));
+  const docs = new Map(fixtures.map((doc) => [doc.ref.path, doc]));
+  docs.set(sharedPath, shared);
+  for (const [id, team] of [['team-1', away], ['home', home]]) {
+    docs.set('teams/' + id, { exists: true, data: () => team });
+  }
+  let readError;
+  const firestore = {
+    ...makeFirestore({ games: fixtures, shared: [shared] }),
+    collection(path) {
+      return makeFirestore({ games: path === 'teams/team-1/games' ? fixtures : [] }).collection(path);
+    },
+    doc(path) {
+      return { async get() {
+        if (readError && path === 'teams/team-1/games/final') throw readError;
+        return docs.get(path) || { exists: false };
+      } };
+    }
+  };
+  let now = date.getTime();
+  const api = loadGameEndpoints(firestore, () => now);
+  const list = { teamId: 'team-1', from: '2026-07-28', to: '2026-07-28', limit: 500 };
+  const detail = (gameId = 'final', teamId = list.teamId) => ({ teamId, gameId });
+  const clients = await loadScoreClients((_, name) => async (request) => ({
+    data: JSON.parse(JSON.stringify(await api[name](name === 'getPublicTeamGamesProjection'
+      ? { ...list, ...request, from: list.from, to: list.to } : request)))
+  }));
+  const pair = ({ teamScore, opponentScore, result }) => [teamScore, opponentScore, result];
+  const mapped = ({ homeScore, awayScore, scoreOrientation }) => [homeScore, awayScore, scoreOrientation];
+
+  // Old wire values through the current app adapter before the stored correction.
+  const old = await api.getPublicTeamGamesProjection(list);
+  assert.deepEqual(Object.keys(old).sort(), ['games', 'generatedAt', 'nextCursor', 'range', 'team', 'version']);
+  assert.deepEqual(old.games.map((row) => row.id).sort(), ['explicit', 'final', 'home', 'incomplete', 'mirror', sharedId, 'team-first']);
+  const oldApp = await clients.getPublicTeamGamesProjection(list.teamId);
+  assert.deepEqual(pair(clients.normalizePublicCompletedGame(oldApp.games.find((row) => row.id === 'final'),
+    list.teamId, away.name).recentResult), [8, 2, 'win']);
+  assert.deepEqual(mapped(await clients.getPublicGameProjection(list.teamId, 'final')), [2, 8, 'venue']);
+
+  game.teamScore = 0;
+  now += 30_000;
+  assert.deepEqual(pair((await api.getPublicTeamGamesProjection(list)).games.find((row) => row.id === 'final')), [8, 2, 'win']);
+  assert.deepEqual(mapped(await clients.getPublicGameProjection(list.teamId, 'final')), [2, 0, 'venue']);
+  now += 30_001;
+  const corrected = await api.getPublicTeamGamesProjection(list);
+  const response = await api.getPublicGameProjection(detail());
+  assert.deepEqual(Object.keys(response), ['item']);
+  assert.deepEqual(corrected.games.find((row) => row.id === 'final'), response.item);
+  assert.deepEqual(Object.keys(response.item), Object.keys(old.games.find((row) => row.id === 'final')));
+  assert.deepEqual(pair(response.item), [0, 2, 'loss']);
+  const { getTeamScorePair } = await import('../../js/season-record.js');
+  const mappedList = await clients.getPublicGamesProjection(list.teamId, { startDate: date, endDate: date });
+  for (const [id, totals, slots, opponent] of [
+    ['final', [0, 2], [2, 0], 'Home Club'],
+    ['team-first', [0, 8], [8, 0], 'Home Club'],
+    ['mirror', [0, 8], [8, 0], 'Home Club'],
+    ['home', [0, 8], [0, 8], 'Away Club'],
+    ['incomplete', [null, 2], [2, null], 'Home Club']
+  ]) {
+    const row = corrected.games.find((item) => item.id === id);
+    const item = (await api.getPublicGameProjection(detail(id))).item;
+    assert.deepEqual(row, item);
+    assert.deepEqual(pair(item), [...totals, id === 'incomplete' ? null : 'loss']);
+    for (const view of [mappedList.find((entry) => entry.id === id), await clients.getPublicGameProjection(list.teamId, id)]) {
+      assert.deepEqual(mapped(view), [...slots, 'venue']);
+      assert.deepEqual(Object.values(getTeamScorePair(view)), totals);
+      assert.equal(view.opponent, opponent);
+    }
+  }
+  assert.ok(!JSON.stringify({ corrected, response }).includes(game.notes));
+  assert.deepEqual(corrected.range, old.range);
+  assert.equal(corrected.nextCursor, old.nextCursor);
+
+  const app = await clients.getPublicTeamGamesProjection(list.teamId);
+  const normalize = (id) => clients.normalizePublicCompletedGame(app.games.find((row) => row.id === id), list.teamId, away.name);
+  assert.deepEqual(pair(normalize('final').recentResult), [0, 2, 'loss']);
+  assert.equal(normalize('incomplete'), null);
+
+  let httpBody;
+  await api.publicTeamGamesV1({ method: 'GET', query: list }, {
+    set() {},
+    status(code) { assert.equal(code, 200); return this; },
+    json(body) { httpBody = body; }
+  });
+  assert.deepEqual(httpBody.games, corrected.games);
+  for (const [teamId, expected] of [['home', [2, 8, 'loss']], ['team-1', [8, 2, 'win']]]) {
+    const item = (await api.getPublicGameProjection(detail(sharedId, teamId))).item;
+    assert.equal(item.id, sharedId);
+    assert.deepEqual(pair(item), expected);
+    assert.deepEqual((await api.getPublicTeamGamesProjection({ ...list, teamId })).games
+      .find((row) => row.id === sharedId), item);
+    assert.deepEqual(mapped(await clients.getPublicGameProjection(teamId, sharedId)), [2, 8, 'venue']);
+  }
+
+  away.isPublic = false;
+  const notFound = { code: 'not-found' };
+  for (const context of [{}, { auth: { uid: 'fixture-member' } }]) {
+    await assert.rejects(api.getPublicTeamGamesProjection(list, context), notFound);
+    for (const id of ['final', 'private', 'practice', 'deleted', 'missing']) {
+      await assert.rejects(api.getPublicGameProjection(detail(id), context), notFound);
+    }
+    assert.deepEqual(pair((await api.getPublicGameProjection(detail('explicit'), context)).item), [8, 2, 'win']);
+  }
+  assert.equal(await clients.getPublicGameProjection(list.teamId, 'final'), null);
+  away.isPublic = true;
+  readError = new Error('fixture storage failure');
+  await assert.rejects(clients.getPublicGameProjection(list.teamId, 'final'), (error) => error === readError);
 });

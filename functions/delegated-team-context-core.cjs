@@ -245,11 +245,231 @@ function createDelegatedTeamContextHandler({ loadTeam, loadUser, loadGame, loadR
     if (!access.full && !access.parent && !access.scorekeeping && !access.videography && !access.streaming && !access.media) {
       throw makeError('permission-denied', 'No current delegated team access was found.');
     }
-    return { item: serializeDelegatedTeamContext(teamId, team, uid, access) };
+    const item = serializeDelegatedTeamContext(teamId, team, uid, access);
+    if (gameId && game) {
+      item.delegatedAccess.classicStatsManager = access.full === true
+        && hasRulesManagerGrant(team, uid, user, context.auth.token);
+    }
+    return { item };
+  };
+}
+
+const reservedCandidateId = /^(?:\.{1,2}|__[\s\S]*__)$/;
+const sharedCandidateId = /^(?:shared_|shared::|sharedh_)/;
+const maxDateMs = 8_640_000_000_000_000;
+const discardedGameStatuses = ['cancelled', 'canceled', 'deleted'];
+const confirmedResponses = ['going', 'yes', 'confirmed', 'attending'];
+
+function candidateId(value, name) {
+  const id = normalizeId(value, name);
+  if (reservedCandidateId.test(id)) throw new Error(`${name} is invalid.`);
+  return id;
+}
+
+function candidateDate(value) {
+  if (typeof value === 'string') {
+    const iso = /^([0-9]{4}-[0-9]{2}-[0-9]{2})(?:T[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]+)?)?(?:Z|[+-][0-9]{2}:[0-9]{2}))?$/.exec(value);
+    if (!iso || iso[0] !== value) return null;
+    const day = new Date(iso[1]);
+    if (!Number.isFinite(day.getTime()) || !day.toISOString().startsWith(iso[1])) return null;
+    value = Date.parse(value);
+  } else if (value instanceof Date) {
+    value = value.getTime();
+  } else if (typeof value?.toMillis === 'function') {
+    value = value.toMillis();
+  }
+  return Number.isFinite(value) && Math.abs(value) <= maxDateMs ? value : null;
+}
+
+function projectCandidate({ id, fields }) {
+  try {
+    candidateId(id, 'gameId');
+  } catch {
+    return null;
+  }
+  if (sharedCandidateId.test(id) || (fields.type != null && typeof fields.type !== 'string')) return null;
+  const type = cleanText(fields.type, 32).toLowerCase() || 'game';
+  const status = cleanText(fields.status, 32).toLowerCase() || 'scheduled';
+  const liveStatus = cleanText(fields.liveStatus, 32).toLowerCase();
+  if (type !== 'game' || [status, liveStatus].some(value => discardedGameStatuses.includes(value))) return null;
+  return { id, type, date: candidateDate(fields.date), status, liveStatus };
+}
+
+function rawListIncludes(list, value) {
+  return Array.isArray(list) && list.includes(value);
+}
+
+// Mirror hasTeamOwnerOrAdminAccess for this read. Resolver-only matches (such
+// as platform admin or normalized legacy membership) do not grant inventory.
+function hasRulesManagerGrant(team, uid, user, token) {
+  if (team.ownerId === uid || user?.isAdmin === true) return true;
+  const email = token?.email;
+  if (token?.email_verified !== true || typeof email !== 'string' || !email) return false;
+  const lower = email.toLowerCase();
+  if ([email, lower].some(value => [value, ` ${value}`, `${value} `, ` ${value} `]
+    .some(entry => rawListIncludes(team.adminEmails, entry)))) return true;
+  const { ownerEmail = '', ownerEmailLower = '', ownerId = '' } = team;
+  return ownerId === ''
+    && typeof ownerEmail === 'string' && typeof ownerEmailLower === 'string'
+    && (!ownerEmail || !ownerEmailLower || ownerEmail.toLowerCase() === ownerEmailLower.toLowerCase())
+    && [ownerEmail, ownerEmailLower].some(value => value.toLowerCase() === lower);
+}
+
+function createListGameDayCandidatesHandler({ withSnapshot, makeError }) {
+  return async function listGameDayCandidates(data, context = {}) {
+    const auth = context?.auth;
+    if (!auth) throw makeError('unauthenticated', 'Authentication is required.');
+    let teamId;
+    let uid;
+    try {
+      if (!data || Array.isArray(data) || Reflect.ownKeys(data).length !== 1 || !Object.hasOwn(data, 'teamId')) {
+        throw new Error('Expected only teamId.');
+      }
+      teamId = candidateId(data.teamId, 'teamId');
+      uid = candidateId(auth.uid, 'uid');
+    } catch (error) {
+      throw makeError('invalid-argument', error.message);
+    }
+
+    let result;
+    try {
+      result = await withSnapshot(teamId, async ({ loadTeam, loadUser, loadGames, loadRsvps }) => {
+        const team = await loadTeam();
+        if (!team || team.active === false || team.archived === true
+          || ['archived', 'inactive', 'disabled'].includes(String(team.status || '').trim().toLowerCase())) {
+          return 'not-found';
+        }
+        const user = await loadUser(uid);
+        const token = auth.token;
+        const email = typeof token?.email === 'string' ? token.email.toLowerCase() : '';
+        const emailVerified = token?.email_verified === true;
+        const input = { uid, email: normalizeEmail(email), emailVerified, user, teamId, team };
+        const access = resolveDelegatedAccess(input);
+        const permissions = team.teamPermissions;
+        const legacyMode = team.streamAccessMode;
+        const unconditional = (access.full && hasRulesManagerGrant(team, uid, user, token))
+          || ['scorekeeping', 'streaming', 'videography'].some(key => access[key]
+            && permissions?.[key]?.mode === 'selected' && rawListIncludes(permissions[key].memberIds, uid))
+          || (access.streaming && email && emailVerified && ['selected_volunteers', 'selected'].includes(legacyMode)
+            && rawListIncludes(team.streamVolunteerEmails, email));
+        const confirmedScore = permissions?.scorekeeping?.mode === 'all_confirmed';
+        const confirmedStream = permissions?.streaming?.mode === 'all_confirmed'
+          || ['confirmed_members', 'all_confirmed'].includes(legacyMode);
+        if (!unconditional && !confirmedScore && !confirmedStream) return 'permission-denied';
+
+        const candidates = (await loadGames()).map(projectCandidate).filter(Boolean);
+        let items = candidates;
+        if (!unconditional) {
+          const eligible = candidates.filter(isGameDayEligible);
+          items = [];
+          for (let offset = 0; offset < eligible.length; offset += 25) {
+            const batch = eligible.slice(offset, offset + 25);
+            const rsvps = await loadRsvps(batch.map(({ id }) => id), uid);
+            batch.forEach((game, index) => {
+              const rsvp = rsvps[index];
+              if (!rsvp || !confirmedResponses.includes(Object.hasOwn(rsvp, 'response') ? rsvp.response : rsvp.status)) return;
+              const scoped = resolveDelegatedAccess({ ...input, game, rsvp });
+              if ((confirmedScore && scoped.scorekeeping) || (confirmedStream && scoped.streaming)) items.push(game);
+            });
+          }
+          if (!items.length) return 'permission-denied';
+        }
+        items.sort((a, b) => (a.date ?? Infinity) - (b.date ?? Infinity) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        return { items };
+      });
+    } catch {
+      throw makeError('internal', 'Unable to list Game Day candidates.');
+    }
+    if (result === 'not-found') throw makeError(result, 'Team not found.');
+    if (result === 'permission-denied') throw makeError(result, 'No current Game Day access was found.');
+    return result;
+  };
+}
+
+const scoringLifecycle = ['scheduled', 'live'];
+const scoringEngines = [undefined, null, '', 'legacy', 'legacy-v1', 'classic', 'standard'];
+const scoringNames = ['name', 'displayName', 'playerName'];
+const scoringNumbers = ['number', 'num', 'jerseyNumber', 'playerNumber'];
+
+function isScoringRecordAvailable(record) {
+  return record.active !== false && record.archived !== true
+    && record.deleted !== true && record.deletedAt == null;
+}
+
+function scoringDisplay(record, keys, allowNumber = false) {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (allowNumber && Number.isFinite(value)) return String(value);
+  }
+  return allowNumber ? '' : 'Player';
+}
+
+function readScoringIdentity(record, expected) {
+  return Object.entries(expected).every(([key, value]) => !Object.hasOwn(record, key) || record[key] === value);
+}
+
+function createGameScoringPlayersHandler({ firestore, makeError }) {
+  return async function getGameScoringPlayers(data, context) {
+    if (!context?.auth) throw makeError('unauthenticated', 'Authentication is required.');
+    let teamId, gameId, uid;
+    try {
+      teamId = candidateId(data?.teamId, 'teamId');
+      gameId = candidateId(data?.gameId, 'gameId');
+      uid = candidateId(context.auth.uid, 'uid');
+    } catch (error) {
+      throw makeError('invalid-argument', error.message);
+    }
+
+    const unavailable = 'Scoring roster unavailable.';
+    if (sharedCandidateId.test(gameId)) throw makeError('permission-denied', unavailable);
+    const teamPath = `teams/${teamId}`;
+    const gamePath = `${teamPath}/games/${gameId}`;
+    let result;
+    try {
+      // The roster and the grant that authorizes it must be from the same read timestamp.
+      result = await firestore.runTransaction(async (transaction) => {
+        const [team, game, rsvp] = await Promise.all([teamPath, gamePath, `${gamePath}/rsvps/${uid}`]
+          .map(async path => {
+            const snapshot = await transaction.get(firestore.doc(path));
+            return snapshot.exists ? snapshot.data() : null;
+          }));
+        if (!team || !game || !isScoringRecordAvailable(team) || !isScoringRecordAvailable(game)
+          || ['archived', 'inactive', 'disabled', 'deleted'].includes(String(team.status ?? '').trim().toLowerCase())
+          || !readScoringIdentity(team, { id: teamId, teamId })
+          || !readScoringIdentity(game, { id: gameId, gameId, teamId })
+          || game.isSharedGame === true || game.isDbGame === false
+          || (Object.hasOwn(game, 'type') && game.type !== 'game')
+          || !['status', 'liveStatus'].every(key => !Object.hasOwn(game, key) || scoringLifecycle.includes(game[key]))
+          || !scoringEngines.includes(game.trackingEngine)) return null;
+
+        const permission = team.teamPermissions?.scorekeeping;
+        const selected = permission?.mode === 'selected' && rawListIncludes(permission.memberIds, uid);
+        const confirmed = permission?.mode === 'all_confirmed' && rsvp
+          && confirmedResponses.includes(Object.hasOwn(rsvp, 'response') ? rsvp.response : rsvp.status);
+        if (!selected && !confirmed) return null;
+
+        const roster = await transaction.get(firestore.collection(`${teamPath}/players`).select(
+          'active', 'archived', 'status', 'deleted', 'deletedAt', ...scoringNames, ...scoringNumbers));
+        const items = [];
+        for (const doc of roster.docs) {
+          const row = doc.data();
+          if (!isScoringRecordAvailable(row) || (Object.hasOwn(row, 'status') && row.status !== 'active')) continue;
+          items.push({ id: doc.id, name: scoringDisplay(row, scoringNames), number: scoringDisplay(row, scoringNumbers, true) });
+        }
+        return { items };
+      }, { readOnly: true });
+    } catch {
+      throw makeError('unavailable', unavailable);
+    }
+    if (!result) throw makeError('permission-denied', unavailable);
+    return result;
   };
 }
 
 module.exports = {
+  createGameScoringPlayersHandler,
+  createListGameDayCandidatesHandler,
   createDelegatedTeamContextHandler,
   getRecordedReplayPaywallSetting,
   resolveDelegatedAccess,

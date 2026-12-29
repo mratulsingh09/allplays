@@ -1,3 +1,4 @@
+import { getTeamCreateRevision, subscribeTeamCreateRevision } from '../lib/appDataCache';
 import { HomeAssignments } from '../components/assignments/HomeAssignments';
 import { resourcePacketsAvailable } from '../lib/resourcePacketsService';
 import { FormEvent, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
@@ -200,13 +201,14 @@ export function Home({ auth }: { auth: AuthState }) {
   const [failedHomeDetailsUserId, setFailedHomeDetailsUserId] = useState<string | null>(null);
   const [homeLoadError, setHomeLoadError] = useState<AppServiceError | null>(null);
   const { loading, error, clearError, run: runPrimaryLoad } = useAsyncOperation();
-  const { loading: socialLoading, run: runSecondaryLoad } = useAsyncOperation();
+  const { loading: socialLoading, invalidate: invalidateSecondaryLoad, run: runSecondaryLoad } = useAsyncOperation();
   const hasStartedInitialHomeLoadRef = useRef(false);
   const homeSectionNavRef = useRef<HTMLElement | null>(null);
 
   const authUserId = auth.user?.uid || null;
   const currentAuthUserIdRef = useRef(authUserId);
   const homeLoadGenerationRef = useRef(0);
+  const startedRevision = useRef<string | null>(null);
   currentAuthUserIdRef.current = authUserId;
   const hasHomePreview = Boolean(authUserId) && authUserId === previewHomeUserId;
   const hasLoadedHomeDetails = Boolean(authUserId) && authUserId === loadedHomeDetailsUserId;
@@ -220,9 +222,13 @@ export function Home({ auth }: { auth: AuthState }) {
     if (!user) return;
     const loadGeneration = homeLoadGenerationRef.current + 1;
     homeLoadGenerationRef.current = loadGeneration;
+    const revision = getTeamCreateRevision(user.uid);
+    startedRevision.current = revision;
+    invalidateSecondaryLoad();
     const isCurrentHomeLoad = () => (
       currentAuthUserIdRef.current === user.uid
       && homeLoadGenerationRef.current === loadGeneration
+      && getTeamCreateRevision(user.uid) === revision
     );
     let secondaryLoadPromise: Promise<unknown> | null = null;
     let receivedHomePreview = preserveCurrentHome;
@@ -385,6 +391,7 @@ export function Home({ auth }: { auth: AuthState }) {
           {
             rethrow: false,
             ignoreStale: true,
+            shouldHandleError: isCurrentHomeLoad,
             getErrorMessage: (secondaryError) => getHomeSecondaryErrorMessage(toAppServiceError(secondaryError, 'Unable to refresh Home details.')),
             onError: (secondaryError) => {
               if (!isCurrentHomeLoad()) return;
@@ -419,6 +426,7 @@ export function Home({ auth }: { auth: AuthState }) {
         getErrorMessage: (loadError) => getHomeLoadErrorMessage(toAppServiceError(loadError, 'Unable to load Home.'), hasExistingHome),
         rethrow: false,
         ignoreStale: true,
+        shouldHandleError: isCurrentHomeLoad,
         onError: (loadError) => {
           if (!isCurrentHomeLoad()) return;
           const appError = toAppServiceError(loadError, 'Unable to load Home.');
@@ -448,9 +456,16 @@ export function Home({ auth }: { auth: AuthState }) {
       homeLoadGenerationRef.current += 1;
       return undefined;
     }
+    const uid = auth.user.uid;
+    const unsubscribe = subscribeTeamCreateRevision(uid, (revision) => {
+      if (currentAuthUserIdRef.current === uid && startedRevision.current !== revision) {
+        void refreshHome({ force: true });
+      }
+    });
     hasStartedInitialHomeLoadRef.current = true;
     refreshHome();
     return () => {
+      unsubscribe();
       homeLoadGenerationRef.current += 1;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1910,7 +1925,10 @@ function FriendsSection({
   };
 
   return (
-    <section className="home-section-content space-y-3">
+    <section
+      className="home-section-content space-y-3"
+      data-friends-viewer={!loading && !searching && !social.friendshipsError ? auth.user?.uid : undefined}
+    >
       <div className="app-card overflow-hidden">
         <div className="border-b border-gray-100 px-4 py-3">
           <div className="app-label">Social</div>
@@ -2041,7 +2059,7 @@ function FriendsSection({
 
 function FriendPanel({ title, count, urgent = false, children }: { title: string; count: number; urgent?: boolean; children: ReactNode }) {
   return (
-    <section className={`rounded-xl border p-3 ${urgent ? 'border-amber-200 bg-amber-50' : 'border-gray-200 bg-gray-50'}`}>
+    <section aria-label={title} className={`rounded-xl border p-3 ${urgent ? 'border-amber-200 bg-amber-50' : 'border-gray-200 bg-gray-50'}`}>
       <div className="flex items-center justify-between gap-3">
         <h3 className={`text-sm font-black ${urgent ? 'text-amber-950' : 'text-gray-950'}`}>{title}</h3>
         <span className={`rounded-full px-2 py-0.5 text-[10px] font-black ${urgent ? 'bg-amber-200 text-amber-950' : 'bg-white text-gray-700'}`}>{count}</span>
@@ -2082,7 +2100,12 @@ function FriendCard({
   };
 
   return (
-    <div className="rounded-xl border border-gray-200 bg-white p-3">
+    <div
+      className="rounded-xl border border-gray-200 bg-white p-3"
+      data-friend-user={friend.userId}
+      data-friend-key={friend.id}
+      data-friend-team={friend.sharedTeamIds[0]}
+    >
       <div className="flex items-start gap-3">
         {friend.status === 'accepted' ? (
           <Link to={`/people/${encodeURIComponent(friend.userId)}`} aria-label={`View ${friend.name}'s profile`} className="flex-none rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 focus-visible:ring-offset-2">
