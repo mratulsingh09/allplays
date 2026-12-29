@@ -1,3 +1,4 @@
+import highlightDestinations from '../fixtures/athlete-highlight-destinations.json' with { type: 'json' };
 import { test, expect } from '@playwright/test';
 
 function buildUrl(baseURL, path) {
@@ -56,12 +57,6 @@ export async function requireAuth() {
 
 export function checkAuth(callback) {
     callback({ uid: 'parent-1', email: 'parent@example.com', displayName: 'Pat Parent' });
-}
-`;
-
-const ATHLETE_PROFILE_UTILS_STUB = `
-export function buildAthleteProfileShareUrl(origin, profileId) {
-    return origin + '/athlete-profile.html?profileId=' + encodeURIComponent(profileId);
 }
 `;
 
@@ -166,6 +161,7 @@ export async function saveAthleteProfile(userId, draft, options = {}) {
     state.events.push('save:' + options.profileId);
     state.savedProfiles = [saved];
     state.profiles = { ...(state.profiles || {}), [saved.id]: saved };
+    if (state.persistProfiles) sessionStorage.setItem('smoke-profiles', JSON.stringify(state.profiles));
     return clone(saved);
 }
 
@@ -188,6 +184,8 @@ async function mockBuilderModules(page, scenario = {}) {
             shared: [],
             ...value
         };
+        const saved = value.persistProfiles && sessionStorage.getItem('smoke-profiles');
+        if (saved) window.__athleteProfileSmoke.profiles = JSON.parse(saved);
     }, scenario);
 
     await page.route('https://www.googletagmanager.com/**', (route) => route.fulfill({
@@ -219,11 +217,6 @@ async function mockBuilderModules(page, scenario = {}) {
         status: 200,
         contentType: 'application/javascript',
         body: DB_STUB
-    }));
-    await page.route('**/js/athlete-profile-utils.js?v=*', (route) => route.fulfill({
-        status: 200,
-        contentType: 'application/javascript',
-        body: ATHLETE_PROFILE_UTILS_STUB
     }));
 }
 
@@ -324,4 +317,79 @@ test('standalone athlete profile builder cleans uploaded media when a later uplo
     ]);
     await expect(page.locator('#share-profile-btn')).toBeHidden();
     await expect(page).toHaveURL(/athlete-profile-builder\.html\?teamId=team-1&playerId=player-1&cb=\d+$/);
+});
+
+for (const width of [390, 1280]) {
+    test('athlete profile opens valid highlights and omits invalid media at width ' + width, async ({ page, baseURL }) => {
+        await page.setViewportSize({ width, height: 844 });
+        const destination = 'https://media.example.test/watch?id=123';
+        await page.context().route('https://media.example.test/**', (route) => route.fulfill({ body: 'Highlight' }));
+        await mockBuilderModules(page, {
+            profiles: {
+                legacy: {
+                    id: 'legacy', privacy: 'public', athlete: { name: 'Player' }, seasons: [],
+                    clips: [
+                        { url: destination, source: 'external', mediaType: 'link' },
+                        { url: 'https://media.example.test/play.mp4', source: 'upload', mediaType: 'video' },
+                        { url: 'javascript:alert(1)', mediaType: 'link' },
+                        { url: 'data:text/html,invalid', source: 'upload', mediaType: 'image' },
+                        { url: '//media.example.test/test', source: 'upload', mediaType: 'video' }
+                    ],
+                    gameClips: [{ url: 'data:text/html,invalid', mediaType: 'video' }]
+                }
+            }
+        });
+        await page.goto(buildUrl(baseURL, '/athlete-profile.html?profileId=legacy'));
+        const cards = page.locator('[data-athlete-clip-card]');
+        await expect(cards).toHaveCount(5);
+        await expect(cards.locator('a, img, video')).toHaveCount(2);
+        await expect(cards.locator('video')).toHaveAttribute('src', 'https://media.example.test/play.mp4');
+        await expect(page.locator('[data-athlete-game-clip-card]')).toContainText('Clip unavailable');
+        await expect(page.locator('[data-athlete-game-clip-card] :is(a,img,video)')).toHaveCount(0);
+        const popup = page.waitForEvent('popup');
+        await cards.locator('a').click();
+        await expect(await popup).toHaveURL(destination);
+
+        await page.goto(buildUrl(baseURL, '/athlete-profile-builder.html?profileId=legacy'));
+        await expect(page.locator('[data-clip-id]')).toHaveCount(5);
+        await expect(page.locator('[data-clip-id] :is(a,img,video)')).toHaveCount(2);
+    });
+}
+
+test('valid stored highlight destinations survive a legacy bio edit and reload', async ({ page, baseURL }) => {
+    const links = highlightDestinations.map(({ stored }) => stored);
+    const destinations = highlightDestinations.map(({ destination }) => destination);
+    await mockBuilderModules(page, {
+        persistProfiles: true,
+        profiles: {
+            'profile-public-1': {
+                id: 'profile-public-1', privacy: 'public', athlete: { name: 'Pat Star' },
+                seasons: [{ seasonKey: 'team-1::player-1' }],
+                clips: links.map((url, i) => ({ id: 'clip-' + i, url, source: 'external', mediaType: 'link' }))
+            }
+        }
+    });
+    const publicUrl = buildUrl(baseURL, '/athlete-profile.html?profileId=profile-public-1');
+    const anchors = page.locator('[data-athlete-clip-card] a');
+    async function expectDestinations() {
+        await expect(anchors).toHaveCount(destinations.length);
+        expect(await anchors.evaluateAll(nodes => nodes.map(node => node.href))).toEqual(destinations);
+    }
+    await page.goto(publicUrl);
+    await expectDestinations();
+
+    await page.goto(buildUrl(baseURL, '/athlete-profile-builder.html?profileId=profile-public-1'));
+    const previews = page.locator('[data-clip-id] a');
+    await expect(previews).toHaveCount(destinations.length);
+    expect(await previews.evaluateAll(nodes => nodes.map(node => node.href))).toEqual(destinations);
+    await page.locator('#athlete-hometown').fill('Kansas City');
+    await page.locator('#save-profile-btn').click();
+    await expect(page.locator('#save-status')).toHaveText('Athlete profile saved.');
+    const saved = await page.evaluate(() => window.__athleteProfileSmoke.saveCalls[0].draft.clips);
+    expect(saved.map(clip => clip.url)).toEqual(destinations);
+    await page.reload();
+    await expect(page.locator('#athlete-hometown')).toHaveValue('Kansas City');
+
+    await page.goto(publicUrl);
+    await expectDestinations();
 });

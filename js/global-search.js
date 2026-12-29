@@ -1,5 +1,5 @@
-import { escapeHtml } from './utils.js?v=443407';
-import { discoverPublicTeams } from './db.js?v=4433232';
+import { escapeHtml } from './utils.js?v=443410';
+import { discoverPublicTeams } from './db.js?v=4433235';
 import { canUserDiscoverPlayerInSearch, filterSearchableTeams } from './global-search-visibility.js?v=44336';
 import { isTeamActive } from './team-visibility.js?v=2';
 import {

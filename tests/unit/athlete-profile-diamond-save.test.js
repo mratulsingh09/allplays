@@ -1,3 +1,4 @@
+import highlightDestinations from '../fixtures/athlete-highlight-destinations.json';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const firebaseMocks = vi.hoisted(() => ({
@@ -247,6 +248,48 @@ describe('athlete profile Diamond season snapshots', () => {
             playingTimeComplete: false,
             statTotals: { ab: 5 }
         });
+    });
+
+    it('does not silently drop invalid uploads or overflow clips on save', async () => {
+        const upload = { source: 'upload', url: 'https://media.example.test/clip.mp4', storagePath: 'primary://saved' };
+        for (const clips of [Array(11).fill(upload), [{ ...upload, url: 'data:text/html,invalid' }]]) {
+            await expect(saveAthleteProfile('parent-1', {
+                clips, selectedSeasonKeys: ['team-1::player-1']
+            }, { profileId: 'existing' })).rejects.toThrow(/highlight clip/);
+        }
+        expect(firebaseMocks.setDoc).not.toHaveBeenCalled();
+    });
+
+    it('saves all valid legacy destinations and keeps exact-limit titles and notes', async () => {
+        games = [games[0]];
+        const title = 'a'.repeat(158) + '🏀';
+        const label = 'b'.repeat(160);
+        const clips = highlightDestinations.map(({ stored: url }) => ({ url, title, label }));
+        await saveAthleteProfile('parent-1', {
+            bio: { hometown: 'Kansas City' },
+            clips,
+            selectedSeasonKeys: ['team-1::player-1']
+        }, { profileId: 'profile-new', isNewProfile: true });
+        expect(firebaseMocks.setDoc.mock.calls[0][1].clips).toMatchObject(
+            highlightDestinations.map(({ destination: url }) => ({ url, title, label }))
+        );
+    });
+
+    it.each([
+        ['title', 'a'.repeat(159) + '🏀', 'title'],
+        ['label', 'b'.repeat(161), 'note']
+    ])('rejects an over-limit %s before writing and leaves the draft intact', async (field, value, name) => {
+        games = [games[0]];
+        const draft = {
+            bio: { hometown: 'Kansas City' },
+            clips: [{ url: 'https://media.example.test/clip', [field]: value }],
+            selectedSeasonKeys: ['team-1::player-1']
+        };
+        const original = structuredClone(draft);
+        await expect(saveAthleteProfile('parent-1', draft, { profileId: 'profile-new', isNewProfile: true }))
+            .rejects.toThrow(new RegExp('Highlight clip 1 ' + name + '.*160'));
+        expect(firebaseMocks.setDoc).not.toHaveBeenCalled();
+        expect(draft).toEqual(original);
     });
 
     it('does not persist a profile when repeated partial-empty Diamond reads cannot prove absence', async () => {

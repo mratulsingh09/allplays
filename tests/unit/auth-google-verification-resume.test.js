@@ -30,7 +30,7 @@ vi.mock('../../js/firebase.js?v=4433199', () => ({
     signInWithEmailLink: vi.fn(),
     updatePassword: vi.fn()
 }));
-vi.mock('../../js/db.js?v=4433232', () => ({
+vi.mock('../../js/db.js?v=4433235', () => ({
     ...mocks,
     getUserProfile: vi.fn(),
     getUserTeams: vi.fn(),

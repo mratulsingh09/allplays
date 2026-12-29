@@ -44,7 +44,7 @@ const authEmailMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../../js/firebase.js?v=4433199', () => firebaseMocks);
-vi.mock('../../js/db.js?v=4433232', () => dbMocks);
+vi.mock('../../js/db.js?v=4433235', () => dbMocks);
 vi.mock('../../js/auth-email.js?v=12', () => authEmailMocks);
 vi.mock('../../js/admin-invite.js?v=16', () => ({
     redeemAdminInviteAcceptance: vi.fn()
