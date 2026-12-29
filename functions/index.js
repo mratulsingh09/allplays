@@ -283,6 +283,9 @@ const {
   normalizePublicRegistrationSecurityMode,
   resolvePublicRegistrationGuardianEmail
 } = require('./public-registration-abuse-core.cjs');
+const {
+  readFeesVersion, readFeesVersionInTransaction, FeesPolicyReadError, classifyRegistrationPrice
+} = require('./fees-policy-core.cjs');
 const { createPublicCalendarFeedHandler } = require('./public-calendar-feed-handler.cjs');
 const {
   createBatchedDocumentReader,
@@ -2534,6 +2537,25 @@ function buildPublicRegistrationReplayResult(registrationRef, existingRegistrati
   };
 }
 
+function denyPublicRegistrationPricing() {
+  throwPublicRegistrationError('failed-precondition', 'Registration is temporarily unavailable.');
+}
+
+async function checkPublicRegistrationForm(snapshot, input, authorizePriced) {
+  const raw = snapshot.exists ? snapshot.data() : null;
+  if (!(raw?.published === true || raw?.status === 'published')) {
+    throwPublicRegistrationError('not-found', 'Registration form not found.');
+  }
+  const price = classifyRegistrationPrice(raw);
+  if (price === 'invalid') denyPublicRegistrationPricing();
+  if (price === 'priced') await authorizePriced();
+
+  const form = normalizePublicRegistrationForm(raw, input);
+  const feeSnapshot = calculatePublicRegistrationFeeSnapshot(form, { quantity: input.quantity, now: new Date() });
+  validatePublicRegistrationSubmission(form, input, feeSnapshot);
+  return { raw, form, feeSnapshot };
+}
+
 exports.submitPublicRegistration = functions.https.onCall(async (data, context = {}) => {
   assertPublicRegistrationAppCheck(context, 'submit');
   let input;
@@ -2565,48 +2587,50 @@ exports.submitPublicRegistration = functions.https.onCall(async (data, context =
     }
   }
 
-  const initialFormSnap = await formRef.get();
-  const initialForm = initialFormSnap.exists
-    ? normalizePublicRegistrationForm(initialFormSnap.data() || {}, input)
-    : null;
-  if (!initialForm?.published) {
-    throwPublicRegistrationError('not-found', 'Registration form not found.');
+  // Anchor the first priced read for this invocation, including discarded
+  // transaction attempts. A matching version still requires a fresh read.
+  let pricedVersion = null;
+  async function authorizePriced(transaction) {
+    let version;
+    try {
+      version = transaction
+        ? await readFeesVersionInTransaction(firestore, transaction)
+        : await readFeesVersion(firestore);
+    } catch (error) {
+      if (!(error instanceof FeesPolicyReadError)) throw error;
+      denyPublicRegistrationPricing();
+    }
+    if (version === null || (pricedVersion !== null && version !== pricedVersion)) denyPublicRegistrationPricing();
+    pricedVersion = version;
   }
-  const initialFeeSnapshot = calculatePublicRegistrationFeeSnapshot(initialForm, {
-    quantity: input.quantity,
-    now: new Date()
-  });
-  validatePublicRegistrationSubmission(initialForm, input, initialFeeSnapshot);
+
+  let initialForm;
+  try {
+    ({ form: initialForm } = await checkPublicRegistrationForm(await formRef.get(), input, authorizePriced));
+  } catch (error) {
+    // A matching submission may have committed after the initial keyed miss.
+    // Recover only a confirmed winner; otherwise preserve the original error.
+    const winner = input.submissionIdempotencyKey ? await registrationRef.get().catch(() => null) : null;
+    if (!winner?.exists) throw error;
+    return buildPublicRegistrationReplayResult(registrationRef, winner.data() || {}, submissionFingerprint);
+  }
 
   const canonicalGuardianEmail = resolvePublicRegistrationGuardianEmail(initialForm, input.guardian);
   await assertPublicRegistrationRateLimit(input, context, submissionFingerprint, canonicalGuardianEmail);
   await applyStagedPublicRegistrationRateLimits(input, context, 'submit', submissionFingerprint);
 
-  let result = null;
-
-  await firestore.runTransaction(async (transaction) => {
-    const formSnap = await transaction.get(formRef);
+  return firestore.runTransaction(async (transaction) => {
     const existingRegistrationSnap = input.submissionIdempotencyKey
       ? await transaction.get(registrationRef)
       : null;
 
     if (existingRegistrationSnap?.exists) {
-      const existingRegistration = existingRegistrationSnap.data() || {};
-      result = buildPublicRegistrationReplayResult(registrationRef, existingRegistration, submissionFingerprint);
-      return;
+      return buildPublicRegistrationReplayResult(registrationRef, existingRegistrationSnap.data() || {}, submissionFingerprint);
     }
 
-    if (!formSnap.exists) {
-      throwPublicRegistrationError('not-found', 'Registration form not found.');
-    }
-
-    const formData = formSnap.data() || {};
-    const latestForm = normalizePublicRegistrationForm(formData, input);
-    if (!latestForm.published) {
-      throwPublicRegistrationError('not-found', 'Registration form not found.');
-    }
-    const feeSnapshot = calculatePublicRegistrationFeeSnapshot(latestForm, { quantity: input.quantity, now: new Date() });
-    validatePublicRegistrationSubmission(latestForm, input, feeSnapshot);
+    const { raw: formData, form: latestForm, feeSnapshot } = await checkPublicRegistrationForm(
+      await transaction.get(formRef), input, () => authorizePriced(transaction)
+    );
 
     if (hasConfiguredPublicRegistrationOptions(latestForm) && !publicRegistrationRequiresOption(latestForm)) {
       throwPublicRegistrationError('failed-precondition', 'Registration is currently unavailable. No registration options are available.', {
@@ -2665,15 +2689,13 @@ exports.submitPublicRegistration = functions.https.onCall(async (data, context =
         updatedAt: admin.firestore.FieldValue.serverTimestamp()
       });
     }
-    result = {
+    return {
       success: true,
       status,
       registrationId: registrationRef.id,
       feeSnapshot: registrationRecord.feeSnapshot
     };
   });
-
-  return result;
 });
 
 function isServerDiscountRuleEligible(rule, { quantity = 1, now }) {

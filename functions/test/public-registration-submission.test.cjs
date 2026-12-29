@@ -54,6 +54,10 @@ function makeFirestore(seed = {}) {
     const state = new Map(Object.entries(clone(seed)));
     let nextAutoId = 1;
     let nextTransactionError = null;
+    let retryAdmission;
+    const readHook = new Map();
+    const reads = [];
+    let feesVersion = 1;
     let transactionQueue = Promise.resolve();
     const readBarriers = new Map();
     const fieldValue = {
@@ -105,11 +109,14 @@ function makeFirestore(seed = {}) {
                     if (barrier.arrivals === barrier.target) barrier.release();
                     await barrier.promise;
                 }
+                reads.push(path);
+                await readHook.get(path)?.();
                 const data = state.get(path);
                 return {
                     exists: data !== undefined,
                     id: String(path).split('/').pop(),
                     ref: this,
+                    updateTime: { seconds: 1000, nanoseconds: data?.enabled === true ? feesVersion : 0 },
                     data: () => clone(data)
                 };
             },
@@ -175,6 +182,14 @@ function makeFirestore(seed = {}) {
 
     return {
         _state: state,
+        reads,
+        onRead: (path, callback) => readHook.set(path, callback),
+        retryAdmissionAfter: (callback) => { retryAdmission = callback; },
+        setFees(enabled, version = feesVersion) {
+            feesVersion = version;
+            if (enabled === undefined) state.delete(feesPath);
+            else state.set(feesPath, { enabled });
+        },
         doc,
         collection,
         collectionGroup,
@@ -185,12 +200,27 @@ function makeFirestore(seed = {}) {
                     nextTransactionError = null;
                     throw error;
                 }
-                const transaction = {
-                    get: (ref) => ref.get(),
-                    set: (ref, value, options) => ref.set(value, options),
-                    update: (ref, value) => ref.update(value)
-                };
-                return handler(transaction);
+                for (;;) {
+                    const writes = [];
+                    let admission = false;
+                    const transaction = {
+                        get(ref) {
+                            admission ||= ref.path === formPath;
+                            return ref.get();
+                        },
+                        set: (...args) => writes.push(() => args[0].set(...args.slice(1))),
+                        update: (...args) => writes.push(() => args[0].update(args[1]))
+                    };
+                    const result = await handler(transaction);
+                    if (admission && retryAdmission) {
+                        const change = retryAdmission;
+                        retryAdmission = undefined;
+                        await change();
+                        continue;
+                    }
+                    for (const write of writes) await write();
+                    return result;
+                }
             };
             const result = transactionQueue.then(execute, execute);
             transactionQueue = result.then(() => undefined, () => undefined);
@@ -349,9 +379,13 @@ function loadSubmitPublicRegistrationWithFirestore(firestore) {
     };
 }
 
+const formPath = 'teams/team-1/registrationForms/form-1';
+const feesPath = 'platformConfig/fees';
+
 function buildSeedState(formOverrides = {}) {
     return {
-        'teams/team-1/registrationForms/form-1': {
+        [feesPath]: { enabled: true },
+        [formPath]: {
             published: true,
             programName: 'Summer Camp',
             feeAmountCents: 5000,
@@ -1872,4 +1906,155 @@ test('keeps capacity reserved when a later installment payment fails', async () 
     assert.equal(registration.paymentStatus, 'payment_failed');
     assert.equal(registration.registrationCapacityReleased, false);
     assert.equal(form.registrationOptionCounts.u10.enrolled, 1);
+});
+
+const unavailable = { code: 'failed-precondition', message: 'Registration is temporarily unavailable.' };
+const keyed = {
+    submissionIdempotencyKey: 'synthetic-submission-key',
+    checkoutAttemptToken: 'synthetic-checkout-token'
+};
+
+test('denies priced and malformed submissions before limiter or admission writes', async () => {
+    for (const [enabled, form, data, auth] of [
+        [undefined, {}, {}, undefined],
+        [false, { feeAmountCents: 0, options: [{ active: false, feeAmountCents: ' 0042 ' }] }, keyed,
+            { uid: 'fixture-admin', token: { admin: true } }],
+        [false, { discountRules: [{ type: 'quantity', minimumQuantity: 1, amountType: 'percent', amountValue: 100 }] },
+            { submissionIdempotencyKey: keyed.submissionIdempotencyKey }, { uid: 'fixture-parent' }],
+        [true, { feeAmountCents: 10, options: [{ feeAmountCents: false }] }, keyed, undefined]
+    ]) {
+        const { firestore, submitPublicRegistration } = loadSubmitPublicRegistration(buildSeedState(form));
+        firestore.setFees(enabled);
+        const original = firestore.snapshot(formPath);
+        await assert.rejects(submitPublicRegistration(buildSubmission({ ...data, feeAmountCents: 0 }), { ...context, auth }), unavailable);
+        assert.deepEqual(firestore.snapshot(formPath), original);
+        assert.deepEqual(firestore.registrationDocs(), []);
+        assert.deepEqual(firestore.rateLimitDocs(), []);
+    }
+});
+
+test('free forms keep validation, no-option placement and waitlisting without consulting fees', async () => {
+    for (const options of [[], [{ id: 'u10', title: 'U10', capacityLimit: 1, waitlistEnabled: true }]]) {
+        const { firestore, submitPublicRegistration } = loadSubmitPublicRegistration(buildSeedState({
+            published: undefined, status: 'published', feeAmountCents: undefined, registrationOptions: options,
+            registrationOptionCounts: { u10: { enrolled: 1, waitlisted: 0 } }
+        }));
+        firestore.onRead(feesPath, () => { throw new Error('unexpected fees read'); });
+        await assert.rejects(submitPublicRegistration(buildSubmission({ waiverAccepted: false }), context),
+            { code: 'invalid-argument' });
+        await assert.rejects(submitPublicRegistration(buildSubmission({ guardian: {} }), context),
+            { code: 'invalid-argument' });
+        const result = await submitPublicRegistration(buildSubmission({
+            selectedOptionId: options.length ? 'u10' : '', selectedPaymentPlanId: undefined
+        }), context);
+        assert.equal(result.status, options.length ? 'waitlisted' : 'pending');
+        assert.equal(result.feeSnapshot.finalAmountDueCents, 0);
+        assert.equal(firestore.snapshot(formPath).registrationOptionCounts.u10.waitlisted, options.length);
+        assert.equal(firestore.reads.includes(feesPath), false);
+    }
+});
+
+test('uses latest publication and raw prices after the preflight read', async () => {
+    for (const [from, to] of [[0, 120], [120, 0], [0, null], [120, 120]]) {
+        const { firestore, submitPublicRegistration } = loadSubmitPublicRegistration(buildSeedState({ feeAmountCents: from }));
+        let formReads = 0;
+        firestore.onRead(formPath, async () => {
+            if (++formReads !== 2) return;
+            await firestore.doc(formPath).update({ feeAmountCents: to, published: to !== null });
+            firestore.setFees(false);
+            if (from === to) firestore.onRead(feesPath, () => { throw new Error('read failed'); });
+        });
+        const request = submitPublicRegistration(buildSubmission(keyed), context);
+        if (to === 0) {
+            assert.equal((await request).feeSnapshot.finalAmountDueCents, 0);
+            assert.equal(firestore.reads.filter(path => path === feesPath).length, 1);
+        } else {
+            await assert.rejects(request, to === null ? { code: 'not-found' } : unavailable);
+            assert.deepEqual(firestore.registrationDocs(), []);
+            assert.equal(firestore.snapshot(formPath).registrationOptionCounts.u10.enrolled, 0);
+        }
+    }
+});
+
+test('discarded transaction attempts cannot grant admission under a new fees version', async () => {
+    for (const [initial, enabled, version] of [[100, false, 1], [100, true, 2], [0, true, 2], [100, true, 1]]) {
+        const { firestore, submitPublicRegistration } = loadSubmitPublicRegistration(buildSeedState({ feeAmountCents: initial }));
+        let formReads = 0;
+        firestore.onRead(formPath, async () => {
+            if (++formReads === 2 && initial === 0) await firestore.doc(formPath).update({ feeAmountCents: 100 });
+        });
+        firestore.retryAdmissionAfter(() => {
+            assert.deepEqual(firestore.registrationDocs(), []);
+            assert.equal(firestore.snapshot(formPath).registrationOptionCounts.u10.enrolled, 0);
+            firestore.setFees(false);
+            firestore.setFees(enabled, version);
+        });
+        const request = submitPublicRegistration(buildSubmission(keyed), context);
+        const allowed = enabled && version === 1;
+        if (allowed) assert.equal((await request).feeSnapshot.finalAmountDueCents, 100);
+        else await assert.rejects(request, unavailable);
+        assert.equal(firestore.registrationDocs().length, allowed ? 2 : 0);
+        assert.equal(firestore.snapshot(formPath).registrationOptionCounts.u10.enrolled, allowed ? 1 : 0);
+    }
+});
+
+test('a concurrent winner survives policy, publication and read failures without further writes', async () => {
+    for (const scenario of ['disabled', 'unpublished', 'failed-form-read', 'conflict', 'transaction']) {
+        const { firestore, submitPublicRegistration } = loadSubmitPublicRegistration(buildSeedState());
+        // In the transaction-order case pause the first invocation's final limiter
+        // transaction before it joins the admission queue, not an active callback.
+        let winner;
+        let persisted;
+        const originalRun = firestore.runTransaction;
+        let transactions = 0;
+        const win = async () => {
+            winner = await submitPublicRegistration(buildSubmission(keyed), context);
+            persisted = firestore.registrationDocs();
+            firestore.setFees(false);
+            if (scenario === 'unpublished') await firestore.doc(formPath).update({ published: false });
+            if (['failed-form-read', 'transaction'].includes(scenario)) {
+                firestore.onRead(formPath, () => { throw new Error('late form read failure'); });
+                if (scenario === 'failed-form-read') throw new Error('preflight form read failure');
+            }
+        };
+        if (scenario === 'transaction') {
+            firestore.runTransaction = async (handler) => {
+                const result = await originalRun(handler);
+                if (++transactions === 1) await win();
+                return result;
+            };
+        } else {
+            firestore.onRead(formPath, async () => {
+                firestore.onRead(formPath, undefined);
+                await win();
+            });
+        }
+        const request = submitPublicRegistration(buildSubmission({
+            ...keyed, quantity: scenario === 'conflict' ? 2 : 1
+        }), context);
+        if (scenario === 'conflict') {
+            await assert.rejects(request, { code: 'already-exists', details: { reason: 'idempotency-conflict' } });
+        } else {
+            assert.deepEqual(await request, { ...winner, idempotentReplay: true });
+        }
+        assert.deepEqual(await submitPublicRegistration(buildSubmission(keyed), context),
+            { ...winner, idempotentReplay: true });
+        assert.deepEqual(firestore.registrationDocs(), persisted);
+        assert.equal(persisted.length, 2);
+        assert.equal(firestore.snapshot(formPath).registrationOptionCounts.u10.enrolled, 1);
+    }
+});
+
+test('a failed replay recovery preserves the original preflight error', async () => {
+    const { firestore, submitPublicRegistration } = loadSubmitPublicRegistration(buildSeedState());
+    const failure = new Error('form lookup failed');
+    firestore.onRead(formPath, () => {
+        firestore.onRead(firestore.reads.find(path => path.startsWith(formPath + '/registrations/')), () => {
+            throw new Error('recovery lookup failed');
+        });
+        throw failure;
+    });
+    await assert.rejects(submitPublicRegistration(buildSubmission(keyed), context), error => error === failure);
+    assert.deepEqual(firestore.registrationDocs(), []);
+    assert.deepEqual(firestore.rateLimitDocs(), []);
 });

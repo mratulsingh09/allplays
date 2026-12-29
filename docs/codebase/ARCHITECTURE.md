@@ -41,6 +41,8 @@ browser/native route
 6. The app reports redacted logs/telemetry and renders loading, error, empty, or
    success states.
 
+Public registration classifies raw published prices before normalization and requires a fresh, version-matched fees switch read for priced admission at preflight and in the Firestore transaction. Free forms skip the switch; matching keyed replays return only the stored admission result.
+
 React auth bootstrap is bounded. Parent Tools uses a separate, in-memory link
 check status to distinguish late enrichment from confirmed absence; the timeout
 offers recovery without unlocking a panel or blocking the signed-in shell.
