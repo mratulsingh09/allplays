@@ -1,16 +1,10 @@
-import { readFileSync } from 'node:fs';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { assertFails, assertSucceeds, initializeTestEnvironment } from '@firebase/rules-unit-testing';
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { assertFails, assertSucceeds } from '@firebase/rules-unit-testing';
 import { deleteField, doc, getDoc, setDoc, Timestamp, updateDoc } from 'firebase/firestore';
-import { compactFirestoreRules } from '../../scripts/compact-firestore-rules.mjs';
-import { buildCertificateDefaultsCompatibilityRules } from '../../scripts/build-certificate-defaults-compat-rules.mjs';
 import { buildYouTubeReplayVideo } from '../../js/game-replay-video.js';
 import { resolveReplayVideoOptions } from '../../js/live-game-video.js';
 
-const source = readFileSync(new URL('../../firestore.rules', import.meta.url), 'utf8');
-const rules = compactFirestoreRules(buildCertificateDefaultsCompatibilityRules(source));
-
-describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('owner recording lifecycle with deployed-compatible Rules', () => {
+export function recordingOwnerCases(getEnvironment) {
     let env;
     let ownerDb;
     const gamePath = 'teams/recording-team/games/past-game';
@@ -21,7 +15,7 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('owner recording lifecycle
         videoUrl: 'https://youtu.be/PK1HyC37doc'
     };
     beforeAll(async () => {
-        env = await initializeTestEnvironment({ projectId: 'allplays-recording-owner', firestore: { rules } });
+        env = getEnvironment();
         ownerDb = env.authenticatedContext('owner', { email: 'owner@example.com', email_verified: true }).firestore();
     });
     beforeEach(async () => {
@@ -35,7 +29,6 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('owner recording lifecycle
             await setDoc(doc(db, `${gamePath}/stats/player-1`), { goals: 2, minutes: 20 });
         });
     });
-    afterAll(async () => env?.cleanup());
 
     it('links, reloads, replaces and removes without changing game data or resurrecting a fallback', async () => {
         const ref = doc(ownerDb, gamePath);
@@ -78,4 +71,4 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('owner recording lifecycle
         await assertFails(updateDoc(doc(ownerDb, gamePath), { replayVideo: { ...replayVideo, linkedBy: 'owner' } }));
         expect((await getDoc(doc(ownerDb, gamePath))).data().status).toBe('scheduled');
     });
-});
+}

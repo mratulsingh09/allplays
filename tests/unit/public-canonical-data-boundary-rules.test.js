@@ -1,4 +1,8 @@
 import { readFileSync } from 'node:fs';
+import {
+    classicBroadcast, ids, resetClassicGame, stored, watchClassicGame, watchTargets, withClassicEmulator, withClassicProducer
+} from './helpers/classic-volleyball-emulator.js';
+import { getApps } from '../../js/vendor/firebase-app.js';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
     assertFails,
@@ -161,6 +165,218 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('public canonical Firestor
             email_verified: emailVerified
         }).firestore();
     }
+
+    describe('Classic volleyball emulator producer', () => {
+        const uid = 'classic-owner', teamId = 'classic-private';
+        const claims = { email: fixtureEmail(uid), email_verified: false };
+        const owner = { uid, claims };
+        const outsider = { uid: 'unrelated-1', claims: { email: fixtureEmail('unrelated-1'), email_verified: false } };
+        const teamPath = `teams/${teamId}`, userPath = `users/${uid}`;
+        const configPath = `${teamPath}/statTrackerConfigs/volleyball`;
+        const game = { type: 'game', visibility: 'private', status: 'scheduled', liveStatus: 'live',
+            sport: 'volleyball', statTrackerConfigId: 'volleyball', opponent: 'Synthetic Away',
+            date: Timestamp.now(), homeScore: 1, awayScore: 0, servingTeam: 'home', period: 'Set 1', liveHasData: true };
+        const marker = { type: 'reset', eventId: 'classic-reset', createdBy: uid, description: 'Game reset' };
+        const gamePathFor = id => `${teamPath}/games/${id}`;
+        const samplePair = async (pair, predicate, pageIds) => {
+            const [first, second] = await Promise.all(pair.map(watch => watch.sample(predicate)));
+            for (const key of Object.keys(first)) expect(stored(first[key]), key).toEqual(stored(second[key]));
+            expect(ids(first.page)).toEqual(pageIds);
+            expect(ids(first.membership)).toEqual([...pageIds].sort());
+            return first;
+        };
+
+        async function seed(gameId) {
+            const gamePath = gamePathFor(gameId);
+            await testEnv.withSecurityRulesDisabled(async context => {
+                const db = context.firestore();
+                const batch = writeBatch(db);
+                batch.set(doc(db, teamPath), { ownerId: uid, active: true, isPublic: false, sport: 'volleyball' });
+                batch.set(doc(db, userPath), { isAdmin: false });
+                batch.set(doc(db, configPath), { baseType: 'Volleyball', columns: [] });
+                batch.set(doc(db, gamePath), game);
+                for (const id of ['seed-a', 'seed-b']) {
+                    batch.set(doc(db, gamePath, 'liveEvents', id), {
+                        type: 'volleyball', createdBy: uid, createdAt: new Timestamp(1000, 123456000)
+                    });
+                }
+                await batch.commit();
+            });
+            const db = authedDb(uid, claims.email, false);
+            return { db, gamePath, ref: doc(db, gamePath), paths: { userPath, teamPath, configPath, gamePath } };
+        }
+
+        it.each([
+            ['Away point', 'rally', false], ['Undo last', 'undo', false], ['denied Undo last', 'undo-denied', true]
+        ])('confirms Classic %s across reset with independent clients', async (_, gameId, denied) => {
+            const { db, paths, ref } = await seed(gameId);
+            const trace = [];
+            const publish = classicBroadcast(db, trace);
+            const undo = gameId.startsWith('undo');
+            const score = { homeScore: 1, awayScore: undo ? 0 : 1, servingTeam: undo ? 'home' : 'away' };
+            const exactPatch = { ...score, scoreOrientation: 'team-opponent' };
+            const both = (snap, id) => [snap.page, snap.membership].every(query => ids(query).includes(id));
+            await withClassicEmulator(testEnv, {}, scope =>
+                scope.withClient({ ...owner, name: 'classic-observer' }, observer =>
+                    scope.withClient(owner, client =>
+                        withClassicProducer({ db, teamId, gameId, uid, game }, async producer => {
+                            const pair = [watchClassicGame(client, paths), watchClassicGame(observer, paths)];
+                            const priorIds = ['seed-b', 'seed-a'];
+                            const initial = await samplePair(pair, undefined, priorIds);
+                            for (const key of ['user', 'team', 'config', 'game']) expect(initial[key].exists()).toBe(true);
+                            expect(initial.page.docs[0].data().createdAt.nanoseconds).toBe(123456000);
+                            expect((await getDocFromServer(ref)).data()).toEqual(game);
+
+                            if (undo) {
+                                const rally = await producer.prepare('rally');
+                                expect(await rally.flushScore()).toEqual({
+                                    homeScore: 1, awayScore: 1, servingTeam: 'away', scoreOrientation: 'team-opponent'
+                                });
+                                const result = await rally.release(publish);
+                                expect(trace.splice(0).map(op => op.kind)).toEqual(['add']);
+                                priorIds.unshift(result.id);
+                                await samplePair(pair, snap => both(snap, result.id), priorIds);
+                            }
+                            const held = await producer.prepare(undo ? 'undo' : 'rally');
+                            expect(await held.flushScore()).toEqual(exactPatch);
+                            await samplePair(pair, snap => snap.game.data().servingTeam === score.servingTeam
+                                && snap.game.data().awayScore === score.awayScore, priorIds);
+                            expect((await getDocFromServer(ref)).data()).toMatchObject(exactPatch);
+                            expect(trace).toEqual([]);
+
+                            await resetClassicGame(ref, game, payload => publish(teamId, gameId, payload), marker);
+                            priorIds.unshift(marker.eventId);
+                            const reset = await samplePair(pair, snap =>
+                                snap.game.data().liveHasData === false && both(snap, marker.eventId), priorIds);
+                            expect(reset.game.data()).toMatchObject({
+                                homeScore: 0, awayScore: 0, servingTeam: 'home', period: 'Set 1',
+                                liveResetEventId: marker.eventId, liveResetAt: expect.any(client.sdk.Timestamp)
+                            });
+                            expect(trace.splice(0).map(op => op.kind)).toEqual(['set']);
+                            await updateDoc(ref, { ...exactPatch, liveHasData: true, liveStatus: 'live', period: 'Set 1' });
+                            const before = await samplePair(pair, snap => snap.game.data().liveHasData === true, priorIds);
+                            expect(before.game.data()).toMatchObject({ ...score, period: 'Set 1' });
+                            const rootBefore = (await getDocFromServer(ref)).data();
+
+                            if (denied) {
+                                const reject = classicBroadcast(authedDb(outsider.uid, outsider.claims.email, false), trace);
+                                const error = await assertFails(held.release(reject));
+                                expect(error.code).toBe('permission-denied');
+                                expect(error).toBe(trace[0]?.error);
+                                expect(trace.map(op => op.kind)).toEqual(['add']);
+                                const after = await samplePair(pair, undefined, priorIds);
+                                expect(stored(after.page)).toEqual(stored(before.page));
+                            } else {
+                                const row = await held.release(publish);
+                                expect(trace.map(op => op.kind)).toEqual(['add']);
+                                expect(row).toBe(trace[0].result);
+                                expect(row.parent.path).toBe(`${paths.gamePath}/liveEvents`);
+                                const after = await samplePair(pair, snap => both(snap, row.id), [row.id, ...priorIds]);
+                                expect(stored(after.page).slice(1)).toEqual(stored(before.page));
+                                expect(stored(after.game)).toEqual(stored(before.game));
+                                const event = after.page.docs[0].data();
+                                expect(event).toMatchObject({ ...score, period: 'Set 1', createdBy: uid, gameClockMs: 1000,
+                                    ...(undo ? { type: 'undo', sport: 'volleyball' }
+                                        : { type: 'volleyball', outcome: 'away_point', pointWinner: 'away', sideOut: true })
+                                });
+                                for (const tag of ['eventId', 'liveStatsEpoch', 'liveStatsVersion']) expect(event).not.toHaveProperty(tag);
+                                expect(event.createdAt.valueOf() > before.game.data().liveResetAt.valueOf()).toBe(true);
+                            }
+                            expect((await getDocFromServer(ref)).data()).toEqual(rootBefore);
+                        }))));
+        }, 30_000);
+
+        it('recovers only matching explicit IDs; preserves immutable rows and original denials', async () => {
+            const gameId = 'explicit-marker';
+            const { db, gamePath } = await seed(gameId);
+            const events = collection(db, gamePath, 'liveEvents');
+            const snapshot = () => getDocsFromServer(query(events, limit(20)));
+            const trace = [], publish = classicBroadcast(db, trace);
+            const ref = await publish(teamId, gameId, marker);
+            expect(ref.path).toBe(doc(events, marker.eventId).path);
+            expect(trace.splice(0).map(op => op.kind)).toEqual(['set']);
+            // An authenticated owner can create a row whose stored eventId differs from its path.
+            await setDoc(doc(events, 'conflict'), { ...marker, eventId: 'different', createdAt: serverTimestamp() });
+            const before = await snapshot();
+            expect(ids(before)).toEqual(['classic-reset', 'conflict', 'seed-a', 'seed-b']);
+            const retry = await publish(teamId, gameId, { ...marker, description: 'Changed marker' });
+            expect(retry.path).toBe(ref.path);
+            expect(trace.map(op => [op.kind, op.path])).toEqual(['set', 'get'].map(kind => [kind, ref.path]));
+            const [deniedSet, matching] = trace.splice(0);
+            expect(deniedSet.error.code).toBe('permission-denied');
+            expect(matching.result.data().eventId).toBe(marker.eventId);
+
+            for (const denied of [false, true]) {
+                const writer = denied ? authedDb(outsider.uid, outsider.claims.email, false) : db;
+                const eventId = denied ? marker.eventId : 'conflict';
+                const error = await assertFails(classicBroadcast(writer, trace)(teamId, gameId, { ...marker, eventId }));
+                expect(trace.map(op => [op.kind, op.path])).toEqual(['set', 'get'].map(kind => [kind, doc(events, eventId).path]));
+                const [set, get] = trace.splice(0);
+                expect(error).toBe(set.error);
+                expect(error.code).toBe('permission-denied');
+                if (denied) expect(get.error.code).toBe('permission-denied');
+                else expect(get.result.data().eventId).toBe('different');
+                expect(stored(await snapshot())).toEqual(stored(before));
+            }
+        }, 30_000);
+
+        it.each([true, false])('isolates lifecycle and preserves prior XMLHttpRequest (present: %s)', async present => {
+            const { paths, ref } = await seed('lifecycle');
+            const key = 'XMLHttpRequest', original = Object.getOwnPropertyDescriptor(globalThis, key);
+            if (present) Object.defineProperty(globalThis, key, { configurable: true, value: class PriorXHR {} });
+            else delete globalThis[key];
+            const prior = Object.getOwnPropertyDescriptor(globalThis, key);
+            const baseline = getApps();
+            try {
+                for (const options of [{ endpoint: '' }, { endpoint: 'example.invalid:8080' }, { projectId: 'demo-allplays' }]) {
+                    await expect(withClassicEmulator(testEnv, options, () => expect.unreachable())).rejects.toThrow('loopback');
+                    expect(getApps()).toEqual(baseline);
+                    expect(Object.getOwnPropertyDescriptor(globalThis, key)).toEqual(prior);
+                }
+                await withClassicEmulator(testEnv, {}, scope => scope.withClient({ ...owner, name: 'classic-unrelated' }, async observer => {
+                    const independent = watchClassicGame(observer, paths);
+                    await independent.sample();
+                    const failure = new Error('callback rejected');
+                    const retired = [];
+                    let revision = 0;
+                    await expect(scope.withClient({ uid: '' }, () => expect.unreachable())).rejects.toThrow('mockUserToken');
+                    expect(scope.activeClients()).toBe(1);
+                    for (const exit of ['success', 'early', 'callback', 'denied', 'reopen']) {
+                        let client;
+                        const attempt = scope.withClient(exit === 'denied' ? outsider : owner, async current => {
+                            client = current;
+                            if (exit === 'early') throw failure;
+                            await expect(scope.withClient(owner, () => expect.unreachable())).rejects.toThrow('already exists');
+                            const watch = exit === 'denied'
+                                ? watchTargets(client, { game: client.sdk.doc(client.db, paths.gamePath) })
+                                : watchClassicGame(client, paths);
+                            retired.push(watch);
+                            await watch.sample();
+                            expect(client.activeWatches()).toBe(6);
+                            if (exit === 'callback') throw failure;
+                        });
+                        if (exit === 'denied') await expect(attempt).rejects.toMatchObject({ code: 'permission-denied' });
+                        else if (exit === 'early' || exit === 'callback') await expect(attempt).rejects.toBe(failure);
+                        else await attempt;
+                        expect(client.activeWatches()).toBe(0);
+                        await expect((async () => client.sdk.getDocFromServer(client.sdk.doc(client.db, paths.gamePath)))())
+                            .rejects.toMatchObject({ code: 'failed-precondition' });
+                        expect(scope.activeClients()).toBe(1);
+                        expect(scope.appNames()).toEqual([...baseline.map(app => app.name), 'classic-unrelated'].sort());
+                        const deliveries = retired.map(watch => watch.deliveries());
+                        await updateDoc(ref, { homeScore: ++revision });
+                        await independent.sample(snap => snap.game.data().homeScore === revision);
+                        expect(retired.map(watch => watch.deliveries())).toEqual(deliveries);
+                    }
+                }));
+                expect(getApps()).toEqual(baseline);
+                expect(Object.getOwnPropertyDescriptor(globalThis, key)).toEqual(prior);
+            } finally {
+                if (original) Object.defineProperty(globalThis, key, original);
+                else delete globalThis[key];
+            }
+        }, 30_000);
+    });
 
     describe('private legacy basketball scoring', () => {
         const teamA = 'basketball-a';
