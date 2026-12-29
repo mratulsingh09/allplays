@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { Capacitor } from '@capacitor/core';
 import * as runtime from './nativeRuntime';
 import { initializeApp, deleteApp } from 'firebase/app';
 import { Timestamp, GeoPoint, Bytes, doc, getFirestore } from 'firebase/firestore';
@@ -11,7 +12,9 @@ const { auth, read, save, check, token } = vi.hoisted(() => ({
 }));
 const { raw, ref } = vi.hoisted(() => ({ raw: vi.fn(), ref: vi.fn() }));
 vi.mock('./firebaseAuthRuntime', () => ({ auth, onAuthStateChanged: vi.fn() }));
-vi.mock('./adapters/legacyFirebaseAppCheck', () => ({ getPrimaryAppCheckHeaders: check }));
+vi.mock('./adapters/legacyFirebaseAppCheck', async load => ({ ...await load<object>(), getPrimaryAppCheckHeaders: check }));
+const plugin = vi.hoisted(() => ({ addListener: vi.fn(), getCurrentUser: vi.fn(), getIdToken: vi.fn() }));
+vi.mock('@capacitor-firebase/authentication', () => ({ FirebaseAuthentication: plugin }));
 vi.mock('./adapters/legacyScheduleDb', async () => ({
   db: {}, Timestamp: (await import('firebase/firestore')).Timestamp, doc: ref, collection: ref, collectionGroup: ref,
   where: (...args: unknown[]) => args, query: (...args: unknown[]) => args, getDoc: raw, getDocs: raw,
@@ -331,7 +334,7 @@ it('refuses invalid admission, copy and reference failures without starting', as
     await expect(inventory(s, caller(), 'sdk', { teamId, childIds: childIds as string[] })).rejects.toThrow(unavailable);
   for (const bad of [{ ...scope, teamId: 'a/b' }, { ...scope, get teamId(): string { throw Error('private'); } }])
     await expect(inventory(s, caller(), 'sdk', bad)).rejects.toThrow(unavailable);
-  for (const route of ['auto', 'rest']) await expect(inventory(s, caller(), route as 'sdk', scope)).rejects.toThrow(unavailable);
+  for (const route of ['other', 'REST', null, {}]) await expect(inventory(s, caller(), route as 'sdk', scope)).rejects.toThrow(unavailable);
 
   ref.mockImplementationOnce(() => { throw Error('unavailable'); });
   await expect(attempt()).rejects.toThrow(unavailable);
@@ -477,6 +480,12 @@ it.each([true, false])('preserves ordinary SDK and native traffic alongside late
   const s = capture(), ctl = new AbortController(), held = deferred<unknown>(), release = deferred<void>();
   raw.mockReturnValueOnce(held.promise);
   const old = inventory(s, caller(30000, ctl), 'sdk', scope);
+  const entered = deferred<void>(), pending = deferred<Response>();
+  request.mockImplementationOnce(() => { entered.resolve(); return pending.promise; });
+  const oldRest = remote(caller(30000, ctl));
+  await entered.promise;
+  expect(request.mock.calls[0][0]).toBe(teamUrl);
+  request.mockClear();
   const status = { ...input, status: 'completed' };
   read.mockImplementation(async p => { await release.promise; return p === path ? snapshot(id, status) : snapshot(uid, {}); });
   save.mockReturnValue(release.promise);
@@ -487,10 +496,13 @@ it.each([true, false])('preserves ordinary SDK and native traffic alongside late
   const ordinary = [sdk, rest].map(api => Promise.all([api.profile(s), api.read(s, target), api.write(s, target, input)]));
   ctl.abort();
   await expect(old).rejects.toThrow(unavailable);
+  await expect(oldRest).rejects.toThrow(unavailable);
+  if (reject) pending.reject(Error('late'));
   provide();
   if (reject) held.reject(Error('late'));
   await attempt();
   if (!reject) held.resolve(source()[0]);
+  if (!reject) pending.resolve(response(teamUrl, required[0]));
   release.resolve();
   for (const result of ordinary) expect(await result).toEqual([{}, { ...status, id }, undefined]);
   expect(read.mock.calls.flat()).toEqual(['users/' + uid, path]);
@@ -498,4 +510,252 @@ it.each([true, false])('preserves ordinary SDK and native traffic alongside late
   expect(request.mock.calls.map(([u, i]) => [u.split('?')[0], i.method])).toEqual([
     ['https://firestore.googleapis.com/v1/' + base + 'users/u%3F%25', 'GET'], [url, 'GET'], [url, 'PATCH']]);
   expect(dispatched()).toEqual(starts);
+  await rest.write(s, target, input);
+  for (const [, init] of request.mock.calls.slice(2)) expect(JSON.parse(init.body).fields).toMatchObject({
+    parentUserId: str(uid), childId: str(target.childId), status: str('completed')
+  });
+});
+
+const api = 'https://firestore.googleapis.com/v1/' + base, readTime = '1969-12-31T23:59:59.123456789Z';
+const stamp = { timestampValue: readTime }, both = { date: stamp, homeTeamId: str(teamId), awayTeamId: str(teamId) };
+const wire = (path: string, fields: object = {}) => ({ name: base + path, fields });
+const required = [wire(root), ...children.map(id => wire(root + '/players/' + id))], empty = [{ readTime }];
+const clean = [...required, {}, {}, empty, empty], cursor = { nextPageToken: ' +%=' };
+const response = (url: string, body: unknown, status = 200) => Object.defineProperty(reply(body, status), 'url', { value: url });
+function serve(bodies: unknown[] = clean) {
+  request.mockReset().mockImplementation(async url => {
+    const body = bodies[request.mock.calls.length - 1];
+    if (body instanceof Error) throw body;
+    return body instanceof Response ? body : response(url, body);
+  });
+}
+const remote = (c = caller()) => inventory(capture(), c, 'rest', scope);
+
+it.each([true, false])('preserves ordered evidence across routes and raw pages (reverse: %s)', async reverse => {
+  const order = <T,>(...items: T[]) => reverse ? items.reverse() : items;
+  const other = 'tournaments/t/sharedGames/s', paths = order(shared, other);
+  const games = order('z', 'a').map(id => root + '/games/' + id);
+  const sessions = order('s', 'p').map(id => root + '/practiceSessions/' + id);
+  const data = [{ date, eventId: ' other ' }, { date, eventId: null, homePacketGenerated: false, id: sessions[1].slice(-1) }];
+  const group = (paths: string[]) => list(...paths.map(path => physical(path, dual)));
+  provide([...source().slice(0, 3), list(...games.map(path => physical(path, { date }))),
+    list(...sessions.map((path, i) => physical(path, data[i]))), group(paths), group([...paths].reverse())]);
+  const frame = (path: string) => ({ document: wire(path, both), readTime, skippedResults: 0 });
+  serve([...required, { documents: games.map(path => wire(path, { date: stamp })) },
+    { documents: [wire(sessions[0], { date: stamp, eventId: str(' other ') })], ...cursor },
+    { documents: [wire(sessions[1], { date: stamp, id: str(data[1].id!), eventId: { nullValue: null }, homePacketGenerated: { booleanValue: false } })] },
+    [frame(paths[0]), { readTime }, frame(paths[1]), { done: true }], paths.map(frame).reverse()]);
+  const c = caller(), params = { teamId, childIds: [...children] };
+  c.check.mockImplementationOnce(() => { params.teamId = 'changed'; params.childIds.reverse(); });
+  expect(await inventory(capture(), c, 'rest', params)).toStrictEqual(await attempt());
+  const page = teamUrl + '/practiceSessions?pageSize=100';
+  expect(request.mock.calls.map(([url]) => url)).toEqual([teamUrl, teamUrl + '/players/z%3F', teamUrl + '/players/a%25',
+    teamUrl + '/games?pageSize=100', page, page + '&pageToken=+%2B%25%3D', queryUrl, queryUrl]);
+  expect(raw).toHaveBeenCalledTimes(7);
+});
+
+it('decodes nested wire kinds, including nanos at both timestamp limits', async () => {
+  const special = [{ bytesValue: 'AA==' }, { referenceValue: base + root }, { geoPointValue: { latitude: -90, longitude: 180 } }];
+  const values = [stamp, { timestampValue: readTime.replace('89Z', '88Z') }, { timestampValue: '0001-01-01T00:00:00Z' },
+    { timestampValue: '9999-12-31T23:59:59.999999999Z' }, { timestampValue: '1970-01-01T00:00:00.1Z' },
+    { integerValue: '-1' }, { doubleValue: 1.5 }, { arrayValue: {} }, { mapValue: {} }, { nullValue: 'NULL_VALUE' }, ...special];
+  serve([{ ...wire(root, { nested: { mapValue: { fields: { field: { arrayValue: { values } } } } } }), createTime: readTime }, ...clean.slice(1)]);
+  expect((await remote()).team.data.nested).toStrictEqual({ field: [date, new Timestamp(-1, 123456788), new Timestamp(-62135596800, 0),
+    new Timestamp(253402300799, 999999999), new Timestamp(0, 100000000), -1, 1.5, [], {}, null, ...special] });
+});
+
+async function denied(...bodies: unknown[]) {
+  serve(bodies);
+  await expect(remote()).rejects.toThrow(unavailable);
+  expect(request).toHaveBeenCalledTimes(bodies.length);
+}
+it('requires complete documents and acknowledgements even after earlier valid sources', async () => {
+  for (const i of clean.keys()) for (const bad of [null, Error('offline')]) await denied(...clean.slice(0, i), bad);
+  for (const bad of [{}, { name: base + root }, wire(root + '2'), wire(root, { teamId: str('x') }), { ...required[0], error: {} },
+    { ...required[0], createTime: null }, { ...required[0], updateTime: 'bad' }]) await denied(bad);
+  const row = { document: wire(shared, both) }, end = { done: true }, prefix = clean.slice(0, 6);
+  for (const bad of [[], [end], [{ readTime }, { readTime }], [row, row], [end, row], [{}, row], [{ document: null, readTime }],
+    ...[{ readTime: null }, { done: false }, { skippedResults: 1 }, { skippedResults: '0' }, { error: {} }].map(m => [{ ...row, ...m }])])
+    await denied(...prefix, bad);
+  for (const path of ['teams/x/games/s', 'a/sharedGames/s']) await denied(...prefix, [{ document: wire(path, both) }]);
+  for (const data of [{ awayTeamId: str(teamId) }, { ...both, awayTeamId: str('x') }, { ...both, date: { nullValue: null } },
+    ...[str(''), str('other'), { nullValue: null }].map(id => ({ ...both, id })),
+    ...[str(' '), { booleanValue: false }].map(eventId => ({ ...both, eventId }))])
+    await denied(...prefix, [{ document: wire(shared, data) }]);
+  for (const nested of [{}, { unknown: 1 }, { ...stamp, ...str('') }, { timestampValue: '2026-02-29T00:00:00Z' },
+    { integerValue: '1e2' }, { integerValue: '9007199254740992' }, { doubleValue: 'NaN' }, { doubleValue: 2 ** 53 },
+    { mapValue: { values: [] } }, { arrayValue: { fields: {} } }, { bytesValue: '???' }, { referenceValue: base + 'teams' },
+    { geoPointValue: { latitude: 91, longitude: 0 } }, { nullValue: 0 }, { booleanValue: 'false' }])
+    await denied(...prefix, [{ document: wire(shared, { ...both, nested }) }]);
+  await denied(...required, {}, cursor, { documents: [wire(root + '/practiceSessions/s', { eventId: { nullValue: null } })] });
+  const page = { documents: [wire(root + '/games/g', { date: stamp })] };
+  for (const bad of [cursor, page, { nextPageToken: null }, { nextPageToken: ' ' }, { nextPageToken: 3 }, { documents: null },
+    { documents: {} }, { error: {} }, { documents: [wire(root + '/games/g/nested/d', { date: stamp })] }, Error('offline')])
+    await denied(...required, { ...cursor, ...page }, bad);
+  serve([...required, cursor, {}, {}, empty, [{ readTime }, end]]);
+  expect(await remote()).toMatchObject({ games: [], sessions: [], home: [], away: [] });
+  expect(request).toHaveBeenCalledTimes(8);
+});
+
+it('distinguishes finished pages and sources at each bound from incomplete or overflowing evidence', async () => {
+  const pages = Array.from({ length: 20 }, (_, n) => ({ nextPageToken: String(n) }));
+  await denied(...required, ...pages);
+  serve([...required, ...pages.slice(0, -1), {}, {}, empty, empty]);
+  expect((await remote()).games).toEqual([]);
+  expect(request).toHaveBeenCalledTimes(26);
+  const full = (key: string) => pages.map((token, n) => ({ ...(n < 19 ? token : {}),
+    documents: Array.from({ length: 100 }, (_, i) => wire(root + '/' + key + '/' + (n * 100 + i), { date: stamp })) }));
+  const games = full('games'), prefix = [...required, ...games, ...full('practiceSessions')];
+  const group = Array.from({ length: 2001 }, (_, i) => ({ document: wire('a/' + i + '/sharedGames/s', both) }));
+  await denied(...required, { documents: [...games[0].documents, games[1].documents[0]] });
+  await denied(...required, ...games.slice(0, -1), { ...games[19], ...cursor });
+  await denied(...required, {}, {}, group);
+  await denied(...prefix, group.slice(1), group.slice(3));
+  serve([...prefix, group.slice(1), group.slice(4)]);
+  expect((await remote()).away).toHaveLength(1997);
+  const childIds = Array.from({ length: 7999 }, (_, i) => String(i));
+  const directs = [wire(root), ...childIds.map(id => wire(root + '/players/' + id))];
+  const exhausted = [{}, {}, empty, empty], present = [games[0], full('practiceSessions')[0], group.slice(0, 1), group.slice(0, 1)];
+  const overflow = present.flatMap((value, i) => [value, Error('offline')].map(last => [...exhausted.slice(0, i), last]));
+  for (const tail of [exhausted, [cursor], ...overflow]) {
+    serve([...directs, ...tail]);
+    const result = inventory(capture(), { ...caller(), check() {} }, 'rest', { teamId, childIds });
+    if (tail === exhausted) expect((await result).players).toHaveLength(7999);
+    else await expect(result).rejects.toThrow(unavailable);
+    expect(request).toHaveBeenCalledTimes(8000 + tail.length);
+  }
+}, 30000);
+
+const primary = (getter = vi.fn().mockResolvedValue({ token: 'app' })) => {
+  vi.stubGlobal('__allplaysPrimaryFirebaseOptions', auth.app.options);
+  vi.stubGlobal('__allplaysPrimaryAppCheckTokenGetter', getter);
+  return getter;
+};
+const teamUrl = api + 'teams/%E7%90%83%252F%3F', queryUrl = api.slice(0, -1) + ':runQuery';
+it('checks destination before one fresh, identical resend and requires complete successful JSON', async () => {
+  for (const bad of [reply(required[0]), response(url, required[0]), response(url, {}, 401), response(teamUrl, {}, 404),
+    response(teamUrl, required[0], 206), Object.assign(response(teamUrl, {}), { json: async () => JSON.parse('{') }),
+    Object.defineProperty(response(teamUrl, required[0]), 'redirected', { value: true })]) await denied(bad);
+  const getter = primary(), challenge = response(queryUrl, {}, 401);
+  token.mockClear();
+  serve([...clean.slice(0, 6), challenge, empty]);
+  await remote();
+  expect(token.mock.calls.flat()).toEqual([...Array(7).fill(false), true]);
+  expect(getter).toHaveBeenCalledTimes(8);
+  expect(request.mock.calls[6]).toEqual(request.mock.calls[7]);
+  expect(request.mock.calls[7]).toMatchObject([queryUrl, { cache: 'no-store', redirect: 'error', method: 'POST',
+    headers: { Authorization: 'Bearer test', 'X-Firebase-AppCheck': 'app' } }]);
+  await denied(...clean.slice(0, 6), challenge, challenge);
+  expect(raw).not.toHaveBeenCalled();
+});
+
+it('restarts only a rejected native auto read, once, without a hedge or a new deadline', async () => {
+  vi.useFakeTimers();
+  const auto = () => inventory(capture(), caller(900), 'auto', scope), offline = Error('offline');
+  raw.mockRejectedValueOnce(offline);
+  await expect(auto()).rejects.toThrow(unavailable);
+  provide();
+  await auto();
+  const key = 'allplays-native-auth-session';
+  vi.spyOn(runtime, 'isNativeRuntime').mockReturnValue(true);
+  vi.spyOn(Capacitor, 'isPluginAvailable').mockReturnValue(true);
+  plugin.addListener.mockResolvedValue({});
+  plugin.getCurrentUser.mockResolvedValue({ user: { uid } });
+  plugin.getIdToken.mockResolvedValue({ token: 'native' });
+  localStorage.setItem(key, JSON.stringify({ uid, provider: 'native-plugin' }));
+  try {
+    for (const code of ['permission-denied', 'auth/unauthenticated', 'firestore/invalid-argument', 'other']) {
+      raw.mockRejectedValueOnce(Object.assign(Error(code === 'other' ? 'bad' : 'offline'), { code }));
+      await expect(auto()).rejects.toThrow(unavailable);
+    }
+    raw.mockRejectedValueOnce(offline);
+    await expect(attempt()).rejects.toThrow(unavailable);
+    ref.mockImplementationOnce(() => { throw offline; });
+    await expect(auto()).rejects.toThrow(unavailable);
+    raw.mockResolvedValueOnce(physical('wrong'));
+    await expect(auto()).rejects.toThrow(unavailable);
+    expect(request).not.toHaveBeenCalled();
+    for (const outcome of ['slow', 'expired', 'restart', 'deadline', 'deadline-late', 'deadline-fail', 'deadline-late-fail']) {
+      const timeout = outcome.startsWith('deadline'), retry = deferred<Response>();
+      const gate = deferred<unknown>(), rows: unknown[] = source();
+      rows[4] = gate.promise;
+      provide(rows);
+      serve();
+      const pending = auto(), fails = outcome === 'expired' || timeout;
+      const failure = fails && expect(pending).rejects.toThrow(unavailable);
+      await vi.advanceTimersByTimeAsync(outcome === 'expired' ? 900 : 751);
+      expect(request).not.toHaveBeenCalled();
+      expect(dispatched()).toEqual(starts.slice(0, 5));
+      if (timeout) request.mockReturnValueOnce(retry.promise);
+      if (outcome === 'slow') gate.resolve(source()[4]); else gate.reject(offline);
+      await vi.advanceTimersByTimeAsync(149);
+      if (failure) await failure;
+      else expect((await pending).games).toHaveLength(outcome === 'slow' ? 1 : 0);
+      expect(request).toHaveBeenCalledTimes(outcome === 'restart' ? 7 : Number(timeout));
+      if (!timeout) continue;
+      serve();
+      const fresh = remote();
+      if (outcome.includes('late')) await fresh;
+      if (outcome.includes('fail')) retry.reject(offline); else retry.resolve(response(teamUrl, required[0]));
+      expect((await fresh).team.path).toBe(root);
+      expect(request).toHaveBeenCalledTimes(7);
+    }
+    auth.currentUser = null;
+    serve();
+    await auto();
+    expect(request.mock.calls[0][1].headers.Authorization).toBe('Bearer native');
+  } finally { localStorage.removeItem(key); vi.restoreAllMocks(); }
+});
+
+it.each(['token', 'init', 'getter', 'fetch', 'body', 'force', 'resend', 'page', 'query'])('retires held %s without advancing', async stage => {
+  vi.useFakeTimers();
+  const logs = (['log', 'warn', 'error'] as const).map(key => vi.spyOn(console, key));
+  for (const reason of ['abort', 'logout', 'same', 'other', 'deadline']) for (const reject of [false, true]) for (const late of [true, false]) {
+    const gate = deferred<unknown>(), ctl = new AbortController(), c = caller(900, ctl), settled = vi.fn();
+    const remove = vi.spyOn(c.signal, 'removeEventListener'), getter = primary(), body = vi.fn();
+    const refresh = ['force', 'resend'].includes(stage), index = stage === 'query' ? 6 : stage === 'page' ? 4 : refresh ? 1 : 0;
+    const destination = stage === 'query' ? queryUrl : stage === 'page' ? teamUrl + '/games?pageSize=100&pageToken=+%2B%25%3D' : teamUrl;
+    const stalled = Object.assign(response(destination, {}), { json: body.mockReturnValue(gate.promise) });
+    serve();
+    token.mockClear();
+    if (stage === 'init') vi.stubGlobal('__allplaysPrimaryAppCheckInitialization', gate.promise);
+    if (stage === 'getter') getter.mockReturnValueOnce(gate.promise);
+    if (refresh) request.mockResolvedValueOnce(response(teamUrl, {}, 401));
+    if (stage === 'force') token.mockResolvedValueOnce('test');
+    if (['token', 'force'].includes(stage)) token.mockReturnValueOnce(gate.promise);
+    if (stage === 'page' || stage === 'query') serve([...clean.slice(0, index - 1), stage === 'page' ? cursor : empty, stalled]);
+    else if (stage === 'body') request.mockResolvedValueOnce(stalled);
+    else if (stage === 'fetch' || stage === 'resend') request.mockReturnValueOnce(gate.promise);
+    const failure = expect(remote(c).finally(settled)).rejects.toThrow(unavailable);
+    await vi.advanceTimersByTimeAsync(751);
+    const sent = ['token', 'force', 'init', 'getter'].includes(stage) ? index : index + 1;
+    expect(request).toHaveBeenCalledTimes(sent);
+    expect(settled).not.toHaveBeenCalled();
+    if (reason === 'abort') ctl.abort();
+    if (reason === 'logout') auth.currentUser = null;
+    if (reason === 'same') replace();
+    if (reason === 'other') auth.currentUser = { uid: 'other' };
+    await vi.advanceTimersByTimeAsync(reason === 'abort' ? 0 : 149);
+    await failure;
+    expect(vi.getTimerCount()).toBe(0);
+    expect(remove).toHaveBeenCalledTimes(1);
+    for (const [, init] of request.mock.calls) expect(init.signal.aborted).toBe(true);
+    replace();
+    vi.stubGlobal('__allplaysPrimaryAppCheckInitialization', null);
+    serve();
+    const fresh = remote();
+    if (late) await fresh;
+    const success: Record<string, unknown> = { token: 'old', force: 'old', getter: { token: 'old' }, init: true,
+      fetch: stalled, resend: stalled, body: required[0], page: { nextPageToken: 'later' }, query: empty };
+    if (reject) gate.reject(Error('private')); else gate.resolve(success[stage]);
+    expect((await fresh).team.path).toBe(root);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(request).toHaveBeenCalledTimes(7);
+    expect(token).toHaveBeenCalledTimes(8 + index);
+    expect(getter).toHaveBeenCalledTimes(7 + sent + Number(stage === 'getter'));
+    expect(body).toHaveBeenCalledTimes(Number(['body', 'page', 'query'].includes(stage)));
+    expect(settled).toHaveBeenCalledTimes(1);
+  }
+  for (const spy of [...logs, read, save, raw]) expect(spy).not.toHaveBeenCalled();
+  vi.restoreAllMocks();
 });
