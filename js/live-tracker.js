@@ -520,6 +520,7 @@ function setTab(tab) {
   els.panelFin.classList.toggle('hidden', tab !== 'finish');
 
   if (tab === 'finish') {
+    els.finishSendEmail.checked = false;
     renderFinish();
   }
 }

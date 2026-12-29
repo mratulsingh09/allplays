@@ -630,7 +630,7 @@
                         </div>
                     </div>
                     <div class="flex items-center">
-                        <input type="checkbox" id="sendEmailCheckbox" checked
+                        <input type="checkbox" id="sendEmailCheckbox"
                             class="h-4 w-4 text-teal border-teal/30 rounded">
                         <label for="sendEmailCheckbox" class="ml-2 text-sm font-medium text-sand/90">Send game summary
                             email</label>
@@ -3341,6 +3341,8 @@ Write the match report now:`, excludePlayingTime);
         let finishSubmissionActive = false;
 
         finishBtn.addEventListener('click', () => {
+            if (finishSubmissionActive) return;
+            document.getElementById('sendEmailCheckbox').checked = false;
             document.getElementById('finalHomeScore').value = homeScore;
             document.getElementById('finalAwayScore').value = awayScore;
 

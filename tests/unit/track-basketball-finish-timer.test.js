@@ -46,6 +46,7 @@ describe('track basketball finish timer', () => {
             panelLive: { classList },
             panelOpp: { classList },
             panelFin: { classList },
+            finishSendEmail: { checked: false },
             startStop: { textContent: 'Pause', classList }
         };
         const performance = { now: vi.fn(() => 61000) };
