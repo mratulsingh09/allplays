@@ -1,6 +1,7 @@
 'use strict';
 const test = require('node:test');
 const { strict: assert } = require('node:assert');
+const { buildSharedGameSyntheticId } = require('../officiating-self-assignment-core.cjs');
 const { standardFixtures } = require('./standard-stat-fixtures.cjs');
 const { getPublicOpponentStatKeys, serializePublicOpponentStats } = require('../public-team-api-core.cjs');
 const { resolveStandardStatPolicy: resolve, classifyStandardStat: classify } = require('../standard-stat-visibility.cjs');
@@ -21,8 +22,12 @@ test('exact physical game and config only; check eligibility before config looku
     assert.equal(p.status, 'configured');
     assert.deepEqual([p.teamId, p.gameId], ['t1', 'g1']);
   }
-  for (const gameId of ['shared_a', 'shared::b']) {
-    assert.equal((await lookup(assert.fail, { ...scope, gameId })).status, 'unavailable');
+  const shortId = buildSharedGameSyntheticId('organizations/o1/sharedGames/g1');
+  const longId = buildSharedGameSyntheticId('organizations/o1/sharedGames/' + 'g'.repeat(128));
+  assert.match(shortId, /^shared_/);
+  assert.match(longId, /^sharedh_/);
+  for (const gameId of [shortId, longId, 'shared::b']) {
+    assert.equal((await lookup(() => assert.fail('Synthetic game must not be read'), { ...scope, gameId })).status, 'unavailable');
   }
   for (const patch of [{ trackingEngine: 'diamond' }, { trackingEngine: 'Standard' }, { type: 'practice' },
     { isSharedGame: true }, { _sharedGamePath: 'a/b' }, { sharedScheduleSourceTeamId: 't2' },
@@ -163,6 +168,25 @@ test('malformed entries, derived, team, metadata and reserved keys cannot grant'
   for (const cfg of [{ columns: [3] }, { columns: null }, { columns: undefined },
     { columns: ['X'], statDefinitions: undefined }, { statDefinitions: {} }, { statDefinitions: [null] },
     { statDefinitions: [{ id: '.' }] }]) assert.equal((await policy(cfg)).status, 'unavailable');
+});
+
+test('tracker metadata stays reserved in raw and site-normalized player configs', async () => {
+  const { normalizeStatTrackerConfig } = await import('../../js/stat-leaderboards.js');
+  const metadata = ['eventId', 'clientCreatedAt', 'note', 'noteType', 'onCourt', 'bench',
+    'opponentStats', 'videoTimestampUnavailableReason', 'createdBy', 'gameClockMs'];
+  const keys = ['PTS', ...metadata];
+  for (const [shape, raw] of [['column-only', { columns: keys }],
+    ['explicit', { columns: keys, statDefinitions: keys.map(id => ({ id, label: id })) }]]) {
+    for (const [format, cfg] of [['raw', raw], ['normalized', normalizeStatTrackerConfig(raw)]]) {
+      const p = await policy(cfg);
+      assert.equal(p.status, 'configured');
+      assert.equal(classify(p, fresh, 'PTS').key, 'pts');
+      for (const key of metadata) {
+        const result = classify(p, fresh, key);
+        assert.deepEqual([result.decision, result.key], ['unknown', undefined], `${shape}/${format}: ${key}`);
+      }
+    }
+  }
 });
 
 test('Live snapshot and serializer use observed allowed keys, never a default list', async () => {

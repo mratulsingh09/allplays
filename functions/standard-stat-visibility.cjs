@@ -33,7 +33,8 @@ function standardGame(g, teamId) {
 // Versions identify individual observations, not a transaction or permission to publish.
 async function resolveStandardStatPolicy({ teamId, gameId, readDocument } = {}) {
   const result = { teamId, gameId, status: 'unavailable' };
-  if (!segment(teamId) || !segment(gameId) || /^shared(_|::)/.test(gameId) || typeof readDocument !== 'function') return result;
+  // Match the synthetic route prefixes rejected by isTeamScheduleGameId.
+  if (!segment(teamId) || !segment(gameId) || /^(shared_|sharedh_|shared::)/.test(gameId) || typeof readDocument !== 'function') return result;
   const root = `teams/${teamId}`;
   const game = await readExact(readDocument, `${root}/games/${gameId}`);
   if (!game) return result;
@@ -57,7 +58,9 @@ const reserved = new Set([...Object.getOwnPropertyNames(Object.prototype).map(k 
   'participationstatus', 'participationsource', 'livestatsversion', 'livestatsepoch', 'createdat', 'updatedat',
   'opponentplayername', 'opponentplayernumber', 'opponentplayerphoto', 'createdby', 'timestamp', 'gametime',
   'teamid', 'gameid', 'scoreorientation', 'streamrelativetimestampms', 'videotimestampcaptureactive',
-  'type', 'description', 'text', 'value', 'statkey', 'isopponent', 'undodata']);
+  'type', 'description', 'text', 'value', 'statkey', 'isopponent', 'undodata',
+  'eventid', 'clientcreatedat', 'note', 'notetype', 'oncourt', 'bench', 'opponentstats',
+  'videotimestampunavailablereason']);
 const slug = k => typeof k === 'string' ? k.trim().toLowerCase().replace(/[^a-z0-9_]+/g, '') : '';
 const usable = k => !!slug(k) && !reserved.has(slug(k));
 const families = new Map();
