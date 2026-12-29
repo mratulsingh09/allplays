@@ -591,12 +591,12 @@
                 <form id="finish-form" class="space-y-4">
                     <div class="grid grid-cols-2 gap-4">
                         <div>
-                            <label class="block text-sm font-medium text-sand/90">Home Score</label>
+                            <label class="block text-sm font-medium text-sand/90" for="finalHomeScore">Home Score</label>
                             <input type="number" id="finalHomeScore" required
                                 class="mt-1 block w-full rounded-md shadow-sm border p-2">
                         </div>
                         <div>
-                            <label class="block text-sm font-medium text-sand/90">Away Score</label>
+                            <label class="block text-sm font-medium text-sand/90" for="finalAwayScore">Away Score</label>
                             <input type="number" id="finalAwayScore" required
                                 class="mt-1 block w-full rounded-md shadow-sm border p-2">
                         </div>
@@ -897,11 +897,6 @@
 
                 document.getElementById('game-title').textContent = `vs. ${escapeHtml(resolveOpponentDisplayName(game))}`;
                 document.getElementById('game-meta').textContent = escapeHtml(team.name);
-                const scores = getTeamScorePair(game);
-                homeScore = scores.teamScore || 0;
-                awayScore = scores.opponentScore || 0;
-                gameState.servingTeam = game.servingTeam === 'away' ? 'away' : 'home';
-                updateScoreDisplay();
                 gameState.playerFieldStatus = createFieldState(players);
                 const existingOnField = Array.isArray(game.liveLineup?.onCourt) ? game.liveLineup.onCourt : [];
                 existingOnField.forEach((playerId) => setPlayerFieldStatus(gameState.playerFieldStatus, playerId, 'onField', null));
@@ -935,6 +930,7 @@
                 const volleyballMode = isVolleyballGame();
                 const liveSport = resolveLiveSport({ game: currentGame, team: currentTeam, config: currentConfig });
                 gameState.isBaseballScorekeeping = isBaseballScorekeepingSport(liveSport);
+                initializeTrackerScores(game);
                 gameState.baseballState = createBaseballLiveState({
                     ...(game.liveBaseballState || {}),
                     homeScore,
@@ -1012,7 +1008,7 @@
                     }
                 });
                 // Use calculated total if game score is 0 but we have player stats
-                if (totalHomePoints > 0 && homeScore === 0) {
+                if (!gameState.isBaseballScorekeeping && totalHomePoints > 0 && homeScore === 0) {
                     homeScore = totalHomePoints;
                     updateScoreDisplay();
                 }
@@ -1111,7 +1107,7 @@
             }
 
             if (gameState.isRunning) {
-                broadcastLiveEvent(currentTeamId, currentGameId, {
+                broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                     type: 'period_change',
                     period: gameState.currentPeriod,
                     gameClockMs: gameState.elapsed,
@@ -1226,7 +1222,7 @@
                 nextState: result.state
             });
 
-            broadcastLiveEvent(currentTeamId, currentGameId, {
+            broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                 type: 'baseball',
                 period: gameState.currentPeriod,
                 gameClockMs: gameState.elapsed,
@@ -1380,7 +1376,7 @@
                 liveNoteId: event.liveNoteId,
                 liveNoteText: event.liveNoteText
             });
-            broadcastLiveEvent(currentTeamId, currentGameId, event).catch(console.warn);
+            broadcastTrackerLiveEvent(currentTeamId, currentGameId, event).catch(console.warn);
             scheduleLiveHasData();
 
             if (scorerInput) scorerInput.value = '';
@@ -1512,7 +1508,7 @@
                 yardLine: context.yardLine
             });
 
-            broadcastLiveEvent(currentTeamId, currentGameId, {
+            broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                 type: 'football_play',
                 footballPlayType: playType,
                 possession: context.possession,
@@ -1571,7 +1567,7 @@
                 previousScore
             });
 
-            broadcastLiveEvent(currentTeamId, currentGameId, {
+            broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                 type: 'football_score',
                 footballScoringAction: action,
                 points: scoringAction.points,
@@ -1599,6 +1595,33 @@
             return gameState.playerFieldStatus[playerId]?.status === 'onField' ? 'onField' : 'bench';
         }
 
+        function usesAwayBaseballScoreOrder(game = currentGame) {
+            return gameState.isBaseballScorekeeping && game?.isHome === false;
+        }
+
+        // The inning state and controls are venue-first; storage is team-first.
+        function mapTrackerScores(payload, swap = usesAwayBaseballScoreOrder()) {
+            if (!swap) return payload;
+            const { homeScore, awayScore, ...mapped } = payload;
+            if (Object.hasOwn(payload, 'homeScore')) mapped.awayScore = homeScore;
+            if (Object.hasOwn(payload, 'awayScore')) mapped.homeScore = awayScore;
+            return mapped;
+        }
+
+        function initializeTrackerScores(game) {
+            const { teamScore, opponentScore } = getTeamScorePair(game);
+            ({ homeScore, awayScore } = mapTrackerScores({
+                homeScore: teamScore ?? 0,
+                awayScore: opponentScore ?? 0
+            }, usesAwayBaseballScoreOrder(game)));
+            gameState.servingTeam = game.servingTeam === 'away' ? 'away' : 'home';
+            updateScoreDisplay();
+        }
+
+        function broadcastTrackerLiveEvent(teamId, gameId, event) {
+            return broadcastLiveEvent(teamId, gameId, mapTrackerScores(event));
+        }
+
         function scheduleScoreSync() {
             if (!currentTeamId || !currentGameId) return;
             if (liveSync.scoreSyncTimeout) return;
@@ -1607,7 +1630,7 @@
                 const servingTeamChanged = isVolleyballGame() && gameState.servingTeam !== liveSync.lastSyncedServingTeam;
                 if (homeScore === liveSync.lastSyncedHome && awayScore === liveSync.lastSyncedAway && !servingTeamChanged) return;
                 try {
-                    const update = { homeScore, awayScore, scoreOrientation: 'team-opponent' };
+                    const update = mapTrackerScores({ homeScore, awayScore, scoreOrientation: 'team-opponent' });
                     if (isVolleyballGame()) update.servingTeam = gameState.servingTeam;
                     await updateGame(currentTeamId, currentGameId, update);
                     liveSync.lastSyncedHome = homeScore;
@@ -1797,7 +1820,7 @@
             await persistThenPublishLiveLineup({
                 persistLineup: () => updateGame(currentTeamId, currentGameId, { liveLineup }),
                 shouldPublish: gameState.isRunning || liveState.isLive || currentGame?.liveStatus === 'live',
-                publishLineup: () => broadcastLiveEvent(currentTeamId, currentGameId, {
+                publishLineup: () => broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                     type: 'lineup',
                     period: gameState.currentPeriod,
                     gameClockMs: gameState.elapsed,
@@ -1815,7 +1838,7 @@
             const player = !isOpponent ? players.find((entry) => entry.id === playerId) : null;
             const opponent = isOpponent ? opponentPlayers.find((entry) => entry.id === playerId) : null;
 
-            broadcastLiveEvent(currentTeamId, currentGameId, {
+            broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                 type: 'stat',
                 period: gameState.currentPeriod,
                 gameClockMs: gameState.elapsed,
@@ -2036,7 +2059,7 @@
                 before: undoState.before,
                 after: undoState.after
             });
-            broadcastLiveEvent(currentTeamId, currentGameId, {
+            broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                 type: 'volleyball',
                 period: gameState.currentPeriod,
                 gameClockMs: gameState.elapsed,
@@ -2146,7 +2169,7 @@
                 wasPublished: noteWasPublished
             });
             if (noteWasPublished) {
-                broadcastLiveEvent(currentTeamId, currentGameId, {
+                broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                     type: 'note',
                     period: gameState.currentPeriod,
                     gameClockMs: gameState.elapsed,
@@ -2272,7 +2295,7 @@
                     value,
                     isOpponent: true
                 });
-                broadcastLiveEvent(currentTeamId, currentGameId, {
+                broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                     type: 'stat',
                     period: gameState.currentPeriod,
                     gameClockMs: gameState.elapsed,
@@ -2316,7 +2339,7 @@
                     playerName: player.name,
                     playerNumber: player.number
                 });
-                broadcastLiveEvent(currentTeamId, currentGameId, {
+                broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                     type: 'stat',
                     period: gameState.currentPeriod,
                     gameClockMs: gameState.elapsed,
@@ -2383,7 +2406,7 @@
 
             scheduleLiveHasData();
 
-            broadcastLiveEvent(currentTeamId, currentGameId, {
+            broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                 type: 'undo',
                 period: gameState.currentPeriod,
                 gameClockMs: gameState.elapsed,
@@ -2459,7 +2482,7 @@
 
                 // Live broadcast: mark game as live
                 setGameLiveStatus(currentTeamId, currentGameId, 'live').catch(console.warn);
-                broadcastLiveEvent(currentTeamId, currentGameId, {
+                broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                     type: 'clock_start',
                     period: gameState.currentPeriod,
                     gameClockMs: gameState.elapsed,
@@ -2487,7 +2510,7 @@
                 document.getElementById('startBtn').disabled = false;
                 document.getElementById('stopBtn').disabled = true;
                 addLogEntry('Game stopped');
-                broadcastLiveEvent(currentTeamId, currentGameId, {
+                broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                     type: 'clock_pause',
                     period: gameState.currentPeriod,
                     gameClockMs: gameState.elapsed,
@@ -2575,7 +2598,7 @@
 
                 const liveLineup = getLiveLineup(gameState.playerFieldStatus, players);
                 await runTrackLiveResetPersistence({
-                    publishResetEvent: ({ resetEventId }) => broadcastLiveEvent(currentTeamId, currentGameId, {
+                    publishResetEvent: ({ resetEventId }) => broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                         ...(resetEventId ? { eventId: resetEventId } : {}),
                         type: 'reset',
                         period: gameState.currentPeriod,
@@ -2729,7 +2752,7 @@
                 (wallNow - liveState.lastClockSyncAt >= LIVE_CLOCK_SYNC_INTERVAL_MS)
             ) {
                 liveState.lastClockSyncAt = wallNow;
-                broadcastLiveEvent(currentTeamId, currentGameId, {
+                broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                     type: 'clock_sync',
                     period: gameState.currentPeriod,
                     gameClockMs: gameState.elapsed,
@@ -2842,7 +2865,7 @@
                 }
                 scheduleLiveHasData();
 
-                broadcastLiveEvent(currentTeamId, currentGameId, {
+                broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                     type: 'undo',
                     period: gameState.currentPeriod,
                     gameClockMs: gameState.elapsed,
@@ -2877,7 +2900,7 @@
                 scheduleScoreSync();
                 scheduleLiveHasData();
 
-                broadcastLiveEvent(currentTeamId, currentGameId, {
+                broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                     type: 'undo',
                     sport: 'volleyball',
                     period: gameState.currentPeriod,
@@ -2900,7 +2923,7 @@
                 scheduleBaseballStateSync();
                 scheduleLiveHasData();
 
-                broadcastLiveEvent(currentTeamId, currentGameId, {
+                broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                     type: 'undo',
                     period: gameState.currentPeriod,
                     gameClockMs: gameState.elapsed,
@@ -2914,7 +2937,7 @@
                 removeLiveNoteRecord(undoData.liveNoteId, undoData.liveNoteText || undoData.note);
                 scheduleLiveHasData();
                 if (undoData.wasPublished) {
-                    broadcastLiveEvent(currentTeamId, currentGameId, {
+                    broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                         type: 'undo',
                         period: gameState.currentPeriod,
                         gameClockMs: gameState.elapsed,
@@ -2943,7 +2966,7 @@
                 scheduleScoreSync();
                 scheduleFootballStateSync();
                 scheduleLiveHasData();
-                broadcastLiveEvent(currentTeamId, currentGameId, {
+                broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                     type: 'undo',
                     sport: 'football',
                     period: gameState.currentPeriod,
@@ -2999,7 +3022,7 @@
                     }
                 }
                 scheduleLiveHasData();
-                broadcastLiveEvent(currentTeamId, currentGameId, {
+                broadcastTrackerLiveEvent(currentTeamId, currentGameId, {
                     type: 'undo',
                     period: gameState.currentPeriod,
                     gameClockMs: gameState.elapsed,
@@ -3382,6 +3405,7 @@ Write the match report now:`, excludePlayingTime);
             const finishStatsEpoch = getLiveStatsEpoch(currentGame);
             const teamId = currentTeamId;
             const gameId = currentGameId;
+            const swapFinalScores = usesAwayBaseballScoreOrder();
             const finalHome = parseInt(document.getElementById('finalHomeScore').value);
             const finalAway = parseInt(document.getElementById('finalAwayScore').value);
             const summary = document.getElementById('gameSummary').value;
@@ -3467,8 +3491,7 @@ Write the match report now:`, excludePlayingTime);
                 const gameRef = doc(db, `teams/${teamId}/games`, gameId);
                 batch = writeBatch(db);
                 const finalUpdate = {
-                    homeScore: finalHome,
-                    awayScore: finalAway,
+                    ...mapTrackerScores({ homeScore: finalHome, awayScore: finalAway }, swapFinalScores),
                     scoreOrientation: 'team-opponent',
                     ...(submittedSummary.summary !== undefined ? { summary: submittedSummary.summary } : {}),
                     status: 'completed',
@@ -3483,7 +3506,13 @@ Write the match report now:`, excludePlayingTime);
 
                 const allGamesSnap = await getDocs(query(collection(db, `teams/${teamId}/games`)));
                 const allGames = allGamesSnap.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }));
-                const advancementPatches = collectTournamentAdvancementPatches(allGames);
+                // Bracket slots are venue-based. Adapt only this Finish result, never stored scores.
+                const advancementGames = swapFinalScores
+                    ? allGames.map((game, index) => allGamesSnap.docs[index].id === gameId
+                        ? { ...game, id: gameId, homeScore: finalHome, awayScore: finalAway, scoreOrientation: 'venue' }
+                        : game)
+                    : allGames;
+                const advancementPatches = collectTournamentAdvancementPatches(advancementGames);
                 if (advancementPatches.length) {
                     const maxAdvancementBatchOperations = 450;
                     for (let i = 0; i < advancementPatches.length; i += maxAdvancementBatchOperations) {

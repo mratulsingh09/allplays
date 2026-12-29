@@ -1,6 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import { JSDOM } from 'jsdom';
+import { createRequire } from 'node:module';
+import { applyOverlayGame, createOverlayState, reconcileOverlayLiveEvents } from '../../js/live-game-overlay-model.js';
+import * as stateTools from '../../js/live-game-state.js';
+import { buildMirroredGamePayload } from '../../js/shared-schedule-sync.js';
+import { getTeamScorePair, calculateSeasonRecord } from '../../js/season-record.js';
+import { persistLiveEpochWrites } from '../../js/live-aggregate-persistence.js';
+import { getLiveStatsEpoch } from '../../js/live-aggregate-stats.js';
+import { collectTournamentAdvancementPatches } from '../../js/tournament-brackets.js';
+import { getBaseballSituationSummary } from '../../js/live-scorekeeping-baseball.js';
 import { applyBaseballScorekeepingAction, createBaseballLiveState, getBaseballPeriodLabel, isBaseballScorekeepingSport } from '../../js/live-scorekeeping-baseball.js';
 import { buildTrackLiveResumeState } from '../../js/track-live-state.js';
 
@@ -68,6 +78,7 @@ function setupUndo({ restored = false, sport = 'Baseball' } = {}) {
         awayScore: baseballState.awayScore,
         currentTeamId: 'test-team',
         currentGameId: 'test-game',
+        currentGame: { isHome: true },
         currentUser: null,
         createBaseballLiveState,
         getBaseballPeriodLabel,
@@ -86,7 +97,7 @@ function setupUndo({ restored = false, sport = 'Baseball' } = {}) {
     // Run the page's real handler without initializing Firebase or the rest of the page.
     const start = source.indexOf('window.undoLogEntry = function (index)');
     const end = source.indexOf('function toMillis(value)', start);
-    runInNewContext(source.slice(start, end), context);
+    runInNewContext(boundaries() + source.slice(start, end), context);
     return context;
 }
 
@@ -149,4 +160,291 @@ describe('track-live baseball undo handler', () => {
         expect(context.removeLiveNoteRecord).toHaveBeenCalledWith('test-note', 'Scorekeeper note');
         expect(context.gameState.gameLog).toHaveLength(5);
     });
+});
+
+const source = readTrackLive();
+const reportSource = readFileSync(new URL('../../game.html', import.meta.url), 'utf8');
+const reportScore = new Function('game', 'getTeamScorePair',
+    reportSource.match(/function resolveGameReportScoreView\(game = \{\}\) \{([\s\S]*?)\n        \}/)[1]);
+const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+const boundaries = () => section('function usesAwayBaseballScoreOrder(', 'function scheduleScoreSync()');
+
+function tracker(game = { isHome: false }, sport = 'Baseball') {
+    const dom = new JSDOM('<button id=finish-btn></button>' + section('<!-- Finish Game Modal -->', '<script type="module">'));
+    const timers = [];
+    const gameLog = [];
+    const console = { warn: vi.fn(), error: vi.fn(), log: vi.fn() };
+    const context = {
+        document: dom.window.document, window: { location: {} }, console, game, currentGame: game,
+        gameState: {
+            isBaseballScorekeeping: isBaseballScorekeepingSport(sport), isRunning: true,
+            elapsed: 1000, playerStats: { player: { pts: 9 } }, gameLog, opponentStats: {}
+        },
+        players: [{ id: 'player' }], homeScore: 0, awayScore: 0,
+        currentTeamId: 'team', currentGameId: 'semi', currentUser: { uid: 'scorer' },
+        updateScoreDisplay: vi.fn(), updateActivePeriodButtons: vi.fn(), renderBaseballScorekeeping: vi.fn(),
+        renderGameLog: vi.fn(), scheduleBaseballStateSync: vi.fn(), scheduleLiveHasData: vi.fn(),
+        addLogEntry: async (text, undoData) => gameLog.unshift({ text, undoData }),
+        broadcastLiveEvent: vi.fn().mockResolvedValue(undefined), updateGame: vi.fn().mockResolvedValue(undefined),
+        isVolleyballGame: () => false, liveSync: {}, setTimeout: callback => timers.push(callback),
+        createBaseballLiveState, applyBaseballScorekeepingAction, getBaseballPeriodLabel,
+        getBaseballSituationSummary, getTeamScorePair, alert: vi.fn()
+    };
+    runInNewContext(boundaries() +
+        section('initializeTrackerScores(game);', 'gameState.footballState = createFootballLiveState(game.liveFootballState') +
+        section('// Also load existing scores from aggregated stats', '// Initialize opponent stats with config columns') +
+        section('function requireTrackingStarted()', 'function configureGoalSportControls()') +
+        section('function scheduleScoreSync()', 'function buildOpponentStatsSnapshot()') +
+        section('window.undoLogEntry = function (index)', 'function toMillis(value)'), context);
+    return { context, document: context.document, flush: async () => {
+        while (timers.length) await timers.shift()();
+    } };
+}
+
+describe('track-live baseball score persistence', () => {
+    it('starts a fresh visitor game at zero and stores its first HR team-first', async () => {
+        const { context: c, flush } = tracker();
+        expect([c.homeScore, c.awayScore]).toEqual([0, 0]);
+        await c.recordBaseballAction('homeRun');
+        await flush();
+        expect([c.homeScore, c.awayScore]).toEqual([0, 1]);
+        expect(c.updateGame).toHaveBeenCalledWith('team', 'semi', {
+            homeScore: 1, awayScore: 0, scoreOrientation: 'team-opponent'
+        });
+        expect(c.broadcastLiveEvent).toHaveBeenCalledWith('team', 'semi', expect.objectContaining({
+            homeScore: 1, awayScore: 0, baseballState: expect.objectContaining({ homeScore: 0, awayScore: 1 }),
+            type: 'baseball', period: 'T1', baseballAction: 'homeRun', isOpponent: true,
+            description: 'Home run, 1 run scored', createdBy: 'scorer', gameClockMs: 1000
+        }));
+    });
+
+    it.each([
+        ['Baseball', false], ['Baseball', true], ['Softball', false], ['Softball', true], ['Baseball', undefined]
+    ])('scores both halves, undoes and reloads: %s isHome=%s', async (sport, isHome) => {
+        const game = { isHome };
+        const { context: c, flush } = tracker(game, sport);
+        for (const action of ['homeRun', 'homeRun', 'out', 'out', 'out', 'homeRun']) {
+            await c.recordBaseballAction(action);
+            await flush();
+        }
+        const stored = (h, a) => isHome === false ? [a, h] : [h, a];
+        function assertSaved(context, h, a) {
+            const [homeScore, awayScore] = stored(h, a);
+            expect(context.updateGame.mock.lastCall[2]).toMatchObject({ homeScore, awayScore });
+            expect(context.broadcastLiveEvent.mock.lastCall[2]).toMatchObject({
+                homeScore, awayScore, baseballState: { homeScore: h, awayScore: a }
+            });
+            expect([context.liveSync.lastSyncedHome, context.liveSync.lastSyncedAway]).toEqual([h, a]);
+        }
+        assertSaved(c, 1, 2);
+        c.window.undoLogEntry(0);
+        await flush();
+        assertSaved(c, 0, 2);
+        const reload = tracker({ ...game, ...c.updateGame.mock.lastCall[2], liveBaseballState: c.gameState.baseballState }, sport);
+        expect(reload.context.gameState.baseballState).toMatchObject({ half: 'bottom', homeScore: 0, awayScore: 2 });
+        await reload.context.recordBaseballAction('homeRun');
+        await reload.flush();
+        assertSaved(reload.context, 1, 2);
+    });
+});
+
+const { serializePublicGame } = createRequire(import.meta.url)('../../functions/public-team-api-core.cjs');
+const dbSource = readFileSync(new URL('../../js/db.js', import.meta.url), 'utf8');
+const mapperStart = dbSource.indexOf('function mapPublicGameProjection(');
+const mapProjection = new Function('mapExactPublicDiamondEnvelope', `
+    ${dbSource.slice(mapperStart, dbSource.indexOf('\n}', mapperStart) + 2)}
+    return mapPublicGameProjection;
+`)(() => null);
+
+it.each([false, true])('keeps the visitor lead in either callback order (projected=%s)', async projected => {
+    const team = { name: 'Visiting Owls', photoUrl: '/owls.png', sport: 'Baseball' };
+    const game = { isHome: false, opponent: 'Host Foxes', opponentTeamPhoto: '/foxes.png',
+        date: new Date('2026-01-01'), status: 'live', liveStatus: 'live', teamName: team.name, teamPhotoUrl: team.photoUrl };
+    const { context: c, flush } = tracker(game);
+    const docs = [];
+    const plays = [];
+    const projection = raw => projected ? mapProjection(serializePublicGame(raw), 'team') : raw;
+    for (let i = 0; i < 2; i++) {
+        await c.recordBaseballAction('homeRun');
+        await flush();
+        docs.push({ ...game, ...c.updateGame.mock.lastCall[2] });
+        plays.push({ id: `hr-${i}`, createdAt: 1000 + i, ...c.broadcastLiveEvent.mock.lastCall[2] });
+    }
+    expect(buildMirroredGamePayload({ sourceGame: docs[1] })).toMatchObject({ isHome: true, homeScore: 0, awayScore: 2 });
+    for (const eventFirst of [true, false]) {
+        const state = createOverlayState({ team, game: projection(game) });
+        const assertLead = runs => {
+            const visitorIsAway = state.awayName === team.name;
+            expect(visitorIsAway ? state.homeName : state.awayName).toBe(game.opponent);
+            expect(visitorIsAway ? state.awayPhoto : state.homePhoto).toBe(team.photoUrl);
+            expect(visitorIsAway ? [state.awayScore, state.homeScore] : [state.homeScore, state.awayScore]).toEqual([runs, 0]);
+        };
+        const deliver = rows => reconcileOverlayLiveEvents(state, rows, stateTools);
+        if (eventFirst) deliver(plays.slice(0, 1));
+        else applyOverlayGame(state, projection(docs[0]));
+        assertLead(1);
+        if (eventFirst) applyOverlayGame(state, projection(docs[0]), { preserveEventState: true });
+        else deliver(plays.slice(0, 1));
+        assertLead(1);
+        expect(state.events.map(({ description, period }) => [description, period])).toEqual([['Home run, 1 run scored', 'T1']]);
+        deliver(plays);
+        applyOverlayGame(state, projection(docs[0]), { preserveEventState: true });
+        assertLead(2);
+        deliver([...plays, plays[1]]);
+        assertLead(2);
+        expect(state.events.map(({ id }) => id)).toEqual(['hr-1', 'hr-0']);
+    }
+});
+
+it.each([
+    [{}, {}], [{ homeScore: 0 }, { awayScore: 0 }], [{ awayScore: 0 }, { homeScore: 0 }]
+])('preserves event identity, metadata and score field presence: %j', (input, output) => {
+    const { context: c } = tracker();
+    const metadata = { eventId: 'reset-id', createdBy: 'scorer', baseballState: { homeScore: 0, awayScore: 2 } };
+    const original = Object.freeze({ ...metadata, ...input });
+    const promise = c.broadcastTrackerLiveEvent('team', 'semi', original);
+    expect(promise).toBe(c.broadcastLiveEvent.mock.results[0].value);
+    const sent = c.broadcastLiveEvent.mock.lastCall[2];
+    expect({ ...sent }).toStrictEqual({ ...metadata, ...output });
+    expect(sent.baseballState).toBe(metadata.baseballState);
+});
+
+it('keeps local scores and recovers after independent game and event failures', async () => {
+    const { context: c, flush } = tracker();
+    c.updateGame.mockRejectedValueOnce(new Error('Offline score'));
+    await c.recordBaseballAction('homeRun');
+    await flush();
+    expect(c.console.warn).toHaveBeenCalledWith('Failed to sync live scores:', expect.any(Error));
+    expect(c.liveSync.lastSyncedAway).toBeUndefined();
+    c.broadcastLiveEvent.mockRejectedValueOnce(new Error('Offline play'));
+    await c.recordBaseballAction('homeRun');
+    await flush();
+    expect(c.console.warn).toHaveBeenCalledWith(expect.objectContaining({ message: 'Offline play' }));
+    expect([c.homeScore, c.awayScore]).toEqual([0, 2]);
+    await c.recordBaseballAction('homeRun');
+    await flush();
+    for (const spy of [c.updateGame, c.broadcastLiveEvent]) {
+        expect(spy.mock.lastCall[2]).toMatchObject({ homeScore: 3, awayScore: 0 });
+    }
+    expect(c.liveSync.lastSyncedAway).toBe(3);
+});
+
+it.each([
+    [{ isHome: false, homeScore: 3, awayScore: 1, opponentStats: {}, liveStartedAt: 1 }, [3, 1]],
+    [{ isHome: false, homeScore: 3, awayScore: 1, opponentStats: {}, liveStartedAt: 1, sharedScheduleSourceTeamId: 'host' }, [1, 3]],
+    [{ isHome: false, scoreOrientation: 'team-opponent', homeScore: 0, awayScore: null, liveBaseballState: { homeScore: 5, awayScore: 6 } }, [0, 0]]
+])('loads the reader contract, not stale nested totals: %j', (game, scores) => {
+    const { context: c } = tracker(game);
+    expect([c.homeScore, c.awayScore]).toEqual(scores);
+});
+
+function finishTracker({ isHome = false, failBatch = false, changedEpoch = false } = {}) {
+    const team = name => ({ sourceType: 'team', teamName: name });
+    const result = outcome => ({ sourceType: 'game_result', gameId: 'semi', outcome });
+    const bracket = (home, away) => ({
+        bracketName: 'Fixture Cup', slotAssignments: { home, away }, custom: 'keep'
+    });
+    const semi = {
+        id: 'semi', isHome, competitionType: 'tournament', status: 'live',
+        tournament: bracket(team('Host Foxes'), team('Visiting Owls')),
+        scoreOrientation: 'venue', homeScore: 0, awayScore: 2
+    };
+    const downstream = {
+        id: 'final', competitionType: 'tournament', status: 'scheduled',
+        tournament: bracket(result('winner'), result('loser'))
+    };
+    const unrelated = { id: 'unrelated', status: 'completed', scoreOrientation: 'venue', homeScore: 5, awayScore: 4 };
+    const games = new Map([semi, downstream, unrelated].map(game => [game.id, { ...game }]));
+    const { context: c, document } = tracker(semi, 'Softball');
+    const form = document.getElementById('finish-form');
+    let submit;
+    form.addEventListener = (_, callback) => { submit = callback; };
+    const writeGame = (ref, patch) => Object.assign(games.get(ref.path.split('/').at(-1)), patch);
+    const patches = [];
+    Object.assign(c, {
+        db: {}, isFinishing: false, liveState: {}, getLiveStatsEpoch, persistLiveEpochWrites,
+        generateEmailBody: () => '', generateAIMatchReport: vi.fn(), isFootballTrackingConfig: () => false,
+        finishSummaryDraft: { submit: () => ({}), consume: vi.fn() },
+        doc: (_db, ...parts) => ({ path: parts.join('/') }),
+        runTransaction: vi.fn(async (_db, callback) => callback({
+            get: async () => ({ data: () => changedEpoch ? { ...semi, liveResetEventId: 'new-reset' } : games.get('semi') }),
+            update: writeGame
+        })),
+        collection: (_db, path) => path, query: path => path,
+        getDocs: vi.fn(async () => ({ docs: [...games].map(([id, game]) => ({ id, data: () => ({ ...game }) })) })),
+        collectTournamentAdvancementPatches,
+        writeBatch: () => {
+            const writes = [];
+            return { update: (...args) => writes.push(args), commit: async () => {
+                if (failBatch) throw new Error('Bracket unavailable');
+                writes.forEach(args => { patches.push(args); writeGame(...args); });
+            } };
+        },
+        setGameLiveStatus: vi.fn().mockResolvedValue(undefined)
+    });
+    // No roster stats or summaries are needed for this Finish fixture.
+    c.players = [];
+    c.gameState.playerStats = {};
+    runInNewContext(section('// Finish Game Logic', "document.getElementById('startBtn').addEventListener"), c);
+    const home = document.getElementById('finalHomeScore');
+    const away = document.getElementById('finalAwayScore');
+    const open = () => document.getElementById('finish-btn').click();
+    const finish = () => form.checkValidity() ? submit({ preventDefault() {} }) : undefined;
+    return { c, document, games, patches, unrelated, home, away, open, finish };
+}
+
+it.each([
+    [false, 0, 2, 'Visiting Owls', 'Host Foxes'],
+    [false, 1, 3, 'Visiting Owls', 'Host Foxes'],
+    [false, 4, 1, 'Host Foxes', 'Visiting Owls'],
+    [true, 4, 1, 'Host Foxes', 'Visiting Owls']
+])('persists Finish once and fills real bracket slots (isHome=%s, %s–%s)', async (isHome, h, a, winner, loser) => {
+    const { c, document, games, patches, unrelated, home, away, open, finish } = finishTracker({ isHome });
+    open();
+    expect([home.value, away.value]).toEqual(['0', '2']);
+    expect([home.labels[0].textContent, away.labels[0].textContent]).toEqual(['Home Score', 'Away Score']);
+    home.value = '5';
+    document.getElementById('cancel-finish').click();
+    open();
+    expect([home.value, away.value]).toEqual(['0', '2']);
+    for (const input of [home, away]) {
+        const value = input.value;
+        input.value = '';
+        expect(finish()).toBeUndefined();
+        input.value = value;
+    }
+    expect(c.runTransaction).not.toHaveBeenCalled();
+    home.value = h;
+    away.value = a;
+    await Promise.all([finish(), finish()]);
+    expect(c.runTransaction).toHaveBeenCalledTimes(1);
+    const [homeScore, awayScore] = isHome ? [h, a] : [a, h];
+    const saved = games.get('semi');
+    expect(saved).toMatchObject({ status: 'completed', scoreOrientation: 'team-opponent', homeScore, awayScore,
+        liveBaseballState: { homeScore: 0, awayScore: 2 } });
+    expect(saved).not.toHaveProperty('teamScore');
+    expect(saved).not.toHaveProperty('opponentScore');
+    expect(reportScore(saved, getTeamScorePair)).toMatchObject({
+        teamScore: homeScore, opponentScore: awayScore, isWin: homeScore > awayScore
+    });
+    expect(calculateSeasonRecord([saved])).toEqual({
+        wins: Number(homeScore > awayScore), losses: Number(homeScore < awayScore), ties: 0
+    });
+    expect(patches.map(([ref]) => ref.path)).toEqual(['teams/team/games/semi', 'teams/team/games/final']);
+    expect(games.get('final').tournament).toMatchObject({ bracketName: 'Fixture Cup', custom: 'keep',
+        resolved: { homeTeamName: winner, awayTeamName: loser }
+    });
+    expect(games.get('unrelated')).toEqual(unrelated);
+    expect(c.window.location.href).toContain('game.html');
+});
+
+it.each([true, false])('retains the existing Finish error boundary (changed epoch=%s)', async changedEpoch => {
+    const { c, games, patches, open, finish } = finishTracker({ changedEpoch, failBatch: !changedEpoch });
+    open();
+    await finish();
+    expect(games.get('semi').status).toBe(changedEpoch ? 'live' : 'completed');
+    expect(c.getDocs).toHaveBeenCalledTimes(changedEpoch ? 0 : 1);
+    expect(patches).toEqual([]);
+    expect(c.window.location.href).toBeUndefined();
+    expect(c.alert).toHaveBeenCalledWith(expect.stringContaining(changedEpoch ? 'reset changed' : 'Bracket unavailable'));
 });
