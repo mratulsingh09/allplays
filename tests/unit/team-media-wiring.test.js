@@ -1,3 +1,4 @@
+import { browserSpecifier } from '../helpers/browser-release.js';
 import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -62,7 +63,8 @@ describe('team media page wiring', () => {
             'tests/unit/team-media-legacy-upload-forms.test.js'
         ]) {
             const testSource = fs.readFileSync(path.join(repoRoot, testFile), 'utf8');
-            expect(testSource).toContain(`vi.mock('../../js/db.js?v=${dbImportVersion}'`);
+            expect(testSource).toContain("vi.mock(browserSpecifier('js/db.js', '../../'),");
+            expect(browserSpecifier('js/db.js', '../../')).toBe(`../../js/db.js?v=${dbImportVersion}`);
             // No db.js mock in the test may reference a version other than the runtime
             // import — that is the alignment this test protects, without hardcoding a
             // known-stale number.
