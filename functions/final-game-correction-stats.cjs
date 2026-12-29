@@ -5,16 +5,15 @@ const lower = (value) => text(value).toLowerCase();
 const slug = (value) => lower(value).replace(/[^a-z0-9_]+/g, '');
 const groups = ['pts points pt', 'reb rebs rebounds', 'ast assists assist', 'goal goals', 'foul fouls']
   .map((group) => group.split(' '));
-const family = (id) => groups.find((keys) => keys.includes(id))?.[0] || id;
 const map = (value) => value != null && [Object.prototype, null].includes(Object.getPrototypeOf(value));
 const entries = (row) => Object.entries(map(row?.stats) ? row.stats : {});
 const count = (value) => Number.isSafeInteger(value) && value >= 0;
 const scalar = (value) => value === null || Number.isFinite(value) ||
   typeof value === 'string' || typeof value === 'boolean';
 const metadata = new Set(('proto prototype constructor id name firstname lastname fullname number notes photourl ' +
-  'playerid playername jersey jerseynumber teamid didnotplay participated participationstatus participationsource ' +
+  'playerid playername playernumber jersey jerseynumber teamid gameid didnotplay participated participationstatus participationsource ' +
   'time timems min mins minute minutes playingtime playingtimems minutesplayed secondsplayed ' +
-  'updatedat createdat livestatsversion livestatsepoch diamondcoverage').split(' '));
+  'updatedat createdat livestatsversion livestatsepoch liveresetat livereseteventid diamondcoverage').split(' '));
 function safeKey(key) {
   const id = slug(key).replaceAll('_', '');
   return key === key.trim() && !!id && !/[./]/.test(key) && !/^__.*__$/s.test(key) &&
@@ -59,8 +58,22 @@ function variations(column) {
   return keys;
 }
 
+// Index every spelling, including columns that cannot produce a public target.
+// A key can belong to overlapping groups, but each stored leaf counts only once per alias.
+function collisionIndex(columns) {
+  const index = new Map();
+  for (const keys of [...groups, ...columns.map(variations)]) {
+    const ids = keys.map(slug);
+    for (const id of ids) {
+      if (!index.has(id)) index.set(id, new Set());
+      for (const alias of ids) index.get(id).add(alias);
+    }
+  }
+  return index;
+}
+
 function publicTargets(config, docs) {
-  if (!config) return new Map(groups.flatMap((keys) => keys.map((id) => [id, { winner: id, aliases: keys }])));
+  if (!config) return new Map(groups.flat().map((id) => [id, id]));
   const raw = new Set();
   const projected = new Set();
   let implicitFouls = false;
@@ -84,7 +97,7 @@ function publicTargets(config, docs) {
   }
   const columns = config.columns.map((column) => {
     const aliases = variations(column);
-    return { column, aliases, winner: recordWinner(aliases, raw, rawCounts),
+    return { column, winner: recordWinner(aliases, raw, rawCounts),
       projectedWinner: recordWinner(aliases, projected, projectedCounts) };
   });
 
@@ -94,15 +107,15 @@ function publicTargets(config, docs) {
     const def = config.definitions.get(id);
     return !config.duplicates.has(id) && !def?.team && !def?.private && !def?.derived;
   };
-  for (const { column, aliases, winner, projectedWinner } of columns) {
+  for (const { column, winner, projectedWinner } of columns) {
     const id = slug(winner);
     if (winner !== projectedWinner || rawCounts.get(id) !== 1 || projectedCounts.get(id) !== 1) continue;
     if (safeKey(winner) && safeKey(column) && allowed(slug(column)) && allowed(id)) {
-      choices.set(id, { winner, aliases });
+      choices.set(id, winner);
     }
   }
   if (implicitFouls && !rawCounts.has('fouls') && !projectedCounts.has('fouls') && allowed('fouls')) {
-    choices.set('fouls', { winner: 'fouls', aliases: groups[4] });
+    choices.set('fouls', 'fouls');
   }
   return choices;
 }
@@ -127,6 +140,7 @@ function selectStatTargets(game, team, [catalog, publicRows, privateRows, teamDo
   const config = (id && configs.find((item) => item.id === id)) ||
     (sport && configs.find((item) => item.sport === sport && item.columns.length)) ||
     (configs.length === 1 && configs[0].columns.length ? configs[0] : null);
+  const aliases = collisionIndex(config?.columns ?? []);
   const publicKeys = publicTargets(config, publicRows);
   const epoch = currentEpoch(game);
   const current = (row) => row && (row.liveStatsVersion === 1 && row.liveStatsEpoch === epoch ||
@@ -142,26 +156,18 @@ function selectStatTargets(game, team, [catalog, publicRows, privateRows, teamDo
       return entries(row).map(([key, value]) => ({ kind, doc, key, value, eligible, id: slug(key) }));
     });
     const frequencies = new Map();
-    for (const leaf of leaves) frequencies.set(family(leaf.id), (frequencies.get(family(leaf.id)) || 0) + 1);
-    const colliding = new Set();
-    for (const leaf of leaves) {
-      if (leaf.kind !== 'public') continue;
-      const aliases = publicKeys.get(leaf.id)?.aliases;
-      if (!aliases) continue;
-      for (const other of leaves) {
-        if (other !== leaf && aliases.some((alias) => slug(alias) === other.id)) {
-          colliding.add(leaf.id);
-          colliding.add(other.id);
-        }
+    for (const { id } of leaves) {
+      for (const alias of aliases.get(id) ?? [id]) {
+        frequencies.set(alias, (frequencies.get(alias) || 0) + 1);
       }
     }
     for (const { kind, doc, key, value, eligible, id } of leaves) {
       const def = config?.definitions.get(id);
       // Configured reports fold case to choose a column, then read stats[winner] literally.
       // Without a config the reports discover the stored keys with their original case.
-      const selectedPublic = publicKeys.get(id)?.winner === (config ? key : key.toLowerCase());
-      if (!safeKey(key) || !count(value) || !eligible || colliding.has(id) ||
-          config?.duplicates.has(id) || def?.derived || frequencies.get(family(id)) !== 1) continue;
+      const selectedPublic = publicKeys.get(id) === (config ? key : key.toLowerCase());
+      if (!safeKey(key) || !count(value) || !eligible || frequencies.get(id) !== 1 ||
+          config?.duplicates.has(id) || def?.derived) continue;
       if (kind === 'public' ? selectedPublic : def && (kind === 'team' ? def.team : !def.team && def.private)) {
         targets.set(key, { ref: doc.ref, value });
       }

@@ -800,6 +800,66 @@ test('D3: blank acronyms retain report definition policy and duplicate checks', 
   }
 });
 
+for (const [store, path, policy] of [
+  ['public', publicStats + '/a', {}], ['private', privateStats + '/a', { visibility: 'private' }],
+  ['team', singleton, { scope: 'team' }]
+]) {
+  function configured(columns) {
+    const h = harness();
+    h.records.set(catalog + '/a', [{ name: 'Config', columns,
+      statDefinitions: columns.map((id) => ({ id, ...policy })) }, h.version]);
+    return h;
+  }
+
+  function checkTargets(draft, stats) {
+    assert.deepEqual(draft.players, store === 'team' ? [] : [
+      { playerId: 'a', stats, didNotPlay: false, timeMs: null }
+    ]);
+    assert.deepEqual(draft.teamStats, store === 'team' ? stats : {});
+  }
+
+  for (const [key, alias] of [['block', 'blocks'], ['steals', 'steal'], ['points', 'goals']]) {
+    test(`D3/D6: ${store} ${key} collides with ${alias} before filtering stale or invalid leaves`, async () => {
+      const { buildConfiguredStatFields } = await import('../../js/game-report-stats.js');
+      const h = configured([key, 'reb']);
+      const duplicate = { [alias]: null };
+      assert.equal(buildConfiguredStatFields([key], [duplicate])[0].fieldName, alias);
+      const stats = { [key]: 3, reb: 2 };
+      h.records.set(path, [{ stats }, h.version]);
+      // A different player or the separate player collection cannot disqualify this target.
+      h.records.set(publicStats + (store === 'team' ? '/a' : '/b'), [{ stats: duplicate }, h.version]);
+      checkTargets(await h.begin(), stats);
+      const collide = (counts) => {
+        if (store === 'team') {
+          h.records.set(path, [{ stats: { ...counts, ...duplicate } }, h.version]);
+        } else {
+          h.records.set(path, [{ stats: counts }, h.version]);
+          const opposite = store === 'private' ? publicStats : privateStats;
+          h.records.set(opposite + '/a', [{ stats: duplicate, liveStatsVersion: 1, liveStatsEpoch: 'id:old' }, h.version]);
+        }
+      };
+      collide(stats);
+      checkTargets(await h.begin(), { reb: 2 });
+      h.game.teamScore = 99;
+      collide({ [key]: 3 });
+      await assert.rejects(h.begin(), { code: 'failed-precondition' });
+      assert.deepEqual(h.writes, []);
+    });
+  }
+
+  test(`D3/D6: ${store} identity and reset metadata cannot supply a count`, async () => {
+    const stats = { playernumber: 21, player_number: 21, gameid: 23, game_id: 23,
+      liveresetat: 12345, live_reset_at: 12345, livereseteventid: 1, live_reset_event_id: 1, reb: 3 };
+    const h = configured(Object.keys(stats));
+    h.records.set(path, [{ stats }, h.version]);
+    checkTargets(await h.begin(), { reb: 3 });
+    h.game.teamScore = 99;
+    h.records.set(path, [{ stats: { playernumber: 21 } }, h.version]);
+    await assert.rejects(h.begin(), { code: 'failed-precondition' });
+    assert.deepEqual(h.writes, []);
+  });
+}
+
 test('D3: clock and revision metadata are not counts in any store', async () => {
   const stats = { reb: 2, clockMs: 1, liveClockMs: 2, gameClockMs: 3, game_clock: 4, shotClockMs: 5,
     timeMs: 6, liveStatsVersion: 7, diamondSourceRevision: 8, source_revision: 9, diamondCoverage: 10, savedClockMs: 11 };
