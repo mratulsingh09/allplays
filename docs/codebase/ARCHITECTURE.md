@@ -64,6 +64,11 @@ event clock by timestamp within the current reset, preferring events on ties.
 Replay uses the recorded timeline instead. For manual score updates, the overlay
 derives the display side from the raw before/after scores before orienting the
 scoreboard totals; the side is not persisted or used for player attribution.
+The legacy baseball and softball tracker keeps controls and nested inning scores
+in venue order. Only its persisted top-level scores are team-first; Finish
+passes a venue-ordered copy of the just-completed game to immediate bracket
+advancement without changing stored scores or other bracket inputs.
+
 The live overlay displays completed legacy baseball and softball totals from
 the latest raw game snapshot in the current reset epoch. The display override
 never feeds event reconstruction or replay.

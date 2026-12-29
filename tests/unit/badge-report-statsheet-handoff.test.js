@@ -23,11 +23,26 @@ describe('badge score orientation at report and replacement boundaries', () => {
             expect(view({ ...prior, ...update }).isWin).toBe(true);
         }
     });
-    it.each(['track.html', 'track-live.html'])('normalizes managed-team scores on %s resume', file => {
+    it('normalizes managed-team scores on track.html resume', () => {
+        const file = 'track.html';
         const source = readFileSync(new URL(`../../${file}`, import.meta.url), 'utf8');
         const block = source.match(/const scores = getTeamScorePair\(game\);\s*homeScore = scores.teamScore \|\| 0;\s*awayScore = scores.opponentScore \|\| 0;/)?.[0];
         expect(block).toBeTruthy();
         const result = new Function('game', 'getTeamScorePair', `let homeScore, awayScore; ${block}; return [homeScore, awayScore];`)({ isHome: false, homeScore: 3, awayScore: 9, scoreOrientation: 'venue' }, getTeamScorePair);
+        expect(result).toEqual([9, 3]);
+    });
+    it('keeps the live tracker resume team-first outside baseball mode', () => {
+        const source = readFileSync(new URL('../../track-live.html', import.meta.url), 'utf8');
+        const start = source.indexOf('function usesAwayBaseballScoreOrder(');
+        const end = source.indexOf('function broadcastTrackerLiveEvent(', start);
+        const result = new Function('getTeamScorePair', `
+            let homeScore, awayScore;
+            const gameState = { isBaseballScorekeeping: false };
+            const updateScoreDisplay = () => {};
+            ${source.slice(start, end)}
+            initializeTrackerScores({ isHome: false, homeScore: 3, awayScore: 9, scoreOrientation: 'venue' });
+            return [homeScore, awayScore];
+        `)(getTeamScorePair);
         expect(result).toEqual([9, 3]);
     });
 });

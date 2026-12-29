@@ -78,7 +78,8 @@ function makeHarness(page) {
     };
 
     const trackerCode = modal
-        ? section(script, 'function generateEmailBody(', '        function emailSummary(')
+        ? section(script, 'function usesAwayBaseballScoreOrder(', 'function scheduleScoreSync(')
+            + section(script, 'function generateEmailBody(', '        function emailSummary(')
             + section(script, 'const modal = document.getElementById(\'finish-modal\');', "        document.getElementById('startBtn').addEventListener")
         : section(script, 'const els = {', '\n};') + '\n};\n'
             + section(script, 'function setTab(', 'function renderHeader(')
