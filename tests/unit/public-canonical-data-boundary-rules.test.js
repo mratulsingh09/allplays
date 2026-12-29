@@ -1,3 +1,4 @@
+import { browserSpecifier } from '../helpers/browser-release.js';
 import { readFileSync } from 'node:fs';
 import {
     classicBroadcast, ids, resetClassicGame, stored, watchClassicGame, watchTargets, withClassicEmulator, withClassicProducer
@@ -52,7 +53,7 @@ async function bindCanonicalReaders(db) {
         imageStorage: {}, ensureImageAuth: () => {}, requireImageAuth: () => {}
     }));
     try {
-        return await import('../../js/db.js?v=4433238');
+        return await import(browserSpecifier('js/db.js', '../../'));
     } finally {
         vi.doUnmock('../../js/firebase.js?v=4433199');
         vi.doUnmock('../../js/firebase-images.js?v=18');

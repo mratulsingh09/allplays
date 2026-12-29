@@ -1,3 +1,4 @@
+import { releaseVersion } from '../helpers/browser-release.js';
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 
@@ -36,6 +37,6 @@ describe('parent dashboard active player filtering', () => {
         expect(functionSource).not.toContain('const playerRef = doc(db, `teams/${child.teamId}/players`, child.playerId);');
         expect(functionSource).toContain("dashboardState.kind = 'degraded';");
         expect(dashboardSource).toContain('renderPlayers(data.children, data.dashboardState || null);');
-        expect(dashboardSource).toContain("./js/db.js?v=4433238");
+        expect(dashboardSource).toContain(`./js/db.js?v=${releaseVersion('js/db.js')}`);
     });
 });

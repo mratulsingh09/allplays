@@ -1,3 +1,4 @@
+import { browserSpecifier, releaseVersion } from "../helpers/browser-release.js";
 import { test, expect } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { commitStandardTrackerFinishData } from "../../js/track-finish.js";
@@ -366,7 +367,7 @@ async function installMocks(
   );
 
   const dbModule = `
-        import { splitPlayerStatsByVisibility } from './stat-leaderboards.js?v=4';
+        import { splitPlayerStatsByVisibility } from './stat-leaderboards.js?v=${releaseVersion("js/stat-leaderboards.js")}';
         import { getLiveStatsEpoch, liveStatsMetadata } from './live-aggregate-stats.js?v=2';
         const STORE_KEY = ${JSON.stringify(STORE_KEY)};
 
@@ -1457,9 +1458,14 @@ test("Diamond report labels partial observations, leaves uncollected stats unava
   };
   await installMocks(page, scenario, { accessLevel: "member" });
 
+  const board = browserSpecifier("js/stat-leaderboards.js");
+  const leaderboard = page.waitForResponse(`${baseURL}/${board}`);
+  const database = page.waitForResponse(`${baseURL}/${browserSpecifier("js/db.js")}`);
   await page.goto(`${baseURL}/game.html#teamId=team-1&gameId=game-1`, {
     waitUntil: "domcontentloaded",
   });
+  expect((await leaderboard).ok()).toBe(true);
+  expect(await (await database).text()).toContain(`import { splitPlayerStatsByVisibility } from './${board.slice(3)}';`);
   await expect.poll(() => pageErrors).toEqual([]);
 
   await expect(

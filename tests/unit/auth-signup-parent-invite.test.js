@@ -43,8 +43,9 @@ const authEmailMocks = vi.hoisted(() => ({
     queuePasswordResetEmail: vi.fn()
 }));
 
+const { browserSpecifier } = await vi.hoisted(() => import('../helpers/browser-release.js'));
 vi.mock('../../js/firebase.js?v=4433199', () => firebaseMocks);
-vi.mock('../../js/db.js?v=4433238', () => dbMocks);
+vi.mock(browserSpecifier('js/db.js', '../../'), () => dbMocks);
 vi.mock('../../js/auth-email.js?v=12', () => authEmailMocks);
 vi.mock('../../js/admin-invite.js?v=16', () => ({
     redeemAdminInviteAcceptance: vi.fn()

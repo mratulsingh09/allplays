@@ -32,8 +32,9 @@ const dbMocks = vi.hoisted(() => ({
     normalizeParentScopeLinks: vi.fn()
 }));
 
+const { browserSpecifier } = await vi.hoisted(() => import('../helpers/browser-release.js'));
 vi.mock('../../js/firebase.js?v=4433199', () => firebaseMocks);
-vi.mock('../../js/db.js?v=4433238', () => dbMocks);
+vi.mock(browserSpecifier('js/db.js', '../../'), () => dbMocks);
 vi.mock('../../js/signup-flow.js?v=16', () => ({
     executeEmailPasswordSignup: vi.fn()
 }));

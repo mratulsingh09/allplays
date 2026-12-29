@@ -1,3 +1,4 @@
+import { releaseVersion } from '../helpers/browser-release.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -84,7 +85,7 @@ describe('updatePracticeAttendance roster size', () => {
     });
 
     it('loads the roster-size fix through a fresh drills page cache key', () => {
-        expect(drillsHtml).toContain("from './js/db.js?v=4433238';");
+        expect(drillsHtml).toContain(`from './js/db.js?v=${releaseVersion('js/db.js')}';`);
         expect(drillsHtml).not.toContain("from './js/db.js?v=94';");
     });
 });

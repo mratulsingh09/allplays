@@ -16,7 +16,8 @@ const mocks = vi.hoisted(() => ({
     checkAuth: vi.fn()
 }));
 
-vi.mock('../../js/db.js?v=4433238', () => {
+const { browserSpecifier } = await vi.hoisted(() => import('../helpers/browser-release.js'));
+vi.mock(browserSpecifier('js/db.js', '../../'), () => {
     return {
         getDelegatedTeamContext: mocks.getDelegatedTeamContext,
         getTeamMediaFolders: mocks.getTeamMediaFolders,
@@ -37,7 +38,7 @@ vi.mock('../../js/db.js?v=4433238', () => {
     };
 });
 
-vi.mock('../../js/auth.js?v=4433242', () => {
+vi.mock(browserSpecifier('js/auth.js', '../../'), () => {
     return {
         checkAuth: mocks.checkAuth
     };
