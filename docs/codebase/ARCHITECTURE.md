@@ -137,6 +137,8 @@ The disabled Final score correction service checks local eligibility separately 
 
 The legacy basketball Match Report derives quarter scores from the existing authorized event snapshot; it does not store separate period totals. It omits the table when the snapshot is not current, a required scoring configuration may have changed since the recorded plays, or the quarters cannot independently reconcile with both final scores.
 
+Classic Final team totals have two read contracts: `getTeamStatsForGameSnapshot` returns the SDK snapshot unchanged, while existing web and app reports keep using `getTeamStatsForGame` for a stats map. Consumers that need confirmed absence must require both metadata flags to be explicitly false; the reader does not decide freshness.
+
 The unused native fees bridge observes the live Capacitor transport rather than cached plugin proxies. If exact transport identity is lost, new bindings wait for restoration and old listener cleanup; this adapter does not interpret events or decide checkout policy.
 
 Legacy team creation publishes a per-owner, same-origin browser revision after the team write. The app fences Home and My Teams cache requests with that revision; the marker contains no team data and does not grant access.

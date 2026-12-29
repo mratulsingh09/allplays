@@ -256,6 +256,48 @@ describe("Diamond Scorebook v2 Firestore boundary", () => {
 
       afterAll(async () => testEnv?.cleanup());
 
+      it("keeps classic Final team totals on the existing owner, admin and scorekeeper grants", async () => {
+        const classic = "teams/team-a/games/legacy-game/teamStats/team";
+        const shared = "organizations/o/sharedGames/g/teamStats/team";
+        const stats = { turnovers: 0, team_touch: 8 };
+        await testEnv.withSecurityRulesDisabled(async (context) => {
+          const db = context.firestore();
+          await updateDoc(doc(db, "teams/team-a"), {
+            adminEmails: ["admin@example.invalid"],
+            teamPermissions: { scorekeeping: { mode: "selected", memberIds: ["selected"] } },
+          });
+          await updateDoc(doc(db, "teams/team-a/games/legacy-game"), { status: "completed", liveStatus: "completed" });
+          await Promise.all([
+            setDoc(doc(db, classic), { stats }),
+            setDoc(doc(db, shared), { stats }),
+            setDoc(doc(db, "teams/team-a/games/legacy-game/rsvps/confirmed"), { response: "going" }),
+            setDoc(doc(db, "teams/team-a/players/p1"), { parentUserIds: ["parent", "second-parent"], userId: "player" }),
+            setDoc(doc(db, "teams/team-a/games/legacy-game/volunteers/volunteer"), { userId: "volunteer" }),
+            setDoc(doc(db, "teams/other"), { ownerId: "other-coach" }),
+          ]);
+        });
+
+        const read = (uid, target = classic, token = {}) => getDoc(doc(
+          (uid ? testEnv.authenticatedContext(uid, token) : testEnv.unauthenticatedContext()).firestore(),
+          target,
+        ));
+        const admin = { email: "admin@example.invalid", email_verified: true };
+        for (const [uid, token] of [["owner-a"], ["admin", admin], ["platform-admin"], ["selected"]]) {
+          expect((await assertSucceeds(read(uid, classic, token))).data().stats).toEqual(stats);
+        }
+        await assertFails(read("unverified", classic, { ...admin, email_verified: false }));
+        for (const uid of ["assistant", "parent", "second-parent", "player", "other-coach", "newcomer", "volunteer", "confirmed", null]) {
+          await assertFails(read(uid));
+        }
+        await assertFails(read("owner-a", "teams/team-a/games/diamond-game/teamStats/team"));
+        await assertFails(read("owner-a", shared));
+        await testEnv.withSecurityRulesDisabled((context) => updateDoc(doc(context.firestore(), "teams/team-a"), {
+          teamPermissions: { scorekeeping: { mode: "all_confirmed" } },
+        }));
+        expect((await assertSucceeds(read("confirmed"))).data().stats).toEqual(stats);
+        await assertFails(read("selected"));
+      });
+
       it("allows only a platform admin to manage a valid rollout policy", async () => {
         const ownerDb = testEnv.authenticatedContext("owner-a").firestore();
         const adminDb = testEnv
