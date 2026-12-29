@@ -17,16 +17,17 @@ test('changelog page structure and default collapse state', async ({ page, baseU
     await expect(page.getByRole('heading', { name: 'Changelog' })).toBeVisible();
     await expect(page.getByRole('link', { name: '← Help Center' })).toBeVisible();
 
-    // The latest six-week catch-up is expanded — its body container is visible
-    await expect(page.locator('#body-jun-2026')).toBeVisible();
+    // The December release is expanded — its body container is visible
+    await expect(page.locator('#body-dec-2026')).toBeVisible();
 
     // All older releases are collapsed on load
-    for (const id of ['body-may-2026', 'body-mar-2026', 'body-feb-2026', 'body-jan-2026', 'body-dec-2025']) {
+    for (const id of ['body-jun-2026', 'body-may-2026', 'body-mar-2026', 'body-feb-2026', 'body-jan-2026', 'body-dec-2025']) {
         await expect(page.locator(`#${id}`), `${id} should be hidden on load`).toBeHidden();
     }
 
     // Sidebar TOC lists all release periods
     const toc = page.locator('#cl-toc');
+    await expect(toc).toContainText('December 2026');
     await expect(toc).toContainText('May 12-June 23, 2026');
     await expect(toc).toContainText('May 2026');
     await expect(toc).toContainText('March 2026');
@@ -109,8 +110,8 @@ test('changelog search clear restores all entries', async ({ page, baseURL }) =>
     await expect(status).toHaveText('');
 
     // The latest release remains visible and all its entries are restored
-    await expect(page.locator('#body-jun-2026')).toBeVisible();
-    await expect(page.locator('#body-jun-2026 .entry').first()).toBeVisible();
+    await expect(page.locator('#body-dec-2026')).toBeVisible();
+    await expect(page.locator('#body-dec-2026 .entry').first()).toBeVisible();
 });
 
 test('changelog search no-results state', async ({ page, baseURL }) => {
@@ -152,15 +153,15 @@ test('changelog category filter chips hide non-matching entries', async ({ page,
     });
     await expect(paymentsEntry).toBeVisible();
 
-    // A platform-only entry should be hidden
-    const platformEntry = page.locator('.entry', { hasText: 'Native app parity wave' });
-    await expect(platformEntry).toBeHidden();
+    // A December media entry should be hidden
+    const mediaEntry = page.locator('#dec-2026 .entry', { hasText: 'Scoring highlights and replay jumps' });
+    await expect(mediaEntry).toBeHidden();
 
     // Click All to restore
     await allChip.click();
     await expect(allChip).toHaveClass(/active/);
     await expect(status).toHaveText('');
-    await expect(platformEntry).toBeVisible();
+    await expect(mediaEntry).toBeVisible();
 });
 
 test('changelog keyboard shortcut focuses search', async ({ page, baseURL }) => {
@@ -179,4 +180,30 @@ test('changelog keyboard shortcut focuses search', async ({ page, baseURL }) => 
     // Escape blurs
     await page.keyboard.press('Escape');
     await expect(search).not.toBeFocused();
+});
+
+test('December updates support search, category filters, and the release toggle on a phone', async ({ page, baseURL }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(buildUrl(baseURL, '/changelog.html'), { waitUntil: 'domcontentloaded' });
+
+    const december = page.locator('#dec-2026');
+    const body = december.locator('#body-dec-2026');
+    const highlights = body.locator('.entry', { hasText: 'Scoring highlights and replay jumps' });
+    const schedules = body.locator('.entry', { hasText: 'See more from the team schedule preview' });
+    await expect(highlights).toBeVisible();
+
+    await page.locator('#cl-search').fill('scoring highlights and replay jumps');
+    await expect(highlights).toBeVisible();
+    await expect(schedules).toBeHidden();
+    await page.locator('#cl-search-clear').click();
+
+    await page.locator('.filter-chip[data-cat="schedule"]').click();
+    await expect(schedules).toBeVisible();
+    await expect(highlights).toBeHidden();
+    await page.locator('.filter-chip[data-cat="all"]').click();
+
+    await december.getByRole('button', { name: 'Collapse' }).click();
+    await expect(body).toBeHidden();
+    await december.getByRole('button', { name: 'Expand' }).click();
+    await expect(highlights).toBeVisible();
 });
