@@ -40,6 +40,13 @@ function normalize(doc) {
     const { id, acronym, label, scope, visibility, formula, type } = definition;
     const normalizedLabel = text(label || acronym) || 'Stat';
     const normalizedAcronym = text(acronym) || normalizedLabel;
+    // Match the coercions in the report normalizer even for display-only fields.
+    // A malformed definition must fail the entire catalog before target selection.
+    text(definition.group);
+    lower(definition.format);
+    Number.parseInt(definition.precision, 10);
+    lower(definition.rankingOrder);
+    if (typeof definition.topStat !== 'boolean') lower(definition.topStat);
     add(slug(id || normalizedAcronym), {
       team: lower(scope) === 'team', private: lower(visibility) === 'private',
       derived: !!text(formula) || lower(type) === 'derived'

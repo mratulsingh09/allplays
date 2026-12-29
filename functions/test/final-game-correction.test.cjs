@@ -610,6 +610,45 @@ test('D2: drafts honor the ordered report catalog and distinguish explicit empty
   await assert.rejects(h.begin(), { code: 'unavailable' });
 });
 
+test('D2: unnormalizable definitions in any named config block begin and score save', async (t) => {
+  const { normalizeStatTrackerConfig } = await import('../../js/stat-leaderboards.js');
+  const unavailable = { code: 'unavailable', message: 'Score corrections are unavailable.' };
+  const fields = ['group', 'format', 'precision', 'rankingOrder', 'topStat'];
+  for (const configId of ['selected', 'unselected']) {
+    for (const field of fields) {
+      await t.test(`${configId} config: ${field}`, async () => {
+        const h = harness();
+        h.game.statTrackerConfigId = 'selected';
+        h.records.set(publicStats + '/a', [{ stats: { stl: 8 } }, h.version]);
+        const config = { name: 'Catalog entry', columns: ['STL'], statDefinitions: [
+          { id: 'reb', group: '', format: null, precision: 0, rankingOrder: '', topStat: false }
+        ] };
+        assert.doesNotThrow(() => normalizeStatTrackerConfig(config));
+        for (const id of ['selected', 'unselected']) h.records.set(catalog + '/' + id, [config, h.version]);
+        const draft = await h.begin();
+        assert.deepEqual(draft.players[0].stats, { stl: 8 });
+
+        const malformed = { ...config, statDefinitions: [
+          { ...config.statDefinitions[0], [field]: { toString: 'invalid' } }
+        ] };
+        assert.throws(() => normalizeStatTrackerConfig(malformed), TypeError);
+        const path = catalog + '/' + configId;
+        h.records.set(path, [malformed, { ...h.version, nanoseconds: 1001 }]);
+        await assert.rejects(h.save(draft.revision), unavailable);
+        await assert.rejects(h.begin(), unavailable);
+        assert.deepEqual(h.game, { ...final, statTrackerConfigId: 'selected' });
+        assert.deepEqual(h.writePaths, []);
+
+        h.records.set(path, [config, { ...h.version, nanoseconds: 1002 }]);
+        await h.save((await h.begin()).revision);
+        assert.deepEqual(h.writePaths, [gamePath]);
+        assert.equal(h.game.homeScore, 0);
+        assert.deepEqual(h.record(publicStats + '/a')[0].stats, { stl: 8 });
+      });
+    }
+  }
+});
+
 test('D3: public count targets require the report-selected spelling', async () => {
   const { resolveReportStatColumns } = await import('../../js/game-report-stats.js');
   for (const { columns, stats, statKeys, expected } of [
