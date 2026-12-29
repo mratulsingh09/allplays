@@ -31,6 +31,8 @@ const {
   scrubAccountRegistrationPages
 } = require('../account-deletion-core.cjs');
 
+const { Timestamp } = require('firebase-admin/firestore');
+
 const recentAuthTime = Math.floor(Date.now() / 1000);
 
 class HttpsError extends Error {
@@ -53,15 +55,21 @@ test('uses only a current enabled Auth email for legacy ownership checks', () =>
 });
 
 test('processes new and retried queued deletion requests only once', () => {
-  const snapshot = (status, exists = true) => ({
+  const snapshot = (status, exists = true, requestedAt = new Timestamp(100, 123000)) => ({
     exists,
-    data: () => ({ status })
+    createTime: new Timestamp(99, 0),
+    ref: { path: 'accountDeletionRequests/user-1' },
+    data: () => ({ uid: 'user-1', status, requestedAt })
   });
 
   assert.equal(shouldProcessAccountDeletionRequest(snapshot('', false), snapshot('queued')), true);
   assert.equal(shouldProcessAccountDeletionRequest(snapshot('failed'), snapshot('queued')), true);
   assert.equal(shouldProcessAccountDeletionRequest(snapshot('queued'), snapshot('processing')), false);
   assert.equal(shouldProcessAccountDeletionRequest(snapshot('queued'), snapshot('queued')), false);
+  assert.equal(shouldProcessAccountDeletionRequest(snapshot('queued'), snapshot('queued', true, new Timestamp(100, 124000))), true);
+  for (const malformed of [null, new Date(100000), { seconds: 100, nanoseconds: 124000 }]) {
+    assert.equal(shouldProcessAccountDeletionRequest(snapshot('processing'), snapshot('queued', true, malformed)), false);
+  }
   assert.equal(shouldProcessAccountDeletionRequest(snapshot('failed'), snapshot('', false)), false);
 });
 
@@ -918,6 +926,7 @@ test('propagates a partial recursive-delete failure and completes idempotently o
 
 test('queues deletion for a signed-in non-owner', async () => {
   const writes = [];
+  let nanos = 122000;
   const handler = createAccountDeletionRequestHandler({
     firestore: {
       collection: () => ({
@@ -929,14 +938,18 @@ test('queues deletion for a signed-in non-owner', async () => {
       })
     },
     auth: { getUser: async () => ({ email: 'Parent@example.com' }) },
-    Timestamp: { now: () => 'now' },
+    Timestamp: { now: () => new Timestamp(100, nanos += 1000) },
     HttpsError
   });
 
-  const result = await handler(
-    { confirmation: 'DELETE', source: 'ios' },
-    { auth: { uid: 'user-1', token: { auth_time: recentAuthTime } } }
-  );
+  const submit = () => handler({ confirmation: 'DELETE', source: 'ios' },
+    { auth: { uid: 'user-1', token: { auth_time: recentAuthTime } } });
+  const result = await submit();
+  await submit();
+  const snapshots = writes.map(({ path, value }) => ({
+    ref: { path }, exists: true, createTime: new Timestamp(99, 0), data: () => value
+  }));
+  assert.equal(shouldProcessAccountDeletionRequest(...snapshots), true);
   assert.equal(result.status, 'queued');
   assert.equal(writes[0].path, 'accountDeletionRequests/user-1');
   assert.equal(writes[0].value.email, 'parent@example.com');
@@ -1226,4 +1239,219 @@ test('gives the deletion worker extended runtime and automatic event retries', (
   assert.ok(workerSource.indexOf('await scrubAccountChatConversationMembership(') < workerSource.indexOf('admin.auth().deleteUser(uid)'));
   assert.ok(workerSource.indexOf('await scrubAccountRegistrationLinks(') < workerSource.indexOf('admin.auth().deleteUser(uid)'));
   assert.ok(workerSource.indexOf('await scrubAccountRosterParentLinks(') < workerSource.indexOf('admin.auth().deleteUser(uid)'));
+});
+
+// Stage all writes; an injected conflict discards the attempt and re-reads the query.
+function athleteDeletionFixture() {
+  const state = new Map();
+  const effects = [];
+  const firestore = {
+    doc(path) {
+      const ref = { path, parent: { path: path.split('/')[0] } };
+      ref.get = async () => {
+        const record = state.get(path);
+        return { ref, id: path.split('/').at(-1), exists: !!record,
+          createTime: record?.created, data: () => record?.data };
+      };
+      return ref;
+    },
+    collection(collection) {
+      return { where: (field, operator, value) => {
+        const query = (limit, after = '') => ({
+          collection,
+          startAfter: (cursor) => query(limit, cursor.ref.path),
+          async get() {
+            const paths = [...state.keys()].sort().filter((path) => path.startsWith(collection + '/')
+              && path > after && state.get(path).data[field] === value);
+            const docs = await Promise.all(paths.slice(0, limit).map((path) => firestore.doc(path).get()));
+            return { docs, empty: !docs.length };
+          }
+        });
+        return { ...query(100), limit: (limit) => query(limit), orderBy: () => ({ limit: (limit) => query(limit) }) };
+      } };
+    },
+    collectionGroup: (collection) => firestore.collection('group:' + collection),
+    async runTransaction(work) {
+      const writes = [];
+      const result = await work({
+        get: (ref) => ref.get(),
+        update: (ref, data) => writes.push([ref.path, { ...state.get(ref.path).data, ...data }]),
+        set: (ref, data) => writes.push([ref.path, data]),
+        delete: (ref) => writes.push([ref.path])
+      });
+      if (firestore.conflict?.(writes)) return firestore.runTransaction(work);
+      for (const [path, data] of writes) {
+        effects.push(path);
+        if (data) put(path, data, state.get(path)?.created);
+        else state.delete(path);
+      }
+      return result;
+    }
+  };
+  const put = (path, data, created = new Timestamp(99, 123000)) => state.set(path, { created, data });
+  return { state, effects, firestore, put };
+}
+
+function accountDeletionExports(fixtures, options = {}) {
+  const source = readFileSync(join(__dirname, '../index.js'), 'utf8');
+  const block = (start, end) => source.slice(source.indexOf(start), source.indexOf(end));
+  const firestore = fixtures.firestore;
+  const calls = [];
+  const document = (path) => ({
+    onWrite: (handler) => ({ path, handler }),
+    onDelete: (handler) => ({ path, handler })
+  });
+  const bucket = (name = 'primary') => ({ deleteFiles: async ({ prefix }) => {
+    calls.push([name === 'primary' ? name : 'image', prefix]);
+    await options.storage?.(name, prefix);
+  } });
+  const noOp = async () => {};
+  const context = {
+    ...require('../account-deletion-core.cjs'), firestore, exports: {}, process: { env: {} },
+    functions: { firestore: { document }, runWith: (opts) => {
+      assert.equal(opts.failurePolicy, true);
+      return { firestore: { document } };
+    }, logger: { error() {} } },
+    admin: { firestore: { Timestamp, FieldPath: { documentId: () => '__name__' } },
+      auth: () => ({ getUser: async () => null, deleteUser: async () => {
+        calls.push(['auth']);
+        await options.auth?.();
+      } }), storage: () => ({ bucket }) },
+    cleanupResourcePacketAccount: noOp, cleanupAccountDiamondPrivateNotes: noOp,
+    deleteAccountMediaStoragePages: noOp, scrubAccountTeamGrants: noOp,
+    scrubAccountChatConversationMembership: noOp, scrubAccountRegistrationLinks: noOp,
+    scrubAccountRosterParentLinks: noOp, cleanupAccountCalendarCredentials: noOp,
+    anonymizeAccountReplayArchiveAttribution: noOp, loadOwnedTeams: async () => [],
+    deleteAccountQuery: async (query) => calls.push(['recursive', query.collection])
+  };
+  require('node:vm').runInNewContext(
+    block('async function deleteAccountStorage(', 'async function loadAccountRosterPlayerDocuments')
+    + block('exports.processAccountDeletionRequest', '// Diamond Scorebook v2'), context
+  );
+  assert.equal(context.exports.processAccountDeletionRequest.path, 'accountDeletionRequests/{uid}');
+  assert.equal(context.exports.cleanupDeletedAthleteProfilePrivacy.path, 'athleteProfiles/{profileId}');
+  assert.match(source, /exports\.saveAthleteProfileProjection = functions\.https\.onCall\(/);
+  return { ...context.exports, calls };
+}
+
+test('account worker guards claim, storage, page, failure and audit against request replacement', async () => {
+  const uid = 'owner-1';
+  const request = 'accountDeletionRequests/' + uid;
+  const audit = 'accountDeletionAudit/' + buildDeletionAuditId(uid);
+  const { ACCOUNT_ATHLETE_COLLECTIONS } = require('../account-deletion-core.cjs');
+  for (const phase of ['claim', 'storage', 'storage-error', 'page', 'failure', 'audit', 'refill', 'bucket-error-primary', 'bucket-error-image', 'done']) {
+    const fixture = athleteDeletionFixture();
+    const { firestore, state, put, effects } = fixture;
+    const old = { uid, status: 'queued', requestedAt: new Timestamp(100, 123000) };
+    const replacement = { ...old, requestedAt: new Timestamp(100, 124000) };
+    const replace = () => phase === 'claim'
+      ? put(request, old, new Timestamp(99, 124000)) : put(request, replacement);
+    put(request, old);
+    const original = await firestore.doc(request).get();
+    for (const [collection, size] of Object.entries(ACCOUNT_ATHLETE_COLLECTIONS)) {
+      put(collection + '/other', { parentUserId: 'other' });
+      for (let i = 0; i <= size; i++) put(collection + '/' + i, { parentUserId: uid });
+    }
+    const worker = accountDeletionExports(fixture, {
+      storage: (bucket, prefix) => {
+        if (prefix !== 'athlete-profile-media/' + uid + '/') return;
+        if (['storage', 'storage-error'].includes(phase)) replace();
+        if (phase === 'storage-error' || phase === 'failure' || phase === 'bucket-error-' + (bucket === 'primary' ? 'primary' : 'image')) {
+          throw new Error('synthetic bucket failure');
+        }
+      },
+      auth: () => {
+        if (phase === 'refill') put('athleteProfilePrivacyReceipts/refilled', { parentUserId: uid });
+      }
+    });
+    firestore.conflict = (writes) => {
+      const hit = phase === 'claim' && writes.some(([path]) => path === request)
+        || phase === 'page' && writes.some(([path]) => path.startsWith('athleteProfiles/'))
+        || phase === 'failure' && writes.some(([, data]) => data?.status === 'failed')
+        || phase === 'audit' && writes.some(([path]) => path === audit);
+      if (hit) { replace(); delete firestore.conflict; }
+      return hit;
+    };
+    const run = () => worker.processAccountDeletionRequest.handler({ after: original }, { params: { uid } });
+    if (phase.startsWith('bucket-error') || phase === 'refill') {
+      await assert.rejects(run(), { message: 'Account deletion processing failed. Try again.' });
+      assert.equal(state.get(request).data.status, 'failed');
+      assert.equal(state.has(audit), false);
+      assert.equal(effects.some((path) => path.startsWith('athleteProfiles/')), phase === 'refill');
+      const retry = accountDeletionExports(fixture, { auth: () => { throw { code: 'auth/user-not-found' }; } });
+      await retry.processAccountDeletionRequest.handler({ after: original }, { params: { uid } });
+      assert.equal(state.get(audit).data.outcome, 'deleted');
+    } else await run();
+    if (phase === 'done' || phase.startsWith('bucket-error') || phase === 'refill') {
+      assert.equal(state.has(request), false);
+      assert.equal(state.get(audit).data.outcome, 'deleted');
+      assert.deepEqual([...state.keys()].filter((path) => path.startsWith('athlete')).sort(),
+        Object.keys(ACCOUNT_ATHLETE_COLLECTIONS).map((name) => name + '/other').sort());
+      assert.equal(worker.calls.some(([kind, name]) => kind === 'recursive' && name.startsWith('athlete')), false);
+    } else {
+      assert.equal(state.get(request).data.status, 'queued');
+      assert.equal(state.has(audit), false);
+      if (phase !== 'audit') assert.equal(effects.some((path) => path.startsWith('athleteProfiles/')), false);
+    }
+    assert.deepEqual(worker.calls.filter(([, prefix]) => prefix === 'athlete-profile-media/' + uid + '/')
+      .map(([bucket]) => bucket), phase === 'claim' ? [] : ['primary', 'image']);
+    const effectCount = effects.length;
+    await run();
+    assert.equal(effects.length, effectCount);
+  }
+});
+
+test('profile delete drains exact receipts across skipped rows and keeps the guard until cleanup succeeds', async () => {
+  const { state, effects, firestore, put } = athleteDeletionFixture();
+  const beforeSnapshot = require('firebase-functions/v1').firestore.beforeSnapshotConstructor;
+  const name = 'projects/demo-allplays/databases/(default)/documents/athleteProfiles/p';
+  const time = '2025-01-01T00:00:00.000123Z';
+  const deleted = beforeSnapshot({ context: { resource: { name } }, data: { oldValue: {
+    name, createTime: time, updateTime: time, readTime: time,
+    fields: { parentUserId: { stringValue: 'owner-1' } }
+  } } });
+  const old = deleted.createTime;
+  assert.equal(old.nanoseconds, 123000);
+  const newer = new Timestamp(old.seconds, 124000);
+  const base = 'athleteProfilePrivacyReceipts/';
+  const op = 'athleteProfilePrivacyOperations/p';
+  const record = { profileId: 'p', parentUserId: 'owner-1', profileCreateTime: old };
+  for (let i = 0; i <= 103; i++) put(base + String(i).padStart(3, '0'), record);
+  put(base + '010', { ...record, parentUserId: 'other' });
+  put(base + '011', { ...record, profileCreateTime: newer });
+  put(base + 'sibling', { ...record, profileId: 'q' });
+  put(base + 'malformed', { ...record, profileCreateTime: null });
+  put(op, record);
+  const run = () => accountDeletionExports({ firestore }).cleanupDeletedAthleteProfilePrivacy.handler(deleted);
+  await assert.rejects(run(), { message: 'Athlete profile privacy cleanup failed. Try again.' });
+  assert.equal(state.has(op), true);
+  assert.equal(effects.length, 98);
+  state.delete(base + 'malformed');
+  firestore.conflict = (writes) => {
+    if (!writes.some(([path]) => path === base + '103')) return false;
+    delete firestore.conflict;
+    put(base + '103', { ...record, profileCreateTime: newer });
+    put(op, { ...record, profileCreateTime: newer });
+    return true;
+  };
+  await run();
+  await run();
+  assert.deepEqual([...state.keys()].sort(), [op, ...['010', '011', '103', 'sibling'].map((id) => base + id)].sort());
+  assert.equal(state.get(op).data.profileCreateTime, newer);
+  put(op, record);
+  firestore.conflict = (writes) => {
+    if (!writes.some(([path]) => path === op)) return false;
+    delete firestore.conflict;
+    put(op, { ...record, parentUserId: 'other' });
+    return true;
+  };
+  await run();
+  assert.equal(state.get(op).data.parentUserId, 'other');
+  put(op, record);
+  put(base + 'old', record);
+  await run();
+  assert.deepEqual(effects.slice(-2), [base + 'old', op]);
+  put(base + 'orphan', record);
+  await run();
+  assert.equal(state.has(base + 'orphan'), false);
 });

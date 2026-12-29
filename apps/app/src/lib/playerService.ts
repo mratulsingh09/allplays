@@ -1,3 +1,4 @@
+import { safeAthleteClipUrl } from './adapters/legacyAthleteClips';
 import { isActiveGameForLive } from './youtubeReplay';
 import { playerActions } from './adapters/legacyPlayerReplay';
 import {
@@ -2575,23 +2576,10 @@ export async function saveParentAthleteProfileDraft({
 }
 
 export function normalizeAthleteProfileHighlightClipUrl(value: unknown) {
-  const trimmed = String(value || '').trim();
-  if (!trimmed) {
-    throw new Error('Enter a highlight clip link.');
-  }
-
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new Error('Enter a valid http or https highlight clip link.');
-    }
-    return parsed.toString();
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('http or https')) {
-      throw error;
-    }
-    throw new Error('Enter a valid highlight clip link.');
-  }
+  if (!value) throw new Error('Enter a highlight clip link.');
+  const url = safeAthleteClipUrl(value);
+  if (!url) throw new Error('Enter a valid highlight clip link using http or https.');
+  return url;
 }
 
 function createLocalId(prefix: string) {
@@ -2640,7 +2628,8 @@ function buildUploadedHighlightClip(upload: { id: string; file: File; title: str
 }
 
 function buildAthleteProfileHighlightClips(rawClips: unknown, uploadedClips: Array<Record<string, any>>) {
-  const uploadsById = new Map(uploadedClips.map((clip) => [String(clip.id || '').trim(), clip]));
+  const uploads: typeof uploadedClips = uploadedClips.map((clip) => ({ ...clip, url: normalizeAthleteProfileHighlightClipUrl(clip.url) }));
+  const uploadsById = new Map(uploads.map((clip) => [String(clip.id || '').trim(), clip]));
   const consumedUploadIds = new Set<string>();
   const clips: Array<Record<string, any>> = [];
 
@@ -2664,7 +2653,7 @@ function buildAthleteProfileHighlightClips(rawClips: unknown, uploadedClips: Arr
     }
   });
 
-  uploadedClips.forEach((clip) => {
+  uploads.forEach((clip) => {
     const clipId = String(clip.id || '').trim();
     if (!consumedUploadIds.has(clipId)) {
       clips.push(clip);
@@ -2676,9 +2665,8 @@ function buildAthleteProfileHighlightClips(rawClips: unknown, uploadedClips: Arr
 
 function normalizeAthleteProfileHighlightClipDraft(clip: AthleteProfileHighlightClipDraft, index: number) {
   const source = clip.source === 'upload' ? 'upload' : 'external';
-  const rawUrl = String(clip.url || '').trim();
-  if (!rawUrl) return null;
-  const url = source === 'external' ? normalizeAthleteProfileHighlightClipUrl(rawUrl) : rawUrl;
+  if (!clip.url && !clip.storagePath) return null;
+  const url = normalizeAthleteProfileHighlightClipUrl(clip.url);
 
   return {
     id: String(clip.id || '').trim() || createLocalId(`clip_${index + 1}`),

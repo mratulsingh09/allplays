@@ -1,0 +1,38 @@
+[
+  {
+    "stored": "https://media.example.test/watch?id=123",
+    "destination": "https://media.example.test/watch?id=123"
+  },
+  {
+    "stored": "https://media.example.test/coach's-picks/goal.mp4",
+    "destination": "https://media.example.test/coach's-picks/goal.mp4"
+  },
+  {
+    "stored": "https://video.example.test/highlights/niños.mp4",
+    "destination": "https://video.example.test/highlights/ni%C3%B1os.mp4"
+  },
+  {
+    "stored": "https://[2001:db8::1]/clip",
+    "destination": "https://[2001:db8::1]/clip"
+  },
+  {
+    "stored": "https://vídeo.example.test/highlight",
+    "destination": "https://xn--vdeo-vpa.example.test/highlight"
+  },
+  {
+    "stored": "https://video.example.test./clip",
+    "destination": "https://video.example.test./clip"
+  },
+  {
+    "stored": "https://media.example.test/watch?clips[]=1&clips[]=2",
+    "destination": "https://media.example.test/watch?clips[]=1&clips[]=2"
+  },
+  {
+    "stored": "https://media.example.test/goal[1].mp4",
+    "destination": "https://media.example.test/goal[1].mp4"
+  },
+  {
+    "stored": "https://media.example.test/Goal 1.mp4",
+    "destination": "https://media.example.test/Goal%201.mp4"
+  }
+]

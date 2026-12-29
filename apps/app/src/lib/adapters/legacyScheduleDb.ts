@@ -70,6 +70,15 @@ import {
 
 import { waitForPendingWrites } from '@legacy/vendor/firebase-firestore.js';
 
+import * as packet from '@legacy/parent-packet-completion.js';
+
+type PacketRead = Promise<Record<string, unknown> | null>;
+export const validPacketId = packet.validPacketId as (id: unknown) => boolean;
+export const getConfirmedPacketProfile = packet.getConfirmedPacketProfile as (uid: string) => PacketRead;
+export const getParentPracticePacketCompletion = packet.getParentPracticePacketCompletion as (
+    teamId: string, sessionId: string, uid: string, childId: string
+) => PacketRead;
+
 export const db = legacyFirebaseDb;
 export const doc = legacyFirebaseDoc;
 export const collection = legacyFirebaseCollection;

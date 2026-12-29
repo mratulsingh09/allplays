@@ -142,6 +142,20 @@ function expectLayoutInsideViewport(layout) {
     });
 }
 
+test.describe('overlay before JavaScript runs', () => {
+    test.use({ javaScriptEnabled: false });
+
+    for (const viewport of [{ width: 390, height: 844 }, { width: 1280, height: 720 }]) {
+        test(`shows an unloaded home team name at ${viewport.width}px`, async ({ page }) => {
+            await page.setViewportSize(viewport);
+            await page.goto('/live-game-overlay.html?demo=1', { waitUntil: 'domcontentloaded' });
+            await expect(page.locator('#home-team-name')).toBeVisible();
+            await expect(page.locator('#home-team-name')).toHaveText('–');
+            await expect(page.locator('.score-team[data-side="home"] .team-side')).toHaveText('Home');
+        });
+    }
+});
+
 test('interactive overlay demo keeps the video primary while live moments update the broadcast UI', async ({ page, baseURL }) => {
     const pageErrors = collectPageErrors(page);
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -480,7 +494,8 @@ async function stubRealOverlayModules(page) {
                 }
                 return team;
             }
-            export async function getGame() {
+            export async function getGame(_teamId, gameId) {
+                if (gameId === 'fixture-private-denied') throw new Error('Fixture read denied');
                 if (window.__OVERLAY_DELAY_GAME__) {
                     await new Promise((resolve) => { window.__OVERLAY_RELEASE_GAME__ = resolve; });
                 }
@@ -861,6 +876,9 @@ for (const [device, viewport] of Object.entries({
         await pushClock(97249 * 60 * 1000, false);
         await expectUnavailable();
 
+        // Advance one scoreboard tick so the correction has a newer save
+        // timestamp even though Playwright is controlling the clock.
+        await page.clock.runFor(250);
         await pushClock(12000, true);
         await expect(gameClock).toHaveText('0:12');
         await expect(gameClock).not.toHaveAttribute('aria-hidden');
@@ -1235,6 +1253,119 @@ test('real mode follows canonical game, lineup, clock, reset, reaction, and pass
     expect(pageErrors).toEqual([]);
 });
 
+for (const width of [390, 1280]) {
+    test(`manual score sides stay correct through live updates and reload at ${width}px`, async ({ page, baseURL, browser }, testInfo) => {
+        const errors = collectPageErrors(page);
+        await page.setViewportSize({ width, height: 800 });
+        const stubViewer = async (viewer) => {
+            await viewer.route('**/*', route =>
+                new URL(route.request().url()).origin === baseURL ? route.fallback() : route.abort());
+            await stubRealOverlayModules(viewer);
+            await stubYouTubeEmbed(viewer);
+        };
+        const openPlays = async (viewer) => {
+            const panel = viewer.locator('#plays-panel');
+            if (!(await panel.isVisible())) await viewer.getByRole('button', { name: 'Plays', exact: true }).click();
+            await expect(panel).toBeVisible();
+        };
+        await stubViewer(page);
+        await page.addInitScript(() => {
+            window.__OVERLAY_ACTION_TEST_GAME__ = { homeScore: 0, awayScore: 0 };
+            window.__OVERLAY_HISTORY__ = JSON.parse(sessionStorage.getItem('manual-score-history') ?? '[]');
+        });
+        await page.goto(`${baseURL}/live-game-overlay.html?teamId=team-1&gameId=game-1`);
+        await expect(page.locator('#history-status')).toContainText('History checked');
+        await openPlays(page);
+        const list = page.locator('#event-list');
+        const cards = list.locator('.event-card');
+        await expect(cards).toHaveCount(0);
+        await expect.poll(() => page.evaluate(() => typeof window.__OVERLAY_EVENT_CALLBACK__)).toBe('function');
+
+        const edits = [[0, 1, 'Away'], [1, 1, 'Home'], [1, 0, 'Away'], [0, 0, 'Home'], [2, 1, null]];
+        const events = edits.map(([homeScore, awayScore], index) => ({
+            id: `app-live-adjustment-${index}`, type: 'score_update', homeScore, awayScore,
+            previousHomeScore: edits[index - 1]?.[0] ?? 0, previousAwayScore: edits[index - 1]?.[1] ?? 0,
+            description: `Score update: Home ${homeScore}, Away ${awayScore}.`, createdAt: 1000 + index
+        }));
+        const expectRow = async (index, viewer = page) => {
+            const row = viewer.locator(`#event-list [data-event-id="${events[index].id}"]`);
+            const side = edits[index][2];
+            const tag = row.locator('.event-side-tag');
+            await expect(row).toHaveCount(1);
+            await expect(row).toHaveAttribute('data-tone', `${side?.toLowerCase() ?? 'neutral'}-score`);
+            if (side) {
+                await expect(tag).toBeVisible();
+                await expect(tag).toHaveText(side);
+            }
+            else {
+                await expect(tag).toHaveCount(0);
+                await expect(row.locator('.event-label')).toHaveText('SCORE');
+                expect(await row.evaluate(node => getComputedStyle(node, '::before').display)).toBe('none');
+            }
+            await expect(row.locator('.event-description')).toHaveText(events[index].description);
+            await expect(row.locator('.event-player')).toHaveCount(0);
+        };
+        const deliver = (snapshot) => page.evaluate(rows => {
+            sessionStorage.setItem('manual-score-history', JSON.stringify(rows));
+            window.__OVERLAY_HISTORY__ = rows;
+            window.__OVERLAY_EVENT_CALLBACK__(rows);
+        }, snapshot);
+
+        for (let index = 0; index < events.length; index++) {
+            if (index === 2) {
+                await page.evaluate(() => window.__OVERLAY_EVENT_ERROR__(new Error('Feed disconnected')));
+                await expect(page.locator('#connection-message')).toContainText('Play-by-play is temporarily unavailable');
+                await expectRow(0);
+                await page.evaluate(() => window.dispatchEvent(new Event('online')));
+            }
+            await deliver(events.slice(0, index + 1));
+            await expect(page.locator('#home-score')).toHaveText(String(edits[index][0]));
+            await expect(page.locator('#away-score')).toHaveText(String(edits[index][1]));
+            await expectRow(index);
+        }
+
+        await page.reload();
+        await expect(page.locator('#history-status')).toContainText('History checked');
+        await openPlays(page);
+        await expect(cards).toHaveCount(events.length);
+        for (let index = 0; index < events.length; index++) await expectRow(index);
+        await expect(page.locator('#home-score')).toHaveText('2');
+        await expect(page.locator('#away-score')).toHaveText('1');
+        expect(errors).toEqual([]);
+        await page.screenshot({ path: testInfo.outputPath(`manual-score-${width}.png`) });
+
+        const fresh = await browser.newPage({ viewport: { width, height: 800 }, timezoneId: 'Pacific/Auckland' });
+        try {
+            await stubViewer(fresh);
+            const mixed = [
+                { id: 'tracked-goal', type: 'goal', description: 'Tracked goal', playerId: 'p9',
+                    playerNumber: '9', playerName: 'Player 9', statKey: 'goals', value: 1, createdAt: 1005 },
+                { id: 'away-stat', type: 'stat', description: 'Away shot', statKey: 'shots', value: 1,
+                    isOpponent: true, createdAt: 1006 },
+                { id: 'clock-paused', type: 'clock_pause', description: 'Clock paused', createdAt: 1007 }
+            ];
+            await fresh.addInitScript(rows => { window.__OVERLAY_HISTORY__ = rows; }, [...events, ...mixed]);
+            await fresh.goto(page.url());
+            await expect(fresh.locator('#history-status')).toContainText('History checked');
+            await openPlays(fresh);
+            await expect(fresh.locator('#event-list .event-card')).toHaveCount(events.length + mixed.length);
+            for (let index = 0; index < events.length; index++) await expectRow(index, fresh);
+            const goal = fresh.locator('#event-list [data-event-id="tracked-goal"]');
+            await expect(goal.locator('.event-side-tag')).toHaveText('Home');
+            await expect(goal.locator('.event-label')).toHaveText('GOAL');
+            await expect(goal.getByRole('link', { name: '#9 Player 9' })).toHaveAttribute('href', /player\.html/);
+            await expect(fresh.locator('#event-list [data-event-id="away-stat"] .event-side-tag')).toHaveText('Away');
+            const clock = fresh.locator('#event-list [data-event-id="clock-paused"]');
+            await expect(clock).toHaveAttribute('data-tone', 'system');
+            await expect(clock.locator('.event-side-tag')).toHaveCount(0);
+            await expect(fresh.locator('#home-score')).toHaveText('2');
+            await expect(fresh.locator('#away-score')).toHaveText('1');
+        } finally {
+            await fresh.close();
+        }
+    });
+}
+
 test('live event feed exposes bounded full history with explicit team context', async ({ page, baseURL }) => {
     const pageErrors = collectPageErrors(page);
     await stubRealOverlayModules(page);
@@ -1283,12 +1414,17 @@ test('live event feed exposes bounded full history with explicit team context', 
 
 test('subscription warnings remain isolated until the matching feed recovers', async ({ page, baseURL }) => {
     const pageErrors = collectPageErrors(page);
+    await page.addInitScript(() => { window.__OVERLAY_HOLD_AUTH__ = true; });
     await stubRealOverlayModules(page);
     await stubYouTubeEmbed(page);
 
     await page.goto(`${baseURL}/live-game-overlay.html?teamId=team-1&gameId=game-1`, { waitUntil: 'domcontentloaded' });
     await expect(page.locator('#home-team-name')).toHaveText('Current Academy');
-    await expect.poll(() => page.evaluate(() => typeof window.__OVERLAY_EVENT_ERROR__)).toBe('function');
+    // Initial sign-in replaces the anonymous listeners. Inject failures only
+    // once the signed-in listeners have been installed.
+    await expect.poll(() => page.evaluate(() => typeof window.__OVERLAY_AUTH_CALLBACK__)).toBe('function');
+    await page.evaluate(() => window.__OVERLAY_AUTH_CALLBACK__({ uid: 'viewer-1' }));
+    await expect(page.locator('#chat-input')).toBeEnabled();
     await page.evaluate(() => {
         window.__OVERLAY_EVENT_ERROR__(new Error('events unavailable'));
         window.__OVERLAY_CHAT_ERROR__(new Error('chat unavailable'));
@@ -2324,6 +2460,25 @@ test('a delayed recorded replay joins the current timeline instead of restarting
     await expect(page.locator('#home-score')).toHaveText('1');
     expect(pageErrors).toEqual([]);
 });
+
+for (const viewport of [{ width: 390, height: 844 }, { width: 1280, height: 720 }]) {
+    test(`keeps the home team name neutral while team details load at ${viewport.width}px`, async ({ page }) => {
+        await page.setViewportSize(viewport);
+        await page.addInitScript(() => {
+            window.__OVERLAY_DELAY_TEAM_CONTEXT__ = true;
+            window.__OVERLAY_ACTION_TEST_GAME__ = { homeTeamName: undefined, videoUrl: null };
+        });
+        await stubRealOverlayModules(page);
+
+        await page.goto('/live-game-overlay.html?teamId=team-1&gameId=game-1', { waitUntil: 'domcontentloaded' });
+        await expect(page.locator('#home-score')).toHaveText('3');
+        await expect(page.locator('#home-team-name')).toHaveText('–');
+        await expect(page.locator('.score-team[data-side="home"] .team-side')).toHaveText('Home');
+
+        await page.evaluate(() => window.__OVERLAY_RELEASE_TEAM_CONTEXT__());
+        await expect(page.locator('#home-team-name')).toHaveText('Current Academy');
+    });
+}
 
 test('optional team context retries a transient first read before applying stream settings', async ({ page, baseURL }) => {
     const pageErrors = collectPageErrors(page);
@@ -4073,3 +4228,64 @@ test('names link to existing player and team pages only when they have one', asy
     await expect(page.locator('#home-team-name')).toHaveText('Vipers');
     await expect(page.locator('.legacy-link')).toHaveCount(0);
 });
+
+for (const projected of [true, false]) {
+    test.describe(`legacy baseball final (${projected ? 'public phone' : 'signed-in desktop'})`, () => {
+        test.use({ timezoneId: projected ? 'Pacific/Auckland' : 'America/Chicago',
+            viewport: projected ? { width: 390, height: 844 } : { width: 1280, height: 720 } });
+
+        test('keeps the committed pair after a late play and reconnect', async ({ page, context, baseURL }, testInfo) => {
+            const pageErrors = collectPageErrors(page);
+            await page.route('**/*', route => new URL(route.request().url()).origin === new URL(baseURL).origin
+                ? route.continue() : route.abort());
+            await stubRealOverlayModules(page);
+            await page.addInitScript(({ projected }) => {
+                if (projected) window.__OVERLAY_AUTH_USER__ = null;
+                window.__OVERLAY_ACTION_TEST_GAME__ = {
+                    status: 'completed', liveStatus: 'live', isHome: false, sport: 'Baseball',
+                    isPublicProjection: projected, hasRecordedReplay: false, videoUrl: null,
+                    opponent: 'An Exceptionally Long Fixture Opponent Name',
+                    scoreOrientation: projected ? 'venue' : 'team-opponent',
+                    homeScore: projected ? 1 : 3, awayScore: projected ? 3 : 1,
+                    ...(projected ? {} : { liveBaseballState: {} })
+                };
+            }, { projected });
+            await page.goto('/live-game-overlay.html?teamId=team-1&gameId=game-1', { waitUntil: 'domcontentloaded' });
+            if (projected) await page.locator('[data-panel="plays"]').click();
+            await expect(page.locator('#event-list')).toContainText('Waiting');
+            const opponent = 'An Exceptionally Long Fixture Opponent Name';
+            const expectFinal = async () => {
+                await expect(page.locator('#home-team-name')).toHaveText(projected ? opponent : 'Current Academy');
+                await expect(page.locator('#away-team-name')).toHaveText(projected ? 'Current Academy' : opponent);
+                await expect(page.locator('#home-score')).toHaveText(projected ? '1' : '3');
+                await expect(page.locator('#away-score')).toHaveText(projected ? '3' : '1');
+            };
+            await expectFinal();
+            await context.setOffline(true);
+            await page.evaluate(() => window.__OVERLAY_GAME_ERROR__(new Error('Fixture offline')));
+            await expect(page.locator('#connection-message')).toContainText('Live score refresh is delayed');
+            await expectFinal();
+            await context.setOffline(false);
+            await page.evaluate(() => {
+                window.__OVERLAY_EVENT_CALLBACK__([{
+                    id: 'fixture-late-play', type: 'baseball', baseballAction: 'single',
+                    description: 'Late fixture single', scoreOrientation: 'team-opponent',
+                    homeScore: 2, awayScore: 0, createdAt: 1000
+                }]);
+                window.__OVERLAY_GAME_CALLBACK__(window.__OVERLAY_ACTION_TEST_GAME__);
+            });
+            await expect(page.locator('#event-list')).toContainText('Late fixture single');
+            await expect(page.locator('#connection-message')).toBeHidden();
+            await expectFinal();
+            await testInfo.attach('final-score', { body: await page.screenshot(), contentType: 'image/png' });
+            expect(pageErrors).toEqual([]);
+
+            if (projected) {
+                await page.goto('/live-game-overlay.html?teamId=team-1&gameId=fixture-private-denied');
+                await expect(page.locator('#video-fallback-title')).toHaveText('Game could not be loaded');
+                await expect(page.locator('#home-score')).toHaveText('–');
+                expect(await page.evaluate(() => window.__OVERLAY_LIVE_SUBSCRIPTIONS__)).toBeUndefined();
+            }
+        });
+    });
+}

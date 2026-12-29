@@ -22,7 +22,7 @@ const firebaseMocks = vi.hoisted(() => ({
   onSnapshot: vi.fn()
 }));
 
-vi.mock('../../js/firebase.js?v=4433197', () => ({
+vi.mock('../../js/firebase.js?v=4433199', () => ({
   db: {},
   auth: firebaseMocks.auth,
   storage: {},
@@ -103,7 +103,7 @@ const {
   getGameDayTeamContext,
   getTeams,
   getUserTeamsWithAccess
-} = await import('../../js/db.js?v=4433222');
+} = await import('../../js/db.js?v=4433236');
 
 describe('team access query resilience', () => {
   beforeEach(() => {

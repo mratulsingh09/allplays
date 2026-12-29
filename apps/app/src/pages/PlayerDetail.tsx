@@ -1,3 +1,4 @@
+import { safeAthleteClipUrl } from '../lib/adapters/legacyAthleteClips';
 import { isActiveGameForLive } from '../lib/youtubeReplay';
 import { VideoGallery } from '../components/VideoGallery';
 import { getHighlightPreviews, sharePlayerClip, type HighlightPreview } from '../lib/adapters/legacyPlayerReplay';
@@ -235,8 +236,8 @@ function inferClipMediaTypeFromFile(file: File): 'image' | 'video' | 'link' {
 }
 
 function normalizeExistingAthleteClip(clip: Record<string, any>, index: number): AthleteProfileClipDraftState | null {
-  const url = compactString(clip?.url);
-  if (!url) return null;
+  if (!clip?.url && !clip?.storagePath) return null;
+  const url = safeAthleteClipUrl(clip.url);
   const source = clip?.source === 'upload' ? 'upload' : 'external';
   const mediaType = ['image', 'video', 'link'].includes(compactString(clip?.mediaType).toLowerCase())
     ? (compactString(clip?.mediaType).toLowerCase() as 'image' | 'video' | 'link')
@@ -376,8 +377,7 @@ function buildAthleteProfileClipSaveState(clips: AthleteProfileClipDraftState[])
       return;
     }
 
-    const url = clip.source === 'external' ? normalizeAthleteProfileHighlightClipUrl(clip.url) : compactString(clip.url);
-    if (!url) return;
+    const url = normalizeAthleteProfileHighlightClipUrl(clip.url);
 
     draftClips.push({
       id: clip.id,
@@ -1960,7 +1960,7 @@ function HighlightGallery({ games }: { games: ParentPlayerStatsDetailData['gameE
 }
 
 function ClipsPanel({
-  clips,
+  clips: savedClips,
   loading,
   error,
   onRetry
@@ -1990,6 +1990,12 @@ function ClipsPanel({
     );
   }
 
+  const clips: typeof savedClips = savedClips.flatMap((clip) => {
+    // Saved game offsets also have an internal, app-generated replay route.
+    const url =
+      typeof clip?.url === 'string' && /^live-game(?:-overlay)?\.html[?#]/.test(clip.url) ? clip.url : safeAthleteClipUrl(clip?.url);
+    return url ? [{ ...clip, url }] : [];
+  });
   return (
     <div className="space-y-3">
       <ClipCoverageChart clips={clips} />
@@ -3289,7 +3295,10 @@ function AthleteProfileBuilderCard({
                         {clip.title || (clip.pendingUpload ? clip.file?.name : '') || 'Untitled clip'}
                       </p>
                       <p className="mt-1 truncate text-xs font-semibold text-gray-500">
-                        {clip.pendingUpload ? clip.file?.name || 'Selected clip' : clip.url || 'Add a URL before saving'}
+                        {clip.pendingUpload
+                          ? clip.file?.name || 'Selected clip'
+                          : clip.url ||
+                            (clip.source === 'upload' ? 'Remove this unavailable upload before saving.' : 'Add a URL before saving')}
                       </p>
                     </div>
                     <div className="flex flex-none items-center gap-1">

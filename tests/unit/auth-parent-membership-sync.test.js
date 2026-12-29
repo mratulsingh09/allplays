@@ -40,13 +40,13 @@ const profileRestMocks = vi.hoisted(() => ({
     loadAuthProfileViaRest: vi.fn()
 }));
 
-vi.mock('../../js/firebase.js?v=4433197', () => firebaseMocks);
-vi.mock('../../js/db.js?v=4433222', () => dbMocks);
+vi.mock('../../js/firebase.js?v=4433199', () => firebaseMocks);
+vi.mock('../../js/db.js?v=4433236', () => dbMocks);
 vi.mock('../../js/auth-profile-rest.js?v=2', () => profileRestMocks);
 vi.mock('../../js/signup-flow.js?v=16', () => ({
     executeEmailPasswordSignup: vi.fn()
 }));
-vi.mock('../../js/admin-invite.js?v=14', () => ({
+vi.mock('../../js/admin-invite.js?v=16', () => ({
     redeemAdminInviteAcceptance: vi.fn()
 }));
 

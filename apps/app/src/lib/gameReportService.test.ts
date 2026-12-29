@@ -1,3 +1,4 @@
+import { catalogEntries, reportCatalogCases } from '../../../../tests/fixtures/report-stat-catalog.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const dbMocks = vi.hoisted(() => ({
@@ -12,7 +13,11 @@ const dbMocks = vi.hoisted(() => ({
 const firebaseMocks = vi.hoisted(() => ({
   collection: vi.fn((_db: unknown, path: string) => path),
   db: {},
-  getDocs: vi.fn()
+  getDocs: vi.fn(),
+  limit: vi.fn(),
+  startAfter: vi.fn(),
+  orderBy: vi.fn((field: string, direction = 'asc') => ({ field, direction })),
+  query: vi.fn((path: string, ...constraints: { field: string; direction: string }[]) => ({ path, constraints }))
 }));
 
 const gameReportStatsMocks = vi.hoisted(() => ({
@@ -52,6 +57,8 @@ const diamondManagerStatsMocks = vi.hoisted(() => ({
 
 vi.mock('../../../../js/db.js', () => dbMocks);
 vi.mock('../../../../js/firebase.js', () => firebaseMocks);
+vi.mock('../../../../js/firebase.js?v=4433199', () => firebaseMocks);
+vi.mock('../../../../js/firebase-images.js?v=18', () => ({ imageStorage: {}, ensureImageAuth: vi.fn(), requireImageAuth: vi.fn() }));
 vi.mock('./adapters/legacyDiamondScorebookFirebase', () => ({
   functions: diamondFirebaseMocks.functions,
   httpsCallable: diamondFirebaseMocks.httpsCallable
@@ -71,8 +78,9 @@ vi.mock('../../../../js/live-game-state.js', () => liveGameStateMocks);
 vi.mock('../../../../js/post-game-insights.js', () => ({
   generateGameInsights: vi.fn(() => ({ teamInsights: [], playerInsightsById: {}, emptyMessage: '' }))
 }));
+const teamFieldsMock = vi.hoisted(() => vi.fn((): unknown[] => []));
 vi.mock('../../../../js/post-game-stat-editor.js', () => ({
-  resolvePostGameTeamStatFields: vi.fn(() => [])
+  resolvePostGameTeamStatFields: teamFieldsMock
 }));
 
 import { loadGameReportPlays, loadGameReportSections, normalizePublishedDiamondAiRecap } from './gameReportService';
@@ -397,6 +405,48 @@ describe('gameReportService', () => {
         recap: { text: 'Uncited claim', citations: [] }
       })
     ).toBeNull();
+  });
+
+  it.each(reportCatalogCases)('uses the real app report catalog: $name', async (fixture) => {
+    const { getConfigs } = await vi.importActual<typeof import('../../../../js/db.js')>('../../../../js/db.js');
+    const { resolveLiveStatConfig } = await vi.importActual<typeof import('../../../../js/live-game-state.js')>(
+      '../../../../js/live-game-state.js'
+    );
+    const selectors = await vi.importActual<typeof import('../../../../js/game-report-stats.js')>(
+      '../../../../js/game-report-stats.js'
+    );
+    const { resolvePostGameTeamStatFields } = await vi.importActual<typeof import('../../../../js/post-game-stat-editor.js')>(
+      '../../../../js/post-game-stat-editor.js'
+    );
+    dbMocks.getConfigs.mockImplementationOnce(getConfigs);
+    liveGameStateMocks.resolveLiveStatConfig.mockImplementationOnce(resolveLiveStatConfig);
+    gameReportStatsMocks.resolveReportStatColumns.mockImplementationOnce(selectors.resolveReportStatColumns);
+    gameReportStatsMocks.resolveOpponentReportStatColumns.mockImplementationOnce(selectors.resolveOpponentReportStatColumns);
+    teamFieldsMock.mockImplementationOnce(resolvePostGameTeamStatFields);
+    dbMocks.getTeam.mockResolvedValueOnce({ id: 'team-1', name: 'Comets', sport: 'Basketball' });
+    dbMocks.getGame.mockResolvedValueOnce({
+      id: 'game-1', status: 'completed', ...fixture.game,
+      opponentStats: { o1: { name: 'Opponent #1', points: 17, reb: 6 } }
+    });
+    dbMocks.getPlayers.mockResolvedValueOnce([{ id: 'p1', name: 'Player #1' }]);
+    dbMocks.getTeamStatsForGame.mockResolvedValueOnce({ turnovers: 8 });
+    firebaseMocks.getDocs.mockImplementation(async (ref) => {
+      if (ref.path?.endsWith('/statTrackerConfigs')) {
+        return { docs: catalogEntries(fixture.rows, ref.constraints).map(([id, data]) => ({ id, data: () => data })) };
+      }
+      return { forEach: (visit: (entry: unknown) => void) => visit({
+        id: 'p1', data: () => ({ stats: { points: 23, reb: 4 } })
+      }) };
+    });
+
+    const report = await loadGameReportSections('team-1', 'game-1');
+    expect(firebaseMocks.orderBy).toHaveBeenCalledWith('name');
+    expect(report.statKeys.map((key) => [key, report.statLabels[key]])).toEqual(fixture.fields);
+    expect(report.opponentStatKeys.map((key: string) => [key, report.opponentStatLabels[key]])).toEqual(fixture.fields);
+    expect(report.teamStatLabels.turnovers).toBe(fixture.teamLabel);
+    expect(report.playerRows[0].stats).toEqual({ points: 23, reb: 4 });
+    expect(report.opponentRows[0].stats).toEqual({ points: 17, reb: 6 });
+    expect(report.teamStats.turnovers).toBe(8);
   });
 
   it('accepts a complete empty config catalog for a legacy report and keeps recorded players visible', async () => {

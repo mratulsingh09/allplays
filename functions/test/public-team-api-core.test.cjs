@@ -1373,3 +1373,94 @@ test('public team profile exposes validated bannerUrl without leaking bannerPath
   assert.equal('bannerUrl' in unsafeProfile, false);
   assert.equal('bannerPath' in unsafeProfile, false);
 });
+
+test('ordinary public Finals preserve the report score selection in list and detail', async () => {
+  const { readFileSync } = require('node:fs');
+  const { getTeamScorePair } = await import('../../js/season-record.js');
+  const report = readFileSync(require.resolve('../../game.html'), 'utf8');
+  const resolve = new Function('getTeamScorePair', report.slice(
+    report.indexOf('        function resolveGameReportScoreView('),
+    report.indexOf('        function formatMMSS(')
+  ) + 'return resolveGameReportScoreView;')(getTeamScorePair);
+  const base = {
+    id: 'final', date: '2026-07-28T18:00:00Z', status: 'completed',
+    isHome: false, scoreOrientation: 'venue', homeScore: 2, awayScore: 8,
+    homeTeamName: 'Home Club', teamName: 'Managed Club', opponent: 'Home Club',
+    notes: 'fixture-private-sentinel'
+  };
+  const cases = [
+    ['away venue', { teamScore: 0 }, [0, 2], 'loss'],
+    ['away team-first', { scoreOrientation: 'team-opponent', teamScore: 0 }, [0, 8], 'loss'],
+    ['away shared mirror', { sharedScheduleSourceTeamId: 'mirror-source', teamScore: 0 }, [0, 8], 'loss'],
+    ['home venue', { isHome: true, teamScore: 0 }, [0, 8], 'loss'],
+    ['opponent alias', { opponentScore: 0 }, [8, 0], 'win'],
+    ['both aliases', { teamScore: 0, opponentScore: 0 }, [0, 0], 'tie'],
+    ['absent aliases', {}, [8, 2], 'win'],
+    ['null managed alias', { teamScore: null, opponentScore: 0 }, [8, 0], 'win'],
+    ['null opponent alias', { teamScore: 0, opponentScore: null }, [0, 2], 'loss'],
+    ['legacy tracker', { scoreOrientation: undefined, liveHasData: true }, [2, 8], 'loss'],
+    ['app tracker', { scoreOrientation: undefined, liveHasData: true, liveStartedAt: base.date }, [8, 2], 'win'],
+    ['missing managed', { awayScore: undefined }, [undefined, 2], null],
+    ['missing opponent', { homeScore: undefined }, [8, undefined], null],
+    ['both missing', { homeScore: undefined, awayScore: undefined }, [undefined, undefined], null]
+  ];
+  for (const invalid of ['3', '', false, true, -1, NaN, Infinity, -Infinity]) {
+    cases.push(
+      ['invalid managed alias', { teamScore: invalid }, [invalid, 2], null],
+      ['invalid opponent alias', { opponentScore: invalid }, [8, invalid], null],
+      ['invalid managed fallback', { awayScore: invalid }, [invalid, 2], null],
+      ['invalid opponent fallback', { homeScore: invalid }, [8, invalid], null]
+    );
+  }
+
+  for (const [label, fields, raw, result] of cases) {
+    const game = { ...base, ...fields };
+    const { teamFinal, opponentFinal } = resolve(game);
+    assert.deepEqual([teamFinal, opponentFinal], raw, label);
+    const expected = raw.map((score) => Number.isFinite(score) && score >= 0 ? score : null);
+    const options = { recordedReplayMarkerOnly: true };
+    const list = buildPublicGamesResponse({ ...options, teamId: 'team-1', games: [game] });
+    const detail = { item: serializePublicGame(game, options) };
+    assert.deepEqual(list.games, [detail.item], label);
+    const item = JSON.parse(JSON.stringify(detail.item));
+    assert.deepEqual([item.teamScore, item.opponentScore, item.result], [...expected, result], label);
+    assert.ok(!JSON.stringify(list).includes(base.notes), label);
+  }
+});
+
+test('strict Final scoring follows the existing ordered public replay lifecycle', () => {
+  const { buildReplayServerProjectionGame } = require('../replay-private-archive-core.cjs');
+  const base = {
+    id: 'final', date: '2026-07-28T18:00:00Z', isHome: false, scoreOrientation: 'venue',
+    homeScore: '2', awayScore: 8, teamScore: 0, opponentScore: 0,
+    videoUrl: 'https://www.youtube.com/watch?v=PK1HyC37doc'
+  };
+  const cases = [
+    [{ status: 'completed', liveStatus: 'scheduled' }, 'completed', [0, 0, 'tie']],
+    [{ status: 'final' }, 'completed', [0, 0, 'tie']],
+    [{ liveStatus: 'completed' }, 'completed', [0, 0, 'tie']],
+    [{ status: 'complete' }, 'completed', [0, 0, 'tie']],
+    [{ status: 'finished', replayPaywallEnabled: true }, 'completed', [0, 0, 'tie']],
+    [{ status: 'scheduled', liveStatus: 'completed' }, 'inactive', [8, 2, 'win']],
+    [{ status: 'completed', liveStatus: 'live', sport: 'baseball' }, 'inactive', [8, 2, 'win']],
+    [{ status: 'completed', liveStatus: 'live', sport: 'baseball', homeScore: null }, 'inactive', [8, null, null]],
+    [{ status: 'cancelled' }, 'inactive', [8, 2, null]],
+    [{ status: 'canceled' }, 'inactive', [8, 2, null]],
+    [{ status: {} }, 'invalid', [8, 2, null]],
+    [{ status: 'scheduled' }, 'upcoming', [8, 2, null]],
+    [{ status: 'scheduled', liveStatus: 'live' }, 'live', [8, 2, null]],
+    [{ status: 'completed', trackingEngine: 'diamond-v2', scoreOrientation: 'team-opponent' }, 'completed', [8, 2, 'win']]
+  ];
+  const omitScores = ({ teamScore, opponentScore, result, ...rest }) => rest;
+  for (const [fields, lifecycle, expected] of cases) {
+    const game = buildReplayServerProjectionGame({ ...base, ...fields });
+    const withoutAliases = { ...game, teamScore: undefined, opponentScore: undefined };
+    for (const recordedReplayMarkerOnly of [true, false]) {
+      const options = { recordedReplayMarkerOnly };
+      const item = serializePublicGame(game, options);
+      assert.equal(item.videoLifecycle, lifecycle, JSON.stringify(fields));
+      assert.deepEqual([item.teamScore, item.opponentScore, item.result], expected, JSON.stringify(fields));
+      assert.deepEqual(omitScores(item), omitScores(serializePublicGame(withoutAliases, options)));
+    }
+  }
+});

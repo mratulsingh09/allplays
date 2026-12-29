@@ -4,34 +4,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { createGameDayRsvpController } from '../../js/game-day-rsvp-controls.js';
 
 class MockElement {
-    constructor(id = '', documentRef = null) {
-        this.id = id;
-        this._innerHTML = '';
-        this.textContent = '';
-        this.documentRef = documentRef;
-    }
-
-    set innerHTML(value) {
-        this._innerHTML = value;
-        if (this.documentRef && value.includes('id="coach-rsvp-status"')) {
-            this.documentRef.elements.set('coach-rsvp-status', new MockElement('coach-rsvp-status', this.documentRef));
-        }
-    }
-
-    get innerHTML() {
-        return this._innerHTML;
-    }
+    innerHTML = '';
+    textContent = '';
 }
 
 function createDocumentRef() {
-    const documentRef = {
-        elements: new Map(),
-        getElementById(id) {
-            return this.elements.get(id) || null;
-        }
-    };
-    documentRef.elements.set('rsvp-panel', new MockElement('rsvp-panel', documentRef));
-    return documentRef;
+    const elements = new Map(['rsvp-panel', 'coach-rsvp-status'].map(id => [id, new MockElement()]));
+    return { getElementById: id => elements.get(id) || null };
 }
 
 describe('game day RSVP controls', () => {
@@ -51,7 +30,8 @@ describe('game day RSVP controls', () => {
             }
         };
         const submitRsvpForPlayer = vi.fn(async (_teamId, _gameId, _userId, payload) => payload);
-        const loadRsvps = vi.fn(async () => {
+        const loadRsvps = vi.fn(async (isCurrent) => {
+            expect(isCurrent()).toBe(true);
             const latestResponse = submitRsvpForPlayer.mock.calls.at(-1)?.[3]?.response;
             state.rsvpBreakdown = {
                 going: latestResponse === 'going'
@@ -67,6 +47,8 @@ describe('game day RSVP controls', () => {
                     ? []
                     : [{ playerId: 'p1', playerName: 'Avery', playerNumber: '7', response: 'not_responded' }]
             };
+            controller.renderRsvpPanel();
+            return true;
         });
         const controller = createGameDayRsvpController({
             state,
@@ -109,6 +91,36 @@ describe('game day RSVP controls', () => {
         });
     });
 
+    it('keeps Saving visible when the previous Saved timeout is delivered during reload', async () => {
+        const documentRef = createDocumentRef();
+        const status = documentRef.getElementById('coach-rsvp-status');
+        const { promise, resolve: finishReload } = Promise.withResolvers();
+        const loadRsvps = vi.fn().mockResolvedValueOnce(true).mockReturnValueOnce(promise);
+        const setTimeoutFn = vi.fn(() => Symbol());
+        const clearTimeoutFn = vi.fn();
+        const controller = createGameDayRsvpController({
+            state: {}, documentRef, loadRsvps, setTimeoutFn, clearTimeoutFn,
+            submitRsvpForPlayer: vi.fn()
+        });
+        const text = () => status.textContent;
+        await controller.setCoachPlayerRsvp('p1', 'going');
+        const [oldCallback] = setTimeoutFn.mock.calls[0];
+        const pending = controller.setCoachPlayerRsvp('p1', 'maybe');
+        await Promise.resolve();
+        expect(loadRsvps).toHaveBeenCalledTimes(2);
+        expect(clearTimeoutFn).toHaveBeenCalledWith(setTimeoutFn.mock.results[0].value);
+        oldCallback();
+        expect(text()).toBe('Saving availability...');
+        finishReload(true);
+        await pending;
+        oldCallback();
+        expect(text()).toBe('Saved');
+        expect(setTimeoutFn.mock.calls[1][1]).toBe(1800);
+        setTimeoutFn.mock.calls[1][0]();
+        expect(text()).toBe('');
+
+    });
+
     it('renders escaped identities for responses that are not linked to roster players', () => {
         const documentRef = createDocumentRef();
         const controller = createGameDayRsvpController({
@@ -144,7 +156,7 @@ describe('game day RSVP wiring', () => {
     it('imports the RSVP controller helper and exports the click handler from that controller', () => {
         const source = readFileSync(resolve(process.cwd(), 'game-day.html'), 'utf8');
 
-        expect(source).toContain("import { createGameDayRsvpController } from './js/game-day-rsvp-controls.js?v=3';");
+        expect(source).toContain("import { createGameDayRsvpController } from './js/game-day-rsvp-controls.js?v=6';");
         expect(source).toContain('const gameDayRsvpController = createGameDayRsvpController({');
         expect(source).toContain('window.setCoachPlayerRsvp = gameDayRsvpController.setCoachPlayerRsvp;');
         expect(source).toContain('gameDayRsvpController.renderRsvpPanel();');
@@ -155,5 +167,132 @@ describe('game day RSVP wiring', () => {
         const source = readFileSync(resolve(process.cwd(), 'game-day.html'), 'utf8');
 
         expect(source).toContain("String(team.teamPermissions?.streaming?.mode || '').toLowerCase() === 'all_confirmed'");
+    });
+});
+
+it.each([false, new Error('loader rejected')])('reports current reload failure (%s) and ignores older work', async (failure) => {
+    const documentRef = createDocumentRef();
+    const status = documentRef.getElementById('coach-rsvp-status');
+    const older = Promise.withResolvers();
+    const submit = vi.fn().mockResolvedValueOnce(null).mockReturnValueOnce(older.promise);
+    const load = vi.fn().mockResolvedValueOnce(true);
+    if (failure instanceof Error) load.mockRejectedValueOnce(failure);
+    else load.mockResolvedValueOnce(failure);
+    const timer = vi.fn(() => 1);
+    const clear = vi.fn();
+    const error = vi.fn();
+    const { setCoachPlayerRsvp: save } = createGameDayRsvpController({
+        state: {}, documentRef, submitRsvpForPlayer: submit, loadRsvps: load,
+        setTimeoutFn: timer, clearTimeoutFn: clear, consoleRef: { error }
+    });
+    await save('p1', 'going');
+    const staleSave = save('p1', 'maybe');
+    await save('p2', 'not_going');
+    older.resolve(null);
+    await staleSave;
+    timer.mock.calls[0][0]();
+    expect(status.textContent).toBe('Save failed');
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(timer).toHaveBeenCalledTimes(1);
+    expect(clear).toHaveBeenCalledWith(1);
+});
+
+it('supersedes an in-flight failure reconciliation when another older write acknowledges', async () => {
+    const documentRef = createDocumentRef();
+    const first = Promise.withResolvers();
+    const second = Promise.withResolvers();
+    const oldRead = Promise.withResolvers();
+    const latest = Promise.withResolvers();
+    const submit = vi.fn()
+        .mockReturnValueOnce(first.promise)
+        .mockReturnValueOnce(second.promise)
+        .mockReturnValueOnce(latest.promise);
+    const accept = vi.fn();
+    const load = vi.fn(async isCurrent => {
+        const read = load.mock.calls.length;
+        if (read === 1) await oldRead.promise;
+        if (!isCurrent()) return;
+        accept(read);
+        return true;
+    });
+    const error = vi.fn();
+    const timer = vi.fn();
+    const { setCoachPlayerRsvp: save } = createGameDayRsvpController({
+        state: {}, documentRef, submitRsvpForPlayer: submit, loadRsvps: load,
+        consoleRef: { error }, setTimeoutFn: timer
+    });
+
+    const firstSave = save('p1', 'going');
+    const secondSave = save('p2', 'going');
+    const denied = save('p3', 'maybe');
+    first.resolve(null);
+    await firstSave;
+    expect(load).not.toHaveBeenCalled();
+    latest.reject(new Error('Write denied'));
+    await Promise.resolve();
+    expect(load).toHaveBeenCalledTimes(1);
+    second.resolve(null);
+    await secondSave;
+    oldRead.reject(new Error('Obsolete reconciliation error'));
+    await denied;
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(accept.mock.calls).toEqual([[2]]);
+    expect(submit).toHaveBeenCalledTimes(3);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(timer).not.toHaveBeenCalled();
+    expect(documentRef.getElementById('coach-rsvp-status').textContent).toBe('Save failed');
+});
+
+it('expires current feedback after exactly 1800 ms', async () => {
+    vi.useFakeTimers();
+    try {
+        const documentRef = createDocumentRef();
+        const { setCoachPlayerRsvp: save } = createGameDayRsvpController({
+            state: {}, documentRef, submitRsvpForPlayer: vi.fn(), loadRsvps: async () => true
+        });
+        await save('p1', 'going');
+        const status = documentRef.getElementById('coach-rsvp-status');
+        vi.advanceTimersByTime(1799);
+        expect(status.textContent).toBe('Saved');
+        vi.advanceTimersByTime(1);
+        expect(status.textContent).toBe('');
+    } finally {
+        vi.useRealTimers();
+    }
+});
+
+describe('Game Day page read ownership', () => {
+    const flat = { going: [], maybe: [], not_going: [], not_responded: [] };
+    const source = readFileSync('game-day.html', 'utf8');
+    const loader = source.slice(source.indexOf('async function loadRsvps('), source.indexOf('function renderScoutingNotes('));
+    it.each([flat, { grouped: flat }, null, false, { grouped: null }, { grouped: { going: [] } }, new Error('offline')])
+    ('validates and accepts only current complete snapshots: %j', async (value) => {
+        const pending = Promise.withResolvers();
+        const get = vi.fn().mockReturnValueOnce(pending.promise);
+        if (value instanceof Error) get.mockRejectedValue(value);
+        else get.mockResolvedValue(value);
+        const state = { rsvpBreakdown: { previous: true } };
+        const markDirty = vi.fn();
+        const render = vi.fn();
+        const error = vi.fn();
+        const document = createDocumentRef();
+        const load = new Function('getRsvpBreakdownByPlayer', 'state', 'markAiChatContextDirty',
+            'gameDayRsvpController', 'console', 'document', loader + '; return loadRsvps;')(
+            get, state, markDirty, { renderRsvpPanel: render }, { error }, document
+        );
+        let current = true;
+        const staleRead = load(() => current);
+        current = false;
+        const valid = value === flat || value?.grouped === flat;
+        expect(await load(() => true)).toBe(valid);
+        if (value instanceof Error) pending.reject(value);
+        else pending.resolve(valid ? null : flat);
+        expect(await staleRead).toBeUndefined();
+        expect(error).toHaveBeenCalledTimes(valid ? 0 : 1);
+        expect(render).toHaveBeenCalledTimes(valid ? 1 : 0);
+        expect(markDirty).toHaveBeenCalledTimes(valid ? 1 : 0);
+        expect(state.rsvpBreakdown).toMatchObject(valid ? flat : { previous: true });
+        expect(document.getElementById('rsvp-panel').innerHTML).toContain(valid ? '' : 'Failed to load RSVPs');
     });
 });

@@ -53,7 +53,7 @@ describe('parent invite auto-linking', () => {
     it('shows auto-linked confirmation instead of code-first instructions in roster UI', () => {
         const source = readFileSync(resolve(process.cwd(), 'edit-roster.html'), 'utf8');
         expect(source).toContain('if (result.autoLinked)');
-        expect(source).toContain('were linked to ${currentInvitePlayer.name} automatically');
+        expect(source).toContain('were linked to ${player.name} automatically');
         expect(source).toContain("codeSection.classList.add('hidden')");
         expect(source).toMatch(/from '\.\/js\/db\.js\?v=\d+';/);
     });

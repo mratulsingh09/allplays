@@ -698,6 +698,7 @@ describe('React app messages integration', () => {
         const reverseConversationId = 'direct_coach-1__user%3Auser-1';
         chatMocks.loadChatConversationById
             .mockResolvedValueOnce(null)
+            .mockResolvedValueOnce(null)
             .mockResolvedValueOnce({
             id: reverseConversationId,
             type: 'direct',
@@ -707,25 +708,15 @@ describe('React app messages integration', () => {
         });
 
         const { container } = await renderMessages('/messages/team-1?compose=user%3Acoach-1&recipientName=Coach+Jamie');
-        await waitForMockCallCount(chatMocks.loadChatConversationById, 2, 'direct conversation lookups');
+        await waitForMockCallCount(chatMocks.loadChatConversationById, 3, 'direct conversation lookups');
         await flush();
 
-        expect(chatMocks.loadChatConversationById).toHaveBeenNthCalledWith(
-            1,
-            'team-1',
-            auth.user,
-            { id: 'team-1', name: 'Bears', sport: 'Basketball' },
-            true,
-            'direct_user-1__user%3Acoach-1'
-        );
-        expect(chatMocks.loadChatConversationById).toHaveBeenNthCalledWith(
-            2,
-            'team-1',
-            auth.user,
-            { id: 'team-1', name: 'Bears', sport: 'Basketball' },
-            true,
-            reverseConversationId
-        );
+        const lookupArgs = ['team-1', auth.user, { id: 'team-1', name: 'Bears', sport: 'Basketball' }, true];
+        expect(chatMocks.loadChatConversationById.mock.calls).toEqual([
+            [...lookupArgs, 'direct_coach-1__user-1'],
+            [...lookupArgs, 'direct_user-1__user%3Acoach-1'],
+            [...lookupArgs, reverseConversationId]
+        ]);
         expect(chatMocks.subscribeToTeamChatMessages).toHaveBeenLastCalledWith(
             'team-1',
             reverseConversationId,
@@ -736,12 +727,12 @@ describe('React app messages integration', () => {
     });
 
     it('hydrates an older canonical direct thread before preparing a friend message', async () => {
-        const canonicalConversationId = 'direct_user-1__user%3Acoach-1';
+        const canonicalConversationId = 'direct_coach-1__user-1';
         chatMocks.loadChatConversationById.mockResolvedValueOnce({
             id: canonicalConversationId,
             type: 'direct',
             name: 'Coach Jamie',
-            participantIds: ['user-1', 'user:coach-1'],
+            participantIds: ['user-1', 'coach-1'],
             participantRoles: []
         });
 
@@ -749,7 +740,7 @@ describe('React app messages integration', () => {
         await waitForMockCallCount(chatMocks.loadChatConversationById, 1, 'canonical direct conversation lookup');
         await flush();
 
-        expect(chatMocks.loadChatConversationById).toHaveBeenCalledWith(
+        expect(chatMocks.loadChatConversationById).toHaveBeenCalledExactlyOnceWith(
             'team-1',
             auth.user,
             { id: 'team-1', name: 'Bears', sport: 'Basketball' },
@@ -765,7 +756,7 @@ describe('React app messages integration', () => {
         expect(container.textContent).toContain('Direct conversation with Coach Jamie opened.');
     });
 
-    it('prepares a first-time friend message for a non-moderator after both direct ids are absent', async () => {
+    it('prepares a first-time friend message for a non-moderator after canonical and legacy direct ids are absent', async () => {
         chatMocks.loadChatTeamContext.mockResolvedValueOnce({
             team: { id: 'team-1', name: 'Bears', sport: 'Basketball' },
             profile: { fullName: 'Pat Parent', photoUrl: '' },
@@ -775,22 +766,12 @@ describe('React app messages integration', () => {
         const { container } = await renderMessages('/messages/team-1?compose=user%3Acoach-1&recipientName=Coach+Jamie');
         await waitForText(container, 'Direct message to Coach Jamie is ready.');
 
-        expect(chatMocks.loadChatConversationById).toHaveBeenNthCalledWith(
-            1,
-            'team-1',
-            auth.user,
-            { id: 'team-1', name: 'Bears', sport: 'Basketball' },
-            false,
-            'direct_user-1__user%3Acoach-1'
-        );
-        expect(chatMocks.loadChatConversationById).toHaveBeenNthCalledWith(
-            2,
-            'team-1',
-            auth.user,
-            { id: 'team-1', name: 'Bears', sport: 'Basketball' },
-            false,
-            'direct_coach-1__user%3Auser-1'
-        );
+        const lookupArgs = ['team-1', auth.user, { id: 'team-1', name: 'Bears', sport: 'Basketball' }, false];
+        expect(chatMocks.loadChatConversationById.mock.calls).toEqual([
+            [...lookupArgs, 'direct_coach-1__user-1'],
+            [...lookupArgs, 'direct_user-1__user%3Acoach-1'],
+            [...lookupArgs, 'direct_coach-1__user%3Auser-1']
+        ]);
     });
 
     it('rejects a crafted direct-message route when the recipient is not an accepted friend on the team', async () => {
@@ -2075,6 +2056,11 @@ describe('React app messages integration', () => {
     }, 10000);
 
     it('keeps staff conversation targeting contextual and sends the selected audience metadata', async () => {
+        chatMocks.loadChatTeamContext.mockResolvedValueOnce({
+            team: { id: 'team-1', name: 'Bears', sport: 'Basketball', ownerId: 'user-1' },
+            profile: {},
+            canModerate: true
+        });
         chatMocks.loadChatConversations.mockResolvedValueOnce([
             { id: 'team', type: 'team', name: 'Bears Team Chat', participantIds: [], participantRoles: ['team'] },
             { id: 'group_role%3Astaff', type: 'group', name: 'Staff only', participantIds: ['user-1'], participantRoles: ['staff', 'coach'] }

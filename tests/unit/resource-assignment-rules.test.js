@@ -202,9 +202,11 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('resource assignment Fires
 
         // Exercise the same valid creation with and without a playback claim.
         const next = doc(parentA, 'teams/team-a/practiceSessions/session-2/packetCompletions/parent-a__player-1');
+        await assertFails(getDoc(next));
         const completion = { parentUserId: 'parent-a', childId: 'player-1', status: 'completed' };
         await assertFails(setDoc(next, { ...completion, playbackVerified: true }));
         await assertSucceeds(setDoc(next, completion));
+        expect((await assertSucceeds(getDoc(next))).data()).toMatchObject(completion);
 
         // Neither coach nor parent may write verifiedPlayback / videoWatchCompleted claims.
         await assertFails(updateDoc(doc(parentA, 'teams/team-a/practiceSessions/session-1/packetCompletions/parent-a__player-1'), {

@@ -1,12 +1,12 @@
-import { resolveAuthorizedReplayPlayback } from './game-replay-playback.js?v=5';
+import { resolveAuthorizedReplayPlayback } from './game-replay-playback.js?v=7';
 import { resolveGameReplayPlaybackSource } from './game-replay-video.js?v=3';
-import { buildReplayActionUrl, createOverlayReplayActions, isTrackedReplayScore } from './live-game-overlay-actions.js?v=5';
-import { createOverlayState, filterOverlayReplayStreams, formatOverlayClock, reconcileOverlayLiveEvents } from './live-game-overlay-model.js?v=34';
+import { buildReplayActionUrl, createOverlayReplayActions, isTrackedReplayScore } from './live-game-overlay-actions.js?v=7';
+import { createOverlayState, filterOverlayReplayStreams, formatOverlayClock, reconcileOverlayLiveEvents } from './live-game-overlay-model.js?v=39';
 import { buildReplaySessionState } from './live-game-replay.js?v=3';
-import * as stateTools from './live-game-state.js?v=70';
-import { loadReplayActionSource } from './replay-action-source.js?v=1';
-import { replayVideoKey, syncReplayTiming } from './replay-tap-timing.js?v=1';
-import { shareOrCopy } from './utils.js?v=443398';
+import * as stateTools from './live-game-state.js?v=83';
+import { loadReplayActionSource } from './replay-action-source.js?v=8';
+import { replayVideoKey, syncReplayTiming } from './replay-tap-timing.js?v=3';
+import { shareOrCopy } from './utils.js?v=443411';
 
 export async function sharePlayerClip(url) {
     const { status } = await shareOrCopy({ title: 'Game clip', url, clipboardText: url });

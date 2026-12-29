@@ -37,7 +37,7 @@ describe('public teams visibility', () => {
         expect(handlers).toContain('const loadBrowsePage = async ({ afterId, limit: queryLimit }) => {');
         expect(handlers).toContain('scanDatastorePublicTeamPage(loadBrowsePage, {');
         expect(handlers).toContain('if (afterId) query = query.startAfter(afterId);');
-        expect(handlers).toContain('hasMore: teamsSnap.size === queryLimit');
+        expect(handlers).toContain('hasMore: teamsSnap.size > queryLimit');
         expect(handlers).toContain('serializePublicTeamDiscovery(teamSnap.id, teamSnap.data() || {})');
         expect(functionsSource + handlers).not.toContain("throwOpportunityError('resource-exhausted', 'Public team discovery is temporarily unavailable.')");
         expect(coreSource).toContain('const PUBLIC_TEAM_DISCOVERY_MAX_SCAN_DOCUMENTS = 200;');
@@ -67,7 +67,7 @@ describe('public teams visibility', () => {
     it('wires Browse Teams to the public-only helper path and keeps a defensive client filter', () => {
         const source = readRepoFile('teams.html');
 
-        expect(source).toContain("import { discoverPublicTeams } from './js/db.js?v=4433222';");
+        expect(source).toContain("import { discoverPublicTeams } from './js/db.js?v=4433236';");
         expect(source).toContain('discoverPublicTeams(locationFilter');
         expect(source).toContain("{ cursor, pageSize: 24 }");
         expect(source).toContain('allTeams.filter(t => t.isPublic === true)');

@@ -41,13 +41,74 @@ browser/native route
 6. The app reports redacted logs/telemetry and renders loading, error, empty, or
    success states.
 
+React auth bootstrap is bounded. Parent Tools uses a separate, in-memory link
+check status to distinguish late enrichment from confirmed absence; the timeout
+offers recovery without unlocking a panel or blocking the signed-in shell.
+Only server-confirmed profile and membership reads can establish that there
+are no links. Cached positive results still follow the existing link path.
+
+React invite verification emails only carry a stored invite when its code and
+type are still bound to the same account at dispatch. The continuation survives
+sign-in in a fresh browser, but the server still authorizes redemption.
+
+Public team discovery uses one lookahead row per datastore query. Its cursors
+resume after the last consumed raw row, not the lookahead. An empty page with a
+cursor still has unchecked candidates, so listings keep pagination available
+until the cursor is null.
+
 The public live overlay treats displayed times of six hours or more as
 unavailable without changing clock anchors or shared clock calculations.
 The ceiling only affects the live scoreboard, not completed games, demo, or replay.
+The live overlay reconciles complete game-document clock snapshots against the
+event clock by timestamp within the current reset, preferring events on ties.
+Replay uses the recorded timeline instead. For manual score updates, the overlay
+derives the display side from the raw before/after scores before orienting the
+scoreboard totals; the side is not persisted or used for player attribution.
+The legacy baseball and softball tracker keeps controls and nested inning scores
+in venue order. Only its persisted top-level scores are team-first; Finish
+passes a venue-ordered copy of the just-completed game to immediate bracket
+advancement without changing stored scores or other bracket inputs.
+
+The live overlay displays completed legacy baseball and softball totals from
+the latest raw game snapshot in the current reset epoch. The display override
+never feeds event reconstruction or replay.
+
+Legacy Live Finish has an opt-in transaction guard in `live-aggregate-persistence.js`.
+Pass the initiating game path, UID, reset epoch and result with its original
+orientation and summary metadata; a matching result is reconciliation, not a
+new commit or proof of write permission. Existing callers do not opt in yet.
+
+Basketball can opt in separately with `liveEventContext`: pass one frozen v1
+event without `createdAt` and bind it to the initiating scorer, active game
+session and epoch. An exact match acknowledges the immutable row without a
+write; this helper is not wired into the tracker yet.
+
+The default-off final score correction callables only support direct, unlinked games
+and bind short-lived revisions to both document versions. If a save result is
+uncertain, begin again to read the committed score instead of replaying the save.
+
+The React game hub saves score corrections separately from optional live posts.
+It shares the final and stale checks in `liveScoreEligibility.ts` with the web
+and native publisher, which still checks fresh game data before writing history;
+a confirmed closure is not a native offline queue candidate.
 
 Firebase Auth, Firestore, and scheduled Functions provide event-driven
 background work for notifications, email, cleanup, and synchronization. No
 independent application message queue or worker service was found.
+
+Athlete projection saves check privacy and account deletion barriers even on a
+replayed mutation. Account cleanup binds each athlete page to the current
+request; profile deletion retires receipts before its privacy operation and
+matches exact Firestore creation timestamps, not application dates.
+
+Both fee managers bind each cash payment draft to its displayed due and paid
+totals and latest audit ID. The shared Firestore transaction checks that
+snapshot on every attempt; reconciliation only reads server-confirmed balances.
+
+The private fee billing rules allow managers to replace only the `latest`
+offline summary with the current action, authenticated actor and commit time;
+legacy same-type writes remain compatible. Verify that the exact ruleset is
+active before releasing any client writer that relies on replacement.
 
 The MCP flow is intentionally narrower:
 
@@ -77,7 +138,25 @@ it must not become an application-data bypass.
 | Staging scripts | Reproducible static/deploy artifacts | Production credential acquisition | `scripts/stage-pages-bundle.mjs` |
 | Trusted deploy jobs | Artifact verification, OIDC, exact-target deploy | Execution of untrusted PR code | Trusted workflow files |
 
+The disabled Final score correction service checks local eligibility separately from linked score authority. It resolves reciprocal direct game records from stored links, binds the draft to both team and game versions, and commits score fields and existing aliases together without running a separate mirror sync.
+
+The legacy basketball Match Report derives quarter scores from the existing authorized event snapshot; it does not store separate period totals. It omits the table when the snapshot is not current, a required scoring configuration may have changed since the recorded plays, or the quarters cannot independently reconcile with both final scores.
+
+Classic Final team totals have two read contracts: `getTeamStatsForGameSnapshot` returns the SDK snapshot unchanged, while existing web and app reports keep using `getTeamStatsForGame` for a stats map. Consumers that need confirmed absence must require both metadata flags to be explicitly false; the reader does not decide freshness.
+
+The unused native fees bridge observes the live Capacitor transport rather than cached plugin proxies. If exact transport identity is lost, new bindings wait for restoration and old listener cleanup; this adapter does not interpret events or decide checkout policy.
+
+Legacy team creation publishes a per-owner, same-origin browser revision after the team write. The app fences Home and My Teams cache requests with that revision; the marker contains no team data and does not grant access.
+
+The read-only `listParentPracticeSessions` callable checks the original parent profile before session reads and again after projection. Its mixed-date pager has phase-specific cursors (an empty page can still advance); exact event lookups use the same parent-safe projection without a date cutoff.
+
 ## 4) Reused Patterns
+
+Legacy Team and Edit Schedule lists share `js/schedule-map.js` for deciding when to offer directions. Keep its venue heuristic in parity with React’s `scheduleLogic.ts`; it affects link rendering, not which locations can be saved.
+
+The internal practice reader drains Timestamp, text, then numeric dates, and an empty page with a cursor still advances. The text phase scans team document IDs rather than the date index, so long legacy strings are not lost; legacy pages hold one read-only snapshot, not a snapshot across requests.
+
+The dormant linked-Final schedule API in `js/db.js` pins both canonical game records in a server transaction. Its session-bound baseline is single-use for a write attempt; an unconfirmed attempt requires a fresh open, not a fallback or replay.
 
 | Pattern | Where found | Why it exists |
 | --- | --- | --- |
@@ -93,12 +172,28 @@ it must not become an application-data bypass.
 
 Private web team-detail recovery verifies the current Firebase session and exact team, then reads every roster page before building the model. Recovery reads and hydrated contacts bypass the shared team-detail caches.
 
+The React Standard tracker shows a server aggregate of the game’s typed `stat` event documents. The score-matched local session still owns undo history; the aggregate never restores undo or reconstructs events from score or tally totals.
+Legacy Standard, Standard Basketball and multi-sport Live treat finish summaries as partial updates. Omit the field unless the scorer authorizes the draft (an empty string is an explicit clear); never prefill from persisted report text or reuse consumed intent on retry.
+
+Game Day candidate inventory uses a read-only snapshot and returns only ordinary team-local games supported by both the delegated resolver and the scoped Firestore read policy. Inventory is not authority for subsequent actions; check the specific game separately.
+
+App Edit team loads the full description from the managed team document, not a capped public projection. The editor omits unchanged description and visibility fields from web and native updates so concurrent edits survive.
+
 In the React/Capacitor chat, Team Email uses the current chat audience only as
 a contextual default. The first email audience edit or draft restore creates a
 team-scoped override shared by the email picker, preview, draft save and send;
 it never changes the active conversation or chat composer recipients.
+Staff only opening shares one view-scoped attempt across shortcuts, the picker,
+automatic repair and Retry. Only the current attempt can hand off the composer
+draft or make the canonical thread ready for history and sends.
+
+React/Capacitor game wrap-up includes summary and practice focus in its completion patch only when this run successfully generates both. The optional email recap uses only the generated summary from that successful save, not the open screen’s snapshot.
+
+My Teams may render streamed cards or the previous list while loading, but Fees and Add player only auto-open after the current load completes fresh discovery and enrichment with no incomplete source.
 
 My Teams computes card totals separately from family summaries: only complete current roster and schedule reads can publish numbers, and those numbers are scoped to the current viewer and chooser load.
+
+Tournament backdate confirmation belongs to the current staff dialog, team, and account. Recheck the affected rows at confirmation, and let retired writes finish without refreshing or changing the active dialog.
 
 ## 5) Deployment and Trust Flow
 

@@ -2,6 +2,8 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const { Resend } = require('resend');
+const { buildAuthEmailMailJob } = require('../auth-email-core.cjs');
 const {
   createResendAuthEmailDelivery,
   isTransientResendError
@@ -162,7 +164,7 @@ function createHarness(options = {}) {
   const errors = [];
   const warnings = [];
   const resendResults = [...(options.resendResults || [{ data: { id: 'resend-message-1' } }])];
-  const resend = {
+  const resend = options.resend || {
     emails: {
       async send(payload, requestOptions) {
         sends.push({ payload, requestOptions });
@@ -200,6 +202,96 @@ function createHarness(options = {}) {
   });
   return { db, errors, fetches, resend, sends, service, verifies, warnings };
 }
+
+test('the Resend SDK sends a fixed support Reply-To for verification and reset emails', async (t) => {
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push({
+      url,
+      method: options.method,
+      body: JSON.parse(options.body),
+      key: new Headers(options.headers).get('idempotency-key')
+    });
+    if (requests.length === 1) throw new Error('simulated transport failure');
+    return Response.json({ id: `resend-message-${requests.length}` });
+  });
+  const resend = new Resend('re_test', { baseUrl: 'https://resend.example.test' });
+  const { service } = createHarness({ resend });
+
+  for (const type of ['verification', 'password_reset']) {
+    const email = `${type}@example.test`;
+    const job = buildAuthEmailMailJob({ type, email, actionUrl: 'https://example.test/auth' });
+    job.replyTo = 'override@example.test';
+    const before = requests.length;
+    const result = await service.send({ deliveryId: type, job });
+    assert.equal(result.deduplicated, false);
+    const attempts = requests.slice(before);
+    assert.equal(attempts.length, type === 'verification' ? 2 : 1);
+    const [first] = attempts;
+    assert.equal(first.url, 'https://resend.example.test/emails');
+    assert.equal(first.method, 'POST');
+    assert.equal(first.body.reply_to, 'support@allplays.ai');
+    assert.equal(first.body.from, 'ALL PLAYS <noreply@mail.allplays.ai>');
+    assert.deepEqual(first.body.to, [email]);
+    assert.deepEqual(first.body.tags, [
+      { name: 'category', value: 'auth' },
+      { name: 'auth_type', value: type },
+      { name: 'delivery_id', value: type }
+    ]);
+    assert.ok(first.key);
+    for (const attempt of attempts) assert.deepEqual(attempt, first);
+    const duplicate = await service.send({ deliveryId: type, job });
+    assert.equal(duplicate.deduplicated, true);
+    assert.equal(requests.length, before + attempts.length);
+  }
+});
+
+test('a pending legacy delivery replays the original Resend request without Reply-To', async (t) => {
+  const deliveryId = 'auth_password_reset_legacy';
+  const deliveryPath = `authEmailDeliveries/${deliveryId}`;
+  const idempotencyKey = `allplays-auth-${deliveryId}`;
+  const original = buildJob('https://example.test/reset?code=original');
+  const resend = new Resend('re_test', { baseUrl: 'https://resend.example.test' });
+  const { db, service } = createHarness({ resend });
+
+  // This delivery was reserved before Reply-To existed and the response was lost.
+  db.set(deliveryPath, {
+    recipient: original.to[0],
+    message: original.message,
+    type: original.metadata.type,
+    providerMessageId: null,
+    state: 'sending',
+    attemptCount: 1,
+    idempotencyKey,
+    fallbackState: 'not_requested'
+  });
+
+  const fetch = t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ id: 'legacy-message' })
+  );
+  const result = await service.send({
+    deliveryId,
+    job: buildJob('https://example.test/reset?code=regenerated')
+  });
+  assert.equal(fetch.mock.callCount(), 1);
+  const [url, options] = fetch.mock.calls[0].arguments;
+  assert.equal(url, 'https://resend.example.test/emails');
+  assert.equal(options.method, 'POST');
+  assert.equal(new Headers(options.headers).get('idempotency-key'), idempotencyKey);
+  assert.deepEqual(JSON.parse(options.body), {
+    from: 'ALL PLAYS <noreply@mail.allplays.ai>',
+    to: original.to,
+    ...original.message,
+    tags: [
+      { name: 'category', value: 'auth' },
+      { name: 'auth_type', value: 'password_reset' },
+      { name: 'delivery_id', value: deliveryId }
+    ]
+  });
+  assert.equal(result.providerMessageId, 'legacy-message');
+  assert.equal(db.get('resendEmailMessages/legacy-message').deliveryId, deliveryId);
+  assert.equal(db.get(deliveryPath).replyPolicyVersion, undefined);
+});
 
 test('Resend API delivery retries transient failures with one stable idempotency key', async () => {
   const sleeps = [];
@@ -260,6 +352,7 @@ test('a function retry reuses the stored one-time link and deduplicates after ac
   });
   const deduplicated = await harness.service.send({ deliveryId: 'stable-delivery', job: buildJob() });
 
+  assert.deepEqual(harness.sends[1], harness.sends[0]);
   assert.match(harness.sends[1].payload.text, /code=original/);
   assert.doesNotMatch(harness.sends[1].payload.text, /must-not-replace/);
   assert.equal(harness.sends.length, 2);

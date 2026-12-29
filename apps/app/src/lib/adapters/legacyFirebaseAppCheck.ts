@@ -1,3 +1,4 @@
+import { getGuardedPrimaryAppCheckHeaders as guarded } from '@legacy/firebase-app-check-guarded.js';
 import {
   getPrimaryAppCheckHeaders as legacyGetPrimaryAppCheckHeaders,
   getPrimaryAppCheckToken as legacyGetPrimaryAppCheckToken
@@ -10,4 +11,10 @@ export const getPrimaryAppCheckToken = legacyGetPrimaryAppCheckToken as (
 export const getPrimaryAppCheckHeaders = legacyGetPrimaryAppCheckHeaders as (
   headers?: Record<string, string>,
   requestUrl?: string
+) => Promise<Record<string, string>>;
+
+export const getGuardedPrimaryAppCheckHeaders = guarded as (
+  headers: Record<string, string>,
+  requestUrl: string,
+  check: () => void
 ) => Promise<Record<string, string>>;

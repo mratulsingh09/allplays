@@ -265,6 +265,25 @@ describe('appDataCache replay lifecycle fidelity', () => {
     expect(cacheModule.getCachedAppData(cacheKey)).toBeNull();
     expect(window.localStorage.getItem(storageKey)).toBeNull();
   });
+
+  it('clears parent schedule scope cache on sign-out/account switch and blocks in-flight repopulation', async () => {
+    const cacheModule = await import('./appDataCache');
+    const userAKey = cacheModule.getParentScheduleScopeCacheKey('user-a');
+    let resolveInFlight!: (value: { staffTeams: string[] }) => void;
+
+    const pending = cacheModule.loadCachedAppData(
+      userAKey,
+      () => new Promise<{ staffTeams: string[] }>((resolve) => { resolveInFlight = resolve; }),
+      { persist: false }
+    );
+
+    // Sign-out / account switch clears all cached data while user-a scope is in flight.
+    cacheModule.clearAppDataCache();
+    resolveInFlight({ staffTeams: ['team-a'] });
+    await pending;
+
+    expect(cacheModule.getCachedAppData(userAKey)).toBeNull();
+  });
 });
 
 describe('appDataCache clear listeners', () => {
@@ -282,4 +301,75 @@ describe('appDataCache clear listeners', () => {
     expect(listener).toHaveBeenNthCalledWith(1, cacheModule.publicTeamsListingCachePrefix);
     expect(listener).toHaveBeenNthCalledWith(2, '');
   });
+});
+
+it.each(['resolve', 'reject'] as const)('cannot restore a pre-create result (%s) across tabs', async (settle) => {
+  const oldTab = await import('./appDataCache');
+  const uid = 'owner:1/in-flight:peer';
+  const key = oldTab.getParentScheduleSummaryCacheKey(uid);
+  const peerKey = oldTab.getParentScheduleSummaryCacheKey(uid + ':in-flight:peer');
+  const revisionKey = 'allplays:team-create-revision:' + encodeURIComponent(uid);
+  const old = deferred<string[]>();
+  await oldTab.loadCachedAppData(key, async () => ['old']);
+  const obsolete = oldTab.loadCachedAppData(key, () => old.promise, { force: true, inFlightScope: 'home' });
+  const peer = deferred<string[]>();
+  const peerLoad = oldTab.loadCachedAppData(peerKey, () => peer.promise, { inFlightScope: 'home' });
+
+  localStorage.setItem(revisionKey, 'create-a');
+  vi.resetModules();
+  const newTab = await import('./appDataCache');
+  await expect(newTab.loadCachedAppData(key, async () => ['old', 'a'])).resolves.toEqual(['old', 'a']);
+  expect(oldTab.getCachedAppData(key)).toEqual(['old', 'a']);
+
+  localStorage.setItem(revisionKey, 'create-b');
+  const next = deferred<string[]>();
+  const current = oldTab.loadCachedAppData(key, () => next.promise, { inFlightScope: 'home' });
+  const settled = obsolete.catch(() => null);
+  if (settle === 'resolve') old.resolve(['old']);
+  else old.reject(new Error('obsolete'));
+  await settled;
+  expect(oldTab.loadCachedAppData(key, vi.fn(), { inFlightScope: 'home' })).toBe(current);
+  expect(oldTab.loadCachedAppData(peerKey, vi.fn(), { inFlightScope: 'home' })).toBe(peerLoad);
+  next.resolve(['old', 'a', 'b']);
+  peer.resolve(['peer']);
+  await Promise.all([current, peerLoad]);
+  expect(newTab.getCachedAppData(key)).toEqual(['old', 'a', 'b']);
+  expect(newTab.getCachedAppData(peerKey)).toEqual(['peer']);
+});
+
+it('treats inaccessible revision and malformed legacy entries as misses without overwriting a current tab', async () => {
+  const app = await import('./appDataCache');
+  const key = app.getParentHomeSecondaryCacheKey('owner');
+  const stored = 'allplays:appDataCache:' + encodeURIComponent(key);
+  const marker = 'allplays:team-create-revision:owner';
+  const obsolete = deferred<string[]>();
+  localStorage.setItem(marker, 'known');
+  localStorage.setItem(stored, '{"version":1}');
+  const denyRemove = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => { throw new Error('denied'); });
+  const getItem = Storage.prototype.getItem;
+  try {
+    expect(app.getCachedAppData(key)).toBeNull();
+    const old = app.loadCachedAppData(key, () => obsolete.promise);
+    const token = app.getAppDataCacheInvalidationToken(key);
+    localStorage.setItem(marker, 'current');
+    vi.resetModules();
+    const currentTab = await import('./appDataCache');
+    await currentTab.loadCachedAppData(key, async () => ['current']);
+    const denyRevisionRead = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, name) {
+      if (name === marker) throw new Error('denied');
+      return getItem.call(this, name);
+    });
+    try {
+      expect(app.getAppDataCacheInvalidationToken(key)).toBe(token);
+      obsolete.resolve(['old']);
+      await old;
+    } finally {
+      denyRevisionRead.mockRestore();
+    }
+    expect(app.getCachedAppData(key)).toEqual(['current']);
+    vi.resetModules();
+    expect((await import('./appDataCache')).getCachedAppData(key)).toEqual(['current']);
+  } finally {
+    denyRemove.mockRestore();
+  }
 });

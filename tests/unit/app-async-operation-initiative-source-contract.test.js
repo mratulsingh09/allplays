@@ -35,7 +35,7 @@ describe('app async operation initiative source contract', () => {
     });
 
     it('keeps app data loads deduped and cache-aware behind a shared helper', () => {
-        expect(appDataCacheSource).toContain('promise?: Promise<T>;');
+        expect(appDataCacheSource).toContain('const inFlight = new Map<string, Map<string, Promise<unknown>>>();');
         expect(appDataCacheSource).toContain('const cache = new Map<string, CacheEntry<unknown>>();');
         expect(appDataCacheSource).toContain('export function getCachedAppData<T>');
         expect(appDataCacheSource).toContain('export function loadCachedAppData<T>');
@@ -47,7 +47,7 @@ describe('app async operation initiative source contract', () => {
         expect(homeSource).toContain("import { toAppServiceError, type AppServiceError } from '../lib/appErrors';");
         expect(homeSource).toContain("import { useAsyncOperation } from '../lib/useAsyncOperation';");
         expect(homeSource).toContain('const { loading, error, clearError, run: runPrimaryLoad } = useAsyncOperation();');
-        expect(homeSource).toContain('const { loading: socialLoading, run: runSecondaryLoad } = useAsyncOperation();');
+        expect(homeSource).toContain('const { loading: socialLoading, invalidate: invalidateSecondaryLoad, run: runSecondaryLoad } = useAsyncOperation();');
         expect(homeSource).toContain('getHomeLoadErrorMessage(toAppServiceError(loadError, \'Unable to load Home.\'), hasExistingHome)');
 
         expect(scheduleSource).toContain("import { toAppServiceError, type AppServiceError } from '../lib/appErrors';");
@@ -71,7 +71,7 @@ describe('app async operation initiative source contract', () => {
         expect(homeServiceSource).toContain('throw failedSlice.reason;');
         expect(homeServiceSource).toContain("normalizeSecondaryError(error, 'Unable to load Home chat.')");
 
-        expect(scheduleServiceSource).toContain("import { getAppDataCacheInvalidationToken, getCachedAppData, getParentHomeSecondaryCacheKey, getParentScheduleSummaryCacheKey, getTeamsSummaryBootstrapCacheKey, invalidateCachedAppData, loadCachedAppData } from './appDataCache';");
+        expect(scheduleServiceSource).toContain("import { getAppDataCacheInvalidationToken, getCachedAppData, getParentHomeSecondaryCacheKey, getParentScheduleScopeCacheKey, getParentScheduleSummaryCacheKey, getTeamsSummaryBootstrapCacheKey, invalidateCachedAppData, loadCachedAppData } from './appDataCache';");
         expect(scheduleServiceSource).toContain("import { toAppServiceError } from './appErrors';");
         expect(scheduleServiceSource).toContain("throw toAppServiceError(error, 'Unable to load schedule.');");
         expect(scheduleServiceSource).toContain("startUxTimer('parent schedule service load'");

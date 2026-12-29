@@ -247,20 +247,21 @@ head when Q is part of the landing policy.
 ## On-Demand Agent Skills
 
 Before editing, load the relevant `.agents/skills/<name>/SKILL.md` and its
-linked checklists. See `docs/agent-skills-architecture.md` for the full catalog.
+linked checklists. Catalog: `docs/agent-skills-architecture.md`.
 
 - `allplays-rules-rollout` — Firestore/Storage rules, indexes and
-  callable-first rollouts with Capacitor gates and exact run provenance
+  callable-first rollouts, Capacitor gates and run provenance
 - `allplays-image-uploads` — web/native uploads, certificate signers,
-  `{ url, path }` pairs, secure nonces and retirement tombstones
+  `{ url, path }` pairs, nonces and retirement tombstones
 - `allplays-provider-mutations` — Stripe, Resend, private reservations,
-  principal isolation and exact retries across secret rotation
+  principal isolation and exact retries
 - `allplays-sensitive-state-migration` — private data, reader aliases and
   producer-first backfills
 - `allplays-cross-surface-change` — shared legacy and React contracts
 - `allplays-functions-backend` — Firebase Functions
 - `allplays-mobile-capacitor` — iOS and Android
 - `allplays-mcp-tools` — ChatGPT tools and OAuth
+- `allplays-plan-and-prove` — plans, cases and proof
 - `allplays-verify-change` — test selection and builds
 - `allplays-ci-and-deploy` — Actions, preview and release
 - `allplays-pr-handoff` — `external-claim` and PaulBot handoff

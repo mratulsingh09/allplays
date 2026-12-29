@@ -75,7 +75,7 @@ async function mockScheduleModules(page, options = {}) {
         return `baseEvent({ eventKey: 'bulk-past-${index}', id: 'bulk-past-${index}', childId: 'player-1', childName: 'Pat', date: new Date('2026-01-${day}T18:00:00Z'), opponent: 'Past ${index + 1}', location: 'Old Field ${index + 1}' })`;
     }).join(',\n                            ');
 
-    await page.addInitScript(() => {
+    await page.addInitScript(({ blockPopup }) => {
         window.localStorage.clear();
         window.sessionStorage.clear();
         window.__ALLPLAYS_CONFIG__ = {
@@ -125,7 +125,6 @@ async function mockScheduleModules(page, options = {}) {
             recordEvents: [],
             undoEvents: []
         };
-        window.__openedPublicUrls = [];
         window.__sharedPayloads = [];
         window.__copiedAgenda = '';
         Object.defineProperty(navigator, 'clipboard', {
@@ -142,11 +141,11 @@ async function mockScheduleModules(page, options = {}) {
                 window.__sharedPayloads.push(payload);
             }
         });
-        window.open = (url) => {
-            window.__openedPublicUrls.push(String(url));
-            return { closed: false };
-        };
-    });
+        if (blockPopup) {
+            const open = window.open.bind(window);
+            window.open = (...args) => args[0] === 'about:blank' ? null : open(...args);
+        }
+    }, { blockPopup: options.blockPopup === true });
 
     await page.route(/\/src\/lib\/useAuth\.ts(\?.*)?$/, async (route) => {
         await route.fulfill({
@@ -401,7 +400,8 @@ async function mockScheduleModules(page, options = {}) {
 
                 export async function createScheduledTournamentBlockForApp(teamId, form, user) {
                     window.__scheduleCalls.tournamentCreates = (window.__scheduleCalls.tournamentCreates || []).concat({ teamId, form, userId: user?.uid || null });
-                    return { id: 'tournament-created' };
+                    if (${Boolean(options.rejectTournament)}) throw new Error('Tournament save denied.');
+                    return ['tournament-created'];
                 }
 
                 export async function createScheduledPracticeForApp(teamId, form, user) {
@@ -735,6 +735,7 @@ async function mockScheduleModules(page, options = {}) {
                         userId: user?.uid || null
                     };
                     window.__scheduleCalls.liveScoreEvents = (window.__scheduleCalls.liveScoreEvents || []).concat({ teamId, gameId, payload });
+                    if (${JSON.stringify(options.scorePublishError || '')}) throw new Error(${JSON.stringify(options.scorePublishError || '')});
                     return { type: 'score_update', ...payload, committedLifecycle: ${JSON.stringify(options.committedLifecycle ?? null)} };
                 }
 
@@ -1521,6 +1522,47 @@ test('tournament game keeps RSVP, tracking, finalization, and reports on the sha
     expect(await page.evaluate(() => window.__scheduleCalls.gameReport)).toEqual({ teamId: 'team-1', gameId: 'game-1' });
 });
 
+for (const width of [390, 1280]) {
+    test(`corrects a completed wrap-up without posting at ${width}px`, async ({ page, baseURL }) => {
+        await page.setViewportSize({ width, height: 900 });
+        const localOrigin = new URL(appBaseUrl).origin;
+        await page.route('**/*', route => new URL(route.request().url()).origin === localOrigin
+            ? route.fallback()
+            : route.abort());
+        await mockScheduleModules(page, {
+            isCoach: true,
+            staffManageable: true,
+            gameStatus: 'completed',
+            gameLiveStatus: 'completed',
+            gameHomeScore: 3,
+            gameAwayScore: 0,
+            scorePublishError: 'Live feed closed'
+        });
+        await page.goto(appUrl(baseURL, '/schedule/team-1/game-1?childId=player-1&section=game'), { waitUntil: 'domcontentloaded' });
+        const wrapup = page.getByRole('button', { name: 'Post-game wrap-up', exact: true });
+        await waitForScheduleRoute(page, wrapup);
+        await wrapup.click();
+        await page.getByLabel('Generate AI summary').uncheck();
+        await expect(page.getByLabel('Email recap after save')).not.toBeChecked();
+        await page.getByRole('button', { name: 'Final home score up' }).click();
+        await page.getByRole('button', { name: 'Run wrap-up again' }).click();
+        await expect(page.getByText('Wrap-up saved without AI summary.')).toBeVisible();
+        expect(await page.evaluate(() => window.__scheduleCalls.scoreUpdates)).toEqual([
+            expect.objectContaining({ payload: expect.objectContaining({ homeScore: 4, awayScore: 0 }) })
+        ]);
+        expect(await page.evaluate(() => window.__scheduleCalls.wrapup)).toEqual([
+            expect.objectContaining({ payload: expect.objectContaining({ homeScore: 4, awayScore: 0 }) })
+        ]);
+        await expect(page.getByText('4-0', { exact: true }).first()).toBeVisible();
+        await page.getByRole('button', { name: 'Run wrap-up again' }).click();
+        await expect(page.getByText('Wrap-up saved without AI summary.')).toBeVisible();
+        expect(await page.evaluate(() => window.__scheduleCalls.wrapup.at(-1).payload))
+            .toMatchObject({ homeScore: 4, awayScore: 0 });
+        expect(await page.evaluate(() => window.__scheduleCalls.wrapup.length)).toBe(2);
+        expect(await page.evaluate(() => window.__scheduleCalls.liveScoreEvents || [])).toEqual([]);
+    });
+}
+
 test('calendar day selection opens a visible event picker for multiple events', async ({ page, baseURL }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await mockScheduleModules(page, { practiceDate: '2030-05-28T19:00:00Z' });
@@ -1762,6 +1804,55 @@ test('iOS-sized Game hub deep link opens and positions Live chat without an acco
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1)).toBe(true);
 });
 
+for (const { width, blockPopup } of [
+    { width: 1280, blockPopup: false },
+    { width: 390, blockPopup: false },
+    { width: 1280, blockPopup: true }
+]) {
+    test(`Watch live at ${width}px with popups ${blockPopup ? 'blocked' : 'allowed'}`, async ({ page, context, baseURL }) => {
+        const hubUrl = appUrl(baseURL, '/schedule/team-1/game-1?childId=player-1&section=game');
+        const overlayUrl = 'https://allplays.ai/live-game-overlay.html?teamId=team-1&gameId=game-1';
+        const requests = [];
+        // Context routing sees the initial popup navigation. Do not access live services.
+        await context.route('**/*', (route) => {
+            const url = route.request().url();
+            if (new URL(url).origin === new URL(hubUrl).origin) return route.continue();
+            if (!url.startsWith('https://allplays.ai/live-game-overlay.html?')) return route.abort();
+            requests.push({ url, referer: route.request().headers().referer });
+            return new Promise((resolve) => setTimeout(resolve, 500))
+                .then(() => route.fulfill({ contentType: 'text/html', body: '<h1>Local overlay fixture</h1>' }));
+        });
+        await page.setViewportSize({ width, height: 844 });
+        await mockScheduleModules(page, { isCoach: true, staffManageable: true, blockPopup });
+        await page.goto(hubUrl, { waitUntil: 'domcontentloaded' });
+        const startClock = page.getByRole('button', { name: 'Start clock', exact: true });
+        await waitForScheduleRoute(page, startClock);
+        await startClock.click();
+        const pauseClock = page.getByRole('button', { name: 'Pause clock', exact: true });
+        await expect(pauseClock).toBeVisible();
+        const originalUrl = page.url();
+
+        const watch = page.getByRole('button', { name: 'Watch live', exact: true });
+        if (blockPopup) {
+            await watch.click();
+            await expect(page).toHaveURL(overlayUrl);
+            await expect(page.getByRole('heading', { name: 'Local overlay fixture' })).toBeVisible();
+            expect(context.pages()).toEqual([page]);
+            expect(requests.map(({ url }) => url)).toEqual([overlayUrl]);
+        } else {
+            const [overlay] = await Promise.all([page.waitForEvent('popup'), watch.click()]);
+            await expect(overlay).toHaveURL(overlayUrl);
+            await expect(overlay.getByRole('heading', { name: 'Local overlay fixture' })).toBeVisible();
+            expect(await overlay.evaluate(() => window.opener)).toBeNull();
+            expect(context.pages()).toHaveLength(2);
+            await expect(page).toHaveURL(originalUrl);
+            await pauseClock.click();
+            await expect(startClock).toBeVisible();
+            expect(requests).toEqual([{ url: overlayUrl, referer: undefined }]);
+        }
+    });
+}
+
 test('mobile game-day score tray stays above the bottom nav while deeper panels scroll', async ({ page, baseURL }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await mockScheduleModules(page, {
@@ -1936,6 +2027,61 @@ test('iOS-sized staff schedule submits every row in a multi-game tournament bloc
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1)).toBe(true);
 });
 
+for (const width of [390, 1280]) {
+    test.describe(`Tournament review at ${width}px`, () => {
+        test.use({ timezoneId: 'America/Los_Angeles' });
+        test(`past tournament starts require separate confirmation at ${width}px`, async ({ page, baseURL }) => {
+            const desktop = width === 1280;
+            const url = appUrl(baseURL, '/schedule');
+            await page.setViewportSize({ width, height: 844 });
+            await installVisualNetworkGuard(page, url);
+            await mockScheduleModules(page, { isCoach: true, staffManageable: true, rejectTournament: desktop });
+            await page.goto(url, { waitUntil: 'domcontentloaded' });
+            await page.getByRole('button', { name: /Manage schedule/ }).click();
+            await page.getByRole('button', { name: 'New tournament block' }).click();
+            const dialog = page.getByRole('dialog', { name: 'Create tournament block' });
+            const review = dialog.getByRole('button', { name: 'Create tournament', exact: true });
+            const confirm = dialog.getByRole('button', { name: 'Create tournament anyway' });
+            const calls = () => page.evaluate(() => window.__scheduleCalls.tournamentCreates || []);
+            await review.click();
+            await expect(dialog.getByText('Tournament division is required.').first()).toBeVisible();
+            await expect(confirm).toHaveCount(0);
+            await dialog.getByLabel('Tournament division').fill('10U');
+            await dialog.getByLabel('Tournament bracket').fill('Gold');
+            await dialog.getByLabel('Tournament round').fill('Semifinal');
+            await dialog.getByLabel('Game 1 opponent').fill('Tigers');
+            await dialog.getByLabel('Game 1 starts').fill('2026-05-19T23:55');
+            await dialog.getByLabel('Game 1 ends').fill('2026-05-20T01:00');
+            await dialog.getByRole('button', { name: 'Add another game' }).click();
+            await dialog.getByLabel('Game 2 opponent').fill('Lions');
+            if (desktop) await dialog.getByLabel('Game 2 starts').fill('2026-05-19T18:30');
+            if (!desktop) await review.dblclick();
+            await dialog.getByLabel('Game 1 opponent').press('Enter');
+            await dialog.getByLabel('Game 1 opponent').press('Enter');
+            const alert = dialog.getByRole('alert');
+            await expect(alert).toContainText('Game 1 (May 19, 2026, 11:55 PM)');
+            if (desktop) await expect(alert).toContainText('Game 2 (May 19, 2026, 6:30 PM)');
+            else await expect(alert).not.toContainText('Game 2');
+            expect(await calls()).toEqual([]);
+            expect(await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+            await confirm.press('Enter');
+            const attempts = await calls();
+            expect(attempts).toHaveLength(1);
+            expect(attempts[0].form.games[0].startDate.toISOString()).toBe('2026-05-20T06:55:00.000Z');
+            expect(attempts[0].form.games.map((game) => game.opponent)).toEqual(['Tigers', 'Lions']);
+            if (desktop) {
+                await expect(dialog.getByText('Tournament save denied.')).toBeVisible();
+                await review.click();
+                await expect(confirm).toBeVisible();
+                expect(await calls()).toHaveLength(1);
+            } else {
+                await expect(page.getByText('Tournament created and schedule refreshed.')).toBeVisible();
+                await expect(dialog).toHaveCount(0);
+            }
+        });
+    });
+}
+
 test('Android-sized schedule smoke covers practice packet and More workflow without overflow', async ({ page, baseURL }) => {
     await page.setViewportSize({ width: 412, height: 915 });
     await mockScheduleModules(page);
@@ -2063,8 +2209,14 @@ test('app schedule event detail exposes parent actions and RSVP', async ({ page,
     await expect(reportSections.getByText('**Strong start**')).toHaveCount(0);
     await expect(reportSections.locator('li').filter({ hasText: 'Shared the ball well' })).toBeVisible();
     await expect(page.getByRole('link', { name: /Team chat/ })).toHaveCount(0);
-    await page.getByRole('button', { name: 'Watch replay' }).click();
-    expect(await page.evaluate(() => window.__openedPublicUrls)).toContain('https://allplays.ai/live-game-overlay.html?teamId=team-1&gameId=game-1&replay=true');
+    const replayUrl = 'https://allplays.ai/live-game-overlay.html?teamId=team-1&gameId=game-1&replay=true';
+    await page.context().route(replayUrl, (route) => route.fulfill({ body: 'Replay overlay' }));
+    const [replay] = await Promise.all([
+        page.waitForEvent('popup'),
+        page.getByRole('button', { name: 'Watch replay' }).click()
+    ]);
+    await expect(replay).toHaveURL(replayUrl);
+    await replay.close();
     await page.getByRole('button', { name: 'Share replay' }).click();
     expect(await page.evaluate(() => window.__sharedPayloads[0]?.url)).toBe('https://share.allplays.ai/watch?teamId=team-1&gameId=game-1&replay=true&overlay=true');
     expect(await page.evaluate(() => window.__sharedPayloads[0]?.text)).toContain('https://share.allplays.ai/watch?teamId=team-1&gameId=game-1&replay=true&overlay=true');
@@ -2682,3 +2834,28 @@ test.describe('app weekly practices in Chicago', () => {
         await expect(page.getByRole('region', { name: 'Edit practice schedule' })).toHaveCount(0);
     });
 });
+
+for (const width of [390, 1280]) {
+    test(`app shows an early final in Past Events and Recent Results at ${width}px`, async ({ page, baseURL }) => {
+        const url = appUrl(baseURL, '/schedule');
+        await page.setViewportSize({ width, height: 844 });
+        await installVisualNetworkGuard(page, url);
+        await mockScheduleModules(page, {
+            gameDate: '2026-07-18T14:00:00Z', practiceDate: '2026-07-18T15:00:00Z',
+            gameStatus: 'scheduled', gameLiveStatus: 'final', gameHomeScore: 0, gameAwayScore: 2
+        });
+        await page.goto(url, { waitUntil: 'domcontentloaded' });
+        await waitForScheduleRoute(page, page.getByRole('heading', { name: /^Practice ·/ }).first());
+        const select = (value, label) => width === 390
+            ? mobileScheduleFilter(page).selectOption(value)
+            : page.getByRole('button', { name: label, exact: true }).press('Enter');
+        const final = page.getByRole('heading', { name: /vs\. Falcons/ }).first();
+        await expect(final).toBeHidden();
+        await select('past-all', 'Past Events');
+        await expect(final).toBeVisible();
+        await select('recent-results', 'Recent Results');
+        await expect(final).toBeVisible();
+        await select('upcoming-games', 'Upcoming Games');
+        await expect(final).toBeHidden();
+    });
+}

@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 
 import { buildUrl } from './helpers/boot-path.js';
+import { installGameDayControls } from './helpers/game-day-controls.js';
 
 const STORE_KEY = '__gameDayDelegatedScorekeeperStore';
 
@@ -55,6 +56,7 @@ function createScenario(overrides = {}) {
 }
 
 async function installModuleMocks(page) {
+    await installGameDayControls(page, STORE_KEY);
     const dbModule = `
         const STORE_KEY = ${JSON.stringify(STORE_KEY)};
 
@@ -97,8 +99,8 @@ async function installModuleMocks(page) {
             return null;
         }
 
-        export async function getRsvpBreakdownByPlayer() {
-            return {};
+        export async function getRsvpBreakdownByPlayer(...args) {
+            return window.gameDayTest.call('read', args, {});
         }
 
         export async function getAggregatedStatsForGames() {
@@ -123,14 +125,12 @@ async function installModuleMocks(page) {
 
         export function subscribeGame(_teamId, _gameId, callback) {
             window.__GAME_DAY_SUBSCRIBE_COUNT__ = (window.__GAME_DAY_SUBSCRIBE_COUNT__ || 0) + 1;
-            window.__EMIT_GAME_DAY_GAME__ = (game) => callback(clone(game));
-            callback(clone(loadStore().game));
-            return () => {};
+            window.__EMIT_GAME_DAY_GAME__ = (game) => window.gameDayTest.emit('game', 0, clone(game));
+            return window.gameDayTest.retain('game', callback, clone(loadStore().game));
         }
 
         export function subscribeLiveEvents(_teamId, _gameId, callback) {
-            callback([]);
-            return () => {};
+            return window.gameDayTest.retain('events', callback, []);
         }
 
         export async function getLiveEvents() {
@@ -138,8 +138,7 @@ async function installModuleMocks(page) {
         }
 
         export function subscribeAggregatedStats(_teamId, _gameId, callback) {
-            callback({});
-            return () => {};
+            return window.gameDayTest.retain('stats', callback, {});
         }
 
         export async function setGameLiveStatus() {
@@ -187,15 +186,6 @@ async function installModuleMocks(page) {
         }
     `;
 
-    const authModule = `
-        const STORE_KEY = ${JSON.stringify(STORE_KEY)};
-
-        export function checkAuth(callback) {
-            const store = JSON.parse(localStorage.getItem(STORE_KEY) || '{}');
-            callback(store.user || null);
-        }
-    `;
-
     const firebaseAppModule = `
         export function getApp() {
             return {};
@@ -217,6 +207,8 @@ async function installModuleMocks(page) {
     const firebaseModule = `
         const STORE_KEY = ${JSON.stringify(STORE_KEY)};
         export const db = {};
+        export const auth = window.gameDayTest.auth;
+        export const onAuthStateChanged = (_auth, callback) => window.gameDayTest.observeRaw(callback);
 
         export function doc(_db, ...segments) {
             return { path: segments.join('/') };
@@ -260,12 +252,6 @@ async function installModuleMocks(page) {
         status: 200,
         contentType: 'application/javascript',
         body: utilsModule
-    }));
-
-    await page.route(/\/js\/auth\.js(?:\?v=\d+)?$/, (route) => route.fulfill({
-        status: 200,
-        contentType: 'application/javascript',
-        body: authModule
     }));
 
     await page.route(/\/js\/firebase\.js(?:\?v=\d+)?$/, (route) => route.fulfill({
@@ -314,6 +300,8 @@ async function openGameDay(page, baseURL) {
 }
 
 async function expectManagementControlsHidden(page) {
+    await expect(page.locator('#rsvp-panel button')).toHaveCount(0);
+    expect(await page.evaluate(() => window.gameDayTest.calls.filter(call => call.kind === 'read'))).toEqual([]);
     await expect(page.locator('#pre-game-view')).toHaveClass(/hidden/);
     await expect(page.locator('#game-day-view')).toHaveClass(/hidden/);
     await expect(page.locator('#game-subbanner')).toHaveClass(/hidden/);

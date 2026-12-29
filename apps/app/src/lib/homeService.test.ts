@@ -305,7 +305,7 @@ describe('homeService Teams bootstrap reuse', () => {
         expect(scheduleServiceMocks.loadParentSchedule).not.toHaveBeenCalled();
     });
 
-    it('shares one native profile and managed-team projection across Home schedule and chat', async () => {
+    it('shares the native profile but isolates staff from parent chat across Home schedule and chat', async () => {
         nativeRuntimeMocks.isNativeRuntime.mockReturnValue(true);
         const profile = { parentOf: [], coachOf: ['team-owned'] };
         const managedTeams = [{
@@ -315,10 +315,11 @@ describe('homeService Teams bootstrap reuse', () => {
             conversations: [{ id: 'team' }]
         }];
         profileServiceMocks.loadProfileDocument.mockResolvedValue(profile);
-        profileServiceMocks.loadManagedTeamsFromNativeCallable.mockResolvedValue({
-            teams: managedTeams,
+        const chatTeams = [...managedTeams, { id: 'parent-only', chatAccessVerified: true }];
+        profileServiceMocks.loadManagedTeamsFromNativeCallable.mockImplementation(async (options) => ({
+            teams: options.includeChatMetadata ? chatTeams : managedTeams,
             isPartial: false
-        });
+        }));
         scheduleServiceMocks.loadParentSchedule.mockImplementation(async (_authUser, options) => {
             const [sharedProfile, sharedTeams] = await Promise.all([
                 options.nativeProfileLoader(),
@@ -338,7 +339,7 @@ describe('homeService Teams bootstrap reuse', () => {
                 options.nativeManagedTeamsLoader()
             ]);
             expect(sharedProfile).toBe(profile);
-            expect(sharedTeams.teams).toBe(managedTeams);
+            expect(sharedTeams.teams).toBe(chatTeams);
             return {
                 teams: [{ id: 'team-owned', name: 'Vipers', role: 'Coach', unreadCount: 0 }],
                 isPartial: false
@@ -355,7 +356,8 @@ describe('homeService Teams bootstrap reuse', () => {
 
         expect(profileServiceMocks.loadProfileDocument).toHaveBeenCalledTimes(1);
         expect(profileServiceMocks.loadProfileDocument).toHaveBeenCalledWith(user.uid, { verifyParentAccess: true });
-        expect(profileServiceMocks.loadManagedTeamsFromNativeCallable).toHaveBeenCalledTimes(1);
+        expect(profileServiceMocks.loadManagedTeamsFromNativeCallable).toHaveBeenCalledTimes(2);
+        expect(profileServiceMocks.loadManagedTeamsFromNativeCallable).toHaveBeenCalledWith({ timeoutMs: 15000 });
         expect(profileServiceMocks.loadManagedTeamsFromNativeCallable).toHaveBeenCalledWith({
             includeChatMetadata: true,
             timeoutMs: 15000
@@ -855,6 +857,22 @@ describe('homeService Teams bootstrap reuse', () => {
         ]);
     });
 
+    it.each(['partial', 'rejected'])('marks %s chat discovery incomplete without caching the fallback', async (failure) => {
+        scheduleServiceMocks.loadParentScheduleScope.mockResolvedValue({
+            profile: {}, children: [], staffTeams: [{ teamId: 'team-1', teamName: 'Vipers' }]
+        });
+        if (failure === 'partial') chatServiceMocks.loadChatInbox.mockResolvedValueOnce({ teams: [], isPartial: true });
+        else chatServiceMocks.loadChatInbox.mockRejectedValueOnce(new Error('network error'));
+
+        const fallback = await loadParentTeamsSummaryBootstrap(user);
+        expect(fallback.chatDiscoveryIncomplete).toBe(true);
+        expect(fallback.home.teams.map((team) => team.teamId)).toEqual(['team-1']);
+        const recovered = await loadParentTeamsSummaryBootstrap(user);
+        expect(recovered.chatDiscoveryIncomplete).toBeUndefined();
+        expect(recovered.home.teams.map((team) => team.teamId)).toEqual(['team-1']);
+        expect(chatServiceMocks.loadChatInbox).toHaveBeenCalledTimes(2);
+    });
+
     it('renders a partial nonempty chooser without caching it as complete', async () => {
         scheduleServiceMocks.loadParentScheduleScope
             .mockResolvedValueOnce({
@@ -924,6 +942,136 @@ describe('homeService Teams bootstrap reuse', () => {
         expect(first.home.teams).toEqual([]);
         expect(second.home.teams).toEqual([]);
         expect(scheduleServiceMocks.loadParentScheduleScope).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the teams summary bootstrap cached in memory for 5 minutes and passes force to scope discovery', async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(1_000_000);
+        try {
+            scheduleServiceMocks.loadParentScheduleScope.mockResolvedValue({
+                profile: {},
+                children: [],
+                staffTeams: [{ teamId: 'team-owned', teamName: 'Vipers' }],
+                staffTeamsPartial: false,
+                isPartial: false
+            });
+
+            await loadParentTeamsSummaryBootstrap(user);
+            expect(scheduleServiceMocks.loadParentScheduleScope).toHaveBeenLastCalledWith(
+                user,
+                expect.objectContaining({ force: false })
+            );
+
+            // At 4 minutes (past the old 30s TTL), teams summary bootstrap is still a warm memory cache hit.
+            vi.setSystemTime(1_000_000 + 4 * 60 * 1000);
+            await loadParentTeamsSummaryBootstrap(user);
+            expect(scheduleServiceMocks.loadParentScheduleScope).toHaveBeenCalledTimes(1);
+            expect(window.localStorage.getItem('allplays:appDataCache:teams-summary-bootstrap%3Aparent-1')).toBeNull();
+
+            // A forced refresh must wait for scope even while the bootstrap cache is valid.
+            const currentScope = deferred<{ profile: Record<string, never>; children: never[] }>();
+            scheduleServiceMocks.loadParentScheduleScope.mockReturnValueOnce(currentScope.promise);
+            let settled = false;
+            const fresh = loadParentTeamsSummaryBootstrap(user, { force: true }).then((result) => {
+                settled = true;
+                return result;
+            });
+            await vi.advanceTimersByTimeAsync(0);
+            expect(settled).toBe(false);
+            expect(scheduleServiceMocks.loadParentScheduleScope).toHaveBeenCalledTimes(2);
+            expect(scheduleServiceMocks.loadParentScheduleScope).toHaveBeenLastCalledWith(
+                user,
+                expect.objectContaining({ force: true })
+            );
+            currentScope.resolve({ profile: {}, children: [] });
+            expect((await fresh).home.teams).toEqual([]);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it.each([false, true])('waits for live enrichment instead of using stale schedule data (reject: %s)', async (reject) => {
+        vi.useFakeTimers();
+        vi.setSystemTime(1_000_000);
+        const a = { teamId: 'team-a', teamName: 'Team A', playerId: 'player-a', playerName: 'Player A' };
+        const b = { teamId: 'team-b', teamName: 'Team B', playerId: 'player-b', playerName: 'Player B' };
+        const scope = { profile: {}, children: [a], staffTeams: [] };
+        const stale = { children: [a], events: [] };
+        const live = deferred<{ children: (typeof a)[]; events: never[] }>();
+        scheduleServiceMocks.loadParentSchedule.mockResolvedValueOnce(stale).mockReturnValueOnce(live.promise);
+        await loadParentScheduleSummary(user);
+        vi.setSystemTime(1_000_000 + 60_000);
+        let completed = false;
+        const enrichment = loadParentHomeSummary(user, { force: true, scheduleScope: scope });
+        const settled = enrichment.then(() => { completed = true; }, () => { completed = true; });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(completed).toBe(false);
+        expect(scheduleServiceMocks.loadParentSchedule).toHaveBeenCalledTimes(2);
+        expect(scheduleServiceMocks.loadParentSchedule).toHaveBeenLastCalledWith(user, expect.objectContaining({
+            force: true, parentScope: scope
+        }));
+        if (reject) {
+            live.reject(new Error('live schedule failed'));
+            await expect(enrichment).rejects.toThrow('live schedule failed');
+        } else {
+            live.resolve({ children: [a, b], events: [] });
+            expect((await enrichment).teams.map((team) => team.teamId)).toEqual(['team-a', 'team-b']);
+        }
+        await settled;
+    });
+
+    it('shares the native profile but isolates staff from parent chat across My Teams chat and schedule scope', async () => {
+        nativeRuntimeMocks.isNativeRuntime.mockReturnValue(true);
+        const profile = { parentOf: [], coachOf: ['team-owned'] };
+        const managedTeams = [{
+            id: 'team-owned',
+            name: 'Vipers',
+            chatAccessVerified: true,
+            conversations: [{ id: 'team' }]
+        }];
+        profileServiceMocks.loadProfileDocument.mockResolvedValue(profile);
+        const chatTeams = [...managedTeams, { id: 'parent-only', chatAccessVerified: true }];
+        profileServiceMocks.loadManagedTeamsFromNativeCallable.mockImplementation(async (options) => ({
+            teams: options.includeChatMetadata ? chatTeams : managedTeams,
+            isPartial: false
+        }));
+        chatServiceMocks.loadChatInbox.mockImplementation(async (_authUser, options) => {
+            const [sharedProfile, sharedTeams] = await Promise.all([
+                options.nativeProfileLoader(),
+                options.nativeManagedTeamsLoader()
+            ]);
+            expect(sharedProfile).toBe(profile);
+            expect(sharedTeams.teams).toBe(chatTeams);
+            return {
+                teams: [{ id: 'team-owned', name: 'Vipers', role: 'Coach', unreadCount: 0 }],
+                isPartial: false
+            };
+        });
+        scheduleServiceMocks.loadParentScheduleScope.mockImplementation(async (_authUser, options) => {
+            const [sharedProfile, sharedTeams] = await Promise.all([
+                options.nativeProfileLoader(),
+                options.nativeStaffTeamsLoader()
+            ]);
+            expect(sharedProfile).toBe(profile);
+            expect(sharedTeams.teams).toBe(managedTeams);
+            return {
+                profile,
+                children: [],
+                staffTeams: [{ teamId: 'team-owned', teamName: 'Vipers' }],
+                staffTeamsPartial: false,
+                isPartial: false
+            };
+        });
+
+        await loadParentTeamsSummaryBootstrap(user, { force: true });
+
+        expect(profileServiceMocks.loadProfileDocument).toHaveBeenCalledTimes(1);
+        expect(profileServiceMocks.loadManagedTeamsFromNativeCallable).toHaveBeenCalledTimes(2);
+        expect(profileServiceMocks.loadManagedTeamsFromNativeCallable).toHaveBeenCalledWith({ timeoutMs: 15000 });
+        expect(profileServiceMocks.loadManagedTeamsFromNativeCallable).toHaveBeenCalledWith({
+            includeChatMetadata: true,
+            timeoutMs: 15000
+        });
     });
 
     it('refreshes a cached schedule summary when the fast scope contains staff teams', async () => {

@@ -943,16 +943,16 @@
     </div>
 
     <script type="module">
-        import { getTeam, getTeams, getGames, getEvents, addGame, updateGame, updateTeam, deleteGame, addPractice, updateEvent, deleteEvent, getConfigs, addCalendarToTeam, removeCalendarFromTeam, getTrackedCalendarEventUids, cancelOccurrence, updateOccurrence, restoreOccurrence, clearOccurrenceOverride, updateSeries, deleteSeries, getUnreadChatCount, getPracticeSessions, cancelGame, getLatestGameAssignments, postChatMessage, getRsvpBreakdownByPlayer, getPlayers, getRsvps, applyTournamentAdvancementPatches, saveTournamentPoolOverride, clearTournamentPoolOverride, getOfficials, addOfficial, updateOfficial, deleteOfficial, createOfficiatingAssignmentNotificationRecords } from './js/db.js?v=4433222';
-        import { renderHeader, renderFooter, getUrlParams, formatDate, formatShortDate, formatTime, formatTimeRange, getDefaultEndTime, fetchAndParseCalendar, extractOpponent, isPracticeEvent, getCalendarEventStatus, getCalendarEventTrackingId, isTrackedCalendarEvent, generateSeriesId, expandRecurrence, formatRecurrence, shareOrCopy, escapeHtml } from './js/utils.js?v=443398';
+        import { getTeam, getTeams, getGames, getEvents, addGame, updateGame, updateTeam, deleteGame, addPractice, updateEvent, deleteEvent, getConfigs, addCalendarToTeam, removeCalendarFromTeam, getTrackedCalendarEventUids, cancelOccurrence, updateOccurrence, restoreOccurrence, clearOccurrenceOverride, updateSeries, deleteSeries, getUnreadChatCount, getPracticeSessions, cancelGame, getLatestGameAssignments, postChatMessage, getRsvpBreakdownByPlayer, getPlayers, getRsvps, applyTournamentAdvancementPatches, saveTournamentPoolOverride, clearTournamentPoolOverride, getOfficials, addOfficial, updateOfficial, deleteOfficial, createOfficiatingAssignmentNotificationRecords } from './js/db.js?v=4433236';
+        import { renderHeader, renderFooter, getUrlParams, formatDate, formatShortDate, formatTime, formatTimeRange, getDefaultEndTime, fetchAndParseCalendar, extractOpponent, isPracticeEvent, getCalendarEventStatus, getCalendarEventTrackingId, isTrackedCalendarEvent, generateSeriesId, expandRecurrence, formatRecurrence, shareOrCopy, escapeHtml } from './js/utils.js?v=443411';
         import { mergeCalendarImportEvents, validateCalendarImportUrl } from './js/edit-schedule-calendar-import.js?v=2';
-        import { materializeCalendarGame } from './js/calendar-game-materialization.js?v=6';
-        import { checkAuth } from './js/auth.js?v=4433227';
-        import { renderTeamAdminBanner } from './js/team-admin-banner.js?v=443373';
+        import { materializeCalendarGame } from './js/calendar-game-materialization.js?v=8';
+        import { checkAuth } from './js/auth.js?v=4433240';
+        import { renderTeamAdminBanner } from './js/team-admin-banner.js?v=443386';
         import { computeOfficiatingCoverageStatus, flagRescheduledOfficiatingSlots, getOfficiatingAssignmentConflictWarnings, normalizeOfficiatingSlots as normalizeAssignmentOfficiatingSlots } from './js/officiating-utils.js?v=4';
         import { buildOfficiatingAssignmentNotificationRecords } from './js/officiating-notifications.js?v=3';
         import { getTeamAccessInfo } from './js/team-access.js?v=44339';
-        import { resolvePreferredStatConfigId } from './js/live-game-state.js?v=70';
+        import { resolvePreferredStatConfigId } from './js/live-game-state.js?v=83';
         import { getGoalSportProfile } from './js/live-sport-config.js?v=3';
         import { cancelScheduledGame } from './js/edit-schedule-cancel-game.js?v=5';
         import { applyPracticeRecurrenceFields } from './js/edit-schedule-practice-payload.js?v=1';
@@ -960,7 +960,7 @@
         import { buildBulkAiPracticePayload, createBulkAiImageController, normalizeBulkAiAssignments, normalizeBulkAiEventForAdd, normalizeBulkAiIsHome } from './js/edit-schedule-ai-import.js?v=2';
         import { buildSeasonRecordGameFields, hydrateSeasonRecordFormFields } from './js/edit-schedule-season-record.js?v=1';
         import { normalizeOfficialsDirectory } from './js/officiating-slots.js?v=1';
-        import { Timestamp, deleteField, auth } from "./js/firebase.js?v=4433197";
+        import { Timestamp, deleteField, auth } from "./js/firebase.js?v=4433199";
         import { getApp } from './js/vendor/firebase-app.js';
         import { buildPoolStandingsIndex, collectTournamentAdvancementPatches, collectTournamentPoolSeeds, describeTournamentSource, planTournamentPoolAdvancement } from './js/tournament-brackets.js?v=2';
         import { normalizeScheduleNotificationSettings, describeScheduleReminderWindow, buildScheduleNotificationMetadata, buildScheduleChangeMessage, buildScheduleNotificationTargets, postScheduleNotificationTargets, buildRsvpReminderMessage, sendPublicRsvpReminderEmails, buildAvailabilityReminderRecipients, buildAvailabilityReminderEmailPreview } from './js/schedule-notifications.js?v=7';
@@ -968,10 +968,11 @@
         import { SCHEDULE_CSV_IMPORT_FIELDS, buildScheduleImportPreview, inferScheduleCsvMapping, normalizeScheduleImportDraft, parseCsvText } from './js/schedule-csv-import.js?v=2';
         import { buildRegistrationScheduleImportPreview, formatRegistrationImportResults, getRegistrationScheduleEvents, isExternallyLinkedRegistrationTeam, planRegistrationScheduleImport } from './js/edit-schedule-registration-import.js?v=4';
         import { getGameReplayLifecycle } from './js/game-replay-video.js?v=3';
+        import { mapLink } from './js/schedule-map.js';
         import { hasReplayVideoEvidence } from './js/schedule-watch-cta.js?v=4';
         import { DIAMOND_ENGINE, buildDiamondTrackerUrl } from './js/diamond-scorebook-routing.js?v=2';
         import { isLegacyTrackingEngine } from './js/tracking-engine.js?v=1';
-        import { activateDiamondGameForLegacy, cancelDiamondGameForLegacy, getDiamondGameAccess } from './js/diamond-scorebook-client.js?v=6';
+        import { activateDiamondGameForLegacy, cancelDiamondGameForLegacy, getDiamondGameAccess } from './js/diamond-scorebook-client.js?v=8';
         import { isDiamondScorebookUiEnabled } from './js/launch-features.js?v=3';
 
         renderFooter(document.getElementById('footer-container'));
@@ -1003,11 +1004,6 @@
         const linkedOpponentChip = document.getElementById('linked-opponent-chip');
         const linkedOpponentName = document.getElementById('linked-opponent-name');
         const clearLinkedOpponentBtn = document.getElementById('clear-linked-opponent');
-
-        function mapLink(locationText) {
-            if (!locationText) return null;
-            return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(locationText)}`;
-        }
 
         function getSelectedConfigId() {
             return document.getElementById('statConfig').value || null;
@@ -2245,7 +2241,10 @@
                     || liveStatus === 'cancelled'
                     || liveStatus === 'canceled';
             };
-            const isUpcomingScheduleEvent = (event) => event.date >= cutoff && !isCancelledScheduleEvent(event);
+            const isCompletedScheduleGame = (event) => event.source === 'db'
+                && event.eventType === 'game'
+                && getGameReplayLifecycle(event).isCompleted;
+            const isUpcomingScheduleEvent = (event) => event.date >= cutoff && !isCancelledScheduleEvent(event) && !isCompletedScheduleGame(event);
 
             const hiddenPracticeCount = allEvents.filter(event => event.isPractice && !isCancelledScheduleEvent(event)).length;
             console.log('Aggregated events', { total: allEvents.length, hiddenPracticeCount, showPractices });
@@ -2266,7 +2265,7 @@
                 filteredEvents = filteredEvents.filter(event => event.isPractice && isUpcomingScheduleEvent(event));
                 filteredEvents.sort((a, b) => a.date - b.date);
             } else if (scheduleViewFilter === 'past-all') {
-                filteredEvents = filteredEvents.filter(event => event.date < cutoff);
+                filteredEvents = filteredEvents.filter(event => event.date < cutoff || isCompletedScheduleGame(event));
                 filteredEvents.sort((a, b) => b.date - a.date);
             }
 
@@ -2281,7 +2280,7 @@
                 return;
             }
 
-            const nextUpcomingIndex = filteredEvents.findIndex(event => event.date >= cutoff);
+            const nextUpcomingIndex = filteredEvents.findIndex(isUpcomingScheduleEvent);
             container.innerHTML = practiceNotice + filteredEvents.map((event, index) => {
                 const cardHtml = (() => {
                 if (event.source === 'calendar') {
@@ -2529,6 +2528,7 @@
 
         // Render practice events (single or recurring instance)
         function renderPractice(practice) {
+            const locationHref = mapLink(practice.location);
             const timeDisplay = practice.startTime && practice.endTime
                 ? `${practice.startTime} - ${practice.endTime}`
                 : formatTimeRange(practice.date, practice.end);
@@ -2589,7 +2589,7 @@
                         <div class="text-sm text-gray-500 font-semibold uppercase tracking-wide mb-1">${formatDate(practice.date)} • ${timeDisplay || formatTime(practice.date)}</div>
                         <div class="text-lg font-bold text-gray-900">${escapeHtml(practice.title || 'Practice')}</div>
                         <div class="text-sm text-gray-600">
-                            ${mapLink(practice.location) ? `<a class="text-indigo-600 hover:underline" target="_blank" rel="noopener noreferrer" href="${mapLink(practice.location)}">${practice.location || 'TBD'}</a>` : (practice.location || 'TBD')}
+                            ${locationHref ? `<a class="text-indigo-600 hover:underline" target="_blank" rel="noopener noreferrer" href="${escapeHtml(locationHref)}">${escapeHtml(practice.location || 'TBD')}</a>` : escapeHtml(practice.location || 'TBD')}
                         </div>
                         ${practice.notes ? `<div class="text-sm text-gray-500 mt-1">${escapeHtml(practice.notes)}</div>` : ''}
                         ${planSummary}
@@ -2873,6 +2873,7 @@
         }
 
         function renderDbGame(game) {
+            const locationHref = mapLink(game.location);
             const isCancelled = isCancelledGame(game);
             const finalStatuses = new Set(['completed', 'final']);
             const status = String(game.status || '').trim().toLowerCase();
@@ -2891,7 +2892,7 @@
                         <div class="text-sm text-gray-500 font-semibold uppercase tracking-wide mb-1">${formatDate(game.date)} • ${formatTime(game.date)}</div>
                         <div class="text-lg font-bold text-gray-900">vs. ${escapeHtml(game.opponent || 'TBD')}</div>
                         <div class="text-sm text-gray-600">
-                            ${mapLink(game.location) ? `<a class="text-indigo-600 hover:underline" target="_blank" rel="noopener noreferrer" href="${mapLink(game.location)}">${escapeHtml(game.location || 'TBD')}</a>` : escapeHtml(game.location || 'TBD')}
+                            ${locationHref ? `<a class="text-indigo-600 hover:underline" target="_blank" rel="noopener noreferrer" href="${escapeHtml(locationHref)}">${escapeHtml(game.location || 'TBD')}</a>` : escapeHtml(game.location || 'TBD')}
                         </div>
                         <div class="flex flex-wrap gap-1 mt-1">
                             ${game.isHome === true ? '<span class="inline-block bg-blue-100 text-blue-800 text-xs px-2 py-0.5 rounded-full font-semibold">HOME</span>' : ''}

@@ -6,6 +6,9 @@ import {
     initializeTestEnvironment
 } from '@firebase/rules-unit-testing';
 import {
+    Timestamp,
+    arrayUnion,
+    collection,
     collectionGroup,
     deleteDoc,
     deleteField,
@@ -13,12 +16,19 @@ import {
     getDoc,
     getDocs,
     query,
+    runTransaction,
     serverTimestamp,
     setDoc,
     updateDoc,
     writeBatch,
     where
 } from 'firebase/firestore';
+import {
+    buildBalanceAdjustmentUpdate,
+    buildCancelRecipientUpdate,
+    buildManualPaymentUpdate,
+    buildOfflineRefundUpdate
+} from '../../js/team-fees-admin.js';
 import { extractMatchBlock } from '../../scripts/validate-firebase-rules-ci.mjs';
 
 const rules = readFileSync(new URL('../../firestore.rules', import.meta.url), 'utf8');
@@ -142,7 +152,7 @@ describe('team fee recipient Firestore rules', () => {
 
         beforeAll(async () => {
             testEnv = await initializeTestEnvironment({
-                projectId: `allplays-fee-recipient-rules-${Date.now()}`,
+                projectId: 'demo-allplays',
                 firestore: { rules }
             });
         }, 30000);
@@ -205,6 +215,314 @@ describe('team fee recipient Firestore rules', () => {
                 amountDueCents: 2500
             };
         }
+
+        const billingIds = { teamId: 'team-a', batchId: 'batch-a', recipientId: 'transitions' };
+        const billingPath = 'teams/team-a/feeBatches/batch-a/feeRecipients/transitions/adminBilling';
+        const ownerDb = () => authedFirestore('owner-a', 'owner-a@example.com');
+        const managerDb = () => authedFirestore('admin-a', 'admin-a@example.com');
+        const paymentSummary = (actorId, amount = 2) => buildManualPaymentUpdate({
+            amount, date: '2026-12-25', note: 'Offline payment', actorId, currentBalanceCents: 500
+        }).adminBilling;
+        const adjustmentSummary = (actorId) => buildBalanceAdjustmentUpdate({
+            amount: 1, note: 'Balance correction', actorId, currentBalanceCents: 500
+        }).adminBilling;
+        const refundSummary = (actorId) => buildOfflineRefundUpdate({
+            method: 'check', note: 'Full refund', actorId, currentBalanceCents: 500, currentPaidCents: 500
+        }).adminBilling;
+        const billingPayload = (summary, ids = billingIds) => ({ ...ids, ...summary, updatedAt: serverTimestamp() });
+        const priorPayment = () => ({ ...billingIds, ...paymentSummary('owner-a') });
+
+        async function replaceAndRead(writer, reader, summary, ids = billingIds) {
+            const path = `teams/${ids.teamId}/feeBatches/${ids.batchId}/feeRecipients/${ids.recipientId}/adminBilling/latest`;
+            await assertSucceeds(setDoc(doc(writer, path), billingPayload(summary, ids)));
+            const stored = (await assertSucceeds(getDoc(doc(reader, path)))).data();
+            expect(stored).toEqual({ ...ids, ...summary, updatedAt: expect.any(Timestamp) });
+        }
+
+        it('replaces latest across managers and offline actions without retaining prior fields', async () => {
+            await seedRecipient('users/global', { isAdmin: true });
+            const owner = ownerDb();
+            const admin = managerDb();
+            const global = authedFirestore('global', 'global@example.com');
+            await replaceAndRead(owner, admin, paymentSummary('owner-a'));
+            await replaceAndRead(admin, global, adjustmentSummary('admin-a'));
+            await replaceAndRead(owner, admin, paymentSummary('owner-a', 5));
+            await replaceAndRead(global, owner, refundSummary('global'));
+            const cancellation = buildCancelRecipientUpdate({ note: '', actorId: 'global', currentPaidCents: 0 });
+            const source = readFileSync(new URL('../../js/db.js', import.meta.url), 'utf8');
+            const derive = new Function(source.slice(source.indexOf('function deriveTeamFeeAdminBillingPayload'),
+                source.indexOf('function createTeamFeeLedgerEntryId')) + 'return deriveTeamFeeAdminBillingPayload;')();
+            const summary = derive(cancellation, cancellation.ledgerEntries);
+            expect(summary).toEqual({ type: 'cancellation', canceledBy: 'global' });
+            await replaceAndRead(global, admin, summary);
+        });
+
+        it.each([undefined, null, 'former-manager'])('accepts mixed legacy fields with prior actor %s', async (actor) => {
+            const { recordedBy, ...previous } = priorPayment();
+            await seedRecipient(`${billingPath}/latest`, {
+                ...previous, ...(actor === undefined ? {} : { recordedBy: actor }),
+                adjustedBy: 'another-manager', amountCents: 100, previousAmountDueCents: 500,
+                amountDueCents: 400, reason: 'Prior adjustment', canceledBy: null,
+                refundAmountCents: 100, refundType: 'partial', refundMethod: 'check', methodLabel: 'Check',
+                updatedAt: Timestamp.fromMillis(1)
+            });
+            await replaceAndRead(managerDb(), ownerDb(), adjustmentSummary('admin-a'));
+        });
+
+        it('preserves legacy create, same-type note edits, actor changes and delete', async () => {
+            const owner = ownerDb();
+            const manager = managerDb();
+            for (const [id, initial] of [
+                ['latest', billingPayload(paymentSummary('owner-a'))],
+                ['event', priorPayment()]
+            ]) {
+                const ref = doc(owner, billingPath, id);
+                await assertSucceeds(setDoc(ref, initial));
+                const stored = (await getDoc(ref)).data();
+                await assertSucceeds(updateDoc(ref, { note: 'Corrected note' }));
+                expect((await getDoc(ref)).data()).toEqual({ ...stored, note: 'Corrected note' });
+                const managerRef = doc(manager, billingPath, id);
+                await assertSucceeds(setDoc(managerRef, { ...stored, recordedBy: 'admin-a' }));
+                await assertSucceeds(deleteDoc(managerRef));
+                expect((await getDoc(ref)).exists()).toBe(false);
+            }
+        });
+
+        it('requires valid stored identities, action type, values and actor types for transitions', async () => {
+            const admin = managerDb();
+            const ref = doc(admin, billingPath, 'latest');
+            const { teamId, batchId, recipientId, ...withoutIds } = priorPayment();
+            for (const bad of [
+                { ...priorPayment(), teamId: 'team-b' }, { ...priorPayment(), batchId: 'other' },
+                { ...priorPayment(), recipientId: 'other' }, withoutIds,
+                { ...priorPayment(), type: 'stripe_payment' }, { ...priorPayment(), amountPaidCents: '200' },
+                { ...priorPayment(), recordedBy: 42 }, { ...priorPayment(), adjustedBy: false }
+            ]) {
+                await seedRecipient(ref.path, bad);
+                await assertFails(setDoc(ref, billingPayload(adjustmentSummary('admin-a'))));
+                expect((await getDoc(ref)).data()).toEqual(bad);
+            }
+        });
+
+        it('requires incoming IDs, action-specific fields, current actor and commit time', async () => {
+            const admin = managerDb();
+            const ref = doc(admin, billingPath, 'latest');
+            const old = priorPayment();
+            await seedRecipient(ref.path, old);
+            const next = billingPayload(adjustmentSummary('admin-a'));
+            const { adjustedBy, updatedAt, teamId, batchId, recipientId, ...withoutIds } = next;
+            for (const bad of [
+                { ...next, teamId: 'team-b' }, { ...next, batchId: 'other' }, { ...next, recipientId: 'other' },
+                { ...withoutIds, adjustedBy, updatedAt }, { ...next, type: 'stripe_refund' },
+                { ...withoutIds, ...billingIds, updatedAt }, { ...next, adjustedBy: null },
+                { ...next, adjustedBy: 'owner-a' }, { ...withoutIds, ...billingIds, adjustedBy },
+                { ...next, updatedAt: '2026-12-25' }, { ...next, updatedAt: Timestamp.fromMillis(0) },
+                { ...next, note: old.note }, { ...next, reason: 'r'.repeat(2001) },
+                { ...billingPayload(refundSummary('admin-a')), refundType: 'other' },
+                { ...billingPayload(refundSummary('admin-a')), refundMethod: 'stripe' },
+                { ...billingPayload(refundSummary('admin-a')), methodLabel: 'Other' },
+                { ...billingPayload(refundSummary('admin-a')), note: 'n'.repeat(2001) }
+            ]) {
+                await assertFails(setDoc(ref, bad));
+                expect((await getDoc(ref)).data()).toEqual(old);
+            }
+            await replaceAndRead(admin, ownerDb(), { ...adjustmentSummary('admin-a'), reason: 'r'.repeat(2000) });
+            await replaceAndRead(admin, ownerDb(), { ...refundSummary('admin-a'), note: 'n'.repeat(2000) });
+        });
+
+        it('protects existing provider and unknown fields and does not grant event transitions', async () => {
+            const owner = ownerDb();
+            const previous = priorPayment();
+            const transition = billingPayload(adjustmentSummary('owner-a'));
+            for (const id of ['latest', 'event']) {
+                const ref = doc(owner, billingPath, id);
+                await seedRecipient(ref.path, previous);
+                if (id === 'event') await assertFails(setDoc(ref, transition));
+                for (const [key, value] of [['stripePaymentIntentId', 'provider-reference'], ['unknownField', null]]) {
+                    await assertFails(setDoc(ref, { ...transition, [key]: value }));
+                    const protectedRow = { ...previous, [key]: value };
+                    await seedRecipient(ref.path, protectedRow);
+                    for (const attempt of [transition, { ...transition, [key]: value },
+                        { ...transition, [key]: 'changed' }, previous]) {
+                        await assertFails(setDoc(ref, attempt));
+                        expect((await getDoc(ref)).data()).toEqual(protectedRow);
+                    }
+                    await assertFails(deleteDoc(ref));
+                    expect((await getDoc(ref)).data()).toEqual(protectedRow);
+                    await seedRecipient(ref.path, previous);
+                }
+            }
+        });
+
+        it('keeps latest, events and private listings restricted to verified fee managers', async () => {
+            const { teamId, batchId, recipientId } = billingIds;
+            const managerClaims = (id, verified) => ({ email: `${id}@example.com`, email_verified: verified });
+            const fallbackEmail = 'fallback@example.com';
+            await seedRecipient('teams/team-a', {
+                ownerId: 'owner-a', ownerEmail: fallbackEmail, adminEmails: ['admin-a@example.com'],
+                teamPermissions: {
+                    scorekeeping: { mode: 'selected', memberIds: ['scorekeeper'] },
+                    streaming: { mode: 'selected', memberIds: ['volunteer'] }
+                }
+            });
+            await seedRecipient('teams/unclaimed', { ownerId: '', ownerEmail: fallbackEmail });
+            await seedRecipient(billingPath.split('/adminBilling')[0], recipientPayload());
+            for (const id of ['latest', 'event']) await seedRecipient(`${billingPath}/${id}`, priorPayment());
+            const unverifiedAdmin = ['unverified-admin', managerClaims('admin-a', false)];
+            const claimedFallback = ['fallback', managerClaims('fallback', true)];
+            for (const [uid, claims] of [
+                ...['assistant', 'parent-a', 'parent-b', 'player-a', 'scorekeeper', 'volunteer',
+                    'owner-b', 'newcomer', 'visitor'].map((id) => [id, managerClaims(id, true)]),
+                unverifiedAdmin, claimedFallback, [null, null]
+            ]) {
+                const db = uid ? testEnv.authenticatedContext(uid, claims).firestore() :
+                    testEnv.unauthenticatedContext().firestore();
+                if (uid === 'parent-a') {
+                    await assertSucceeds(getDoc(recipientRef(db, teamId, batchId, recipientId)));
+                }
+                const latest = doc(db, billingPath, 'latest');
+                await assertFails(getDoc(latest));
+                await assertFails(getDoc(doc(db, billingPath, 'event')));
+                await assertFails(getDocs(collection(db, billingPath)));
+                await assertFails(setDoc(latest, billingPayload(adjustmentSummary(uid))));
+            }
+            const unverifiedOwner = testEnv.authenticatedContext('owner-a', managerClaims('owner-a', false)).firestore();
+            await assertSucceeds(getDoc(doc(unverifiedOwner, billingPath, 'latest')));
+            await replaceAndRead(unverifiedOwner, managerDb(), adjustmentSummary('owner-a'));
+            const unclaimedIds = { ...billingIds, teamId: 'unclaimed' };
+            const unclaimedPath = billingPath.replace('team-a', 'unclaimed') + '/latest';
+            await seedRecipient(unclaimedPath, { ...priorPayment(), ...unclaimedIds });
+            const verified = authedFirestore('fallback', fallbackEmail);
+            const unverified = testEnv.authenticatedContext('fallback', { email: fallbackEmail, email_verified: false }).firestore();
+            await assertFails(getDoc(doc(unverified, unclaimedPath)));
+            await assertFails(setDoc(doc(unverified, unclaimedPath), billingPayload(adjustmentSummary('fallback'), unclaimedIds)));
+            await assertSucceeds(getDoc(doc(verified, unclaimedPath)));
+            await replaceAndRead(verified, verified, adjustmentSummary('fallback'), unclaimedIds);
+        });
+
+        it.each([false, true])('keeps a recipient, ledger, audit and latest atomic (reject=%s)', async (reject) => {
+            const owner = ownerDb();
+            const ref = recipientRef(owner, billingIds.teamId, billingIds.batchId, billingIds.recipientId);
+            const initial = { ...recipientPayload(), ledgerEntries: [] };
+            const prev = priorPayment();
+            const latest = doc(ref, 'adminBilling', 'latest');
+            await seedRecipient(ref.path, initial);
+            await seedRecipient(latest.path, prev);
+            const audit = doc(ref, 'audit', 'adjustment');
+            const amountDueCents = 2400;
+            const ledgerEntries = [{ type: 'balance_adjustment', amountCents: 100 }];
+            const batch = writeBatch(owner);
+            batch.update(ref, { amountDueCents, ledgerEntries, latestAuditId: audit.id, latestAuditAt: serverTimestamp() });
+            batch.set(audit, { ...billingIds, actorId: 'owner-a', mutationType: 'balance_adjustment',
+                changedFields: ['amountDueCents'], changedAt: serverTimestamp() });
+            const summary = adjustmentSummary(reject ? 'wrong-actor' : 'owner-a');
+            batch.set(latest, billingPayload(summary));
+            if (reject) {
+                await assertFails(batch.commit());
+                expect((await getDoc(ref)).data()).toEqual(initial);
+                expect((await getDoc(latest)).data()).toEqual(prev);
+                expect((await getDoc(audit)).exists()).toBe(false);
+            } else {
+                await assertSucceeds(batch.commit());
+                const savedAudit = (await getDoc(audit)).data();
+                expect((await getDoc(ref)).data()).toEqual({
+                    ...initial, amountDueCents, ledgerEntries, latestAuditId: audit.id, latestAuditAt: savedAudit.changedAt
+                });
+                expect((await getDoc(latest)).data()).toEqual({ ...billingIds, ...summary, updatedAt: savedAudit.changedAt });
+                expect(savedAudit.actorId).toBe('owner-a');
+            }
+        });
+
+        it('commits the actual cash transaction atomically and refuses a replay', async () => {
+            const fixtureEmail = (id) => [id, 'example.com'].join('@');
+            const owner = authedFirestore('owner-a', fixtureEmail('owner-a'));
+            const ref = recipientRef(owner, 'team-a', 'batch-a', 'cash');
+            const { amountDueCents, ...assignment } = recipientPayload();
+            await setDoc(ref, {
+                ...assignment, collectionMode: 'offline',
+                adjustedAmountCents: amountDueCents / 5, paidAmountCents: 0
+            });
+            const source = readFileSync(new URL('../../js/db.js', import.meta.url), 'utf8');
+            const writer = (firestore) => new Function(
+                'db', 'doc', 'runTransaction', 'serverTimestamp', 'arrayUnion', 'deleteField',
+                source.slice(source.indexOf('const PRIVATE_TEAM_FEE_RECIPIENT_FIELDS'),
+                    source.indexOf('export async function createTeamFeeBatch'))
+                    .replace('export async function updateTeamFeeRecipient', 'return async function updateTeamFeeRecipient')
+            )(firestore, doc, runTransaction, serverTimestamp, arrayUnion, deleteField);
+            const payment = {
+                status: 'partial', amountPaidCents: 200, remainingBalanceCents: 300, paidAt: null,
+                manualPayment: { amountPaidCents: 200, paidAt: '2026-12-25' },
+                expectedDueCents: 500, expectedPaidCents: 0, expectedLatestAuditId: null,
+                ledgerEntries: [{ type: 'offline_payment', amountCents: 200, paymentDate: '2026-12-25' }],
+                adminBilling: { type: 'offline_payment', recordedBy: 'owner-a', note: 'Cash',
+                    amountPaidCents: 200, paidAt: '2026-12-25' }
+            };
+            const pay = writer(owner);
+            await expect(pay('team-a', 'batch-a', 'cash', { ...payment, expectedLatestAuditId: 'obsolete' })).rejects.toThrow('Balance changed.');
+            await expect(pay('team-a', 'batch-a', 'cash', { ...payment, expectedDueCents: 501 })).rejects.toThrow('Balance changed.');
+            await expect(pay('team-a', 'batch-a', 'cash', { ...payment, expectedPaidCents: -1 })).rejects.toThrow('Missing payment balance snapshot.');
+            await testEnv.withSecurityRulesDisabled((context) => updateDoc(
+                recipientRef(context.firestore(), 'team-a', 'batch-a', 'cash'), { checkoutStatus: 'open' }
+            ));
+            await expect(pay('team-a', 'batch-a', 'cash', payment)).rejects.toThrow('not eligible');
+            expect((await getDocs(collection(ref, 'audit'))).size).toBe(0);
+            expect((await getDoc(doc(ref, 'adminBilling/latest'))).exists()).toBe(false);
+            await testEnv.withSecurityRulesDisabled(async (context) => {
+                const firestore = context.firestore();
+                await updateDoc(recipientRef(firestore, 'team-a', 'batch-a', 'cash'), { checkoutStatus: deleteField() });
+                await setDoc(doc(firestore, 'users/global'), { isAdmin: true });
+            });
+            const attempts = await Promise.allSettled([
+                pay('team-a', 'batch-a', 'cash', payment),
+                writer(authedFirestore('owner-a', fixtureEmail('owner-a')))('team-a', 'batch-a', 'cash', payment)
+            ]);
+            expect(attempts.map((attempt) => attempt.status).sort()).toEqual(['fulfilled', 'rejected']);
+            await expect(pay('team-a', 'batch-a', 'cash', payment)).rejects.toThrow('Balance changed.');
+            const recipient = (await getDoc(ref)).data();
+            expect(recipient).toMatchObject({ amountPaidCents: 200, remainingBalanceCents: 300, status: 'partial' });
+            expect(recipient.paymentLedger).toHaveLength(1);
+            const audits = await getDocs(collection(ref, 'audit'));
+            expect(audits.size).toBe(1);
+            expect(audits.docs[0].id).toBe(recipient.latestAuditId);
+            expect(audits.docs[0].data()).toMatchObject({
+                actorId: 'owner-a', changedFields: ['status', 'remainingBalanceCents', 'amountPaidCents'],
+                changedAt: recipient.latestAuditAt
+            });
+            expect((await getDoc(doc(ref, 'adminBilling/latest'))).data()).toMatchObject(payment.adminBilling);
+            expect(recipient).not.toHaveProperty('checkoutStatus');
+            expect(Object.keys(recipient).filter((key) => key.startsWith('expected'))).toEqual([]);
+            const parent = authedFirestore('parent-a', fixtureEmail('parent-a'));
+            const parentRef = recipientRef(parent, 'team-a', 'batch-a', 'cash');
+            expect((await assertSucceeds(getDoc(parentRef))).data().paymentLedger[0]).not.toHaveProperty('note');
+            await assertFails(getDoc(doc(parentRef, 'adminBilling/latest')));
+            await assertFails(getDoc(doc(parentRef, 'audit', recipient.latestAuditId)));
+            await assertFails(writer(parent)('team-a', 'batch-a', 'cash', {
+                ...payment, expectedPaidCents: 200, expectedLatestAuditId: recipient.latestAuditId,
+                adminBilling: { ...payment.adminBilling, recordedBy: 'parent-a' }
+            }));
+            expect((await getDoc(ref)).data()).toEqual(recipient);
+
+            const teamAdmin = authedFirestore('assistant-a', fixtureEmail('admin-a'));
+            await writer(teamAdmin)('team-a', 'batch-a', 'cash', {
+                ...payment, expectedPaidCents: 200, expectedLatestAuditId: recipient.latestAuditId,
+                adminBilling: { ...payment.adminBilling, recordedBy: 'assistant-a' }
+            });
+            const afterSecond = (await getDoc(ref)).data();
+            expect(afterSecond).toMatchObject({ amountPaidCents: 400, remainingBalanceCents: 100 });
+            expect(afterSecond.paymentLedger).toHaveLength(2);
+            expect((await getDoc(doc(ref, 'audit', afterSecond.latestAuditId))).data().actorId).toBe('assistant-a');
+
+            const global = authedFirestore('global', fixtureEmail('global'));
+            await writer(global)('team-a', 'batch-a', 'cash', {
+                ...payment, expectedPaidCents: 400, expectedLatestAuditId: afterSecond.latestAuditId,
+                manualPayment: { ...payment.manualPayment, amountPaidCents: 100 },
+                ledgerEntries: [{ ...payment.ledgerEntries[0], amountCents: 100 }],
+                adminBilling: { ...payment.adminBilling, amountPaidCents: 100, recordedBy: 'global' }
+            });
+            const paid = (await getDoc(ref)).data();
+            expect(paid).toMatchObject({ status: 'paid', amountPaidCents: 500, remainingBalanceCents: 0 });
+            expect((await getDoc(doc(ref, 'audit', paid.latestAuditId))).data().actorId).toBe('global');
+        }, 20000);
 
         const serverOwnedCheckoutFields = {
             checkoutUrl: 'https://checkout.stripe.com/c/pay/cs_test_123',

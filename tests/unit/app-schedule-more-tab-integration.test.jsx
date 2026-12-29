@@ -921,6 +921,7 @@ describe('React app ScheduleEventDetail More tab integration', () => {
         scheduleMocks.loadParentSchedule.mockResolvedValue({
             events: [
                 event({
+                    date: new Date(Date.now() - 24 * 60 * 60 * 1000),
                     homeScore: 4,
                     awayScore: 2,
                     canUpdateScore: true
@@ -967,7 +968,7 @@ describe('React app ScheduleEventDetail More tab integration', () => {
             scoreUpdatedBy: 'user-1'
         });
         scheduleMocks.loadParentSchedule.mockResolvedValue({
-            events: [event({ homeScore: 4, awayScore: 2, canUpdateScore: true })]
+            events: [event({ date: new Date(Date.now() - 24 * 60 * 60 * 1000), homeScore: 4, awayScore: 2, canUpdateScore: true })]
         });
 
         const { container } = await renderDetail('/schedule/team-1/game-1?childId=player-1');
@@ -992,6 +993,7 @@ describe('React app ScheduleEventDetail More tab integration', () => {
         scheduleMocks.loadParentSchedule.mockResolvedValue({
             events: [
                 event({
+                    date: new Date(Date.now() - 24 * 60 * 60 * 1000),
                     homeScore: 4,
                     awayScore: 2,
                     canUpdateScore: true
@@ -1034,7 +1036,7 @@ describe('React app ScheduleEventDetail More tab integration', () => {
         }));
         scheduleMocks.publishLiveScoreUpdateEvent.mockRejectedValue(new Error('live event failed'));
         scheduleMocks.loadParentSchedule.mockResolvedValue({
-            events: [event({ homeScore: 4, awayScore: 2, canUpdateScore: true })]
+            events: [event({ date: new Date(Date.now() - 24 * 60 * 60 * 1000), homeScore: 4, awayScore: 2, canUpdateScore: true })]
         });
 
         const { container } = await renderDetail('/schedule/team-1/game-1?childId=player-1');

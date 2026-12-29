@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 
 const DEFAULT_FROM = 'ALL PLAYS <noreply@mail.allplays.ai>';
+const SUPPORT_REPLY_POLICY_VERSION = 1;
 const DELIVERY_RETENTION_MS = 24 * 60 * 60 * 1000;
 const FALLBACK_LEASE_MS = 5 * 60 * 1000;
 const RESEND_EVENT_STATES = Object.freeze({
@@ -150,6 +151,7 @@ function createResendAuthEmailDelivery({
         state: 'created',
         attemptCount: 0,
         idempotencyKey: buildIdempotencyKey(deliveryId),
+        replyPolicyVersion: SUPPORT_REPLY_POLICY_VERSION,
         fallbackState: 'not_requested',
         expiresAt: new Date(now().getTime() + DELIVERY_RETENTION_MS),
         createdAt: FieldValue.serverTimestamp(),
@@ -176,8 +178,10 @@ function createResendAuthEmailDelivery({
       };
     }
 
+    // Unversioned deliveries must replay the original body under the stored key.
     const payload = {
       from,
+      ...(delivery.replyPolicyVersion === SUPPORT_REPLY_POLICY_VERSION && { replyTo: 'support@allplays.ai' }),
       to: [delivery.recipient],
       subject: delivery.message.subject,
       text: delivery.message.text,
