@@ -99,7 +99,10 @@ function eventData(r, c, metric) {
       c.rowId.startsWith('app-live-') || c.producer === 'badge-score-controller' ? 'venue' : 'team-opponent';
   }
   const period = Number.isSafeInteger(r.period) ? String(r.period) : r.period;
-  if (typeof period === 'string' && period && (/^(?:(?:[QHPTB]|ET|Set )?\d+|OT\d*|PK|SO)$/i.test(period) || c.periods?.includes(period))) out.period = period;
+  if (typeof period === 'string' && period && (/^(?:(?:[QHPTB]|ET|Set )?\d+|OT\d*|PK|SO)$/i.test(period) || c.periods?.includes(period))) {
+    const canonicalPeriod = period.trim();
+    if (canonicalPeriod) out.period = canonicalPeriod;
+  }
   if (typeof r.gameTime === 'string' && clock.test(r.gameTime) && finite(Number(r.gameTime.split(':')[0]) * 60000)) out.gameTime = r.gameTime;
   if (finite(gameClockMs) && gameClockMs >= 0) out.gameClockMs = gameClockMs;
   for (const k of live ? ['createdAt', 'clientCreatedAt'] : ['timestamp']) {

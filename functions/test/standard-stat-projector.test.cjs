@@ -190,14 +190,22 @@ const display = rows => rows.map(({ raw, context }) => flat(event(raw, context))
 const final = (n, extra) => row('finish-log-' + String(n).padStart(6, '0'), { timestamp: 5, period: '1', gameTime: '2:05', ...extra }, 'events');
 const game = { id: 'g1', isHome: false, scoreOrientation: 'venue', hasRecordedReplay: true };
 test('T7: ordinary display consumes ordinal copies once, not verified links', async () => {
-  const tap = { period: 1, gameClockMs: 125000, createdAt: 1 };
-  const taps = [row('old', tap), row('kept', { ...tap, gameClockMs: 120000, createdAt: 2 })];
-  for (const [verb, clock, ids] of [['REMOVE', '02:00', ['kept']], ['UNDO', '02:05', ['old']], ['', '02:00', ['old', 'kept']]]) {
-    const live = verb ? taps.concat(row('rev', { ...shot, description: verb, createdAt: 3 })) : taps;
-    const result = await playerActions({ ...scope, game: { ...game, replayAlignment: { sourceKind: 'live' } }, playerId: 'p1',
-      finalized: display([final(3, { gameTime: clock }), final(1, { value: 1 })]) }, { database: { getLiveEvents: async () => display(live) } });
-    eq(result.map(e => e.id), ids.concat('finish-log-000001'));
-    for (const e of result) eq(await e.replay, null);
+  for (const period of ['Extra 1', ' Extra 1 ']) {
+    const tap = { period, gameClockMs: 125000, createdAt: 1 };
+    const taps = [row('old', tap), row('kept', { ...tap, gameClockMs: 120000, createdAt: 2 })];
+    for (const [verb, clock, ids] of [['REMOVE', '02:00', ['kept']], ['UNDO', '02:05', ['old']], ['', '02:00', ['old', 'kept']]]) {
+      const live = verb ? taps.concat(row('rev', { ...shot, period, description: verb, createdAt: 3 })) : taps;
+      const finalized = [final(3, { period, gameTime: clock }), final(1, { period, value: 1 })];
+      for (const item of [...live, ...finalized]) item.context.periods = [period];
+      const result = await playerActions({ ...scope, game: { ...game, replayAlignment: { sourceKind: 'live' } }, playerId: 'p1',
+        finalized: display(finalized) }, { database: { getLiveEvents: async () => display(live) } });
+      eq(result.map(e => e.id), ids.concat('finish-log-000001'), JSON.stringify({ period, verb }));
+      for (const e of result) eq(await e.replay, null);
+    }
+  }
+  for (const item of [row('blank', { period: ' \t ' }), final(1, { period: ' \t ' })]) {
+    item.context.periods = [item.raw.period];
+    eq(Object.hasOwn(display([item])[0], 'period'), false);
   }
 });
 const videoId = '0123456789a', durationSec = 100, sourceRevision = 'b'.repeat(64);
