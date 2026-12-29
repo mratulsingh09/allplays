@@ -10,6 +10,7 @@ vi.mock('./adapters/resourcePacketsFirebase', () => ({ resourcePacketCall: call 
 vi.mock('./nativeRuntime', () => ({ isNativeRuntime: native }));
 import {
   loadResourcePacketFamily,
+  loadResourcePacketStaff,
   openResourcePacketLink,
   resourcePacketCommand,
   resourcePacketsAvailable,
@@ -49,6 +50,17 @@ describe('resource packet service', () => {
     native.mockReturnValue(false);
     vi.stubEnv('VITE_RESOURCE_PACKETS_ENABLED', 'false');
     expect(resourcePacketsAvailable()).toBe(false);
+  });
+  it('requests marked staff assignments on initial and continuation reads', async () => {
+    const response = { assignments: [{ assignmentId: 'packet', playerIds: ['child'], audienceIncomplete: true }] };
+    call.mockResolvedValue(response);
+    await expect(loadResourcePacketStaff('team')).resolves.toEqual(response);
+    await loadResourcePacketStaff('team', { assignments: 'packet' });
+    const query = { teamId: 'team', view: 'staff', includeIncompleteAssignments: true };
+    expect(call.mock.calls).toEqual([
+      ['resourcePacketsQuery', query],
+      ['resourcePacketsQuery', { ...query, cursors: { assignments: 'packet' } }]
+    ]);
   });
   it('reads cannot record click telemetry', async () => {
     call.mockResolvedValue({ tasks: [task] });

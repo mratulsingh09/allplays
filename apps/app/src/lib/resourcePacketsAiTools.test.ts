@@ -64,6 +64,26 @@ describe('resource packet AI tools', () => {
     });
   });
 
+  it('requires fresh preparation after an incomplete audience becomes complete', async () => {
+    const prepare = buildResourcePacketAiTools().find((tool) => tool.name === 'prepare_resource_packet')?.prepare;
+    if (!prepare) throw new Error('Expected the preparation tool.');
+    const args = { teamId: 'team-1', action: 'publish', assignmentId: 'packet-1', notify: true };
+    const draft = { assignmentId: 'packet-1', revision: 4, title: 'Home footwork', items: [historicalItem], dueAt: null };
+    const first = { id: 'player-1', name: 'Player One' };
+    const second = { id: 'player-2', name: 'Player Two' };
+    mocks.loadResourcePacketStaff.mockResolvedValueOnce({
+      resources: [], assignments: [{ ...draft, playerIds: [first.id], audienceIncomplete: true }], players: [first], cursors: {}
+    }).mockResolvedValueOnce({
+      resources: [], assignments: [{ ...draft, playerIds: [first.id, second.id] }], players: [first, second], cursors: {}
+    });
+    await expect(prepare(user, args)).rejects.toThrow('The selected audience changed');
+    expect(mocks.resourcePacketCommand).not.toHaveBeenCalled();
+    const fresh = await prepare(user, args);
+    expect(fresh.previewSummary.players).toEqual([first, second]);
+    expect(fresh.args).toMatchObject({ expectedRevision: 4, notify: true });
+    expect(mocks.resourcePacketCommand).not.toHaveBeenCalled();
+  });
+
   it('pins and previews historical or explicitly selected current media', async () => {
     const tool = buildResourcePacketAiTools().find((candidate) => candidate.name === 'prepare_resource_packet');
     if (!tool || !('prepare' in tool)) throw new Error('Expected the preparation tool.');

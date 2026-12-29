@@ -22,6 +22,7 @@ function makeDb(initialDocs = {}) {
     collection(path) { return makeQuery(path); },
     async runTransaction(fn) {
       const tx = {
+        async getAll(...refs) { return refs.map((ref) => makeSnap(ref.path)); },
         async get(target) {
           if (target?.__query) {
             const prefix = `${target.collectionPath}/`;
@@ -136,7 +137,11 @@ test('fails closed when a stored assignment task record belongs to a different p
 });
 
 test('preserves staff reads and non-assignment family task-list reads (#5409)', async () => {
-  const service = makeFixture();
+  const service = makeFixture({
+    [`${ROOT}/team-a/assignments/assign-1`]: {
+      assignmentId: 'assign-1', playerIds: ['player-1', 'player-2', 'player-3']
+    }
+  });
   const familyList = await service.query(
     { view: 'family', teamId: 'team-a', playerId: 'player-1' },
     { auth: { uid: 'parent-1', token: { email: 'parent-1@example.com' } } }
