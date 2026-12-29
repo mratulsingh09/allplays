@@ -16,7 +16,7 @@ const versioned = v => typeof v?.path === 'string' && times.every(k => stamp(v[k
   (v.updateTime.seconds > v.createTime.seconds ||
     (v.updateTime.seconds === v.createTime.seconds && v.updateTime.nanoseconds >= v.createTime.nanoseconds));
 const sameVersion = (a, b) => a.path === b?.path && times.every(k => same(a[k], b[k], ['seconds', 'nanoseconds']));
-const millis = v => stamp(v) ? v.seconds * 1000 + v.nanoseconds / 1e6 : finite(v) ? v : undefined;
+const millis = v => stamp(v) ? v.seconds * 1000 + Math.floor(v.nanoseconds / 1e6) : finite(v) ? v : undefined;
 
 // c comes only from server reads. complete includes membership/Finish coverage, policy,
 // bindings and companion reads. Only row.data is publishable; revalidate before replacing.
@@ -155,7 +155,7 @@ function projectStandardOpponents(raw, context) {
 
 // Mirror the overlay's two stable sorts and latest marker on a fresh replay state.
 function normalize(e, live, game) {
-  e.period ??= '';
+  e.period = e.period?.trim() ?? '';
   e.description ??= e.text;
   const server = e.createdAt || e.timestamp;
   e.createdAtMs = e.clientCreatedAt || server || 0;

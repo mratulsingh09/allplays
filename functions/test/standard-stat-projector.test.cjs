@@ -203,6 +203,28 @@ test('T7: ordinary display consumes ordinal copies once, not verified links', as
 const videoId = '0123456789a', durationSec = 100, sourceRevision = 'b'.repeat(64);
 const current = { ...scope, sourceRevision, sourceKind: 'finalized', complete: true, videoId, durationSec, recordingId: 'r1', game };
 const ids = rows => rows.map(e => e.id);
+for (const [label, nanos, period] of [
+  ['control', 123000000, 'Extra 1'],
+  ['Admin timestamp', 123456000, 'Extra 1'],
+  ['trusted label', 123000000, ' Extra 1 '],
+]) test('T8–9: verified finalized clip matches source: ' + label, async () => {
+  const { Timestamp } = require('firebase-admin/firestore');
+  const timestamp = new Timestamp(5, nanos);
+  const item = final(3, { timestamp, period });
+  item.context.periods = [period];
+  const rows = [item], id = item.context.rowId;
+  const events = [{ ...display(rows)[0], timestamp, period }];
+  const source = await loadReplayActionSource({ game, database: { getGameEvents: async () => events }, liveEvents: [] });
+  const alignment = await buildVerifiedFinalizedReplayAlignment({ videoId, durationSec, events,
+    marks: [{ id, earliestSec: 40, latestSec: 43, verificationRef: 'checked' }] });
+  const c = { ...current, revision: alignment.revision };
+  const result = replay(rows, c, { ...c, alignment });
+  eq(result.events[0].createdAtMs, source.events[0].createdAtMs);
+  eq(result.events[0].period, source.events[0].period);
+  eq(result.actionRev, source.actionRev);
+  eq(result.alignment, alignment);
+  checkClip(result, c, id);
+});
 test('T8–9: full finalized coverage, exact marks and current recording', async () => {
   const rows = [final(3, { id: 'bad', videoTimestampCaptureActive: true, streamRelativeTimestampMs: 0 }), final(1)];
   const events = display(rows), id = events[0].id;
