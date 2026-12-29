@@ -543,6 +543,7 @@ const {
 } = require('./friend-invite-redemption-core.cjs');
 const { createRedeemAdminInviteHandler } = require('./admin-invite-redemption-core.cjs');
 const { createRedeemParentInviteHandler } = require('./parent-invite-redemption-core.cjs');
+const { createRemoveParentFromPlayerHandler } = require('./parent-link-removal-core.cjs');
 const { serializeManagedTeamDocument, serializeManagedTeamProfile } = require('./managed-team-projection-core.cjs');
 const { createListParentPracticeSessionsHandler } = require('./parent-practice-sessions-callable.cjs');
 const { createOfficialTeamDiscoveryHandler } = require('./official-team-discovery-core.cjs');
@@ -21359,6 +21360,11 @@ exports.listParentTeamFeeRecipients = functions.https.onCall(async (_data, conte
 });
 
 exports.listOfficialLinkedTeamIds = functions.https.onCall(listOfficialLinkedTeamIdsHandler);
+exports.removeParentFromPlayer = functions.https.onCall(createRemoveParentFromPlayerHandler({
+  firestore,
+  HttpsError: functions.https.HttpsError,
+  nowProvider: () => admin.firestore.FieldValue.serverTimestamp()
+}));
 exports.listParentPracticeSessions = functions.https.onCall(listParentPracticeSessionsHandler);
 exports.deleteStatConfig = functions.https.onCall(statConfigManagementHandlers.deleteStatConfig);
 exports.resetTeamStatConfigs = functions.https.onCall(statConfigManagementHandlers.resetTeamStatConfigs);

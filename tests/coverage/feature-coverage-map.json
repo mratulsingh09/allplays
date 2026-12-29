@@ -793,6 +793,7 @@
                 "apps/app/src/pages/parent-tools/shared.tsx"
             ],
             "cloudFunctions": [
+                "removeParentFromPlayer",
                 "listParentPracticeSessions",
                 "notifyPracticePacketAssigned",
                 "notifyPracticePacketCompleted",
@@ -808,6 +809,7 @@
                 "sendPracticePacketDueTomorrowReminders"
             ],
             "unitTests": [
+                "functions/test/parent-link-removal.test.cjs",
                 "functions/test/parent-practice-sessions-callable.test.cjs",
                 "functions/test/family-share-core.test.cjs",
                 "functions/test/household-access-core.test.cjs",
@@ -824,6 +826,7 @@
                 "functions/test/family-share-view-core.test.cjs"
             ],
             "integrationTests": [
+                "tests/unit/parent-link-removal-rules.test.js",
                 "functions/test/household-invite-creation.emulator.cjs",
                 "functions/test/parent-practice-sessions.emulator.cjs",
                 "apps/app/src/pages/FamilyShare.test.tsx",
@@ -835,6 +838,7 @@
                 "tests/unit/app-parent-tools-registration.test.jsx"
             ],
             "workflowTests": [
+                "tests/smoke/edit-roster-xss-escaping.spec.js",
                 "tests/smoke/app-family-share.spec.js",
                 "tests/smoke/app-parent-tools.spec.js",
                 "tests/smoke/family-share-projection.spec.js",
