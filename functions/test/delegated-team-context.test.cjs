@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const {
   createDelegatedTeamContextHandler,
+  createGameScoringPlayersHandler,
   getRecordedReplayPaywallSetting,
   resolveDelegatedAccess,
   serializeDelegatedTeamContext
@@ -621,3 +622,172 @@ function withManagerBit(projection, manager) {
   projection.item.delegatedAccess.classicStatsManager = manager;
   return projection;
 }
+
+const scoringInput = { teamId: 'team', gameId: 'game' };
+const scoringAuth = { auth: { uid: 'helper', token: { email_verified: false } } };
+const scoringTeam = 'teams/team';
+const scoringGame = scoringTeam + '/games/game';
+const scoringRsvp = scoringGame + '/rsvps/helper';
+const scoringPlayers = scoringTeam + '/players';
+const grant = (mode, memberIds) => ({ teamPermissions: { scorekeeping: { mode, memberIds } } });
+const selected = grant('selected', ['helper']);
+const scoringConfirmed = grant('all_confirmed');
+
+function scoringFixture() {
+  const store = new Map([[scoringTeam, selected], [scoringGame, {}], [scoringPlayers, []]]);
+  const reads = [];
+  let beforePlayers = async () => {};
+  const firestore = {
+    doc: path => path,
+    collection: path => ({ select: (...fields) => ({ path, fields }) }),
+    runTransaction: async (read, options) => {
+      assert.deepEqual(options, { readOnly: true });
+      const snapshot = new Map(store);
+      const hook = beforePlayers;
+      return read({
+        get: async ref => {
+          const { path = ref, fields } = Object(ref);
+          reads.push(path);
+          const value = snapshot.get(path);
+          if (!fields) return { exists: snapshot.has(path), data: () => value };
+          await hook();
+          return { docs: (value || []).map(([id, row]) => ({
+            id, data: () => Object.fromEntries(fields.filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]]))
+          })) };
+        }
+      });
+    }
+  };
+  const handler = createGameScoringPlayersHandler({
+    firestore, makeError: (code, message) => Object.assign(new Error(message), { code })
+  });
+  return {
+    store, reads, pause: hook => { beforePlayers = hook; },
+    call: (data = scoringInput, auth = scoringAuth) => handler(data, auth),
+    deny: async (data = scoringInput, auth = scoringAuth) => {
+      reads.length = 0;
+      await assert.rejects(handler(data, auth), { code: 'permission-denied', message: 'Scoring roster unavailable.' });
+      assert(reads.every(path => !path.includes('/players')));
+    }
+  };
+}
+
+test('scoring authenticates and checks both IDs before reads', async () => {
+  const f = scoringFixture();
+  await assert.rejects(f.call(scoringInput, {}), { code: 'unauthenticated' });
+  for (const id of [undefined, null, 42, '', ' a', 'a ', 'a/b', '.', '..', '__id__', 'a'.repeat(129)]) {
+    for (const key of ['teamId', 'gameId']) {
+      await assert.rejects(f.call({ ...scoringInput, [key]: id }), { code: 'invalid-argument' });
+    }
+  }
+  await assert.rejects(f.call(scoringInput, { auth: { uid: 'helper/sub' } }), { code: 'invalid-argument' });
+  assert.deepEqual(f.reads, []);
+});
+
+test('scoring reads only the canonical path including away and materialized games', async () => {
+  const f = scoringFixture();
+  f.store.set(scoringGame, { id: 'game', gameId: 'game', teamId: 'team', isHome: false, opponentTeamId: 'other', sharedGameId: 'linked' });
+  f.store.set('teams/other', grant('selected', ['someone-else']));
+  f.store.set('teams/other/games/game', {});
+  f.store.set('teams/other/players', [['opponent', { name: 'Other' }]]);
+  f.store.set(scoringPlayers + '/p/private/contact', { name: 'Private' });
+  f.store.set(scoringPlayers, [['p', { name: 'Roster row' }]]);
+  assert.deepEqual(await f.call(), { items: [{ id: 'p', name: 'Roster row', number: '' }] });
+  assert.deepEqual(f.reads, [scoringTeam, scoringGame, scoringRsvp, scoringPlayers]);
+  await f.deny({ ...scoringInput, teamId: 'other' });
+  for (const gameId of ['missing', 'calendar_missing', 'shared_game', 'shared::game', 'sharedh_game']) {
+    if (gameId.startsWith('shared')) f.store.set(scoringTeam + '/games/' + gameId, {});
+    await f.deny({ ...scoringInput, gameId });
+  }
+  f.store.set(scoringTeam + '/games/calendar_real', { sourceType: 'calendar' });
+  assert.equal((await f.call({ ...scoringInput, gameId: 'calendar_real' })).items[0].id, 'p');
+  for (const [path, field] of [[scoringTeam, 'id'], [scoringTeam, 'teamId'], [scoringGame, 'id'], [scoringGame, 'teamId'], [scoringGame, 'gameId']]) {
+    const value = f.store.get(path);
+    f.store.set(path, { ...value, [field]: 'conflict' });
+    await f.deny();
+    f.store.set(path, value);
+  }
+});
+
+test('scoring fails closed for unavailable teams and non-legacy or ineligible games', async () => {
+  const f = scoringFixture();
+  for (const path of [scoringTeam, scoringGame]) {
+    const value = f.store.get(path);
+    for (const fields of [{ active: false }, { archived: true }, { deleted: true }, { deletedAt: 0 }, ...['archived', ' Disabled ', 'inactive', 'deleted'].map(status => ({ status }))]) {
+      f.store.set(path, { ...value, ...fields });
+      await f.deny();
+    }
+    f.store.set(path, value);
+  }
+  for (const trackingEngine of [undefined, null, '', 'legacy', 'legacy-v1', 'classic', 'standard']) {
+    f.store.set(scoringGame, { ...(trackingEngine === undefined ? {} : { trackingEngine }), liveStatus: 'live', date: '2000-01-01' });
+    assert.deepEqual(await f.call(), { items: [] });
+  }
+  for (const key of ['status', 'liveStatus']) {
+    for (const value of [null, '', 'cancelled', 'canceled', 'deleted', 'completed', 'finished', 'final', 'unknown']) {
+      f.store.set(scoringGame, { [key]: value });
+      await f.deny();
+    }
+  }
+  for (const game of [{ type: 'practice' }, { type: null }, { trackingEngine: 'diamond-v2' }, { trackingEngine: 'other' }, { isSharedGame: true }, { isDbGame: false }]) {
+    f.store.set(scoringGame, game);
+    await f.deny();
+  }
+});
+
+test('scoring requires exact independent membership or the current caller base RSVP', async () => {
+  const f = scoringFixture();
+  assert.deepEqual(await f.call(), { items: [] });
+  for (const ids of [[' helper '], ['Helper'], { helper: true }, ['another']]) {
+    f.store.set(scoringTeam, { ...grant('selected', ids), ownerId: 'helper' });
+    await f.deny({ ...scoringInput, uid: 'helper', response: 'yes', isAdmin: true });
+  }
+  f.store.set(scoringTeam, scoringConfirmed);
+  for (const path of [scoringGame + '/rsvps/helper__p', scoringGame + '/rsvps/other', scoringTeam + '/games/other/rsvps/helper']) {
+    f.store.set(path, { response: 'yes' });
+  }
+  await f.deny();
+  for (const response of ['going', 'yes', 'confirmed', 'attending']) {
+    for (const field of ['response', 'status']) {
+      f.store.set(scoringRsvp, { [field]: response });
+      assert.deepEqual(await f.call(), { items: [] });
+    }
+  }
+  for (const response of ['', null, 'no', ' Going ', 'YES', true]) {
+    f.store.set(scoringRsvp, { response, status: 'yes' });
+    await f.deny();
+  }
+});
+
+test('scoring holds a single snapshot, isolates late failure and reads a fresh roster after revocation', async () => {
+  for (const fails of [false, true]) {
+    const f = scoringFixture();
+    const old = [['p', { name: 'Same', number: 0, id: 'forged', photoUrl: 'private' }],
+      ['q', { name: 'Same', number: {}, num: ' 7 ' }], ['r', { displayName: ' Name only ' }],
+      ['s', { name: [], number: Infinity }],
+      ...[false, null, '', 'disabled', 'archived', 'inactive'].map((status, i) => ['bad' + i, { status }]),
+      ['off', { active: false }], ['archived', { archived: true }], ['deleted', { deleted: true }], ['timestamp', { deletedAt: 0 }]];
+    f.store.set(scoringPlayers, old);
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    f.pause(() => { started.resolve(); return finish.promise; });
+    const previous = f.call();
+    const check = fails
+      ? assert.rejects(previous, { code: 'unavailable', message: 'Scoring roster unavailable.' })
+      : previous.then(value => assert.deepEqual(value, { items: [
+        { id: 'p', name: 'Same', number: '0' }, { id: 'q', name: 'Same', number: '7' },
+        { id: 'r', name: 'Name only', number: '' }, { id: 's', name: 'Player', number: '' }
+      ] }));
+    await Promise.race([started.promise, check]);
+    f.store.set(scoringTeam, grant('selected', []));
+    f.store.set(scoringPlayers, [['p', { name: 'Same', jerseyNumber: 9 }]]);
+    await f.deny();
+    f.store.set(scoringTeam, selected);
+    f.pause(async () => {});
+    const current = { items: [{ id: 'p', name: 'Same', number: '9' }] };
+    assert.deepEqual(await f.call(), current);
+    if (fails) finish.reject(new Error('private backend detail')); else finish.resolve();
+    await check;
+    assert.deepEqual(await f.call(), current);
+  }
+});

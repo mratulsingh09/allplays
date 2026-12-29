@@ -21370,6 +21370,7 @@ exports.deleteStatConfig = functions.https.onCall(statConfigManagementHandlers.d
 exports.resetTeamStatConfigs = functions.https.onCall(statConfigManagementHandlers.resetTeamStatConfigs);
 
 exports.getDelegatedTeamContext = functions.https.onCall(delegatedTeamContextHandler);
+exports.getGameScoringPlayers = require('./game-scoring-players-callable.cjs').registerGameScoringPlayers(functions.https, firestore);
 exports.listGameDayCandidates = functions.https.onCall(createListGameDayCandidatesHandler({
   withSnapshot: (teamId, read) => firestore.runTransaction(async (transaction) => {
     const teamRef = firestore.doc(`teams/${teamId}`);
