@@ -638,6 +638,47 @@ test('D3: public count targets require the report-selected spelling', async () =
   }
 });
 
+for (const [displaced, shared] of [
+  ['PTS', 'Goals'], ['Goals', 'PTS'], ['PTS', 'Points'], ['Block', 'Blocks'], ['Foul', 'Fouls']
+]) {
+  for (const pair of [[displaced, shared], [shared, displaced]]) {
+    test(`D3: ${pair.join('/')} cannot share React winner ${shared} after dropping ${displaced}`, async () => {
+      const { buildConfiguredStatFields } = await import('../../js/game-report-stats.js');
+      const h = harness();
+      const columns = [...pair, 'REB'];
+      const key = shared.toLowerCase();
+      const a = { [displaced.toLowerCase()]: {} };
+      const b = { [key]: 8, reb: 2 };
+      const winners = (rows) => buildConfiguredStatFields(columns, rows).map(({ fieldName }) => fieldName);
+      assert.deepEqual(winners([a, b]), columns.map((column) => column.toLowerCase()));
+      assert.deepEqual(winners([{}, b]), [key, key, 'reb']);
+      h.records.set(catalog + '/a', [{ name: 'Config', columns }, h.version]);
+      h.records.set(publicStats + '/a', [{ stats: a }, h.version]);
+      h.records.set(publicStats + '/b', [{ stats: b }, h.version]);
+      const players = [{ playerId: 'b', stats: { reb: 2 }, didNotPlay: false, timeMs: null }];
+      assert.deepEqual((await h.begin()).players, players);
+      h.records.delete(publicStats + '/a'); // Both reports now have duplicate winners.
+      assert.deepEqual((await h.begin()).players, players);
+      assert.deepEqual(h.writes, []);
+    });
+  }
+}
+
+test('D3/D6: a shared React winner cannot rescue a score veto, even with a derived competing column', async () => {
+  const h = harness();
+  h.game.teamScore = 99;
+  h.records.set(catalog + '/a', [{ name: 'Config', columns: ['PTS', 'Goals'],
+    statDefinitions: [{ id: 'pts', formula: 'goals * 2' }] }, h.version]);
+  h.records.set(publicStats + '/a', [{ stats: { pts: {} } }, h.version]);
+  h.records.set(publicStats + '/b', [{ stats: { goals: 8 } }, h.version]);
+  await assert.rejects(h.begin(), { code: 'failed-precondition' });
+  h.records.set(publicStats + '/a', [{ stats: { pts: null } }, h.version]);
+  const draft = await h.begin();
+  assert.equal(draft.scoreEditable, false);
+  assert.deepEqual(draft.players, [{ playerId: 'b', stats: { goals: 8 }, didNotPlay: false, timeMs: null }]);
+  assert.deepEqual(h.writes, []);
+});
+
 test('D3: implicit fouls requires the literal key in both report projections', async () => {
   const { resolveReportStatColumns } = await import('../../js/game-report-stats.js');
   for (const [explicit, stats, other, selected] of [
@@ -660,6 +701,16 @@ test('D3: implicit fouls requires the literal key in both report projections', a
       { playerId: 'a', stats: selected ? stats : { reb: 3 }, didNotPlay: false, timeMs: null }
     ]);
   }
+});
+
+test('D3: implicit fouls cannot replace a disagreeing configured Foul column', async () => {
+  const h = harness();
+  h.records.set(catalog + '/a', [{ name: 'Config', columns: ['Foul', 'REB'] }, h.version]);
+  h.records.set(publicStats + '/a', [{ stats: { foul: {} } }, h.version]);
+  h.records.set(publicStats + '/b', [{ stats: { fouls: 2, reb: 0 } }, h.version]);
+  assert.deepEqual((await h.begin()).players, [
+    { playerId: 'b', stats: { reb: 0 }, didNotPlay: false, timeMs: null }
+  ]);
 });
 
 test('D3: implicit fouls selects only literal player keys even when another row adds the column', async () => {

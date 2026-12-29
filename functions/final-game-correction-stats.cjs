@@ -73,21 +73,35 @@ function publicTargets(config, docs) {
       if (key === 'fouls') implicitFouls = true;
     }
   }
+  // A disagreeing or ineligible column can still share another column's report cell.
+  const rawCounts = new Map();
+  const projectedCounts = new Map();
+  function recordWinner(aliases, fields, counts) {
+    const winner = aliases.find((key) => fields.has(key)) ?? aliases[0];
+    const id = slug(winner);
+    counts.set(id, (counts.get(id) || 0) + 1);
+    return winner;
+  }
+  const columns = config.columns.map((column) => {
+    const aliases = variations(column);
+    return { column, aliases, winner: recordWinner(aliases, raw, rawCounts),
+      projectedWinner: recordWinner(aliases, projected, projectedCounts) };
+  });
+
   // Use slugs for policy and collisions, not to substitute an unselected public key.
   const choices = new Map();
   const allowed = (id) => {
     const def = config.definitions.get(id);
     return !config.duplicates.has(id) && !def?.team && !def?.private && !def?.derived;
   };
-  for (const column of config.columns) {
-    const keys = variations(column);
-    const winner = keys.find((key) => raw.has(key)) ?? keys[0];
+  for (const { column, aliases, winner, projectedWinner } of columns) {
     const id = slug(winner);
-    const agreed = winner === (keys.find((key) => projected.has(key)) ?? keys[0]);
-    choices.set(id, !choices.has(id) && agreed && safeKey(winner) &&
-      safeKey(column) && allowed(slug(column)) && allowed(id) ? { winner, aliases: keys } : null);
+    if (winner !== projectedWinner || rawCounts.get(id) !== 1 || projectedCounts.get(id) !== 1) continue;
+    if (safeKey(winner) && safeKey(column) && allowed(slug(column)) && allowed(id)) {
+      choices.set(id, { winner, aliases });
+    }
   }
-  if (implicitFouls && !choices.has('fouls') && allowed('fouls')) {
+  if (implicitFouls && !rawCounts.has('fouls') && !projectedCounts.has('fouls') && allowed('fouls')) {
     choices.set('fouls', { winner: 'fouls', aliases: groups[4], exact: true });
   }
   return choices;

@@ -104,10 +104,18 @@ it.each([
   records.set(`${prefix}/a`, total);
   records.set(`${prefix}/b`, displaced);
   expect(buildConfiguredStatFields(['PTS'], [total.stats, displaced.stats])[0].fieldName).toBe('pts');
-  expect(buildConfiguredStatFields(['PTS'], [
+  const projected = [
     mapGameReportAggregatedStatsRecord('a', total).stats, mapGameReportAggregatedStatsRecord('b', displaced).stats
-  ])[0].fieldName).toBe('points');
+  ];
+  expect(buildConfiguredStatFields(['PTS'], projected)[0].fieldName).toBe('points');
   expect((await correction.begin(target, context)).players).toEqual([]);
+  const columns = ['PTS', 'Points'];
+  records.set(`teams/t${side}/statTrackerConfigs/chosen`, { name: 'Chosen', columns });
+  expect(buildConfiguredStatFields(columns, projected)).toEqual([
+    { label: 'PTS', fieldName: 'points' }, { label: 'Points', fieldName: 'points' }
+  ]);
+  expect((await correction.begin(target, context)).players).toEqual([]);
+  records.set(`teams/t${side}/statTrackerConfigs/chosen`, { name: 'Chosen', columns: ['PTS'] });
   records.set(`${prefix}/b`, { stats: { pts: null } });
   expect((await correction.begin(target, context)).players).toEqual([]);
   records.set(`${prefix}/b`, { stats: { pts: 0 } });
