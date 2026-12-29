@@ -1,7 +1,9 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { parse as parseYaml } from 'yaml';
 import { compactFirestoreRules } from './compact-firestore-rules.mjs';
+import { buildCertificateDefaultsCompatibilityRules } from './build-certificate-defaults-compat-rules.mjs';
 
 function readText(path) {
     return readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
@@ -27,11 +29,11 @@ function assertEquals(actual, expected, label) {
 
 export const FIRESTORE_RULES_DEPLOY_BUDGET_BYTES = 132 * 1024;
 
-export function validateFirestoreRulesDeployBudget(rulesSource) {
+export function validateFirestoreRulesDeployBudget(rulesSource, label = 'firestore.rules') {
     const sourceBytes = Buffer.byteLength(rulesSource, 'utf8');
     if (sourceBytes > FIRESTORE_RULES_DEPLOY_BUDGET_BYTES) {
         throw new Error(
-            `firestore.rules is ${sourceBytes} bytes; keep it at or below ` +
+            `${label} is ${sourceBytes} bytes; keep it at or below ` +
             `${FIRESTORE_RULES_DEPLOY_BUDGET_BYTES} bytes to avoid Firebase Rules backend failures.`
         );
     }
@@ -954,10 +956,9 @@ export function validateProductionDeployCommand(deployProd) {
     assertIncludes(deployProd, 'exit "$storage_status"', 'Production Storage rules changed failure');
 }
 
-export function validateFirebaseRulesCi() {
+export function validateFirebaseRulesCi(firestoreRules = readText('firestore.rules')) {
     const firebaseJson = JSON.parse(readText('firebase.json'));
     const firestoreIndexes = JSON.parse(readText('firestore.indexes.json'));
-    const firestoreRules = readText('firestore.rules');
     const storageRules = readText('storage.rules');
     const teamMediaRules = extractMatchBlock(storageRules, 'match /team-media/{teamId}/{folderId}/{userId}/{fileName}');
     const chatFallbackRules = extractMatchBlock(storageRules, 'match /stat-sheets/team-chat/{teamId}/{conversationId}/{userId}/{fileName}');
@@ -978,7 +979,19 @@ export function validateFirebaseRulesCi() {
     const prPreview = readText('.github/workflows/pr-preview.yml');
     const regressionGuards = readText('.github/workflows/regression-guards.yml');
 
-    validateFirestoreRulesDeployBudget(compactFirestoreRules(firestoreRules));
+    const artifacts = [
+        ['final', firestoreRules],
+        ['compatibility', buildCertificateDefaultsCompatibilityRules(firestoreRules)]
+    ].map(([variant, source]) => {
+        const compact = compactFirestoreRules(source);
+        validateFirestoreRulesDeployBudget(compact, 'firestore.rules (' + variant + ')');
+        return {
+            variant,
+            bytes: Buffer.byteLength(compact, 'utf8'),
+            limit: FIRESTORE_RULES_DEPLOY_BUDGET_BYTES,
+            sha256: createHash('sha256').update(compact).digest('hex')
+        };
+    });
 
     if (firebaseJson.firestore?.rules !== 'firestore.rules') {
         throw new Error('firebase.json must deploy firestore.rules.');
@@ -1212,8 +1225,13 @@ export function validateFirebaseRulesCi() {
         'node scripts/compact-firestore-rules.mjs firestore.rules "$bundle_dir/firestore.rules"',
         'Production Firestore rules compaction'
     );
+    return artifacts;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-    validateFirebaseRulesCi();
+    const inputPath = process.argv[2];
+    const artifacts = validateFirebaseRulesCi(inputPath === undefined ? undefined : readFileSync(inputPath, 'utf8'));
+    for (const { variant, bytes, limit, sha256 } of artifacts) {
+        console.log('firestore.rules (' + variant + '): ' + bytes + '/' + limit + ' bytes, SHA-256 ' + sha256);
+    }
 }

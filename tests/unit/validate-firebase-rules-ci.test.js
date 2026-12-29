@@ -1,4 +1,10 @@
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { compactFirestoreRules } from '../../scripts/compact-firestore-rules.mjs';
+import { buildCertificateDefaultsCompatibilityRules } from '../../scripts/build-certificate-defaults-compat-rules.mjs';
 import { describe, expect, it } from 'vitest';
 import {
     FIRESTORE_RULES_DEPLOY_BUDGET_BYTES,
@@ -789,4 +795,62 @@ concurrency:
             'Preview deploy skipped reason PR comment is missing'
         );
     });
+});
+
+describe('both staged Firestore artifacts', () => {
+    const source = readFileSync('firestore.rules', 'utf8');
+    const limit = FIRESTORE_RULES_DEPLOY_BUDGET_BYTES;
+    const finalBytes = Buffer.byteLength(compactFirestoreRules(source));
+    const compatBytes = Buffer.byteLength(compactFirestoreRules(buildCertificateDefaultsCompatibilityRules(source)));
+    const pad = (bytes) => source.replace("rules_version = '2'", "rules_version = '2" + 'é' + 'x'.repeat(bytes - 2) + "'");
+    const cli = (input) => spawnSync(process.execPath, ['scripts/validate-firebase-rules-ci.mjs', input], { encoding: 'utf8' });
+
+    it.each([
+        [limit - compatBytes, 'compatibility', 0],
+        [limit - compatBytes + 1, 'compatibility', 1],
+        [limit - finalBytes, 'compatibility', compatBytes - finalBytes],
+        [limit - finalBytes + 1, 'final', 1]
+    ])('validates exact UTF-8 boundaries at %d padding bytes', (padding, variant, over) => {
+        const input = pad(padding);
+        if (!over) {
+            expect(validateFirebaseRulesCi(input)).toContainEqual(expect.objectContaining({ variant, bytes: limit, limit }));
+        } else {
+            expect(() => validateFirebaseRulesCi(input)).toThrow('firestore.rules (' + variant + ') is ' + (limit + over) + ' bytes');
+        }
+    });
+
+    it('reports neither identity on invalid input and reproduces both bundle identities after failure', () => {
+        const dir = mkdtempSync(join(tmpdir(), 'rules-budget-'));
+        const input = join(dir, 'input');
+        const block = source.match(/^      match \/settings\/\{settingId\} \{[\s\S]*?^      }/m)[0];
+        try {
+            for (const [invalid, error] of [
+                [source.replace(block, ''), 'Expected exactly one server-only'],
+                [source.replace(block, block + '\n' + block), 'Expected exactly one server-only'],
+                [buildCertificateDefaultsCompatibilityRules(source), 'Expected exactly one server-only'],
+                [pad(limit - compatBytes + 1), 'firestore.rules (compatibility) is ' + (limit + 1) + ' bytes']
+            ]) {
+                writeFileSync(input, invalid);
+                const result = cli(input);
+                expect(result.status).toBe(1);
+                expect(result.stdout).toBe('');
+                expect(result.stderr).toContain(error);
+            }
+            writeFileSync(input, source);
+            const transitional = join(dir, 'transitional');
+            execFileSync(process.execPath, ['scripts/build-certificate-defaults-compat-rules.mjs', input, transitional]);
+            const expected = [['final', input], ['compatibility', transitional]].map(([variant, path]) => {
+                const artifact = join(dir, variant);
+                execFileSync(process.execPath, ['scripts/compact-firestore-rules.mjs', path, artifact]);
+                const bytes = readFileSync(artifact);
+                return 'firestore.rules (' + variant + '): ' + bytes.length + '/' + limit + ' bytes, SHA-256 ' +
+                    createHash('sha256').update(bytes).digest('hex');
+            });
+            const clean = cli(input);
+            expect(clean.status).toBe(0);
+            expect(clean.stdout.trim().split('\n')).toEqual(expected);
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }, 15000);
 });
