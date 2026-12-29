@@ -1,3 +1,4 @@
+import highlightDestinations from '../../../../tests/fixtures/athlete-highlight-destinations.json';
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
@@ -943,7 +944,8 @@ describe('PlayerDetail athlete profile season selection', () => {
         url: 'https://video.example/clip-1.mp4',
         thumbnailUrl: '',
         gameLabel: 'Comets vs Storm'
-      }
+      },
+      { title: 'Invalid saved clip', url: 'https://user@video.example/clip' }
     ]);
 
     renderPlayerDetailWithRouteSwitcher();
@@ -955,6 +957,9 @@ describe('PlayerDetail athlete profile season selection', () => {
       expect(playerServiceMocks.loadParentPlayerVideoClips).toHaveBeenCalledTimes(1);
       expect(playerServiceMocks.loadParentPlayerVideoClips).toHaveBeenCalledWith(auth.user, 'team-current', 'player-current');
     });
+
+    expect(await screen.findByRole('link', { name: /Fast break finish/ })).toBeTruthy();
+    expect(screen.queryByRole('link', { name: /Invalid saved clip/ })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'Next player route' }));
 
@@ -1311,6 +1316,37 @@ describe('PlayerDetail athlete profile season selection', () => {
     });
   });
 
+  it('retains saved highlight destinations when only the profile bio changes', async () => {
+    const links = highlightDestinations.map(({ stored }) => stored);
+    const existing = buildDetailData().athleteProfile;
+    const athleteProfile = {
+      ...existing,
+      profile: {
+        id: 'profile-1',
+        athlete: { name: 'Sam Player' },
+        bio: {},
+        privacy: 'public',
+        seasons: [{ seasonKey: 'team-current::player-current' }],
+        clips: links.map((url, index) => ({ id: 'clip-' + index, source: 'external', mediaType: 'link', url }))
+      }
+    };
+    playerServiceMocks.loadParentPlayerDetail.mockResolvedValue(buildDetailData({ athleteProfile }));
+    playerServiceMocks.loadParentPlayerAthleteProfile.mockResolvedValue(athleteProfile);
+    renderPlayerDetail();
+
+    await screen.findByText('Sam Player');
+    fireEvent.click(screen.getByRole('button', { name: 'Profile' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Athlete Profile' }));
+    fireEvent.change(await screen.findByLabelText('Hometown'), { target: { value: 'Kansas City' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Publish Athlete Profile' }));
+
+    await waitFor(() => expect(playerServiceMocks.saveParentAthleteProfileDraft).toHaveBeenCalledTimes(1));
+    const { draft } = playerServiceMocks.saveParentAthleteProfileDraft.mock.calls[0][0];
+    expect(draft.bio.hometown).toBe('Kansas City');
+    expect(draft.privacy).toBe('public');
+    expect(draft.clips.map((clip: { url: string }) => clip.url)).toEqual(highlightDestinations.map(({ destination }) => destination));
+  });
+
   it('falls back to the current linked season when season options are missing', async () => {
     playerServiceMocks.loadParentPlayerDetail.mockResolvedValue(
       buildDetailData({
@@ -1430,7 +1466,10 @@ describe('PlayerDetail athlete profile season selection', () => {
             athlete: { name: 'Sam Player' },
             bio: {},
             privacy: 'public',
-            clips: [{ id: 'clip-old', source: 'upload', title: 'Old clip', url: 'https://example.test/old.mp4' }],
+            clips: [
+              { id: 'clip-old', source: 'upload', title: 'Old clip', url: 'https://example.test/old.mp4' },
+              { id: 'clip-invalid', source: 'upload', title: 'Invalid clip', url: 'https://user@example.test/old.mp4' }
+            ],
             seasons: [{ seasonKey: 'team-current::player-current' }]
           },
           shareUrl: 'https://allplays.ai/athlete-profile.html?profileId=profile-1',
@@ -1448,6 +1487,8 @@ describe('PlayerDetail athlete profile season selection', () => {
 
     expect(await screen.findByText('Old clip')).toBeTruthy();
     expect(screen.getByText('https://example.test/old.mp4')).toBeTruthy();
+    expect(screen.queryByText('https://user@example.test/old.mp4')).toBeNull();
+    expect(screen.getByText('Remove this unavailable upload before saving.')).toBeTruthy();
   });
 
   it('prevents saving while an athlete headshot is still preparing', async () => {

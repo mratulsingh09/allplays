@@ -159,9 +159,9 @@
   <div id="footer-container"></div>
 
   <script type="module">
-    import { getFamilyShareView } from './js/db.js?v=4433232';
+    import { getFamilyShareView } from './js/db.js?v=4433235';
     import { hasReplayVideoEvidence, resolveScheduleWatchCta } from './js/schedule-watch-cta.js?v=4';
-    import { renderHeader, renderFooter, escapeHtml, expandRecurrence } from './js/utils.js?v=443407';
+    import { renderHeader, renderFooter, escapeHtml, expandRecurrence } from './js/utils.js?v=443410';
 
     renderFooter(document.getElementById('footer-container'));
 
@@ -589,6 +589,13 @@
       select.addEventListener('change', () => renderScheduleFromControls(select.value || ''));
     }
 
+    function isCompletedScheduleGame(event) {
+      if (event.type !== 'game' || !event.isDbGame || event.isCancelled) return false;
+      const statuses = [event.status, event.liveStatus].map(value => String(value || '').toLowerCase());
+      return !statuses.some(value => value === 'cancelled' || value === 'canceled')
+        && statuses.some(value => value === 'completed' || value === 'final');
+    }
+
     function getFilteredScheduleEvents(selectedPlayerId = '') {
       const now = new Date();
       const cutoff = new Date(now.getTime() - 3 * 60 * 60 * 1000);
@@ -596,16 +603,16 @@
         ? allScheduleEvents.filter(ev => ev.childId === selectedPlayerId || ev.childIds?.includes?.(selectedPlayerId))
         : [...allScheduleEvents];
       if (scheduleViewFilter === 'upcoming-all') {
-        events = events.filter(ev => new Date(ev.date) >= cutoff);
+        events = events.filter(ev => new Date(ev.date) >= cutoff && !isCompletedScheduleGame(ev));
         events.sort((a, b) => a.date - b.date);
       } else if (scheduleViewFilter === 'upcoming-games') {
-        events = events.filter(ev => ev.type === 'game' && new Date(ev.date) >= cutoff);
+        events = events.filter(ev => ev.type === 'game' && new Date(ev.date) >= cutoff && !isCompletedScheduleGame(ev));
         events.sort((a, b) => a.date - b.date);
       } else if (scheduleViewFilter === 'upcoming-practices') {
         events = events.filter(ev => ev.type === 'practice' && new Date(ev.date) >= cutoff);
         events.sort((a, b) => a.date - b.date);
       } else if (scheduleViewFilter === 'past-all') {
-        events = events.filter(ev => new Date(ev.date) < cutoff);
+        events = events.filter(ev => new Date(ev.date) < cutoff || isCompletedScheduleGame(ev));
         events.sort((a, b) => b.date - a.date);
       }
       return events;
@@ -629,6 +636,7 @@
         listEl.classList.remove('hidden');
         renderScheduleList(events);
       }
+      if (activeDayModal) openScheduleDayModal(activeDayModal.year, activeDayModal.month, activeDayModal.day);
     }
 
     function setScheduleView(mode) {
@@ -780,14 +788,9 @@
       const dayStart = new Date(year, month, day);
       const dayEnd = new Date(year, month, day, 23, 59, 59);
       const playerId = document.getElementById('player-filter')?.value || '';
-      const getEventsForModal = (sourceEvents) => getCalendarEntries(sourceEvents)
+      const events = getCalendarEntries(getFilteredScheduleEvents(playerId))
         .filter(ev => ev.date >= dayStart && ev.date <= dayEnd)
         .sort((a, b) => a.date - b.date);
-      let events = getEventsForModal(getFilteredScheduleEvents(playerId));
-      if (!events.length) {
-        const fallback = playerId ? allScheduleEvents.filter(ev => ev.childId === playerId) : allScheduleEvents;
-        events = getEventsForModal(fallback);
-      }
 
       titleEl.textContent = dayStart.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
       if (!events.length) {

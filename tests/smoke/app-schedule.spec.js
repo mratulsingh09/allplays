@@ -2828,3 +2828,28 @@ test.describe('app weekly practices in Chicago', () => {
         await expect(page.getByRole('region', { name: 'Edit practice schedule' })).toHaveCount(0);
     });
 });
+
+for (const width of [390, 1280]) {
+    test(`app shows an early final in Past Events and Recent Results at ${width}px`, async ({ page, baseURL }) => {
+        const url = appUrl(baseURL, '/schedule');
+        await page.setViewportSize({ width, height: 844 });
+        await installVisualNetworkGuard(page, url);
+        await mockScheduleModules(page, {
+            gameDate: '2026-07-18T14:00:00Z', practiceDate: '2026-07-18T15:00:00Z',
+            gameStatus: 'scheduled', gameLiveStatus: 'final', gameHomeScore: 0, gameAwayScore: 2
+        });
+        await page.goto(url, { waitUntil: 'domcontentloaded' });
+        await waitForScheduleRoute(page, page.getByRole('heading', { name: /^Practice ·/ }).first());
+        const select = (value, label) => width === 390
+            ? mobileScheduleFilter(page).selectOption(value)
+            : page.getByRole('button', { name: label, exact: true }).press('Enter');
+        const final = page.getByRole('heading', { name: /vs\. Falcons/ }).first();
+        await expect(final).toBeHidden();
+        await select('past-all', 'Past Events');
+        await expect(final).toBeVisible();
+        await select('recent-results', 'Recent Results');
+        await expect(final).toBeVisible();
+        await select('upcoming-games', 'Upcoming Games');
+        await expect(final).toBeHidden();
+    });
+}

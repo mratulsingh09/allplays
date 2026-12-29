@@ -112,11 +112,14 @@ import {
     projectSharedGameForTeam
 } from './shared-games.js?v=2';
 import {
+    MAX_ATHLETE_PROFILE_CLIPS,
+    MAX_ATHLETE_PROFILE_CLIP_TEXT_LENGTH,
+    normalizeAthleteProfileClipUrl,
     normalizeAthleteProfileDraft,
     collectAthleteProfileMediaCleanupPaths,
     summarizeAthleteProfileCareer,
     collectAthleteGameClipsForPlayer
-} from './athlete-profile-utils.js?v=4';
+} from './athlete-profile-utils.js?v=9';
 import { loadCompleteAthleteProfileSeasonStats } from './diamond-legacy-game-context.js?v=5';
 import {
     DIAMOND_PLAYER_STAT_CATALOG,
@@ -846,7 +849,7 @@ export async function uploadStatSheetPhoto(teamId, gameId, file, options = {}) {
         : downloadURL;
 }
 
-import { resolveZip } from './utils.js?v=443407'; // Import resolveZip
+import { resolveZip } from './utils.js?v=443410'; // Import resolveZip
 
 function normalizePublicTeamSearchValue(value, { uppercase = false } = {}) {
     const normalized = String(value || '').trim();
@@ -7679,6 +7682,21 @@ export async function getAthleteProfile(profileId) {
 }
 
 export async function saveAthleteProfile(userId, draft, options = {}) {
+    // Do not let normalization silently drop media and schedule its Storage cleanup.
+    const clips = Array.isArray(draft?.clips) ? draft.clips : [];
+    if (clips.length > MAX_ATHLETE_PROFILE_CLIPS) {
+        throw new Error('Save at most ' + MAX_ATHLETE_PROFILE_CLIPS + ' highlight clips.');
+    }
+    if (clips.some((clip) => (clip?.url || clip?.storagePath) && !normalizeAthleteProfileClipUrl(clip.url))) {
+        throw new Error('Fix or remove invalid highlight clip links before saving.');
+    }
+    for (const [index, clip] of clips.entries()) {
+        for (const [field, name] of [['title', 'title'], ['label', 'note']]) {
+            if (String(clip?.[field] || '').trim().length > MAX_ATHLETE_PROFILE_CLIP_TEXT_LENGTH) {
+                throw new Error(`Highlight clip ${index + 1} ${name} must be at most ${MAX_ATHLETE_PROFILE_CLIP_TEXT_LENGTH} characters.`);
+            }
+        }
+    }
     const userProfile = await getUserProfile(userId);
     const parentLinks = Array.isArray(userProfile?.parentOf) ? userProfile.parentOf : [];
     const allowedSeasons = resolveAllowedAthleteSeasonLinks(parentLinks);

@@ -32,6 +32,7 @@ import {
     normalizeNativeAppCheckToken
 } from '../../js/firebase-app-check.js';
 import { preparePrimaryAppCheckToken } from '../../js/firebase-app-check-rest.js';
+import { getGuardedPrimaryAppCheckHeaders as guarded } from '../../js/firebase-app-check-guarded.js';
 
 const PRIMARY_APP = {
     name: '[DEFAULT]',
@@ -452,5 +453,48 @@ describe('Firebase App Check initialization', () => {
         });
         expect(JSON.stringify(getAppCheckStatus())).not.toContain('placeholder-token');
         expect(JSON.stringify(getAppCheckStatus())).not.toContain('private diagnostics');
+    });
+
+    it('guards primary headers and preserves only active sanitized monitoring', async () => {
+        const base = 'https://securetoken.googleapis.com/v1/token', url = base + '?key=primary-api-key';
+        const headers = { Accept: 'test' }, check = vi.fn();
+        globalThis.__allplaysPrimaryFirebaseOptions = PRIMARY_APP.options;
+        expect(await guarded(headers, url, check)).toEqual(headers);
+        const getter = globalThis.__allplaysPrimaryAppCheckTokenGetter = vi.fn().mockResolvedValue({});
+        for (const other of [base, base + '?key=other']) expect(await guarded(headers, other, check)).not.toBe(headers);
+        expect(getter).not.toHaveBeenCalled();
+        expect(await guarded(headers, url, check)).toEqual(headers);
+        getter.mockResolvedValueOnce({ token: 'test' });
+        expect(await guarded(headers, url, check)).toEqual({ ...headers, 'X-Firebase-AppCheck': 'test' });
+        expect(getter).toHaveBeenCalledWith(false);
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const event = vi.fn();
+        vi.stubGlobal('dispatchEvent', event);
+        vi.stubGlobal('CustomEvent', class {});
+        try {
+            getter.mockRejectedValueOnce(Error()).mockResolvedValueOnce({ error: true }).mockResolvedValue({ internalError: true, token: 'test' });
+            for (let i = 0; i < 3; i++) expect(await guarded(headers, url, check)).toEqual(headers);
+            expect(warn).toHaveBeenCalledTimes(3);
+            expect(event).toHaveBeenCalledTimes(3);
+            expect(getAppCheckStatus().error).toEqual({ message: 'App Check operation failed.' });
+            let live = true;
+            getter.mockResolvedValueOnce({ get error() { live = false; return true; } });
+            await expect(guarded(headers, url, () => { if (!live) throw Error('ended'); })).rejects.toThrow('ended');
+            for (const init of [false, true]) for (const reject of [false, true]) {
+                const status = getAppCheckStatus(), held = Promise.withResolvers();
+                getter.mockClear();
+                if (init) globalThis.__allplaysPrimaryAppCheckInitialization = held.promise;
+                else getter.mockReturnValueOnce(held.promise);
+                let live = true;
+                const pending = guarded(headers, url, () => { if (!live) throw Error('ended'); });
+                live = false;
+                if (reject) held.reject(Error()); else held.resolve({ error: true });
+                await expect(pending).rejects.toThrow('ended');
+                expect(getter).toHaveBeenCalledTimes(init ? 0 : 1);
+                expect(getAppCheckStatus()).toBe(status);
+            }
+            expect(warn).toHaveBeenCalledTimes(3);
+            expect(event).toHaveBeenCalledTimes(3);
+        } finally { warn.mockRestore(); vi.unstubAllGlobals(); }
     });
 });

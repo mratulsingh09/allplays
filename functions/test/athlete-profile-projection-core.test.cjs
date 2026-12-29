@@ -635,6 +635,57 @@ test('a misbound mutation receipt fails closed instead of authorizing reconcilia
   });
 });
 
+test('profile writer validates manual clips before persisting or reserving identities', async () => {
+  const { handler, firestore } = makeHandler();
+  const clip = { source: 'upload', mediaType: 'video', url: 'https://media.example.test/play.mp4' };
+  for (const clips of [
+    [{ ...clip, url: 'javascript:alert(1)' }],
+    [{ ...clip, url: 'https://user@media.example.test/play' }],
+    [{ ...clip, url: 'https:/media.example.test/play' }],
+    [{ ...clip, url: 'https://media.example.test/play\n' }],
+    [{ ...clip, url: 'https://media.example.test/' + 'a'.repeat(2048) }],
+    [{ ...clip, title: 'a'.repeat(161) }],
+    [{ ...clip, source: 'game' }],
+    [{ ...clip, mediaType: 'other' }],
+    Array(11).fill(clip)
+  ]) {
+    await assert.rejects(handler(requestFor(baseProfile({ clips })), context()), { code: 'invalid-argument' });
+  }
+  assert.equal(firestore.snapshot('athleteProfiles/profile-1').clips, undefined);
+  await handler(requestFor(baseProfile({ clips: Array(10).fill(clip) })), context());
+  assert.equal(firestore.snapshot('athleteProfiles/profile-1').clips.length, 10);
+});
+
+test('profile writer preserves existing valid link destinations on a bio edit', async () => {
+  const links = [
+    'https://media.example.test/watch?id=123',
+    "https://media.example.test/coach's-picks/goal.mp4",
+    'https://video.example.test/highlights/niños.mp4',
+    'https://[2001:db8::1]/clip'
+  ];
+  const highlightDestinations = require('../../tests/fixtures/athlete-highlight-destinations.json');
+  const clips = links.map(url => ({ url, source: 'external', mediaType: 'link' }));
+  const canonicalClips = highlightDestinations.map(({ destination: url }) => ({ url, source: 'external', mediaType: 'link' }));
+  const { handler, firestore } = makeHandler();
+  await handler(requestFor(baseProfile({ clips, bio: { summary: 'Updated bio' } })), context());
+  const stored = firestore.snapshot('athleteProfiles/profile-1');
+  assert.deepEqual(stored.clips, clips);
+  assert.equal(stored.bio.summary, 'Updated bio');
+  await handler(requestFor(baseProfile({ clips: canonicalClips, bio: { summary: 'Second bio' } }), {
+    mutationId: '22222222-2222-4222-8222-222222222222'
+  }), context());
+  assert.deepEqual(firestore.snapshot('athleteProfiles/profile-1').clips, canonicalClips);
+});
+
+test('generated clips allow replay-only entries but reject invalid media in matching summaries', () => {
+  const input = (url) => {
+    const gameClips = [{ id: 'generated', url }];
+    return requestFor(baseProfile({ gameClips, seasons: [{ ...baseProfile().seasons[0], gameClips }] }));
+  };
+  assert.doesNotThrow(() => normalizeAthleteProfileProjectionInput(input('')));
+  assert.throws(() => normalizeAthleteProfileProjectionInput(input('data:text/html,invalid')), { code: 'invalid-argument' });
+});
+
 test('saved visibility is not reopened by the upload marker; malformed and false reservations fail closed', async () => {
   for (const [existing, privacy] of [
     [{ athlete: {}, privacy: 'public' }, 'private'],

@@ -1338,6 +1338,41 @@ test('team videos show playable scores for the selected season and clear on seas
     await expect(links).toHaveCount(0);
 });
 
+test('team skips an early final in Next Game and keeps its calendar details in Past Events', async ({ page, baseURL }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.clock.setFixedTime(new Date('2026-12-15T12:00:00Z'));
+    await mockTeamPageModules(page, {
+        team: { name: 'Team A', sport: 'Soccer' },
+        games: [
+            { id: 'early', type: 'game', opponent: 'Final fixture', date: '2026-12-15T14:00:00Z',
+                status: 'scheduled', liveStatus: 'final', homeScore: 0, awayScore: 2 },
+            { id: 'next', type: 'game', opponent: 'Next fixture', date: '2026-12-15T15:00:00Z', status: 'scheduled' }
+        ],
+        trackedUids: [],
+        deferSchedule: true
+    });
+    await page.goto(buildUrl(baseURL, '/team.html#teamId=team-a'), { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => typeof window.__releaseSchedule === 'function');
+    const nextGame = page.locator('#season-overview-next-game-body');
+    await expect(nextGame).toContainText('Next fixture');
+    await page.evaluate(() => window.__releaseSchedule());
+    const list = page.locator('#schedule-list');
+    await expect(list).toContainText('Recent Results (Last 3)');
+    await expect(nextGame).toContainText('Next fixture');
+    await page.locator('#schedule-filter-upcoming-games').click();
+    await expect(list).toContainText('Next fixture');
+    await expect(list).not.toContainText('Final fixture');
+    await page.locator('#schedule-filter-past-events').press('Enter');
+    await expect(list).toContainText('Final fixture');
+    await expect(list).not.toContainText('View Live');
+    await page.locator('#schedule-view-calendar').click();
+    await page.locator('[data-schedule-day="15"]').click();
+    await expect(page.locator('#schedule-day-modal-content')).toContainText('Score: 0 - 2');
+    await page.evaluate(() => window.setScheduleFilter('upcoming-games'));
+    await expect(page.locator('#schedule-day-modal-content')).toContainText('Next fixture');
+    await expect(page.locator('#schedule-day-modal-content')).not.toContainText('Final fixture');
+});
+
 const winter = `Winter 2 < 3 & 4 > 1 "&amp;" 'A'`;
 const seasonGame = { type: 'game', status: 'completed', opponent: 'Rivals', homeScore: 4, awayScore: 1 };
 const seasonGames = [

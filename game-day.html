@@ -147,6 +147,7 @@
                 <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-4">
                     <div class="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-2">RSVPs</div>
                     <div id="rsvp-panel" class="text-sm text-gray-500">Loading…</div>
+                    <div id="coach-rsvp-status" role="status" aria-live="polite" aria-atomic="true" class="text-[11px] text-gray-400 mt-2"></div>
                 </div>
 
                 <!-- Scouting Notes -->
@@ -511,10 +512,10 @@
             getConfigs, updateGame, logStatEvent, updatePlayerStats,
             broadcastLiveEvent, subscribeLiveEvents, getLiveEvents, subscribeAggregatedStats,
             setGameLiveStatus, submitRsvpForPlayer, postChatMessage
-        } from './js/db.js?v=4433232';
-        import { renderHeader, renderFooter, getUrlParams, formatDate, formatTime } from './js/utils.js?v=443407';
-        import { checkAuth } from './js/auth.js?v=4433236';
-        import { renderTeamAdminBanner, getTeamAccessInfo } from './js/team-admin-banner.js?v=443382';
+        } from './js/db.js?v=4433235';
+        import { renderHeader, renderFooter, getUrlParams, formatDate, formatTime } from './js/utils.js?v=443410';
+        import { checkAuth } from './js/auth.js?v=4433239';
+        import { renderTeamAdminBanner, getTeamAccessInfo } from './js/team-admin-banner.js?v=443385';
         import { buildRotationPlanFromGamePlan } from './js/game-plan-interop.js?v=2';
         import { getPeriodsForFormation, normalizeActivePeriod, sortSubstitutionPeriods } from './js/game-day-periods.js?v=2';
         import {
@@ -534,7 +535,7 @@
         } from './js/game-day-wrapup.js?v=4';
         import { pickBestGameId, normalizeGameDayUrl } from './js/game-day-entry.js?v=1';
         import { buildGameDayBroadcastSetupUrl, resolveGameDayBroadcastStatus } from './js/game-day-broadcast.js?v=5';
-        import { createGameDayRsvpController } from './js/game-day-rsvp-controls.js?v=3';
+        import { createGameDayRsvpController } from './js/game-day-rsvp-controls.js?v=6';
         import { DIAMOND_ENGINE, buildDiamondTrackerUrl, buildDiamondViewerUrl } from './js/diamond-scorebook-routing.js?v=2';
         import { isLegacyTrackingEngine } from './js/tracking-engine.js?v=1';
         import {
@@ -1163,7 +1164,7 @@
                 renderSubbanner();
 
                 // Load async data
-                loadRsvps();
+                gameDayRsvpController.refreshRsvps();
                 loadLastGame();
                 subscribeToGameUpdates({ fullAccess: true });
 
@@ -1403,21 +1404,29 @@
             document.getElementById('gi-edit-link').href = `edit-schedule.html#teamId=${teamId}`;
         }
 
-        async function loadRsvps() {
+        async function loadRsvps(isCurrent, { preservePanelOnError = false } = {}) {
             try {
                 const breakdown = await getRsvpBreakdownByPlayer(state.teamId, state.gameId);
-                state.rsvpBreakdown = breakdown?.grouped
+                if (!isCurrent()) return;
+                const groups = breakdown && Object.hasOwn(breakdown, 'grouped') ? breakdown.grouped : breakdown;
+                if (!['going', 'maybe', 'not_going', 'not_responded'].every(key => Array.isArray(groups?.[key]))) {
+                    throw new Error('Incomplete RSVP breakdown');
+                }
+                state.rsvpBreakdown = breakdown.grouped
                     ? {
                         ...breakdown.grouped,
                         unmatchedResponders: Array.isArray(breakdown.unmatchedResponders) ? breakdown.unmatchedResponders : []
                     }
-                    : breakdown || null;
+                    : breakdown;
                 markAiChatContextDirty();
                 gameDayRsvpController.renderRsvpPanel();
                 return true;
             } catch (err) {
+                if (!isCurrent()) return;
                 console.error('loadRsvps error', err);
-                document.getElementById('rsvp-panel').innerHTML = '<span class="text-xs text-red-400">Failed to load RSVPs</span>';
+                if (!preservePanelOnError) {
+                    document.getElementById('rsvp-panel').innerHTML = '<span class="text-xs text-red-400">Failed to load RSVPs</span>';
+                }
                 return false;
             }
         }
