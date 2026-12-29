@@ -1,0 +1,47 @@
+// Keep these floors fixed across releases. Bump only current alongside browser references.
+const minimum = Object.freeze({
+    'js/db.js': '4433236', 'js/auth.js': '4433240', 'js/utils.js': '443411',
+    'js/firebase.js': '4433199', 'js/firebase-images.js': '18',
+    'js/rsvp-summary.js': '2', 'js/game-day-rsvp-breakdown.js': '3',
+    'js/admin.js': '443382', 'js/badge-controller.js': '7',
+    'js/certificates/studio.js': '443405', 'js/live-game.js': '443404',
+    'js/live-game-overlay.js': '110', 'js/live-tracker.js': '443361',
+    'js/team-fees-admin.js': '443401', 'js/team-media.js': '44564',
+    'js/track-basketball.js': '443357', 'js/tracking-items-admin.js': '443399',
+    'js/team-staff-permissions.js': '443384', 'js/team-admin-banner.js': '443386',
+    'js/global-search.js': '443392', 'js/live-game-state.js': '83',
+    'js/global-search-visibility.js': '44336', 'js/team-visibility.js': '2'
+});
+
+export const current = Object.freeze({
+    'js/db.js': '4433236', 'js/auth.js': '4433240', 'js/utils.js': '443411',
+    'js/firebase.js': '4433199', 'js/firebase-images.js': '18',
+    'js/rsvp-summary.js': '2', 'js/game-day-rsvp-breakdown.js': '3',
+    'js/admin.js': '443382', 'js/badge-controller.js': '7',
+    'js/certificates/studio.js': '443405', 'js/live-game.js': '443404',
+    'js/live-game-overlay.js': '110', 'js/live-tracker.js': '443361',
+    'js/team-fees-admin.js': '443401', 'js/team-media.js': '44564',
+    'js/track-basketball.js': '443357', 'js/tracking-items-admin.js': '443399',
+    'js/team-staff-permissions.js': '443384', 'js/team-admin-banner.js': '443386',
+    'js/global-search.js': '443392', 'js/live-game-state.js': '83',
+    'js/global-search-visibility.js': '44336', 'js/team-visibility.js': '2'
+});
+
+export function releaseVersion(path, versions = current) {
+    if (!Object.hasOwn(minimum, path)) throw Error(`Unknown browser module: ${path}`);
+    for (const [target, floor] of Object.entries(minimum)) {
+        const key = versions[target];
+        if (!Object.hasOwn(versions, target) || typeof key !== 'string' || !/^[1-9]\d*$/.test(key)
+            || !Number.isSafeInteger(Number(key)) || Number(key) < Number(floor)) {
+            throw Error(`${target}: expected release >= ${floor}, got ${key}`);
+        }
+    }
+    for (const target of Object.keys(versions)) {
+        if (!Object.hasOwn(minimum, target)) throw Error(`Unknown release expectation: ${target}`);
+    }
+    return versions[path];
+}
+
+export function browserSpecifier(path, prefix = '', versions = current) {
+    return `${prefix}${path}?v=${releaseVersion(path, versions)}`;
+}

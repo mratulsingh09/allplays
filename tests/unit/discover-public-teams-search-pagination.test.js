@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+const moduleId = await vi.hoisted(async () => {
+    const { browserSpecifier } = await import('../helpers/browser-release.js');
+    return path => browserSpecifier(path, '../../');
+});
+
 const firebaseMocks = vi.hoisted(() => ({
     collection: vi.fn((database, name) => ({ database, name })),
     query: vi.fn((...parts) => parts),
@@ -12,7 +17,7 @@ const firebaseMocks = vi.hoisted(() => ({
     listPublicTeams: vi.fn(),
 }));
 
-vi.mock('../../js/firebase.js?v=4433199', () => ({
+vi.mock(moduleId('js/firebase.js'), () => ({
     db: {},
     auth: { currentUser: null },
     storage: {},
@@ -53,13 +58,13 @@ vi.mock('../../js/firebase.js?v=4433199', () => ({
 }));
 
 
-vi.mock('../../js/firebase-images.js?v=18', () => ({
+vi.mock(moduleId('js/firebase-images.js'), () => ({
     imageStorage: {},
     ensureImageAuth: vi.fn(),
     requireImageAuth: vi.fn()
 }));
 
-vi.mock('../../js/team-visibility.js?v=2', () => ({
+vi.mock(moduleId('js/team-visibility.js'), () => ({
     isTeamActive: vi.fn(() => true),
     filterTeamsByActive: vi.fn((teams) => teams),
     shouldIncludeTeamInLiveOrUpcoming: vi.fn(() => true),
@@ -113,7 +118,7 @@ describe('discoverPublicTeams search pagination', () => {
                 }
             });
 
-        const { discoverPublicTeams } = await import('../../js/db.js?v=4433236');
+        const { discoverPublicTeams } = await import(moduleId('js/db.js'));
 
         const firstPage = await discoverPublicTeams({ searchText: 'atlanta', pageSize: 2 });
 
@@ -146,7 +151,7 @@ describe('discoverPublicTeams search pagination', () => {
             data: { items: [], nextCursor: null }
         });
 
-        const { discoverPublicTeams } = await import('../../js/db.js?v=4433236');
+        const { discoverPublicTeams } = await import(moduleId('js/db.js'));
 
         const page = await discoverPublicTeams({
             searchText: 'atlanta',
@@ -178,7 +183,7 @@ describe('public team roster count', () => {
         firebaseMocks.getCountFromServer.mockResolvedValue({
             data: () => ({ count: 10 })
         });
-        const { getPublicTeamRosterCount } = await import('../../js/db.js?v=4433236');
+        const { getPublicTeamRosterCount } = await import(moduleId('js/db.js'));
 
         await expect(getPublicTeamRosterCount('team-roster-1')).resolves.toEqual({
             count: 10,
@@ -194,7 +199,7 @@ describe('public team roster count', () => {
         firebaseMocks.getCountFromServer.mockResolvedValue({
             data: () => ({ count: 201 })
         });
-        const { getPublicTeamRosterCount } = await import('../../js/db.js?v=4433236');
+        const { getPublicTeamRosterCount } = await import(moduleId('js/db.js'));
 
         await expect(getPublicTeamRosterCount('team-large-roster')).resolves.toEqual({
             count: 200,
@@ -212,7 +217,7 @@ describe('bounded stat tracker config reads', () => {
         firebaseMocks.getDocs.mockResolvedValue({
             docs: [createTeamDoc('config-1', { name: 'Basketball Standard', baseType: 'Basketball' })]
         });
-        const { getConfigs } = await import('../../js/db.js?v=4433236');
+        const { getConfigs } = await import(moduleId('js/db.js'));
 
         await expect(getConfigs('team-1', { limit: 100 })).resolves.toEqual([
             expect.objectContaining({ id: 'config-1', name: 'Basketball Standard' })
@@ -235,7 +240,7 @@ describe('complete legacy collection helpers', () => {
             .mockResolvedValueOnce({ docs: firstPage })
             .mockResolvedValueOnce({ docs: secondPage });
 
-        const { getAllUsers } = await import('../../js/db.js?v=4433236');
+        const { getAllUsers } = await import(moduleId('js/db.js'));
         const users = await getAllUsers();
 
         expect(users).toHaveLength(101);
@@ -254,7 +259,7 @@ describe('complete legacy collection helpers', () => {
             .mockResolvedValueOnce({ docs: firstPage })
             .mockResolvedValueOnce({ docs: secondPage });
 
-        const { getTeams } = await import('../../js/db.js?v=4433236');
+        const { getTeams } = await import(moduleId('js/db.js'));
         const teams = await getTeams({ includePrivate: true });
 
         expect(teams).toHaveLength(101);
@@ -280,9 +285,10 @@ describe('complete legacy collection helpers', () => {
         });
         pages.forEach((page) => firebaseMocks.listPublicTeams.mockResolvedValueOnce(page));
 
-        const { getTeams } = await import('../../js/db.js?v=4433236-public-team-complete');
+        const { getTeams } = await import(moduleId('js/db.js') + '-public-team-complete');
         const teams = await getTeams({ publicOnly: true });
 
+        expect(firebaseMocks.getDocs).not.toHaveBeenCalled();
         expect(teams).toHaveLength(1001);
         expect(teams.at(-1)?.id).toBe('public-team-1001');
         expect(firebaseMocks.listPublicTeams).toHaveBeenCalledTimes(11);
