@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { ChevronLeft, RotateCcw } from 'lucide-react';
 import {
@@ -13,7 +13,7 @@ import {
   type ScheduleStatTrackerConfigOption
 } from '../lib/scheduleService';
 import { countStatEvents } from '../lib/adapters/legacyStatTrackingDb';
-import { type ParentScheduleEvent } from '../lib/scheduleLogic';
+import { getLiveClockViewModel, type ParentScheduleEvent } from '../lib/scheduleLogic';
 import { createDefaultStatTrackingService, type TrackerLogEntry, type TrackerScoreState } from '../lib/statTrackingService';
 import {
   applyStandardTrackerTallyDelta,
@@ -30,6 +30,7 @@ import { readStandardTrackerSession, writeStandardTrackerSession } from '../lib/
 import { EventDetailPageSkeleton } from '../components/PageSkeletons';
 import { WORKFLOW_TIMING, startWorkflowTimer } from '../lib/workflowTiming';
 import type { AuthState } from '../lib/types';
+import { isFinalGame } from '../lib/liveScoreEligibility';
 import { isLegacyTrackingEngine } from '../lib/trackingEngine';
 import { saveApprovedMobileVoiceNote, type MobileVoiceNoteAudience } from '../lib/gameWrapupService';
 
@@ -177,6 +178,69 @@ function VoiceNoteDraftPanel({ teamId, gameId, userId }: { teamId: string; gameI
   );
 }
 
+type VisitSide = 'Team' | 'Opponent';
+type VisitPlay = {
+  sequence: number;
+  side: VisitSide;
+  rowId: string;
+  label: string;
+  period: string;
+  clock: string;
+  timestamp: number;
+  text: string;
+} & ({ kind: 'note' } | { kind: 'stat'; eventId: string });
+
+function visitTime(event: ParentScheduleEvent, timestamp: number) {
+  const tappedAt = new Date(timestamp);
+  const clock = event.liveClockMs === 0 && event.liveClockRunning !== true ? '00:00'
+    : getLiveClockViewModel(event, tappedAt)?.clock;
+  return {
+    timestamp,
+    period: getTrackerPeriod(event),
+    clock: clock || `Clock unavailable · logged at ${tappedAt.toLocaleTimeString()}`
+  };
+}
+
+function visitRowLabel(player: StandardTrackerPlayer, index: number, side: VisitSide) {
+  return `${side} ${getPlayerLabel(player)} (row ${index + 1})`;
+}
+
+function PlayerNotes({ label, plays, busy, onLog }: {
+  label: string;
+  plays: VisitPlay[];
+  busy: boolean;
+  onLog: (text: string, previous: number | null) => number | null;
+}) {
+  const id = useId();
+  const input = useRef<HTMLInputElement>(null);
+  const lastLogged = useRef<number | null>(null);
+  const [loggedSequence, setLoggedSequence] = useState<number | null>(null);
+  const [text, setText] = useState('');
+  const duplicate = plays.some((play) => play.sequence === loggedSequence);
+  return (
+    <div className="mt-3 flex flex-wrap items-end gap-2">
+      <label htmlFor={id} className="min-w-0 flex-1 basis-40 text-xs font-semibold text-gray-700">
+        Notes <span className="text-gray-500">· This visit only</span>
+        <input id={id} ref={input} aria-label={`Notes for ${label}`} type="text" maxLength={240}
+          className="auth-input mt-1 min-h-11" value={text} onChange={(event) => {
+            lastLogged.current = null;
+            setLoggedSequence(null);
+            setText(event.target.value);
+          }} />
+      </label>
+      <button type="button" aria-label={`Log note for ${label}`} className="secondary-button min-h-11 px-4 text-sm"
+        disabled={busy || !text.trim() || duplicate} onClick={() => {
+          const sequence = onLog(text, lastLogged.current);
+          if (sequence !== null) {
+            lastLogged.current = sequence;
+            setLoggedSequence(sequence);
+            input.current?.focus();
+          }
+        }}>Log</button>
+    </div>
+  );
+}
+
 function normalizeOpponentStatsValue(value: unknown) {
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
@@ -259,7 +323,16 @@ function StandardTrackerGame({ auth, decodedTeamId, decodedEventId }: {
   const [undoing, setUndoing] = useState(false);
   const [accessDenied, setAccessDenied] = useState(false);
   const [eventCount, setEventCount] = useState<number | 'unavailable' | null>(null);
-  const trackerRef = useRef<{ service: TrackerService; refreshCount: () => Promise<void>; busy: boolean } | null>(null);
+  const [visitReady, setVisitReady] = useState(false);
+  const [partialDetail, setPartialDetail] = useState(false);
+  const [plays, setPlays] = useState<VisitPlay[]>([]);
+  const [announcement, setAnnouncement] = useState({ sequence: 0, text: '' });
+  const sequence = useRef(0);
+  const logHeading = useRef<HTMLHeadingElement>(null);
+  const trackerRef = useRef<{
+    service: TrackerService; refreshCount: () => Promise<void>; busy: boolean;
+    visitReady: boolean; noteIds: Set<number>;
+  } | null>(null);
 
   const backTarget = `/schedule/${encodeURIComponent(decodedTeamId)}/${encodeURIComponent(decodedEventId)}?section=game`;
 
@@ -284,6 +357,10 @@ function StandardTrackerGame({ auth, decodedTeamId, decodedEventId }: {
   useLayoutEffect(() => {
     let cancelled = false;
     let latestCountRequest = 0;
+    setVisitReady(false);
+    setPartialDetail(false);
+    setPlays([]);
+    setAnnouncement({ sequence: 0, text: '' });
     setEventCount(null);
     setSavingCellId(null);
     setUndoing(false);
@@ -377,7 +454,10 @@ function StandardTrackerGame({ auth, decodedTeamId, decodedEventId }: {
           adjustGameScore: (nextTeamId, nextGameId, nextScoreDelta) => adjustGameScore(nextTeamId, nextGameId, nextScoreDelta, signedInUser)
         });
         if (trackerConfig) {
-          trackerRef.current = { service, refreshCount, busy: false };
+          const ready = detail.isPartial !== true && !isFinalGame(loadedEvent);
+          trackerRef.current = { service, refreshCount, busy: false, visitReady: ready, noteIds: new Set() };
+          setVisitReady(ready);
+          setPartialDetail(detail.isPartial === true);
           void refreshCount();
         }
         setEvent(loadedEvent);
@@ -425,12 +505,41 @@ function StandardTrackerGame({ auth, decodedTeamId, decodedEventId }: {
     tallies: opponentTallies
   }), [config, opponentPlayers, opponentTallies]);
 
-  const recordCell = async (cell: StandardTrackerCell, options: { isOpponent?: boolean; player?: StandardTrackerPlayer } = {}) => {
+  const logNote = (side: VisitSide, rowId: string, draft: string, previous: number | null) => {
+    const tracker = trackerRef.current;
+    const text = draft.trim();
+    if (!tracker?.visitReady || tracker.busy || !event || !text
+      || (previous !== null && tracker.noteIds.has(previous))) return null;
+    const rows = side === 'Team' ? viewModel.rows : opponentViewModel.rows;
+    const index = rows.findIndex((row) => row.player.id === rowId);
+    const row = rows[index];
+    if (!row?.cells.length || (side === 'Opponent' && !row.player.playerId)) return null;
+    const label = visitRowLabel(row.player, index, side);
+    const id = ++sequence.current;
+    const note: VisitPlay = { kind: 'note', sequence: id, side, rowId, label, text, ...visitTime(event, Date.now()) };
+    tracker.noteIds.add(id);
+    setPlays((current) => [note, ...current]);
+    setAnnouncement({ sequence: id, text: `Note logged for ${label}.` });
+    return id;
+  };
+
+  const removeNote = (id: number) => {
+    const tracker = trackerRef.current;
+    if (!tracker?.visitReady || tracker.busy || !tracker.noteIds.delete(id)) return;
+    setPlays((current) => current.filter((play) => play.sequence !== id));
+    setAnnouncement({ sequence: ++sequence.current, text: 'Note removed.' });
+    logHeading.current?.focus();
+  };
+
+  const recordCell = async (cell: StandardTrackerCell, player: StandardTrackerPlayer, index: number, isOpponent = false) => {
     const tracker = trackerRef.current;
     if (!auth.user || !event || !tracker || tracker.busy) return;
-    const isOpponent = options.isOpponent === true;
-    const player = options.player;
-    if (isOpponent && !player) return;
+    const timestamp = Date.now();
+    const side: VisitSide = isOpponent ? 'Opponent' : 'Team';
+    const visit = tracker.visitReady ? {
+      ...visitTime(event, timestamp), sequence: ++sequence.current, side,
+      rowId: player.id, label: visitRowLabel(player, index, side), text: `${cell.column.label} +1`
+    } : null;
     const cellId = `${isOpponent ? 'opponent' : 'team'}:${cell.playerId}:${cell.column.key}`;
     tracker.busy = true;
     setSavingCellId(cellId);
@@ -465,7 +574,7 @@ function StandardTrackerGame({ auth, decodedTeamId, decodedEventId }: {
       const entry = await tracker.service.recordEvent(decodedTeamId, decodedEventId, {
         text: `${isOpponent ? 'Opponent ' : ''}${playerLabel} ${cell.column.label} +1`,
         period: getTrackerPeriod(event),
-        timestamp: Date.now(),
+        timestamp,
         playerName: cell.playerName,
         playerNumber: cell.playerNumber,
         opponentPlayerName: isOpponent ? cell.playerName : undefined,
@@ -486,6 +595,10 @@ function StandardTrackerGame({ auth, decodedTeamId, decodedEventId }: {
       if (tracker !== trackerRef.current) {
         timer.end({ cancelled: true });
         return;
+      }
+      if (visit) {
+        const play: VisitPlay = { ...visit, kind: 'stat', eventId: entry.eventId };
+        setPlays((current) => [play, ...current]);
       }
       const nextScore = entry.scoreAfter;
       const nextLog = tracker.service.getEventLog();
@@ -532,6 +645,7 @@ function StandardTrackerGame({ auth, decodedTeamId, decodedEventId }: {
         timer.end({ undone: false });
         return;
       }
+      setPlays((current) => current.filter((play) => play.kind !== 'stat' || play.eventId !== undone.eventId));
       const nextScore = undone.scoreBefore;
       const nextTallies = !undone.isOpponent && undone.aggregatePlayerId && undone.aggregateStatKey
         ? applyStandardTrackerTallyDelta(tallies, undone.aggregatePlayerId, undone.aggregateStatKey, -undone.aggregateDelta)
@@ -613,6 +727,7 @@ function StandardTrackerGame({ auth, decodedTeamId, decodedEventId }: {
                     ? 'Event count unavailable' : `${eventCount} ${eventCount === 1 ? 'event' : 'events'}`}
                 </div>
               </div>
+              <span className="text-xs font-semibold text-gray-600">Stats only</span>
               <button
                 type="button"
                 className="secondary-button min-h-10 px-4 text-sm"
@@ -635,9 +750,34 @@ function StandardTrackerGame({ auth, decodedTeamId, decodedEventId }: {
             ) : null}
           </section>
 
+          {partialDetail ? <p className="app-card p-3 text-sm">Player notes unavailable. Reopen the tracker to try again.</p> : null}
+          {visitReady ? (
+            <section className="app-card p-3" aria-labelledby="standard-visit-log">
+              <h2 id="standard-visit-log" ref={logHeading} tabIndex={-1} className="font-black">Game log · this visit</h2>
+              <p className="mt-1 text-xs text-gray-600">Player notes stay on this screen. Leaving or reloading clears them. They aren’t shared.</p>
+              <div role="status" className="sr-only"><span key={announcement.sequence}>{announcement.text}</span></div>
+              {plays.length ? (
+                <ol aria-label="Plays this visit" tabIndex={0} className="mt-2 max-h-72 space-y-2 overflow-y-auto rounded-lg [overflow-wrap:anywhere]">
+                  {plays.map((play) => (
+                    <li key={play.sequence} className="rounded-lg bg-gray-50 p-2 text-sm">
+                      <div className="font-bold">{play.label}</div>
+                      <div className="text-xs text-gray-600">{play.period} · {play.clock}</div>
+                      <p>{play.text}</p>
+                      {play.kind === 'note' ? (
+                        <button type="button" className="secondary-button mt-1 min-h-11 px-3 text-xs"
+                          aria-label={`Remove note ${play.sequence} for ${play.label}`}
+                          disabled={Boolean(savingCellId) || undoing} onClick={() => removeNote(play.sequence)}>Remove note</button>
+                      ) : null}
+                    </li>
+                  ))}
+                </ol>
+              ) : <p className="mt-2 text-sm text-gray-600">No plays this visit.</p>}
+            </section>
+          ) : null}
+
           {viewModel.columns.length && viewModel.rows.length ? (
             <section className="space-y-3" data-testid="standard-tracker-grid">
-              {viewModel.rows.map((row) => (
+              {viewModel.rows.map((row, index) => (
                 <div key={row.player.id} className="rounded-2xl border border-gray-200 bg-white p-3 shadow-sm" data-testid={`standard-tracker-row-${row.player.id}`}>
                   <div className="mb-3 flex items-center justify-between gap-3">
                     <div className="min-w-0">
@@ -654,7 +794,7 @@ function StandardTrackerGame({ auth, decodedTeamId, decodedEventId }: {
                           key={cell.column.key}
                           type="button"
                           className="min-h-16 rounded-xl border border-gray-200 bg-gray-50 px-2 py-2 text-center transition hover:border-primary-300 hover:bg-primary-50 disabled:opacity-60"
-                          onClick={() => void recordCell(cell)}
+                          onClick={() => void recordCell(cell, row.player, index)}
                           disabled={Boolean(savingCellId) || undoing}
                           aria-label={`${getPlayerLabel(row.player)} ${cell.column.label} add one`}
                         >
@@ -664,6 +804,10 @@ function StandardTrackerGame({ auth, decodedTeamId, decodedEventId }: {
                       );
                     })}
                   </div>
+                  {visitReady ? (
+                    <PlayerNotes label={visitRowLabel(row.player, index, 'Team')} plays={plays} busy={Boolean(savingCellId) || undoing}
+                      onLog={(text, previous) => logNote('Team', row.player.id, text, previous)} />
+                  ) : null}
                 </div>
               ))}
             </section>
@@ -684,7 +828,7 @@ function StandardTrackerGame({ auth, decodedTeamId, decodedEventId }: {
                   </div>
                 ) : null}
               </div>
-              {opponentViewModel.rows.map((row) => (
+              {opponentViewModel.rows.map((row, index) => (
                 <div key={row.player.id} className="rounded-2xl border border-rose-100 bg-white p-3 shadow-sm" data-testid={`standard-tracker-opponent-row-${row.player.id}`}>
                   <div className="mb-3 flex items-center justify-between gap-3">
                     <div className="min-w-0">
@@ -701,7 +845,7 @@ function StandardTrackerGame({ auth, decodedTeamId, decodedEventId }: {
                           key={cell.column.key}
                           type="button"
                           className="min-h-16 rounded-xl border border-rose-100 bg-rose-50 px-2 py-2 text-center transition hover:border-rose-300 hover:bg-rose-100 disabled:opacity-60"
-                          onClick={() => void recordCell(cell, { isOpponent: true, player: row.player })}
+                          onClick={() => void recordCell(cell, row.player, index, true)}
                           disabled={Boolean(savingCellId) || undoing}
                           aria-label={`Opponent ${getPlayerLabel(row.player)} ${cell.column.label} add one`}
                         >
@@ -711,6 +855,10 @@ function StandardTrackerGame({ auth, decodedTeamId, decodedEventId }: {
                       );
                     })}
                   </div>
+                  {visitReady && row.player.playerId ? (
+                    <PlayerNotes label={visitRowLabel(row.player, index, 'Opponent')} plays={plays} busy={Boolean(savingCellId) || undoing}
+                      onLog={(text, previous) => logNote('Opponent', row.player.id, text, previous)} />
+                  ) : null}
                 </div>
               ))}
             </section>
