@@ -245,7 +245,12 @@ function createDelegatedTeamContextHandler({ loadTeam, loadUser, loadGame, loadR
     if (!access.full && !access.parent && !access.scorekeeping && !access.videography && !access.streaming && !access.media) {
       throw makeError('permission-denied', 'No current delegated team access was found.');
     }
-    return { item: serializeDelegatedTeamContext(teamId, team, uid, access) };
+    const item = serializeDelegatedTeamContext(teamId, team, uid, access);
+    if (gameId && game) {
+      item.delegatedAccess.classicStatsManager = access.full === true
+        && hasRulesManagerGrant(team, uid, user, context.auth.token);
+    }
+    return { item };
   };
 }
 
