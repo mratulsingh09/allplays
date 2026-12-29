@@ -7,6 +7,7 @@ import { calculateRosterRenderWindow, rosterRenderLimits } from './team-detail/R
 import { clearScrollRestorationForTests, ScrollRestoration } from '../components/ScrollRestoration';
 import { buildPrivateAiLaunchPrompt, parsePrivateAiLaunchContext } from '../lib/privateAiLaunch';
 import type { ParentScheduleLoadResult } from '../lib/scheduleService';
+import type { StatTrackerConfigPayload } from '../lib/statTrackerConfigEditor';
 import type { TeamDetailEvent } from '../lib/teamDetailService';
 import type { AuthState } from '../lib/types';
 
@@ -3411,6 +3412,114 @@ describe('TeamDetail', () => {
           statDefinitions: expect.arrayContaining([expect.objectContaining({ id: 'goals', label: 'Goals', acronym: 'Goals' })])
         })
       )
+    );
+  });
+
+  it('selects Softball manually and from a preset, then shows it on the saved card and in Edit', async () => {
+    const managedModel = { ...model, canManageTeam: true };
+    teamDetailServiceMocks.loadParentTeamDetail.mockResolvedValue(managedModel);
+    teamDetailServiceMocks.createStatTrackerConfigForApp.mockImplementationOnce(
+      async (_teamId, _user, payload: StatTrackerConfigPayload) => {
+        teamDetailServiceMocks.loadParentTeamDetail.mockResolvedValue({
+          ...managedModel,
+          statTrackerConfigs: [{
+            ...payload,
+            id: 'config-new',
+            isBasketball: false,
+            columnCount: payload.columns.length,
+            columnNames: payload.columns,
+            assignedUpcomingGames: []
+          }]
+        });
+        return 'config-new';
+      }
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/teams/team-1?tab=more']}>
+        <Routes>
+          <Route path="/teams/:teamId" element={<TeamDetail auth={auth} />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Create config' }));
+    const baseSport = (screen.getByRole('combobox', { name: 'Base sport' }) as HTMLSelectElement);
+    expect(baseSport.value).toBe('Custom');
+    fireEvent.change(baseSport, { target: { value: 'Softball' } });
+    expect(baseSport.value).toBe('Softball');
+    fireEvent.change(baseSport, { target: { value: 'Baseball' } });
+    expect(baseSport.value).toBe('Baseball');
+
+    fireEvent.change(screen.getByLabelText('Preset library'), { target: { value: 'softball' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply preset' }));
+    expect(baseSport.value).toBe('Softball');
+    fireEvent.click(screen.getByRole('button', { name: 'Create config' }));
+
+    expect(await screen.findByText('Stat config created.')).toBeTruthy();
+    expect(teamDetailServiceMocks.createStatTrackerConfigForApp).toHaveBeenCalledWith(
+      'team-1', auth.user, expect.objectContaining({ name: 'Softball Standard', baseType: 'Softball' })
+    );
+    expect(screen.getByText('Softball')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect((screen.getByRole('combobox', { name: 'Base sport' }) as HTMLSelectElement).value).toBe('Softball');
+  });
+
+  it('preserves the sport when renaming a legacy Softball config and saves an explicit sport change', async () => {
+    const legacyConfig = {
+      id: 'config-legacy',
+      name: 'Legacy stats',
+      baseType: 'Softball',
+      isBasketball: false,
+      columnCount: 2,
+      columnNames: ['AB', 'H'],
+      columns: ['AB', 'H'],
+      statDefinitions: [],
+      assignedUpcomingGames: []
+    };
+    const managedModel = { ...model, canManageTeam: true, statTrackerConfigs: [legacyConfig] };
+    teamDetailServiceMocks.loadParentTeamDetail.mockResolvedValue(managedModel);
+    teamDetailServiceMocks.updateStatTrackerConfigForApp.mockImplementationOnce(
+      async (_teamId, _id, _user, payload: StatTrackerConfigPayload) => {
+        teamDetailServiceMocks.loadParentTeamDetail.mockResolvedValue({
+          ...managedModel,
+          statTrackerConfigs: [{ ...legacyConfig, ...payload }]
+        });
+      }
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/teams/team-1?tab=more']}>
+        <Routes>
+          <Route path="/teams/:teamId" element={<TeamDetail auth={auth} />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    expect((screen.getByRole('combobox', { name: 'Base sport' }) as HTMLSelectElement).value).toBe('Softball');
+    fireEvent.change(screen.getByRole('textbox', { name: 'Config name' }), { target: { value: 'Renamed stats' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save config' }));
+
+    expect(await screen.findByText('Stat config saved.')).toBeTruthy();
+    expect(screen.getByText('Renamed stats')).toBeTruthy();
+    expect(screen.getByText('Softball')).toBeTruthy();
+    expect(teamDetailServiceMocks.updateStatTrackerConfigForApp).toHaveBeenNthCalledWith(
+      1, 'team-1', 'config-legacy', auth.user,
+      expect.objectContaining({ name: 'Renamed stats', baseType: 'Softball', columns: ['AB', 'H'] })
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    const baseSport = (screen.getByRole('combobox', { name: 'Base sport' }) as HTMLSelectElement);
+    expect(baseSport.value).toBe('Softball');
+    fireEvent.change(baseSport, { target: { value: 'Baseball' } });
+    expect(baseSport.value).toBe('Baseball');
+    fireEvent.click(screen.getByRole('button', { name: 'Save config' }));
+
+    expect(await screen.findByText('Stat config saved.')).toBeTruthy();
+    expect(teamDetailServiceMocks.updateStatTrackerConfigForApp).toHaveBeenNthCalledWith(
+      2, 'team-1', 'config-legacy', auth.user,
+      expect.objectContaining({ name: 'Renamed stats', baseType: 'Baseball', columns: ['AB', 'H'] })
     );
   });
 
