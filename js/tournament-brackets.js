@@ -18,10 +18,10 @@ function getTournamentPoolLabel(source = {}, context = {}) {
     return poolName || divisionName;
 }
 
-function isCompletedTournamentGame(game) {
-    return String(game?.status || '').toLowerCase() === 'completed'
-        && Number.isFinite(Number(game?.homeScore))
-        && Number.isFinite(Number(game?.awayScore));
+function parseTournamentScore(value) {
+    if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return null;
+    const score = Number(value);
+    return Number.isFinite(score) ? score : null;
 }
 
 function normalizePoolRanking(ranking = []) {
@@ -57,10 +57,14 @@ export function describeTournamentSource(source = {}, context = {}) {
 }
 
 export function getTournamentWinner(game = {}) {
-    if (!isCompletedTournamentGame(game)) return null;
-    const homeScore = Number(game.homeScore);
-    const awayScore = Number(game.awayScore);
-    if (homeScore === awayScore) return null;
+    if (String(game?.status || '').toLowerCase() !== 'completed') return null;
+    let homeScore = parseTournamentScore(game.homeScore);
+    let awayScore = parseTournamentScore(game.awayScore);
+    if (homeScore === null || awayScore === null || homeScore === awayScore) return null;
+    if (game.isHome === false && typeof game.scoreOrientation === 'string'
+        && game.scoreOrientation.trim().toLowerCase() === 'team-opponent') {
+        [homeScore, awayScore] = [awayScore, homeScore];
+    }
     return homeScore > awayScore ? 'home' : 'away';
 }
 

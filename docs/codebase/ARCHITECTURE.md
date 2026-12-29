@@ -153,6 +153,8 @@ The read-only `listParentPracticeSessions` callable checks the original parent p
 
 Legacy Team and Edit Schedule lists share `js/schedule-map.js` for deciding when to offer directions. Keep its venue heuristic in parity with React’s `scheduleLogic.ts`; it affects link rendering, not which locations can be saved.
 
+Bracket slots are venue-based: resolve completed away games from team-first scores only when explicitly marked as such. Edit Schedule previews without saving; React and installed clients display the persisted slot labels.
+
 The internal practice reader drains Timestamp, text, then numeric dates, and an empty page with a cursor still advances. The text phase scans team document IDs rather than the date index, so long legacy strings are not lost; legacy pages hold one read-only snapshot, not a snapshot across requests.
 
 The dormant linked-Final schedule API in `js/db.js` pins both canonical game records in a server transaction. Its session-bound baseline is single-use for a write attempt; an unconfirmed attempt requires a fresh open, not a fallback or replay.
