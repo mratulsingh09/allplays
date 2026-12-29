@@ -7,6 +7,8 @@ import { buildDiamondStatConfigSnapshotHash } from "../../js/diamond-stat-presen
 import { splitPlayerStatsByVisibility } from "../../js/stat-leaderboards.js";
 import { catalogEntries, reportCatalogCases } from "../fixtures/report-stat-catalog.js";
 
+import { dbWriter, storeFixture } from "../fixtures/completed-game-writer.js";
+
 const STORE_KEY = "__gamePostGameStatEditorStore";
 
 function createScenario() {
@@ -331,6 +333,7 @@ async function installMocks(
 
   await page.addInitScript((key) => {
     window.__GAME_CLASSIC_RELEASE__ = {};
+    window.__GAME_CLASSIC_WRITE_RELEASE__ = {};
     window.__GAME_CLASSIC_READ__ = (source, snapshot) => {
       const store = JSON.parse(localStorage.getItem(key));
       const control = store.classicReads?.[source];
@@ -363,6 +366,8 @@ async function installMocks(
   );
 
   const dbModule = `
+        import { splitPlayerStatsByVisibility } from './stat-leaderboards.js?v=4';
+        import { getLiveStatsEpoch, liveStatsMetadata } from './live-aggregate-stats.js?v=2';
         const STORE_KEY = ${JSON.stringify(STORE_KEY)};
 
         function loadStore() {
@@ -504,32 +509,72 @@ async function installMocks(
 
         export async function getTeamStatsForGameSnapshot() {
             const store = loadStore();
-            const stats = clone(store.classicReads?.teamStats?.data ?? store.teamStats ?? {});
-            const exists = store.classicReads?.teamStats?.missing !== true;
-            return window.__GAME_CLASSIC_READ__('teamStats', { exists: () => exists, data: () => ({ stats }) });
+            const control = store.classicReads?.teamStats;
+            const exists = !control?.missing && (control?.data !== undefined || Object.hasOwn(store, 'teamStats'));
+            const data = exists ? { ...store.classicTeamMeta, stats: control?.data ?? store.teamStats } : undefined;
+            return window.__GAME_CLASSIC_READ__('teamStats', { exists: () => exists, data: () => structuredClone(data) });
         }
 
-        export async function setCompletedGameTeamStats(_teamId, _gameId, payload) {
-            const store = loadStore();
-            store.setCompletedGameTeamStatsCalls = [...(store.setCompletedGameTeamStatsCalls || []), {
-                actorUid: currentActorUid(),
-                payload: clone(payload)
-            }];
-            store.teamStats = clone(payload.stats || {});
-            saveStore(store);
+        async function writeClassic(kind, call, apply) {
+            const dispatch = loadStore();
+            const calls = dispatch['setCompletedGame' + kind + 'StatsCalls'] ??= [];
+            const key = kind + ':' + calls.length;
+            const captured = { actorUid: currentActorUid(), ...structuredClone(call) };
+            calls.push(captured);
+            const mode = dispatch.classicWrites?.[kind]?.shift();
+            saveStore(dispatch);
+            if (mode === 'hold') {
+                await new Promise((resolve, reject) => {
+                    const releases = window.__GAME_CLASSIC_WRITE_RELEASE__;
+                    releases[key] = (fail = false) => {
+                        if (!Object.hasOwn(releases, key)) return;
+                        delete releases[key];
+                        if (fail) reject(new Error('Synthetic write rejected'));
+                        else resolve();
+                    };
+                });
+            } else if (mode === 'reject') throw new Error('Synthetic write rejected');
+
+            // Settle against the latest store, not the dispatch copy.
+            const latest = loadStore();
+            if (latest.team?.id !== captured.teamId || latest.game?.id !== captured.gameId) {
+                throw new Error('Synthetic write target changed');
+            }
+            apply(latest, captured);
+            saveStore(latest);
         }
 
-        export async function setCompletedGamePlayerStats(teamId, gameId, playerId, payload) {
-            const store = loadStore();
-            store.setCompletedGamePlayerStatsCalls = store.setCompletedGamePlayerStatsCalls || [];
-            store.setCompletedGamePlayerStatsCalls.push({
-                actorUid: currentActorUid(),
-                teamId,
-                gameId,
-                playerId,
-                payload: clone(payload)
+        export async function setCompletedGameTeamStats(teamId, gameId, payload = {}) {
+            await writeClassic('Team', { teamId, gameId, payload }, (store, { payload }) => {
+                const stats = payload.stats || {};
+                store.teamStats = Object.keys(stats).length ? { ...store.teamStats, ...stats } : {};
+                store.classicTeamMeta ??= {};
+                store.classicTeamMeta.updatedAt = (store.classicTeamClock ?? 0) + 1;
+                store.classicTeamClock = store.classicTeamMeta.updatedAt;
             });
-            saveStore(store);
+        }
+
+        export async function setCompletedGamePlayerStats(teamId, gameId, playerId, payload = {}) {
+            await writeClassic('Player', { teamId, gameId, playerId, payload }, (store, { playerId, payload }) => {
+                if (typeof payload.expectedEpoch !== 'string') throw new Error('Missing player totals reset epoch.');
+                if (getLiveStatsEpoch(store.game) !== payload.expectedEpoch) throw new Error('Tracking reset changed; edit was not saved.');
+                const { publicStats, privateStats } = splitPlayerStatsByVisibility(payload.statTrackerConfig || {}, payload.stats || {});
+                const didNotPlay = payload.didNotPlay === true;
+                const row = {
+                    playerName: payload.playerName || '',
+                    playerNumber: payload.playerNumber || '',
+                    timeMs: Number.isFinite(Number(payload.timeMs)) ? Number(payload.timeMs) : 0,
+                    didNotPlay,
+                    participated: !didNotPlay,
+                    participationStatus: didNotPlay ? 'did-not-appear' : (payload.participationStatus || 'appeared'),
+                    participationSource: didNotPlay ? '' : (payload.participationSource || 'post-game-stat-editor'),
+                    ...liveStatsMetadata(store.game)
+                };
+                (store.aggregatedStats ??= {})[playerId] = { ...row, stats: publicStats };
+                store.privatePlayerStats ??= {};
+                if (Object.keys(privateStats).length) store.privatePlayerStats[playerId] = { ...row, stats: privateStats };
+                else delete store.privatePlayerStats[playerId];
+            });
         }
     `;
 
@@ -1926,7 +1971,8 @@ test("completed-game stat editor saves corrections and DNP state through real co
 }) => {
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
-  await installMocks(page, createScenario());
+  const scenario = createScenario();
+  await installMocks(page, scenario, { seedOnce: true });
 
   await page.goto(`${baseURL}/game.html#teamId=team-1&gameId=game-1`, {
     waitUntil: "domcontentloaded",
@@ -2020,6 +2066,24 @@ test("completed-game stat editor saves corrections and DNP state through real co
       timeMs: 0,
     },
   });
+  const direct = storeFixture(scenario.game);
+  for (const { playerId, payload } of store.setCompletedGamePlayerStatsCalls) {
+    await dbWriter("setCompletedGamePlayerStats", direct)("t", "g", playerId, payload);
+    expect(store.aggregatedStats[playerId]).toEqual(direct.rows.get(`${direct.gameRef.path}/aggregatedStats/${playerId}`));
+    expect(store.privatePlayerStats[playerId]).toEqual(direct.rows.get(`${direct.gameRef.path}/privatePlayerStats/${playerId}`));
+  }
+  await page.reload();
+  await expect(tableRows.first()).toContainText("14");
+  await expect(tableRows.first()).toContainText("6");
+  await expect(page.locator("#stats-header-row")).not.toContainText("EFFORT");
+  await expect(tableRows.nth(1).locator("td").nth(2)).toHaveText("—");
+  await expect(tableRows.nth(1)).toContainText("DNP");
+  await page.locator("#edit-stats-btn").click();
+  await expect(page.locator('[data-stat-field="reb"]')).toHaveValue("6");
+  await expect(page.locator('[data-stat-field="effort"]')).toHaveValue("9");
+  await page.locator("#stats-next-btn").click();
+  await expect(page.locator("#stats-dnp-toggle")).toBeChecked();
+  expect((await readStore(page)).setCompletedGamePlayerStatsCalls).toHaveLength(2);
   expect(pageErrors).toEqual([]);
 });
 
@@ -3764,7 +3828,7 @@ for (const holdTeam of [true, false]) {
     const scenario = createScenario();
     const source = holdTeam ? "teamStats" : "privatePlayerStats";
     scenario.classicReads = { [source]: { hold: true, missing: holdTeam } };
-    await installMocks(page, scenario);
+    await installMocks(page, scenario, { seedOnce: true });
     await page.goto(classicFinalUrl);
     const prefix = holdTeam ? "stats" : "team-stats";
     const field = page.locator(holdTeam ? '[data-stat-field="pts"]' : '[data-team-stat-field="turnovers"]');
@@ -3789,6 +3853,9 @@ for (const holdTeam of [true, false]) {
       await page.locator("#edit-team-stats-btn").click();
       await expect(page.locator('[data-team-stat-field="turnovers"]')).toHaveValue("0");
     }
+    await page.reload();
+    await edit.click();
+    await expect(field).toHaveValue("19");
   });
 }
 
@@ -3808,3 +3875,198 @@ test("events render once when the exact basketball period config arrives last", 
   await expect(log).toHaveCount(5);
   expect((await readStore(page)).eventReadPaths).toHaveLength(1);
 });
+
+async function openClassicWriterFixture(page, scenario) {
+  await installMocks(page, scenario, { seedOnce: true });
+  await page.route("**/classic-writer-fixture", route => route.fulfill({ contentType: "text/html", body: "" }));
+  await page.goto("/classic-writer-fixture");
+  return (op, args) => page.evaluate(async ({ op, args, key }) => {
+    // Import the same routed DB double, without mounting a page that consumes read controls.
+    const db = await import("/js/db.js?v=0");
+    const pending = window.__CLASSIC_TEST_PENDING__ ??= {};
+    if (op === "seed") {
+      const store = JSON.parse(localStorage.getItem(key));
+      localStorage.setItem(key, JSON.stringify({ ...store, ...args }));
+    } else if (op === "actor") {
+      window.__GAME_TEST_AUTH_UID__ = args;
+    } else if (op === "read") {
+      const read = db.getTeamStatsForGameSnapshot().then(snapshot => ({
+        exists: snapshot.exists(), data: snapshot.data(), metadata: snapshot.metadata,
+      })).catch(error => error.message);
+      if (args) pending.read = read;
+      else return read;
+    } else if (op === "releaseRead") {
+      window.__GAME_CLASSIC_RELEASE__.teamStats(args);
+      return pending.read;
+    } else if (op === "release") {
+      const [id, reject] = args;
+      const release = window.__GAME_CLASSIC_WRITE_RELEASE__[id];
+      release(reject);
+      release(!reject); // A consumed release cannot settle again.
+      return pending[id];
+    } else {
+      const [payload, id] = args;
+      const write = (op === "Team"
+        ? db.setCompletedGameTeamStats("team-1", "game-1", payload)
+        : db.setCompletedGamePlayerStats("team-1", "game-1", "p1", payload))
+        .then(() => "committed", error => error.message);
+      if (!id) return write;
+      pending[id] = write;
+      // Mutate the caller's object while the attempt is held.
+      payload.stats.turnovers = 999;
+      if (payload.statTrackerConfig) payload.statTrackerConfig.statDefinitions.length = 0;
+    }
+  }, { op, args, key: STORE_KEY });
+}
+
+test("classic routed team snapshots and partial writes match the direct writer", async ({ page }) => {
+  const scenario = createScenario();
+  delete scenario.teamStats;
+  scenario.teamStatsDocument = { stats: { runs: 55 } };
+  const run = await openClassicWriterFixture(page, scenario);
+  const direct = storeFixture(scenario.game);
+  const save = dbWriter("setCompletedGameTeamStats", direct);
+  const read = () => direct.snapshot(direct.teamRef);
+  const fresh = { fromCache: false, hasPendingWrites: false };
+  const compare = async () => expect(await run("read")).toEqual({
+    exists: read().exists(), data: read().data(), metadata: fresh,
+  });
+  await compare();
+  for (const stats of [{ turnovers: 8, rebounds: 33 }, { turnovers: 0 }, {}]) {
+    await save("t", "g", { stats });
+    expect(await run("Team", [{ stats }])).toBe("committed");
+    await compare();
+    if (stats.rebounds) {
+      direct.rows.get(direct.teamRef.path).source = "fixture";
+      await run("seed", { classicTeamMeta: { source: "fixture", updatedAt: 1 } });
+      await run("seed", { classicReads: { teamStats: {
+        data: { turnovers: 999 }, hold: true, metadata: { ...fresh, fromCache: true },
+      } } });
+      await run("read", true);
+    }
+    if (stats.turnovers === 0) {
+      expect(await run("releaseRead")).toMatchObject({ data: { stats: { turnovers: 999 } }, metadata: { fromCache: true } });
+      for (const control of [{ missing: true, data: {} }, { data: {} }, { reject: true }]) {
+        await run("seed", { classicReads: { teamStats: control } });
+        const result = await run("read");
+        if (control.reject) expect(result).toBe("Synthetic read unavailable");
+        else expect(result).toStrictEqual({ exists: !control.missing,
+          data: control.missing ? undefined : { ...read().data(), stats: {} }, metadata: fresh });
+        await compare();
+      }
+    }
+  }
+  await page.reload();
+  await compare();
+  const persisted = await readStore(page);
+  expect(persisted.teamStatsDocument).toEqual(scenario.teamStatsDocument);
+  expect(persisted.aggregatedStats).toEqual(scenario.aggregatedStats);
+  expect(persisted.privatePlayerStats).toEqual(scenario.privatePlayerStats);
+});
+
+for (const [reverse, teamFails] of [[false, false], [true, false], [false, true], [true, true]]) {
+  test(`classic held writes keep independent dispatch and settlement state (reverse=${reverse}, teamFails=${teamFails})`, async ({ page }) => {
+    const scenario = createScenario();
+    scenario.classicWrites = { Team: ["hold", "hold", "hold", "reject"], Player: ["hold", "hold", "reject"] };
+    const run = await openClassicWriterFixture(page, scenario);
+    const keys = ["Team:0", "Team:1", "Player:0"];
+    const player = { expectedEpoch: "", statTrackerConfig: scenario.config, stats: { pts: 14, effort: 0 } };
+    const teamPayloads = [{ turnovers: 17 }, { rebounds: 19 }];
+    await run("actor", "coach-1");
+    for (const [i, stats] of teamPayloads.entries()) await run("Team", [{ stats }, keys[i]]);
+    await run("Player", [player, keys[2]]);
+    const check = async (stats, publicRow, privateRow, time, actor) => {
+      const actual = await readStore(page);
+      expect(actual.teamStats).toEqual(stats);
+      expect(actual.classicTeamMeta?.updatedAt).toBe(time);
+      expect(actual.aggregatedStats).toEqual({ ...scenario.aggregatedStats, p1: publicRow });
+      expect(actual.privatePlayerStats).toEqual({ ...scenario.privatePlayerStats, p1: privateRow });
+      if (actor !== undefined) expect(await page.evaluate(() => window.__GAME_TEST_AUTH_UID__)).toBe(actor);
+    };
+    let { p1: publicRow } = scenario.aggregatedStats;
+    let { p1: privateRow } = scenario.privatePlayerStats;
+    const counts = { ...scenario.teamStats };
+    await check(counts, publicRow, privateRow);
+    await run("actor", "coach-2");
+    counts.assists = 33;
+    await run("seed", { teamStats: counts });
+    const direct = storeFixture(scenario.game);
+    const save = dbWriter("setCompletedGamePlayerStats", direct);
+    let clock;
+    for (const key of reverse ? [...keys].reverse() : keys) {
+      expect(await run("release", [key, false])).toBe("committed");
+      if (key.startsWith("Team")) {
+        Object.assign(counts, teamPayloads[Number(key.at(-1))]);
+        clock = (clock ?? 0) + 1;
+      } else {
+        await save("t", "g", "p", player);
+        [publicRow, privateRow] = [direct.publicRef, direct.privateRef].map(ref => direct.rows.get(ref.path));
+      }
+      await check(counts, publicRow, privateRow, clock, "coach-2");
+    }
+    const logs = await readStore(page);
+    expect(logs.setCompletedGameTeamStatsCalls).toEqual(teamPayloads.map(stats => ({
+      teamId: "team-1", gameId: "game-1", actorUid: "coach-1", payload: { stats },
+    })));
+    expect(logs.setCompletedGamePlayerStatsCalls[0]).toEqual({
+      teamId: "team-1", gameId: "game-1", actorUid: "coach-1", playerId: "p1", payload: player,
+    });
+    expect(logs.classicWrites).toEqual({ Team: ["hold", "reject"], Player: ["hold", "reject"] });
+
+    const deletion = { ...player, stats: { pts: 22 } };
+    await run("Player", [deletion, "Player:1"]);
+    await run("Team", [{ stats: { turnovers: 21 } }, "Team:2"]);
+    await run("actor", "");
+    for (const key of reverse ? ["Player:1", "Team:2"] : ["Team:2", "Player:1"]) {
+      const fail = key.startsWith(teamFails ? "Team" : "Player");
+      expect(await run("release", [key, fail])).toBe(fail ? "Synthetic write rejected" : "committed");
+      if (!fail && key.startsWith("Team")) { counts.turnovers = 21; clock++; }
+      else if (!fail) { await save("t", "g", "p", deletion); publicRow = direct.rows.get(direct.publicRef.path); privateRow = undefined; }
+      await check(counts, publicRow, privateRow, clock, "");
+    }
+    for (const [kind, payload] of [["Player", player], ["Team", { stats: { turnovers: 999 } }]]) {
+      expect(await run(kind, [payload])).toBe("Synthetic write rejected");
+      await check(counts, publicRow, privateRow, clock, "");
+    }
+    await page.reload();
+    await check(counts, publicRow, privateRow, clock);
+    await run("actor", "coach-3");
+    if (teamFails) {
+      expect(await run("Team", [{ stats: { turnovers: 22 } }])).toBe("committed");
+      counts.turnovers = 22; clock++;
+    } else {
+      expect(await run("Player", [deletion])).toBe("committed");
+      await save("t", "g", "p", deletion);
+      publicRow = direct.rows.get(direct.publicRef.path); privateRow = undefined;
+    }
+    const callKey = teamFails ? "setCompletedGameTeamStatsCalls" : "setCompletedGamePlayerStatsCalls";
+    expect((await readStore(page))[callKey].slice(-3).map(call => call.actorUid)).toEqual(["coach-2", "", "coach-3"]);
+    await page.reload();
+    await check(counts, publicRow, privateRow, clock);
+  });
+}
+
+for (const target of ["reset", "game removed", "game replaced", "team replaced"]) {
+  test(`classic held writes check the latest target: ${target}`, async ({ page }) => {
+    const scenario = createScenario();
+    scenario.classicWrites = { Team: ["hold"], Player: ["hold"] };
+    const run = await openClassicWriterFixture(page, scenario);
+    await run("Player", [{ expectedEpoch: "", stats: { pts: 21 } }, "Player:0"]);
+    await run("Team", [{ stats: { turnovers: 11 } }, "Team:0"]);
+    const game = target === "reset" ? { ...scenario.game, liveResetAt: 2000 }
+      : target === "game removed" ? undefined
+      : target === "game replaced" ? { id: "replacement" } : scenario.game;
+    const team = target === "team replaced" ? { id: "replacement" } : scenario.team;
+    await run("seed", { game: game ?? null, team });
+    const reset = target === "reset";
+    expect(await run("release", ["Player:0"])).toContain(reset ? "reset changed" : "target changed");
+    expect(await run("release", ["Team:0"])).toContain(reset ? "committed" : "target changed");
+    await page.reload();
+    const persisted = await readStore(page);
+    expect(persisted.game).toEqual(game ?? null);
+    expect(persisted.team).toEqual(team);
+    expect(persisted.aggregatedStats).toEqual(scenario.aggregatedStats);
+    expect(persisted.privatePlayerStats).toEqual(scenario.privatePlayerStats);
+    expect(persisted.teamStats).toEqual({ turnovers: reset ? 11 : 8 });
+  });
+}
