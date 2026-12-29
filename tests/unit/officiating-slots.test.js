@@ -1,3 +1,4 @@
+import { releaseVersion } from '../helpers/browser-release.js';
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import {
@@ -131,7 +132,7 @@ describe('officiating slots', () => {
         expect(officialsSource).toContain('Result submitted');
         expect(officialsSource).toContain("slot.status !== 'accepted' || !hasGameStarted(game) || isCancelled(game)");
         expect(officialsSource).toContain("document.getElementById('officials-status').textContent = 'Result saved.';");
-        expect(officialsSource).toContain("'./js/db.js?v=4433238'");
+        expect(officialsSource).toContain(`'./js/db.js?v=${releaseVersion('js/db.js')}'`);
         expect(officialsSource).not.toContain("'./js/db.js?v=48'");
         expect(officialsSource).not.toContain("'./js/db.js?v=72'");
         expect(dbSource).toContain('export async function submitOfficiatingAssignmentResult(teamId, gameId, slotId, result, official = auth.currentUser)');

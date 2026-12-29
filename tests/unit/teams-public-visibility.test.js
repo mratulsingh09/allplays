@@ -1,3 +1,4 @@
+import { releaseVersion } from '../helpers/browser-release.js';
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 
@@ -67,7 +68,7 @@ describe('public teams visibility', () => {
     it('wires Browse Teams to the public-only helper path and keeps a defensive client filter', () => {
         const source = readRepoFile('teams.html');
 
-        expect(source).toContain("import { discoverPublicTeams } from './js/db.js?v=4433238';");
+        expect(source).toContain(`import { discoverPublicTeams } from './js/db.js?v=${releaseVersion('js/db.js')}';`);
         expect(source).toContain('discoverPublicTeams(locationFilter');
         expect(source).toContain("{ cursor, pageSize: 24 }");
         expect(source).toContain('allTeams.filter(t => t.isPublic === true)');

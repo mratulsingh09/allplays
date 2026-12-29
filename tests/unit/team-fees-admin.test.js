@@ -1,3 +1,4 @@
+import { releaseVersion } from '../helpers/browser-release.js';
 // tests/unit/team-fees-admin.test.js
 import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
@@ -27,8 +28,8 @@ describe('team fees admin page routing', () => {
         const adminSource = readFileSync(new URL('../../js/team-fees-admin.js', import.meta.url), 'utf8');
         const pageSource = readFileSync(new URL('../../team-fees.html', import.meta.url), 'utf8');
 
-        expect(adminSource).toContain("import('./db.js?v=4433238')");
-        expect(pageSource).toContain('<script type="module" src="./js/team-fees-admin.js?v=443403"></script>');
+        expect(adminSource).toContain(`import('./db.js?v=${releaseVersion('js/db.js')}')`);
+        expect(pageSource).toContain(`<script type="module" src="./js/team-fees-admin.js?v=${releaseVersion('js/team-fees-admin.js')}"></script>`);
     });
 
     it('routes the manage view back link with the teamId hash parameter that team.html reads', () => {

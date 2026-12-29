@@ -1,3 +1,4 @@
+import { releaseVersion } from '../helpers/browser-release.js';
 import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -15,7 +16,7 @@ describe('verify pending legacy page redirect wiring', () => {
     it('uses role-aware redirect logic instead of hardcoded dashboard links', () => {
         const source = readFileSync(resolve(process.cwd(), 'verify-pending.html'), 'utf8');
 
-        expect(source).toContain("import { checkAuth, getRedirectUrl, logout, resendVerificationEmail } from './js/auth.js?v=4433242';");
+        expect(source).toContain(`import { checkAuth, getRedirectUrl, logout, resendVerificationEmail } from './js/auth.js?v=${releaseVersion('js/auth.js')}';`);
         expect(source).toContain("import { getPendingVerificationRedirectUrl, refreshVerifiedUserToken } from './js/verify-pending-flow.js?v=4';");
         expect(source).toContain('const fallbackRedirectUrl = getRedirectUrl(user);');
         expect(source).toContain('const redirectUrl = getPendingVerificationRedirectUrl(user, getRedirectUrl);');

@@ -386,6 +386,94 @@ function createListGameDayCandidatesHandler({ withSnapshot, makeError }) {
   };
 }
 
+function createGameDayEntryContextHandler({ withSnapshot, makeError }) {
+  return async function getGameDayEntryContext(data, context = {}) {
+    const auth = context?.auth;
+    if (!auth) throw makeError('unauthenticated', 'Authentication is required.');
+    let teamId, uid, gameId = null;
+    try {
+      if (!data || typeof data !== 'object' || Array.isArray(data) || !Object.hasOwn(data, 'teamId')
+        || Reflect.ownKeys(data).some(key => key !== 'teamId' && key !== 'gameId')) {
+        throw new Error('Expected teamId and optional gameId.');
+      }
+      teamId = candidateId(data.teamId, 'teamId');
+      uid = candidateId(auth.uid, 'uid');
+      if (Object.hasOwn(data, 'gameId') && data.gameId !== null) {
+        gameId = candidateId(data.gameId, 'gameId');
+        if (sharedCandidateId.test(gameId)) throw new Error('gameId is invalid.');
+      }
+    } catch (error) {
+      throw makeError('invalid-argument', error.message);
+    }
+
+    let result;
+    try {
+      result = await withSnapshot(teamId, async ({ loadTeam, loadUser, loadGame, loadRsvp }) => {
+        const team = await loadTeam();
+        if (!team || team.active === false || team.archived === true
+          || ['archived', 'inactive', 'disabled'].includes(String(team.status || '').trim().toLowerCase())) {
+          return 'missing-team';
+        }
+        const user = await loadUser(uid);
+        const fields = gameId ? await loadGame(gameId) : null;
+        if (gameId && !fields) return 'missing-game';
+        if (fields?.type != null && (typeof fields.type !== 'string'
+          || (cleanText(fields.type, 32).toLowerCase() || 'game') !== 'game')) return 'denied';
+
+        const token = auth.token;
+        const email = typeof token?.email === 'string' ? token.email.toLowerCase() : '';
+        const emailVerified = token?.email_verified === true;
+        const input = { uid, email: normalizeEmail(email), emailVerified, user, teamId, team };
+        const resolver = resolveDelegatedAccess(input);
+        const full = resolver.full && hasRulesManagerGrant(team, uid, user, token);
+        const parent = rawListIncludes(user?.parentTeamIds, teamId);
+        const access = { full, parent, modes: {} };
+        const workspaceKeys = ['scorekeeping', 'streaming', 'videography'];
+        const permissions = team.teamPermissions;
+        const legacyMode = team.streamAccessMode;
+
+        // Each capability needs its own strict grant, even when the general resolver is full.
+        for (const [key, permission] of Object.entries(DELEGATED_PERMISSION_KEYS)) {
+          const stored = permissions?.[permission];
+          const selected = stored?.mode === 'selected' && rawListIncludes(stored.memberIds, uid);
+          const legacyStream = key === 'streaming' && email && emailVerified
+            && ['selected_volunteers', 'selected'].includes(legacyMode) && rawListIncludes(team.streamVolunteerEmails, email);
+          if (full || (resolver[key] && (selected || legacyStream))) {
+            access[key] = true;
+            access.modes[key] = full ? 'full' : 'selected';
+          }
+        }
+
+        if (!full && gameId) {
+          const game = projectCandidate({ id: gameId, fields });
+          if (!game) return 'denied';
+          const possible = ['scorekeeping', 'streaming'].filter(key => !access[key]
+            && (permissions?.[key]?.mode === 'all_confirmed'
+              || (key === 'streaming' && ['confirmed_members', 'all_confirmed'].includes(legacyMode))));
+          if (possible.length && isGameDayEligible(game)) {
+            const rsvp = await loadRsvp(gameId, uid);
+            if (rsvp && confirmedResponses.includes(Object.hasOwn(rsvp, 'response') ? rsvp.response : rsvp.status)) {
+              const scoped = resolveDelegatedAccess({ ...input, game, rsvp });
+              for (const key of possible) if (scoped[key]) {
+                access[key] = true;
+                access.modes[key] = 'all_confirmed';
+              }
+            }
+          }
+        }
+        if (!workspaceKeys.some(key => access[key])) return 'denied';
+        return { item: serializeDelegatedTeamContext(teamId, team, uid, access) };
+      });
+    } catch {
+      throw makeError('internal', 'Unable to load Game Day context.');
+    }
+    if (result === 'missing-team') throw makeError('not-found', 'Team not found.');
+    if (result === 'missing-game') throw makeError('not-found', 'Game not found.');
+    if (result === 'denied') throw makeError('permission-denied', 'No current Game Day access was found.');
+    return result;
+  };
+}
+
 const scoringLifecycle = ['scheduled', 'live'];
 const scoringEngines = [undefined, null, '', 'legacy', 'legacy-v1', 'classic', 'standard'];
 const scoringNames = ['name', 'displayName', 'playerName'];
@@ -468,6 +556,7 @@ function createGameScoringPlayersHandler({ firestore, makeError }) {
 }
 
 module.exports = {
+  createGameDayEntryContextHandler,
   createGameScoringPlayersHandler,
   createListGameDayCandidatesHandler,
   createDelegatedTeamContextHandler,

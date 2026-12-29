@@ -6,7 +6,7 @@ import { parseAst } from 'vitest/node';
 import { resolveVersionedModulePath } from '../../scripts/cache-bust-graph.mjs';
 import { current, releaseVersion } from './browser-release.js';
 
-// [consumer, exact path form, required bindings, kind (default static)]
+// [consumer, exact path form, required bindings, kind (default static), count, split declarations]
 export const entries = [
     ...'admin badge-controller live-game live-game-overlay live-tracker team-media track-basketball'.split(' ')
         .map(name => [`${name}.html`, `js/${name}.js`, '', 'src']),
@@ -23,16 +23,18 @@ const chromeImports = path =>
 export const chrome = [generator, 'help.html', ...workflows.map(name => `workflow-${name}.html`)].flatMap(chromeImports);
 
 export const database = [
-    ...Object.entries({ 'accept-invite': 'validateAccessCode', calendar: 'getGames', 'edit-schedule': 'getTeam',
-        'game-day': 'getRsvpBreakdownByPlayer', login: 'getUserProfile', 'parent-dashboard': 'getRsvpSummaries',
-        team: '*teamDatabase', 'team-chat': 'getTeam', profile: 'getUserProfile' }).map(([page, binding]) => [page + '.html', './js/db.js', binding]),
-    ['js/auth.js', './db.js', 'validateAccessCode'], ['js/team-media.js', './db.js', 'getTeamMediaFolders'],
+    ...Object.entries({ 'accept-invite': 'validateAccessCode redeemParentInvite redeemHouseholdInvite redeemCoParentInvite redeemFriendInvite updateUserProfile updateTeam getTeam getUserProfile markAccessCodeAsUsed', calendar: 'getGames', 'edit-schedule': 'getTeam',
+        'game-day': 'getRsvpBreakdownByPlayer', login: 'getUserProfile', 'parent-dashboard': 'getRsvpSummaries getParentDashboardData listParentRegistrationApplicationsPage',
+        team: '*teamDatabase', 'team-chat': 'getTeam getTeamEmailDrafts saveTeamEmailDraft', profile: 'getUserProfile' }).map(([page, binding]) => [page + '.html', './js/db.js', binding]),
+    ['js/auth.js', './db.js', 'validateAccessCode markAccessCodeAsUsed updateUserProfile redeemParentInvite redeemHouseholdInvite redeemCoParentInvite redeemFriendInvite rollbackParentInviteRedemption getUserProfile getUserTeams getTeam listMyParentMembershipRequests normalizeParentScopeLinks'],
+    ['js/team-media.js', './db.js', 'getDelegatedTeamContext getTeamMediaFolders getTeamMediaItemsPage createTeamMediaFolder updateTeamMediaFolder deleteTeamMediaFolder createTeamMediaLink reserveTeamMediaOrderRange uploadTeamMediaFile uploadTeamMediaPhoto deleteTeamMediaItem reorderTeamMediaFolders reorderTeamMediaItems moveTeamMediaItems bulkDeleteTeamMediaItems setTeamMediaAlbumCover updateTeamMediaItem'],
     ['js/db.js', './rsvp-summary.js', 'computeEffectiveRsvpSummary'],
     ['js/db.js', './game-day-rsvp-breakdown.js', 'buildGameDayRsvpBreakdown'],
     ['js/game-day-rsvp-breakdown.js', './rsvp-summary.js', 'selectLatestRsvpByPlayer']
 ];
 export const auth = [
-    ...'accept-invite dashboard edit-team login profile parent-dashboard'.split(' ').map(page => [page + '.html', './js/auth.js', 'checkAuth']),
+    ['accept-invite.html', './js/auth.js', 'isEmailSignInLink completeEmailLinkSignIn checkAuth getRedirectUrl'],
+    ...'dashboard edit-team login profile parent-dashboard'.split(' ').map(page => [page + '.html', './js/auth.js', 'checkAuth']),
     ...['admin', 'live-game', 'live-tracker', 'team-media'].map(name => [`js/${name}.js`, './auth.js', 'checkAuth']),
     ['js/utils.js', './auth.js', 'logout', 'dynamic']
 ];
@@ -126,7 +128,63 @@ function scan(consumer, source) {
     return edges;
 }
 
-const all = [...entries, ...chrome, ...database, ...auth, ...shared, ...calendar, ...search];
+const boards = './js/stat-leaderboards.js', localBoards = './stat-leaderboards.js';
+const finish = 'commitStandardTrackerFinishData resetStandardTrackerData';
+const split = 'splitPlayerStatsByVisibility', privateIds = 'getPrivatePlayerStatIds';
+const writes = 'writeBatch runTransaction serverTimestamp doc setDoc addDoc';
+const firebasePair = (file, first, second) =>
+    [file, file.endsWith('.js') ? './firebase.js' : './js/firebase.js', '', 'static', 2, [first, second]];
+
+export const compatibility = [
+    ['edit-config.html', boards, 'parseAdvancedStatDefinitions validateStatDefinitionsForPublicLeaderboards'],
+    ['game.html', boards, 'normalizeStatTrackerConfig ' + split],
+    ['player.html', boards, 'buildPlayerLeaderboardSnapshot selectAnalyticsConfig summarizePlayerTopStats'],
+    ['team.html', boards, 'aggregateSeasonStatsByPlayerId buildPlayerLeaderboardSnapshot selectAnalyticsConfig'],
+    ['track-live.html', boards, split + ' ' + privateIds], ['track.html', boards, privateIds],
+    ['js/db.js', localBoards, 'normalizeStatTrackerConfig ' + split],
+    ...['js/live-tracker-finish.js', 'js/live-tracker.js'].map(file => [file, localBoards, split + ' ' + privateIds]),
+    ...['js/post-game-stat-editor.js', 'js/stat-config-presets.js'].map(file => [file, localBoards, 'normalizeStatTrackerConfig']),
+    ['js/track-basketball.js', localBoards, privateIds], ['js/track-finish.js', localBoards, split], ['js/track-statsheet-apply.js', localBoards, split],
+    ['edit-config.html', './js/stat-config-presets.js', 'getStatConfigPresetOptions getStatConfigPresetById serializeAdvancedStatDefinitions'],
+    ['edit-team.html', './js/stat-config-presets.js', 'getDefaultDiamondStatConfigForSport getDefaultStatConfigForSport'],
+    ['js/team-stat-config-migration.js', './stat-config-presets.js', 'getDefaultStatConfigForSport'],
+    ['edit-team.html', './js/team-stat-config-migration.js', 'buildTeamSportConfigMigrationPlan'],
+    ['track.html', './js/track-finish.js', finish], ['js/track-basketball.js', './track-finish.js', finish],
+    ['accept-invite.html', './js/utils.js', 'renderHeader renderFooter'], ['check-admin-status.html', './js/auth.js', 'checkAuth'],
+    ['dashboard.html', './js/db.js', 'deleteTeam getUnreadChatCounts'],
+    ['edit-roster.html', './js/db.js', 'getPlayers listTeamTrackingItems setTeamTrackingStatus'],
+    ['edit-team.html', './js/db.js', 'createTeam updateTeam getTeam copySelectedPlayersForTeamRollover'],
+    ['game.html', './js/db.js', 'setCompletedGamePlayerStats setCompletedGameTeamStats'],
+    ['game.html', './js/live-game-state.js', 'resolveLiveStatConfig'],
+    ['officials.html', './js/db.js', 'claimOpenOfficiatingSlot respondToOfficiatingAssignment'],
+    ['drills.html', './js/db.js', 'getPlayers updatePracticeAttendance'],
+    ['profile.html', './js/utils.js', 'renderHeader renderFooter escapeHtml'],
+    ['widget-scoreboard.html', './js/db.js', 'getTeam getGames'], ['teams.html', './js/db.js', 'discoverPublicTeams'],
+    ['track-live.html', './js/live-game-state.js', 'resolveOpponentDisplayName resolveLiveStatConfig resolveLiveStatColumns resolveGoalSportTrackerProfile'],
+    ['verify-pending.html', './js/auth.js', 'checkAuth getRedirectUrl logout resendVerificationEmail'],
+    ['js/admin.js', './db.js', 'getAdminTeamsPage getAdminUsersPage searchAdminUsers getGames getOfficials getOfficialsForUsers addOfficial updateOfficial deleteOfficial deleteTeam getTelemetryEvents getTelemetryDaily getTelemetryPageDaily getTelemetryRouteDaily getTelemetryEventDaily getTelemetrySessions'],
+    ['js/admin.js', './utils.js', 'renderHeader renderFooter escapeHtml'],
+    ['js/badge-controller.js', './auth.js', 'checkAuth'], ['js/badge-controller.js', './db.js', 'getUserTeamsWithAccess getGames'],
+    ['js/certificates/studio.js', '../db.js', 'getTeam getCertificateDefaults listCertificates'],
+    ['js/live-tracker.js', './db.js', 'getTeam getGameDayTeamContext getTeams getGame getPlayers getConfigs updateGame collection getDocs query subscribeLiveChat postLiveChatMessage setGameLiveStatus'],
+    ['js/live-tracker.js', './utils.js', 'getUrlParams escapeHtml'], ['js/live-game-overlay.js', './utils.js', 'shareOrCopy'],
+    ['js/team-fees-admin.js', './db.js', '', 'dynamic'], ['js/live-game-overlay.js', './db.js', '', 'dynamic'],
+    ['js/live-game-overlay.js', './auth.js', '', 'dynamic'], ['js/live-game-overlay.js', './live-game-state.js', '', 'dynamic', 2],
+    ['js/game-replay-playback.js', './firebase.js', '', 'dynamic', 2],
+    ['js/diamond-legacy-game-context.js', './firebase.js', '', 'dynamic', 3],
+    firebasePair('js/live-tracker.js', 'db', 'writeBatch doc setDoc addDoc onSnapshot serverTimestamp runTransaction'),
+    firebasePair('js/track-basketball.js', 'db', writes), firebasePair('track.html', 'db', writes),
+    firebasePair('game.html', 'db', 'collection deleteField doc functions getDocs httpsCallable query orderBy runTransaction'),
+    firebasePair('organization-schedule.html', 'addDoc collection db deleteDoc doc getDocs Timestamp updateDoc', 'functions httpsCallable'),
+    firebasePair('parent-dashboard.html', 'functions httpsCallable', 'auth onAuthStateChanged'),
+    firebasePair('player.html', 'db', 'collection functions getDocs doc getDoc httpsCallable query orderBy'),
+    firebasePair('reset-password.html', 'auth', 'verifyPasswordResetCode confirmPasswordReset applyActionCode'),
+    firebasePair('team.html', 'collection getDocs orderBy query where', 'db functions httpsCallable'),
+    firebasePair('track-live.html', 'db', 'writeBatch doc setDoc addDoc onSnapshot runTransaction'),
+    firebasePair('track-statsheet.html', 'db', 'writeBatch runTransaction doc setDoc query limit')
+];
+
+const all = [...entries, ...chrome, ...database, ...auth, ...shared, ...calendar, ...search, ...compatibility];
 export function checkRelease(sources, required = all, versions = current, consumers = Object.keys(sources)) {
     // Keep the independent inventory and also cover new tracked workflows.
     if (required === all) {
@@ -138,7 +196,7 @@ export function checkRelease(sources, required = all, versions = current, consum
         try { return [path, scan(path, sources[path])]; }
         catch (error) { throw Error(`${path}: ${kind} parse failed: ${error.message}`); }
     }));
-    for (const [consumer, path, names, kind = 'static'] of required) {
+    for (const [consumer, path, names, kind = 'static', count = 1, signatures] of required) {
         const target = resolve(consumer, path, kind);
         const expected = `${path}?v=${releaseVersion(target, versions)}`;
         const bindings = names.split(' ').filter(Boolean);
@@ -148,6 +206,16 @@ export function checkRelease(sources, required = all, versions = current, consum
         const mirror = consumer === generator || /^(help|workflow-.*)\.html$/.test(consumer);
         const bad = matches.find(edge => edge.kind !== kind || edge.raw !== expected ||
             !bindings.every(binding => edge.bindings.includes(binding)) || (mirror && edge.bindings.length !== bindings.length));
+        const exact = matches.filter(edge => edge.kind === kind && edge.path === path);
+        if (exact.length && exact.length !== count && !matches.some(edge => edge.raw !== expected)) {
+            throw Error(`${consumer}: ${kind} ${expected} expected ${count}, got ${exact.length}`);
+        }
+        if (signatures) {
+            const actual = exact.map(edge => [...edge.bindings].sort().join(' ')).sort();
+            const wanted = signatures.map(names => names.split(' ').sort().join(' ')).sort();
+            if (exact.length && JSON.stringify(actual) !== JSON.stringify(wanted))
+                throw Error(`${consumer}: ${expected} expected bindings ${wanted}, got ${actual}`);
+        }
         if (!matches.length || bad) {
             const observed = bad ? JSON.stringify(bad) : 'missing; saw ' + edges.map(e => e.kind + ' ' + e.raw).join(', ');
             throw Error(`${consumer}: expected ${kind} ${expected} ${names}, got ${observed}`);

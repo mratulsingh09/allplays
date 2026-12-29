@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
-import { collection, deleteField, doc, getDoc, getDocs, query, runTransaction, setDoc, Timestamp, updateDoc, where } from 'firebase/firestore';
+import { collection, deleteField, doc, getDoc, getDocFromServer, getDocs, query, runTransaction, serverTimestamp, setDoc, Timestamp, updateDoc, where, writeBatch } from 'firebase/firestore';
 import { createFinalSchedulePairWriter } from '../../js/shared-schedule-sync.js';
 
 const teams = ['final-alpha', 'final-beta'];
@@ -150,6 +150,60 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('linked Finals under exist
             }
         }
         await readback(fixtures);
+    }, 30_000);
+
+    it.each([
+        ['owner', true, true], ['legacy', true, true], ['assistant', true, true], ['global', true, true],
+        ['parent', true, false], ['second-parent', true, false], ['helper', true, false], ['volunteer', true, false],
+        ['player', false, false], ['other-coach', false, false], ['newcomer', false, false],
+        ['visitor', false, false], ['unverified-owner', false, false], ['unverified-assistant', false, false]
+    ])('keeps tournament advancement restricted for %s', async (role, canRead, canAdvance) => {
+        const parent = ['parent', 'second-parent'].includes(role);
+        const email = claim(true).email;
+        await seed(role === 'owner' ? [role, 'other'] : ['', ''], role, {
+            isAdmin: role === 'global', parentTeamIds: parent ? [teams[0]] : []
+        }, {
+            ownerEmail: ['legacy', 'unverified-owner'].includes(role) ? email : '',
+            adminEmails: ['assistant', 'unverified-assistant'].includes(role) ? [email] : [],
+            teamPermissions: { scorekeeping: { mode: 'selected', memberIds: ['helper'] },
+                streaming: { mode: 'selected', memberIds: ['volunteer'] } }
+        });
+        const before = { type: 'game', status: 'scheduled', tournament: { roundName: 'Final' } };
+        await env.withSecurityRulesDisabled(async context => {
+            const db = context.firestore();
+            await setDoc(doc(db, path(0)), before);
+            if (role === 'other-coach') await setDoc(doc(db, 'teams', teams[1]), { ownerId: role });
+        });
+        const claims = ['legacy', 'assistant', 'unverified-owner', 'unverified-assistant'].includes(role)
+            ? claim(!role.startsWith('unverified')) : {};
+        const { db } = session(role === 'visitor' ? null : role, claims);
+        const ref = doc(db, path(0));
+        const denied = { code: 'permission-denied' };
+        if (canRead) expect((await getDocFromServer(ref)).data()).toEqual(before);
+        else await expect(getDocFromServer(ref)).rejects.toMatchObject(denied);
+        const score = { status: 'completed', homeScore: 2, awayScore: 1, completedBy: 'helper' };
+        if (role === 'helper') await updateDoc(ref, { ...score, completedAt: serverTimestamp() });
+        const patch = { tournament: { ...before.tournament, resolved: { matchupLabel: 'Visitor vs Host' } } };
+        const batch = writeBatch(db);
+        batch.update(ref, patch);
+        const newRef = doc(db, 'teams', teams[0], 'games', `fixture-${role}`);
+        if (canAdvance) {
+            await setDoc(newRef, before);
+            expect((await getDocFromServer(newRef)).data()).toEqual(before);
+            await batch.commit();
+            expect((await getDocFromServer(ref)).data()).toEqual({ ...before, ...patch });
+        } else {
+            await expect(setDoc(newRef, before)).rejects.toMatchObject(denied);
+            await expect(batch.commit()).rejects.toMatchObject(denied);
+            await env.withSecurityRulesDisabled(async context => {
+                const actual = (await getDocFromServer(doc(context.firestore(), path(0)))).data();
+                if (role === 'helper') {
+                    const { completedAt, ...fields } = actual;
+                    expect(completedAt).toBeInstanceOf(Timestamp);
+                    expect(fields).toEqual({ ...before, ...score });
+                } else expect(actual).toEqual(before);
+            });
+        }
     }, 30_000);
 
     it('allows only team managers to clear a premature live start without changing scores', async () => {

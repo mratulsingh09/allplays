@@ -1,3 +1,4 @@
+import { releaseVersion } from '../helpers/browser-release.js';
 import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 import { describe, expect, it } from 'vitest';
@@ -76,7 +77,7 @@ describe('basketball tracker event log HTML safety', () => {
         const betaPage = readFileSync(new URL('../../track-basketball.html', import.meta.url), 'utf8');
         const livePage = readFileSync(new URL('../../live-tracker.html', import.meta.url), 'utf8');
 
-        expect(betaPage).toContain('src="js/track-basketball.js?v=443359"');
-        expect(livePage).toContain('src="js/live-tracker.js?v=443364"');
+        expect(betaPage).toContain(`src="js/track-basketball.js?v=${releaseVersion('js/track-basketball.js')}"`);
+        expect(livePage).toContain(`src="js/live-tracker.js?v=${releaseVersion('js/live-tracker.js')}"`);
     });
 });

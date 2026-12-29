@@ -1,3 +1,4 @@
+import { releaseVersion } from '../helpers/browser-release.js';
 import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 
@@ -39,9 +40,9 @@ describe('dashboard parent membership sync', () => {
     const html = readRepoFile('dashboard.html');
 
     it('uses the rich auth path before loading parent-linked teams', () => {
-        expect(html).toContain("import { deleteTeam, getUnreadChatCounts } from './js/db.js?v=4433238';");
+        expect(html).toContain(`import { deleteTeam, getUnreadChatCounts } from './js/db.js?v=${releaseVersion('js/db.js')}';`);
         expect(html).toContain("import { loadDashboardTeams } from './js/dashboard-team-load.js?v=10';");
-        expect(html).toContain("import { checkAuth } from './js/auth.js?v=4433242';");
+        expect(html).toContain(`import { checkAuth } from './js/auth.js?v=${releaseVersion('js/auth.js')}';`);
         expect(html).toContain('function requireSyncedAuth()');
         expect(html).toContain('const user = await requireSyncedAuth();');
         // checkAuth() already merged isAdmin/profileEmail/parentOf onto `user`, so

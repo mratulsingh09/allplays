@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const queueInviteSignInEmailMock = vi.fn();
 
+const { browserSpecifier } = await vi.hoisted(() => import('../helpers/browser-release.js'));
 vi.mock('../../js/firebase.js?v=4433199', () => ({
     auth: { currentUser: null },
     signInWithEmailAndPassword: vi.fn(),
@@ -17,7 +18,7 @@ vi.mock('../../js/firebase.js?v=4433199', () => ({
     updatePassword: vi.fn()
 }));
 
-vi.mock('../../js/db.js?v=4433238', () => ({
+vi.mock(browserSpecifier('js/db.js', '../../'), () => ({
     validateAccessCode: vi.fn(),
     markAccessCodeAsUsed: vi.fn(),
     updateUserProfile: vi.fn(),

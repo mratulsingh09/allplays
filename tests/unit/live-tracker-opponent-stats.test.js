@@ -1,3 +1,4 @@
+import { releaseVersion } from '../helpers/browser-release.js';
 import * as statVisibility from '../../js/stat-leaderboards.js';
 import { createFinishSummaryDraft } from '../../js/track-finish-summary.js';
 import * as liveAggregateStats from '../../js/live-aggregate-stats.js';
@@ -495,15 +496,21 @@ async function bootLiveTracker({
 
 describe('live tracker opponent stats harness', () => {
   it('rewrites module imports when cache-buster versions and formatting change', () => {
-    const source = readFileSync(new URL('../../js/live-tracker.js', import.meta.url), 'utf8')
-      .replace(
-        "import { getTeam, getTeams, getGame, getPlayers, getConfigs, updateGame, collection, getDocs, deleteDoc, query, broadcastLiveEvent, subscribeLiveChat, postLiveChatMessage, setGameLiveStatus } from './db.js?v=4433238';",
-        "import {\n  getTeam,\n  getTeams,\n  getGame,\n  getPlayers,\n  getConfigs,\n  updateGame,\n  collection,\n  getDocs,\n  deleteDoc,\n  query,\n  broadcastLiveEvent,\n  subscribeLiveChat,\n  postLiveChatMessage,\n  setGameLiveStatus\n} from './db.js?v=4433238';"
-      )
-      .replace('./firebase.js?v=4433199', './firebase.js?v=4433199')
-      .replace('./utils.js?v=443413', './utils.js?v=443413')
-      .replace('./auth.js?v=4433242', './auth.js?v=4433242');
-
+    let source = readFileSync(new URL('../../js/live-tracker.js', import.meta.url), 'utf8');
+    const names = 'getTeam, getGameDayTeamContext, getTeams, getGame, getPlayers, getConfigs, updateGame, collection, getDocs, query, subscribeLiveChat, postLiveChatMessage, setGameLiveStatus';
+    const declaration = `import { ${names} } from './db.js?v=${releaseVersion('js/db.js')}';`;
+    expect(source).toContain(declaration);
+    const multiline = declaration.replace(names, names.split(', ').join(',\n  '));
+    source = source.replace(declaration, multiline);
+    expect(source).toContain(multiline);
+    for (const [name, count] of Object.entries({ db: 1, firebase: 2, utils: 1, auth: 1 })) {
+      const id = `./${name}.js?v=${releaseVersion(`js/${name}.js`)}`, alternate = `./${name}.js?v=1`;
+      expect(source.split(id)).toHaveLength(count + 1);
+      source = source.replaceAll(id, alternate);
+      expect(source).not.toContain(id);
+      expect(source.split(alternate)).toHaveLength(count + 1);
+    }
+    expect(source).toContain(multiline.replace(/\?v=\d+/, '?v=1'));
     const rewritten = buildModuleSource(source);
 
     expect(rewritten).toContain('const { getTeam, getTeams, getGame, getPlayers, getConfigs, updateGame, collection, getDocs, deleteDoc, query, broadcastLiveEvent, subscribeLiveChat, postLiveChatMessage, setGameLiveStatus } = deps.db;');

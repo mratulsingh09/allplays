@@ -9,7 +9,7 @@ describe('track live tournament advancement wiring', () => {
   it('recomputes tournament bracket patches when a game is finalized', () => {
     const source = readTrackLive();
 
-    expect(source).toContain("import { collectTournamentAdvancementPatches } from './js/tournament-brackets.js?v=1';");
+    expect(source).toContain("import { collectTournamentAdvancementPatches } from './js/tournament-brackets.js?v=3';");
     expect(source).toContain('const advancementPatches = collectTournamentAdvancementPatches(advancementGames);');
     expect(source).toContain('const maxAdvancementBatchOperations = 450;');
     expect(source).toContain('for (let i = 0; i < advancementPatches.length; i += maxAdvancementBatchOperations) {');

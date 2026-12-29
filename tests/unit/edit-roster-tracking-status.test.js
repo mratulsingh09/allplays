@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { releaseVersion } from '../helpers/browser-release.js';
 import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -242,7 +243,7 @@ describe('edit roster tracking status matrix wiring', () => {
     it('uses rules-compatible tracking item names in the selector and summary', () => {
         const source = readEditRoster();
 
-        expect(source).toContain("from './js/db.js?v=4433238'");
+        expect(source).toContain(`from './js/db.js?v=${releaseVersion('js/db.js')}'`);
         expect(source).not.toContain("from './js/db.js?v=71'");
         expect(source).toContain("from './js/tracking-status-admin.js?v=18'");
         expect(source).toContain('item.title || item.name || item.id');

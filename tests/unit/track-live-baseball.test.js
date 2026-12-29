@@ -338,7 +338,9 @@ it.each([
     expect([c.homeScore, c.awayScore]).toEqual(scores);
 });
 
-function finishTracker({ isHome = false, failBatch = false, changedEpoch = false } = {}) {
+function finishTracker({
+    isHome = false, failBatch = false, changedEpoch = false, sport = 'Softball', savedGames, gameId = 'semi'
+} = {}) {
     const team = name => ({ sourceType: 'team', teamName: name });
     const result = outcome => ({ sourceType: 'game_result', gameId: 'semi', outcome });
     const bracket = (home, away) => ({
@@ -354,8 +356,9 @@ function finishTracker({ isHome = false, failBatch = false, changedEpoch = false
         tournament: bracket(result('winner'), result('loser'))
     };
     const unrelated = { id: 'unrelated', status: 'completed', scoreOrientation: 'venue', homeScore: 5, awayScore: 4 };
-    const games = new Map([semi, downstream, unrelated].map(game => [game.id, { ...game }]));
-    const { context: c, document } = tracker(semi, 'Softball');
+    const games = savedGames || new Map([semi, downstream, unrelated].map(game => [game.id, { ...game }]));
+    const { context: c, document } = tracker(games.get(gameId), sport);
+    c.currentGameId = gameId;
     const form = document.getElementById('finish-form');
     let submit;
     form.addEventListener = (_, callback) => { submit = callback; };
@@ -367,7 +370,7 @@ function finishTracker({ isHome = false, failBatch = false, changedEpoch = false
         finishSummaryDraft: { submit: () => ({}), consume: vi.fn() },
         doc: (_db, ...parts) => ({ path: parts.join('/') }),
         runTransaction: vi.fn(async (_db, callback) => callback({
-            get: async () => ({ data: () => changedEpoch ? { ...semi, liveResetEventId: 'new-reset' } : games.get('semi') }),
+            get: async () => ({ data: () => changedEpoch ? { ...semi, liveResetEventId: 'new-reset' } : games.get(gameId) }),
             update: writeGame
         })),
         collection: (_db, path) => path, query: path => path,
@@ -447,4 +450,62 @@ it.each([true, false])('retains the existing Finish error boundary (changed epoc
     expect(patches).toEqual([]);
     expect(c.window.location.href).toBeUndefined();
     expect(c.alert).toHaveBeenCalledWith(expect.stringContaining(changedEpoch ? 'reset changed' : 'Bracket unavailable'));
+});
+
+it.each([
+    ['Softball', 'correct'], ['Softball', 'reversed'], ['Softball', 'batch rejected'],
+    ['Baseball', 'correct'], ['Basketball', 'correct']
+])('keeps %s bracket results on a separate Finish after %s advancement', async (sport, state) => {
+    const first = finishTracker({ sport, failBatch: state === 'batch rejected' });
+    const priorFinal = { matchupLabel: 'Host Foxes vs Visiting Owls', ready: true };
+    if (state === 'batch rejected') {
+        first.games.get('final').tournament.resolved = priorFinal;
+        first.games.get('semi').tournament.resolved = {
+            homeLabel: 'Host Foxes', awayLabel: 'Visiting Owls', homeTeamName: 'Host Foxes',
+            awayTeamName: 'Visiting Owls', matchupLabel: 'Host Foxes vs Visiting Owls', ready: true
+        };
+    }
+    first.open();
+    const baseball = sport !== 'Basketball';
+    first.home.value = baseball ? '1' : '3';
+    first.away.value = baseball ? '3' : '1';
+    await first.finish();
+    expect(first.c.runTransaction).toHaveBeenCalledTimes(1);
+    expect(first.c.getDocs).toHaveBeenCalledTimes(1);
+    const { games } = first;
+    const historical = structuredClone(games.get('semi'));
+    expect(historical).toMatchObject({ status: 'completed', scoreOrientation: 'team-opponent', homeScore: 3, awayScore: 1 });
+    const winner = 'Visiting Owls';
+    const loser = 'Host Foxes';
+    const final = games.get('final');
+    if (state === 'batch rejected') {
+        expect(final.tournament.resolved).toEqual(priorFinal);
+        expect(first.c.window.location.href).toBeUndefined();
+        expect(first.c.alert).toHaveBeenCalledWith(expect.stringContaining('Bracket unavailable'));
+    } else {
+        expect(final.tournament.resolved.matchupLabel).toBe(`${winner} vs ${loser}`);
+    }
+    if (state === 'reversed') {
+        final.tournament.resolved = {
+            ready: true, homeLabel: loser, awayLabel: winner,
+            homeTeamName: loser, awayTeamName: winner, matchupLabel: `${loser} vs ${winner}`
+        };
+    }
+    games.set('league', { id: 'league', isHome: true, status: 'live' });
+    const later = finishTracker({ savedGames: games, gameId: 'league', sport: 'Basketball' });
+    later.open();
+    later.home.value = '2';
+    later.away.value = '1';
+    await later.finish();
+    expect(later.c.runTransaction).toHaveBeenCalledTimes(1);
+    expect(later.c.getDocs).toHaveBeenCalledTimes(1);
+    expect(later.patches.map(([ref]) => ref.path)).toEqual(state === 'correct' ? [] : ['teams/team/games/final']);
+    for (const [, patch] of later.patches) expect(Object.keys(patch)).toEqual(['tournament']);
+    expect(games.get('semi')).toEqual(historical);
+    expect(games.get('unrelated')).toEqual(first.unrelated);
+    expect(final.tournament).toMatchObject({ custom: 'keep', slotAssignments: {
+        home: { gameId: 'semi', outcome: 'winner' }, away: { gameId: 'semi', outcome: 'loser' }
+    }, resolved: { homeTeamName: winner, awayTeamName: loser, matchupLabel: `${winner} vs ${loser}` } });
+    expect(later.c.window.location.href).toContain('game.html');
+    expect(collectTournamentAdvancementPatches([...games.values()])).toEqual([]);
 });

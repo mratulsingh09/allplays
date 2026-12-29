@@ -1,3 +1,4 @@
+import { browserSpecifier } from '../helpers/browser-release.js';
 import { expect } from '@playwright/test';
 
 export const RAW_REPLAY_AUTH_FIXTURE = `
@@ -18,6 +19,7 @@ export async function stubDelayedProfileAuth(page) {
     await page.route(/\/js\/auth\.js(?:\?.*)?$/, route => route.fulfill({
         contentType: 'application/javascript',
         body: `import { auth, onAuthStateChanged } from './firebase.js?v=4433199';
+        export const fixtureUrl = import.meta.url;
         export function checkAuth(callback) {
             return onAuthStateChanged(auth, async user => {
                 if (window.__HOLD_PROFILE__) {
@@ -73,10 +75,13 @@ export async function verifyRawReplayAuthIsolation(page, { selector, inFlight, r
     // Simulate the existing UI auth layer independently from the raw Firebase
     // observer. Its profile read can remain pending or fail after SDK identity
     // already changed; media invalidation must never wait for this callback.
-    await page.evaluate(async () => {
-        const { checkAuth } = await import('/js/auth.js?v=4433242');
+    const authUrl = new URL(browserSpecifier('js/auth.js', '/'), page.url()).href;
+    const loaded = await page.evaluate(async url => {
+        const { checkAuth, fixtureUrl } = await import(url);
         checkAuth(() => { window.__ENRICHED_AUTH_CALLS__ = (window.__ENRICHED_AUTH_CALLS__ || 0) + 1; });
-    });
+        return fixtureUrl;
+    }, authUrl);
+    expect(loaded).toBe(authUrl);
     if (inFlight) {
         await expect.poll(() => page.evaluate(() => window.__PLAYBACK_PENDING__?.length || 0)).toBeGreaterThan(0);
     } else {

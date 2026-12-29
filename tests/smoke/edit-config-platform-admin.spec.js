@@ -1,3 +1,4 @@
+import { openConfig } from './browser-release-routes.js';
 import { test, expect } from '@playwright/test';
 
 const DB_STUB = `
@@ -234,14 +235,12 @@ async function mockDependencies(page) {
     await page.route('**/js/auth.js?v=*', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: AUTH_STUB }));
     await page.route(/\/js\/edit-config-access\.js(?:\?v=\d+)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: EDIT_CONFIG_ACCESS_STUB }));
     await page.route(/\/js\/team-admin-banner\.js(?:\?v=\d+)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: TEAM_ADMIN_BANNER_STUB }));
-    await page.route('**/js/stat-leaderboards.js?v=4', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: STAT_LEADERBOARDS_STUB }));
-    await page.route('**/js/stat-config-presets.js?v=4', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: STAT_CONFIG_PRESETS_STUB }));
 }
 
 test('platform admin saves advanced stat definition metadata through edit-config controls', async ({ page, baseURL }) => {
     await mockDependencies(page);
 
-    await page.goto(`${baseURL}/edit-config.html#teamId=team-a`, { waitUntil: 'domcontentloaded' });
+    await openConfig(page, baseURL, STAT_LEADERBOARDS_STUB, STAT_CONFIG_PRESETS_STUB);
 
     await page.fill('#configName', 'Advanced Metadata Config');
     await page.fill('#columns', 'PTS');
@@ -298,7 +297,7 @@ test('platform admin invalid Top Stat controls do not mutate or save config', as
         await dialog.accept();
     });
 
-    await page.goto(`${baseURL}/edit-config.html#teamId=team-a`, { waitUntil: 'domcontentloaded' });
+    await openConfig(page, baseURL, STAT_LEADERBOARDS_STUB, STAT_CONFIG_PRESETS_STUB);
 
     await page.fill('#configName', 'Invalid Top Stat Config');
     await page.fill('#statDefinitionLabel', 'Team Rating');
@@ -327,7 +326,7 @@ test('platform admin can manage stats configs from the edit-config workflow', as
         await dialog.accept();
     });
 
-    await page.goto(`${baseURL}/edit-config.html#teamId=team-a`, { waitUntil: 'domcontentloaded' });
+    await openConfig(page, baseURL, STAT_LEADERBOARDS_STUB, STAT_CONFIG_PRESETS_STUB);
 
     await expect(page).toHaveURL(/edit-config\.html#teamId=team-a$/);
     await expect(page.locator('#team-name-display')).toHaveText('Team A');

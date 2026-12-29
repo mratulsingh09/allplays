@@ -1,3 +1,4 @@
+import { releaseVersion } from '../helpers/browser-release.js';
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 
@@ -48,7 +49,7 @@ describe('team scorekeeper grants', () => {
     it('pins the latest db cache-busting version for the team page module', () => {
         const source = readTeamHtml();
 
-        expect(source).toContain("from './js/db.js?v=4433238'");
+        expect(source).toContain(`from './js/db.js?v=${releaseVersion('js/db.js')}'`);
     });
 
     it('wires the team page to grant and revoke scoped scorekeeper access', () => {

@@ -1,3 +1,4 @@
+import { releaseVersion } from '../helpers/browser-release.js';
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 
@@ -9,7 +10,7 @@ describe('team email draft composer', () => {
     it('pins the fresh db cache-busting version for team chat draft helpers', () => {
         const html = readRepoFile('team-chat.html');
 
-        expect(html).toContain("from './js/db.js?v=4433238';");
+        expect(html).toContain(`from './js/db.js?v=${releaseVersion('js/db.js')}';`);
     });
 
     it('wires coach/admin email drafts into team chat', () => {

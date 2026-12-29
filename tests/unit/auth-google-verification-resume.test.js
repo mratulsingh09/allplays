@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
     queueCurrentUserVerificationEmail: vi.fn()
 }));
 
+const { browserSpecifier } = await vi.hoisted(() => import('../helpers/browser-release.js'));
 vi.mock('../../js/firebase.js?v=4433199', () => ({
     auth: { currentUser: null },
     signInWithEmailAndPassword: vi.fn(),
@@ -30,7 +31,7 @@ vi.mock('../../js/firebase.js?v=4433199', () => ({
     signInWithEmailLink: vi.fn(),
     updatePassword: vi.fn()
 }));
-vi.mock('../../js/db.js?v=4433238', () => ({
+vi.mock(browserSpecifier('js/db.js', '../../'), () => ({
     ...mocks,
     getUserProfile: vi.fn(),
     getUserTeams: vi.fn(),

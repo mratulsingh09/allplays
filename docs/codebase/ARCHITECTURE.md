@@ -83,9 +83,8 @@ event without `createdAt` and bind it to the initiating scorer, active game
 session and epoch. An exact match acknowledges the immutable row without a
 write; this helper is not wired into the tracker yet.
 
-The default-off final score correction callables only support direct, unlinked games
-and bind short-lived revisions to both document versions. If a save result is
-uncertain, begin again to read the committed score instead of replaying the save.
+The default-off Final correction callables support direct team games. If a save
+result is uncertain, begin again to read committed values instead of replaying the save.
 
 The React game hub saves score corrections separately from optional live posts.
 It shares the final and stale checks in `liveScoreEligibility.ts` with the web
@@ -138,7 +137,7 @@ it must not become an application-data bypass.
 | Staging scripts | Reproducible static/deploy artifacts | Production credential acquisition | `scripts/stage-pages-bundle.mjs` |
 | Trusted deploy jobs | Artifact verification, OIDC, exact-target deploy | Execution of untrusted PR code | Trusted workflow files |
 
-The disabled Final score correction service checks local eligibility separately from linked score authority. It resolves reciprocal direct game records from stored links, binds the draft to both team and game versions, and commits score fields and existing aliases together without running a separate mirror sync.
+The disabled Final score correction service checks local eligibility separately from linked score authority. It resolves reciprocal direct game records from stored links and commits score fields and existing aliases together without running a separate mirror sync. Drafts expose only eligible local counts, and revisions bind the score mode, team and game versions, and complete local catalog and aggregate snapshots (including explicit team totals absence); none of the stat targets can be saved yet.
 
 The legacy basketball Match Report derives quarter scores from the existing authorized event snapshot; it does not store separate period totals. It omits the table when the snapshot is not current, a required scoring configuration may have changed since the recorded plays, or the quarters cannot independently reconcile with both final scores.
 
@@ -153,6 +152,8 @@ The read-only `listParentPracticeSessions` callable checks the original parent p
 ## 4) Reused Patterns
 
 Legacy Team and Edit Schedule lists share `js/schedule-map.js` for deciding when to offer directions. Keep its venue heuristic in parity with React’s `scheduleLogic.ts`; it affects link rendering, not which locations can be saved.
+
+Bracket slots are venue-based: resolve completed away games from team-first scores only when explicitly marked as such. Edit Schedule previews without saving; React and installed clients display the persisted slot labels.
 
 The internal practice reader drains Timestamp, text, then numeric dates, and an empty page with a cursor still advances. The text phase scans team document IDs rather than the date index, so long legacy strings are not lost; legacy pages hold one read-only snapshot, not a snapshot across requests.
 
@@ -176,6 +177,8 @@ The React Standard tracker shows a server aggregate of the game’s typed `stat`
 Legacy Standard, Standard Basketball and multi-sport Live treat finish summaries as partial updates. Omit the field unless the scorer authorizes the draft (an empty string is an explicit clear); never prefill from persisted report text or reuse consumed intent on retry.
 
 Game Day candidate inventory uses a read-only snapshot and returns only ordinary team-local games supported by both the delegated resolver and the scoped Firestore read policy. Inventory is not authority for subsequent actions; check the specific game separately.
+
+`getGameDayEntryContext` returns the bounded delegated team projection from a fresh read-only snapshot. Its workspace grants are per-role and independent of schedule visibility: unscoped requests report team-wide authority, while an eligible ordinary game may add confirmed scoring or streaming from the caller's base RSVP. It does not replace general team context or candidate inventory.
 
 App Edit team loads the full description from the managed team document, not a capped public projection. The editor omits unchanged description and visibility fields from web and native updates so concurrent edits survive.
 
