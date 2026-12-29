@@ -661,7 +661,13 @@ function createResourcePacketsService({ db, auth, enabled = () => false, now = (
         cursors: { resources: resources.cursor, assignments: assignments.cursor, tasks: tasks.cursor, players: players.cursor, deliveries: outbox.cursor, practices: practices.cursor },
         practices: practices.docs.filter((d) => active(d.data())).map((d) => ({ id: d.id, title: String(d.data().title || d.data().name || 'Practice') })),
         resources: resources.docs.map((d) => d.data()),
-        assignments: assignments.docs.map(({ row, ids }) => assignmentView({ ...row, playerIds: ids })),
+        assignments: assignments.docs.flatMap(({ row, ids }) => {
+          const view = assignmentView({ ...row, playerIds: ids });
+          if (scoped || ids.length === row.playerIds.length) return [view];
+          // Older clients would treat a filtered audience as the full draft.
+          // Only clients that understand the marker can safely review this row.
+          return input.includeIncompleteAssignments === true ? [{ ...view, audienceIncomplete: true }] : [];
+        }),
         tasks: tasks.docs.map(({ row }) => row),
         players: players.docs,
         deliveries: outbox.docs.map(({ row }) => row)

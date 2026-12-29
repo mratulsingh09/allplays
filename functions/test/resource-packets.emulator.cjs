@@ -63,6 +63,26 @@ test('real Auth, callable and Firestore isolation with separate households', asy
   assert.equal(saved.revision, 1);
   assert.equal(saved.lastMutation, undefined);
   await denied(command('staff', { ...draft, title: 'Different intent' }), 'ABORTED');
+  await t.test('staff reads distinguish a filtered draft from a fresh complete audience', async () => {
+    const input = { teamId: 'team-a', view: 'staff' };
+    const review = { ...input, includeIncompleteAssignments: true };
+    const sibling = db.doc('teams/team-a/players/sibling');
+    await sibling.update({ active: false });
+    try {
+      assert.deepEqual((await call('staff', input, 'query')).assignments, []);
+      const partial = await call('staff', review, 'query');
+      assert.equal(partial.assignments[0].audienceIncomplete, true);
+      assert.deepEqual(partial.assignments[0].playerIds, ['child-a']);
+      assert.ok(!JSON.stringify(partial).includes('sibling'));
+    } finally {
+      await sibling.update({ active: true });
+    }
+    const current = (await call('staff', review, 'query')).assignments[0];
+    assert.equal(current.revision, saved.revision);
+    assert.equal(current.audienceIncomplete, undefined);
+    assert.deepEqual([...current.playerIds].sort(), ['child-a', 'sibling']);
+    assert.equal((await db.collection(`${ROOT}/team-a/outbox`).get()).size, 0);
+  });
   await t.test('drafts invisible, explicit publish, durable duplicate protection', async () => {
     assert.deepEqual((await call('parent-a', { teamId: 'team-a', view: 'family', playerId: 'child-a' }, 'query')).tasks, []);
     await denied(command('staff', { action: 'publish', assignmentId: 'packet-1', expectedRevision: 1, notify: true }), 'FAILED_PRECONDITION');

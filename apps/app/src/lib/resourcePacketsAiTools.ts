@@ -98,7 +98,7 @@ export function buildResourcePacketAiTools() {
             if (!existing || typeof args.notify !== 'boolean')
               throw new Error('Choose an existing draft and whether guardians should be notified.');
             const players = existing.playerIds.map((id) => view.players.find((row) => row.id === id));
-            if (players.some((player) => !player))
+            if (existing.audienceIncomplete || !players.length || players.some((player) => !player))
               throw new Error('The selected audience changed. Review the packet and its players before publishing.');
             prepared = {
               teamId,

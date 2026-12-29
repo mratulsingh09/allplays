@@ -13,6 +13,7 @@ export type PacketAssignment = {
   notes: string;
   items: PacketItem[];
   playerIds: string[];
+  audienceIncomplete?: boolean;
   practiceId: string | null;
   dueAt: string | null;
   timeZone: string | null;
@@ -61,7 +62,7 @@ async function invoke(name: string, data: Record<string, unknown>, expectedUid?:
   }
 }
 export async function loadResourcePacketStaff(teamId: string, cursors?: Record<string, string | null>): Promise<PacketStaffView> {
-  return (await invoke('resourcePacketsQuery', { teamId, view: 'staff', ...(cursors ? { cursors } : {}) })) as PacketStaffView;
+  return (await invoke('resourcePacketsQuery', { teamId, view: 'staff', includeIncompleteAssignments: true, ...(cursors ? { cursors } : {}) })) as PacketStaffView;
 }
 export async function loadResourcePacketFamily(
   teamId: string,

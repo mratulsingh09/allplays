@@ -144,6 +144,29 @@ test('filters out cross-team assignments, untargeted tasks, inactive players, an
   assert.deepEqual(result.deliveries.map((d) => d.deliveryId), ['del-a1', 'del-a2']);
 });
 
+test('unscoped staff reads never present a partial draft as publishable', async () => {
+  const draft = { teamId: 'team-a', assignmentId: 'a1', revision: 4, playerIds: ['p1', 'p-inactive'] };
+  const seed = { [`${ROOT}/team-a/assignments/a1`]: draft };
+  const { service, ctx } = buildFixture(seed);
+  const input = { teamId: 'team-a', view: 'staff' };
+  const legacy = await service.query(input, ctx);
+  assert.deepEqual(legacy.assignments.map((row) => row.assignmentId), ['a2']);
+
+  const review = { ...input, includeIncompleteAssignments: true };
+  const flagged = await service.query(review, ctx);
+  assert.deepEqual(flagged.assignments[0].playerIds, ['p1']);
+  assert.equal(flagged.assignments[0].audienceIncomplete, true);
+  assert.ok(!JSON.stringify(flagged).includes('p-inactive'));
+
+  const reactivated = buildFixture({ ...seed, 'teams/team-a/players/p-inactive': { active: true, name: 'Other Player' } });
+  for (const query of [input, review]) {
+    const current = await reactivated.service.query(query, reactivated.ctx);
+    assert.equal(current.assignments[0].revision, 4);
+    assert.deepEqual(current.assignments[0].playerIds, ['p1', 'p-inactive']);
+    assert.equal(current.assignments[0].audienceIncomplete, undefined);
+  }
+});
+
 test('staff lists omit orphan tasks even for an active recipient of another assignment', async () => {
   const { service, ctx } = buildFixture({
     [`${ROOT}/team-a/tasks/${taskId('missing-assignment', 'p1')}`]: {
