@@ -968,6 +968,7 @@
         import { SCHEDULE_CSV_IMPORT_FIELDS, buildScheduleImportPreview, inferScheduleCsvMapping, normalizeScheduleImportDraft, parseCsvText } from './js/schedule-csv-import.js?v=2';
         import { buildRegistrationScheduleImportPreview, formatRegistrationImportResults, getRegistrationScheduleEvents, isExternallyLinkedRegistrationTeam, planRegistrationScheduleImport } from './js/edit-schedule-registration-import.js?v=4';
         import { getGameReplayLifecycle } from './js/game-replay-video.js?v=3';
+        import { mapLink } from './js/schedule-map.js';
         import { hasReplayVideoEvidence } from './js/schedule-watch-cta.js?v=4';
         import { DIAMOND_ENGINE, buildDiamondTrackerUrl } from './js/diamond-scorebook-routing.js?v=2';
         import { isLegacyTrackingEngine } from './js/tracking-engine.js?v=1';
@@ -1003,11 +1004,6 @@
         const linkedOpponentChip = document.getElementById('linked-opponent-chip');
         const linkedOpponentName = document.getElementById('linked-opponent-name');
         const clearLinkedOpponentBtn = document.getElementById('clear-linked-opponent');
-
-        function mapLink(locationText) {
-            if (!locationText) return null;
-            return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(locationText)}`;
-        }
 
         function getSelectedConfigId() {
             return document.getElementById('statConfig').value || null;
@@ -2532,6 +2528,7 @@
 
         // Render practice events (single or recurring instance)
         function renderPractice(practice) {
+            const locationHref = mapLink(practice.location);
             const timeDisplay = practice.startTime && practice.endTime
                 ? `${practice.startTime} - ${practice.endTime}`
                 : formatTimeRange(practice.date, practice.end);
@@ -2592,7 +2589,7 @@
                         <div class="text-sm text-gray-500 font-semibold uppercase tracking-wide mb-1">${formatDate(practice.date)} • ${timeDisplay || formatTime(practice.date)}</div>
                         <div class="text-lg font-bold text-gray-900">${escapeHtml(practice.title || 'Practice')}</div>
                         <div class="text-sm text-gray-600">
-                            ${mapLink(practice.location) ? `<a class="text-indigo-600 hover:underline" target="_blank" rel="noopener noreferrer" href="${mapLink(practice.location)}">${practice.location || 'TBD'}</a>` : (practice.location || 'TBD')}
+                            ${locationHref ? `<a class="text-indigo-600 hover:underline" target="_blank" rel="noopener noreferrer" href="${escapeHtml(locationHref)}">${escapeHtml(practice.location || 'TBD')}</a>` : escapeHtml(practice.location || 'TBD')}
                         </div>
                         ${practice.notes ? `<div class="text-sm text-gray-500 mt-1">${escapeHtml(practice.notes)}</div>` : ''}
                         ${planSummary}
@@ -2876,6 +2873,7 @@
         }
 
         function renderDbGame(game) {
+            const locationHref = mapLink(game.location);
             const isCancelled = isCancelledGame(game);
             const finalStatuses = new Set(['completed', 'final']);
             const status = String(game.status || '').trim().toLowerCase();
@@ -2894,7 +2892,7 @@
                         <div class="text-sm text-gray-500 font-semibold uppercase tracking-wide mb-1">${formatDate(game.date)} • ${formatTime(game.date)}</div>
                         <div class="text-lg font-bold text-gray-900">vs. ${escapeHtml(game.opponent || 'TBD')}</div>
                         <div class="text-sm text-gray-600">
-                            ${mapLink(game.location) ? `<a class="text-indigo-600 hover:underline" target="_blank" rel="noopener noreferrer" href="${mapLink(game.location)}">${escapeHtml(game.location || 'TBD')}</a>` : escapeHtml(game.location || 'TBD')}
+                            ${locationHref ? `<a class="text-indigo-600 hover:underline" target="_blank" rel="noopener noreferrer" href="${escapeHtml(locationHref)}">${escapeHtml(game.location || 'TBD')}</a>` : escapeHtml(game.location || 'TBD')}
                         </div>
                         <div class="flex flex-wrap gap-1 mt-1">
                             ${game.isHome === true ? '<span class="inline-block bg-blue-100 text-blue-800 text-xs px-2 py-0.5 rounded-full font-semibold">HOME</span>' : ''}

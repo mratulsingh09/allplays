@@ -145,6 +145,8 @@ Legacy team creation publishes a per-owner, same-origin browser revision after t
 
 ## 4) Reused Patterns
 
+Legacy Team and Edit Schedule lists share `js/schedule-map.js` for deciding when to offer directions. Keep its venue heuristic in parity with React’s `scheduleLogic.ts`; it affects link rendering, not which locations can be saved.
+
 The dormant linked-Final schedule API in `js/db.js` pins both canonical game records in a server transaction. Its session-bound baseline is single-use for a write attempt; an unconfirmed attempt requires a fresh open, not a fallback or replay.
 
 | Pattern | Where found | Why it exists |
