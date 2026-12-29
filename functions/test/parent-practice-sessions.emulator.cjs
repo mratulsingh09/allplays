@@ -7,6 +7,8 @@ const { initializeApp, deleteApp } = require('firebase-admin/app');
 const { getFirestore, Timestamp, FieldPath } = require('firebase-admin/firestore');
 const { HttpsError } = require('firebase-functions/v1/https');
 const { readPracticeTimePage } = require('../parent-practice-time-page.cjs');
+const { readPracticePage } = require('../parent-practice-pages.cjs');
+const { projectParentPracticeSession: project } = require('../parent-practice-session-projection-core.cjs');
 
 function assertEmulator({ FIRESTORE_EMULATOR_HOST, GCLOUD_PROJECT }) {
   assert.match(FIRESTORE_EMULATOR_HOST || '', /^(127\.0\.0\.1|localhost|\[::1\]):[1-9]\d{0,4}$/);
@@ -33,7 +35,9 @@ async function withPracticeFixture(run) {
     firestore: db, FirestoreTimestamp: Timestamp, documentId: FieldPath.documentId, HttpsError
   }, { teamId, ...input });
   try {
-    return await run({ db, teamId, sessions, seed, read });
+    return await run({ db, teamId, sessions, seed, read, mixed: (input, firestore = db) =>
+      readPracticePage({ firestore, FirestoreTimestamp: Timestamp, documentId: FieldPath.documentId, HttpsError },
+        { teamId, ...input }) });
   } finally {
     try {
       const cleanup = db.batch();
@@ -165,3 +169,195 @@ test('T10: emulator guard, validation, rejected run cleanup and same-emulator re
     await withPracticeFixture(({ db }) => db.doc(controlPath).delete());
   }
 });
+
+const textAt = hours => ' '.repeat(1500) + '2024-02-29 ' + hours + ':30:00-06:00';
+const legacyCursor = (teamId, kind, afterId = null) => ({ kind, teamId, startDate: null, endDate: null, afterId });
+
+async function drainMixed(read, input, expected, nextLimit) {
+  const seen = new Set(), cursors = new Set(), phases = [];
+  let cursor = null, limit = input.limit;
+  do {
+    const page = await read({ ...input, ...(cursor && { cursor }), ...(limit && { limit }) });
+    assert.deepEqual(Object.keys(page).sort(), ['docs', 'limit', 'nextCursor']);
+    assert.equal(page.limit, limit ?? 100);
+    assert(page.docs.length <= page.limit);
+    const kind = cursor?.kind ?? 'time';
+    phases.push(kind);
+    for (const doc of page.docs) {
+      assert(!seen.has(doc.ref.path), 'duplicate path');
+      const date = doc.get('date');
+      assert.equal(kind, date instanceof Timestamp ? 'time' : typeof date === 'string' ? 'text' : 'millis');
+      assert.equal(doc.get('title'), 'Fixture');
+      seen.add(doc.ref.path);
+    }
+    cursor = roundTrip(page.nextCursor);
+    if (cursor) {
+      assert(!cursors.has(JSON.stringify(cursor)), 'cursor did not advance');
+      cursors.add(JSON.stringify(cursor));
+      if (cursor.kind !== 'time') assert.deepEqual(Object.keys(cursor).sort(), ['afterId', 'endDate', 'kind', 'startDate', 'teamId']);
+    }
+    limit = nextLimit || limit;
+  } while (cursor);
+  assert.deepEqual([...seen], expected);
+  return phases;
+}
+
+test('T8a: legacy SDK traversal preserves ties and binary ID order under every page limit', () =>
+  withPracticeFixture(async ({ teamId, sessions, seed, mixed }) => {
+    const keys = ['z ', 'z', ' ', '\n', 'a\0b', 'é', 'e\u0301', '\uE000', '𐀀', '😀', '界'.repeat(500),
+      ...Array.from({ length: 291 }, (_, i) => 'k' + i)].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+    for (const [suffix, date, order] of [['-text', textAt('17'), keys], ['-number', 1.75, [...keys].reverse()]]) {
+      const id = teamId + suffix;
+      await seed(id, keys.map(key => [key, { date, title: 'Fixture' }]));
+      await seed(id + '-foreign', [['foreign', { date, title: 'Fixture' }]]);
+      const expected = order.map(key => sessions(id).doc(key).path);
+      for (const limit of [undefined, 1, 150]) await drainMixed(mixed, { teamId: id, ...(limit !== undefined && { limit }) }, expected);
+      await drainMixed(mixed, { teamId: id, limit: 1 }, expected, 150);
+    }
+  }));
+
+test('T8b/T9: SDK decoded edges, split span, skipped pages and exact no-string phase cost', () =>
+  withPracticeFixture(async ({ teamId, seed, sessions, mixed }) => {
+    const leap = Date.parse('2024-02-29T23:30:00.000Z'), end = leap + 45 * 60000;
+    const width = WIDTH * 1000, min = -62135596800000, max = 253402300799999;
+    const seedDates = (id, rows) => seed(id, rows.map(([key, date]) => [key, { title: 'Fixture', ...(date === undefined ? {} : { date }) }]));
+    const expect = (keys, id = teamId) => keys.map(key => sessions(id).doc(key).path);
+    await seedDates(teamId, [['a', textAt('17')], ['b', 0], ['c'], ['d', 'invalid'],
+      ['e', ' '.repeat(1500) + '2024-03-01 05:45:00+05:30'], ['f', textAt('16')],
+      ['t', Timestamp.fromMillis(leap)], ['h', end + 0.25], ['l', leap - 0.25], ['out', end + 1]]);
+    await drainMixed(mixed, { startDate: iso(leap), endDate: iso(end), limit: 1 }, expect(['t', 'a', 'e', 'h']));
+    await drainMixed(mixed, { startDate: iso(leap), limit: 2 }, expect(['t', 'a', 'e', 'out', 'h']));
+    await drainMixed(mixed, { endDate: iso(end), limit: 2 }, expect(['t', 'a', 'e', 'f', 'h', 'l']));
+    const edges = teamId + '-edges';
+    await seedDates(edges, [['a', iso(0)], ['b', iso(width)], ['c', iso(width + 1)], ['min', min - 0.5],
+      ['max', max + 0.5], ['under', min - 1], ['over', max + 1], ['p', 0.75], ['n', -0.75],
+      ['n2', -1.75], ['zero', 0]]);
+    const readEdge = input => mixed({ teamId: edges, ...input });
+    await drainMixed(readEdge, {}, expect(['a', 'b', 'c', 'max', 'p', 'n', 'n2', 'min'], edges));
+    await drainMixed(readEdge, { startDate: iso(-1), endDate: iso(0) }, expect(['a', 'p', 'n', 'n2'], edges));
+    await drainMixed(readEdge, { startDate: iso(min), endDate: iso(min) }, expect(['min'], edges));
+    await drainMixed(readEdge, { startDate: iso(max), endDate: iso(max) }, expect(['max'], edges));
+    const first = await readEdge({ cursor: legacyCursor(edges, 'text') });
+    assert.deepEqual(ids(first), ['a', 'b']);
+    assert.equal(first.nextCursor.afterId, 'b');
+    await assert.rejects(readEdge({ startDate: iso(0), endDate: iso(width + 1) }), { code: 'invalid-argument' });
+    for (const hasNumber of [true, false]) {
+      const id = teamId + '-exact-' + hasNumber;
+      await seedDates(id, [['a'], ['b', null], ['c', at(0)], ['d', hasNumber ? 1 : {}]]);
+      assert.deepEqual(await drainMixed(mixed, { teamId: id, limit: 2 }, expect(hasNumber ? ['c', 'd'] : ['c'], id)),
+        ['time', 'text', 'text', ...(hasNumber ? ['millis'] : [])]);
+    }
+    assert.deepEqual(await drainMixed(mixed, { teamId: teamId + '-empty', limit: 1 }, []), ['time', 'text']);
+  }));
+
+test('T10a/T10c: SDK anchors and read-only snapshots across edit/delete; success and rejected fixture cleanup', async () => {
+  const control = 'teams/control-' + randomUUID() + '/practiceSessions/control';
+  const stop = new Error('intentional mixed fixture rejection');
+  let successfulTeam, failedTeam;
+  try {
+    await withPracticeFixture(async ({ db, teamId, sessions, seed, mixed }) => {
+      successfulTeam = teamId;
+      await db.doc(control).set({ sentinel: true });
+      await seed(teamId, [['anchor', {}], ['b', { title: 'old b', date: textAt('17') }],
+        ['c', { title: 'old c', date: textAt('16') }], ['zero', { date: 0 }], ['negative', { date: -0.5 }]]);
+      await seed(teamId + '-foreign', [['foreign', {}]]);
+      const resume = (kind, id) => ({ cursor: legacyCursor(teamId, kind, id) });
+      assert.deepEqual(ids(await mixed(resume('text', 'anchor'))), ['b', 'c']);
+      await sessions(teamId).doc('anchor').set({ date: at(0) });
+      assert.deepEqual(ids(await mixed(resume('text', 'anchor'))), ['b', 'c']);
+      for (const [kind, id] of [['text', 'foreign'], ['millis', 'anchor']]) {
+        await assert.rejects(mixed(resume(kind, id)), { code: 'invalid-argument' });
+      }
+      assert.deepEqual(ids(await mixed(resume('millis', 'zero'))), ['negative']);
+      const firestore = {
+        collection: path => db.collection(path),
+        runTransaction: (read, options) => db.runTransaction(tx => read({
+          get: query => tx.get(query),
+          async getAll(...refs) {
+            const batch = db.batch();
+            batch.update(sessions(teamId).doc('b'), { title: 'new b' });
+            batch.delete(sessions(teamId).doc('c'));
+            await batch.commit();
+            return tx.getAll(...refs);
+          }
+        }), options)
+      };
+      const request = { cursor: legacyCursor(teamId, 'text') };
+      assert.deepEqual((await mixed(request, firestore)).docs.map(doc => doc.get('title')), ['old b', 'old c']);
+      assert.deepEqual((await mixed(request)).docs.map(doc => doc.get('title')), ['new b']);
+      await assert.rejects(mixed(resume('text', 'c')), { code: 'invalid-argument' });
+    });
+    await assert.rejects(withPracticeFixture(async ({ db, teamId, sessions, seed, mixed }) => {
+      failedTeam = teamId;
+      assert((await sessions(successfulTeam).get()).empty);
+      assert.deepEqual((await db.doc(control).get()).data(), { sentinel: true });
+      await seed(teamId, [['row', { date: textAt('17') }]]);
+      assert.deepEqual(ids(await mixed({ cursor: legacyCursor(teamId, 'text') })), ['row']);
+      throw stop;
+    }), error => error === stop);
+    await withPracticeFixture(async ({ db, sessions }) => {
+      assert((await sessions(failedTeam).get()).empty);
+      assert.deepEqual((await db.doc(control).get()).data(), { sentinel: true });
+    });
+  } finally {
+    await withPracticeFixture(({ db }) => db.doc(control).delete());
+  }
+});
+
+test('T1a/T1b: replay installed timeline create, linked update and event upsert without converting stored dates', () =>
+  withPracticeFixture(async ({ db, teamId, sessions, seed, mixed }) => {
+    const { readFileSync } = require('node:fs');
+    const { stripTypeScriptTypes } = require('node:module');
+    const body = (source, name) => source.match(new RegExp('export async function ' + name + '\\([^]*?^}', 'm'))[0];
+    const js = readFileSync(new URL('../../js/db.js', 'file://' + __filename), 'utf8');
+    const ts = readFileSync(new URL('../../apps/app/src/lib/practiceTimelineService.ts', 'file://' + __filename), 'utf8');
+    const bindings = {
+      db, auth: { currentUser: { uid: 'fixture' } }, Timestamp,
+      collection: (db, path) => db.collection(path), doc: (db, path, id) => db.collection(path).doc(id),
+      addDoc: async (_collection, data) => { await seed(teamId, [[data.eventId, data]]); return { id: data.eventId }; },
+      updateDoc: (ref, data) => ref.update(data),
+      getPracticeSessionByEvent: async (_team, event) => {
+        const [doc] = (await sessions(teamId).where('eventId', '==', event).limit(1).get()).docs;
+        return doc ? { id: doc.id, ...doc.data() } : null;
+      },
+      assertPracticeTimelineAccess: async () => ({}), normalizeString: value => value?.trim() || '',
+      getPracticeTimelineTotalMinutes: () => 0
+    };
+    const source = ['createPracticeSession', 'updatePracticeSession', 'upsertPracticeSessionForEvent']
+      .map(name => body(js, name)).concat(stripTypeScriptTypes(body(ts, 'savePracticeTimelineForApp'))).join('\n');
+    const save = new Function(...Object.keys(bindings), source.replaceAll('export async function', 'async function') +
+      '\nreturn savePracticeTimelineForApp;')(...Object.values(bindings));
+    await seed(teamId, [['b', { date: 1, title: 'Fixture' }], ['c', { title: 'Fixture' }]]);
+    const leap = '2024-02-29T23:30:00.000Z', ms = Date.parse(leap);
+    let saved = false;
+    for (const [date, stored, decoded] of [[new Date(ms), Timestamp.fromMillis(ms), leap], [textAt('17'), textAt('17'), leap],
+      [ms, ms, leap], [undefined, null, null], [null, null, null], ['', null, null], [0, null, null], ['invalid', 'invalid', null]]) {
+      assert.equal(await save({ teamId, eventId: 'a', title: 'Fixture', date, sessionId: saved ? 'a' : undefined }), 'a');
+      const ref = sessions(teamId).doc('a'), snap = await ref.get();
+      assert.deepEqual(snap.get('date'), stored);
+      assert.equal(snap.get('eventId'), 'a');
+      const path = ref.path;
+      const numeric = sessions(teamId).doc('b').path;
+      const expected = decoded ? [path, numeric] : [numeric];
+      for (let i = 0; i < 2; i++) await drainMixed(async input => {
+        const page = await mixed(input);
+        for (const doc of page.docs) if (doc.ref.path === path) assert.equal(project(doc).date, decoded);
+        return page;
+      }, { limit: 1 }, expected);
+      assert.equal(project(snap).date, decoded);
+      assert.deepEqual((await ref.get()).data(), snap.data());
+      if (!saved) await ref.update({ unrelated: 'unchanged' });
+      else assert.equal(snap.get('unrelated'), 'unchanged');
+      saved = true;
+    }
+    assert.equal(await save({ teamId, eventId: 'd', title: 'Fixture', date: textAt('17') }), 'd');
+    assert.equal(await save({ teamId, eventId: 'd', title: 'Fixture', date: textAt('16') }), 'd');
+    assert.equal(await save({ teamId, eventId: 'a', title: 'Fixture', date: textAt('17'), sessionId: 'a' }), 'a');
+    const refs = ['a', 'd', 'b'].map(key => sessions(teamId).doc(key));
+    const before = await db.getAll(...refs);
+    assert.deepEqual(before.slice(0, 2).map(doc => doc.get('date')), [textAt('17'), textAt('16')]);
+    assert.deepEqual(before.slice(0, 2).map(doc => doc.get('eventId')), ['a', 'd']);
+    assert.deepEqual(before.slice(0, 2).map(doc => project(doc).date), [leap, '2024-02-29T22:30:00.000Z']);
+    for (let i = 0; i < 2; i++) await drainMixed(mixed, { limit: 1 }, refs.map(ref => ref.path));
+    assert.deepEqual((await db.getAll(...refs)).map(doc => doc.data()), before.map(doc => doc.data()));
+  }));

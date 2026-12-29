@@ -48,7 +48,8 @@ export const initializePrimaryAppCheck = async () => null;
 // These browser fixtures never issue native App Check tokens.
 export const normalizeNativeAppCheckToken = () => { throw new Error('Unexpected native App Check token in browser fixture'); };
 `);
-  writeFileSync(join(dir, 'app-check.ts'), `export const initializePrimaryAppCheck = async () => null; export const getPrimaryAppCheckToken = async () => null; export const getPrimaryAppCheckHeaders = async (headers = {}) => headers;`);
+  // Only emulator endpoints are in scope; none are primary Firebase REST requests.
+  writeFileSync(join(dir, 'app-check.ts'), `export const isPrimaryFirebaseRestRequest = () => false; export const initializePrimaryAppCheck = async () => null; export const getPrimaryAppCheckToken = async () => null; export const getPrimaryAppCheckHeaders = async (headers = {}) => headers;`);
   writeFileSync(join(dir, 'images.ts'), `import { storage } from './firebase'; export const imageStorage = storage; export const ensureImageAuth = async () => null; export const requireImageAuth = async () => null;`);
   writeFileSync(join(dir, 'index.html'), '<html><head><title>Isolated invitation QA</title></head><body><div id="root"></div><script type="module" src="/entry.tsx"></script></body></html>');
   writeFileSync(join(dir, 'entry.tsx'), "import '../src/main';");
