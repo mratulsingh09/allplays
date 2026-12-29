@@ -1287,7 +1287,11 @@ export function filterParentScheduleEvents(
   }
 
   if (filter === 'past-all') {
-    visible = applyRange(visible.filter((event) => event.date < cutoff), 'past');
+    visible = applyRange(visible.filter((event) => event.date < cutoff || (
+      event.isDbGame && event.type === 'game' && !event.isCancelled
+      && ![event.status, event.liveStatus].some((value) => /^cancell?ed$/i.test(String(value || '').trim()))
+      && isCompletedScheduleEvent(event)
+    )), 'past');
     return visible.sort((a, b) => b.date.getTime() - a.date.getTime());
   }
 

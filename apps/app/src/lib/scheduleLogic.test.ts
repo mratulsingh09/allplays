@@ -4,6 +4,7 @@ import {
   buildScheduleIcs,
   canSubmitScheduleEventRsvp,
   countOpenScheduleAssignments,
+  filterParentScheduleEvents,
   getCalendarScheduleEntries,
   getManageableScheduleTeamOptions,
   getPracticeTitleFallback,
@@ -380,4 +381,21 @@ describe('staff-team-scope events (#5322)', () => {
     expect(buildScheduleIcs([event])).toContain('For Pat');
     expect(buildScheduleAgendaText([event])).toContain('For Pat');
   });
+});
+
+it('keeps early finals in each linked player history without changing practice or import membership', () => {
+  const now = new Date('2100-06-01T16:00:00Z');
+  const early = buildParentScheduleEvent({ status: 'scheduled', liveStatus: 'final' });
+  const rows: ParentScheduleEvent[] = [
+    early,
+    { ...early, eventKey: 'sibling', childId: 'player-2' },
+    { ...early, eventKey: 'calendar', isDbGame: false },
+    { ...early, eventKey: 'practice', type: 'practice' },
+    { ...early, eventKey: 'cancelled', isCancelled: true },
+    { ...early, eventKey: 'older-than-range', date: new Date('2100-05-01T18:00:00Z') }
+  ];
+  const select = (playerId: string) => filterParentScheduleEvents(rows, { filter: 'past-all', now, timeRange: 'week', playerId });
+  expect(select('player-1')).toEqual([early]);
+  expect(select('player-2').map((row) => row.eventKey)).toEqual(['sibling']);
+  expect(select('unrelated')).toEqual([]);
 });
