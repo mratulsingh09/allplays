@@ -292,8 +292,8 @@ async function installModuleMocks(page) {
             return null;
         }
 
-        export async function getTeamStatsForGame() {
-            return {};
+        export async function getTeamStatsForGameSnapshot() {
+            return { exists: () => false };
         }
 
         export async function setCompletedGamePlayerStats() {
