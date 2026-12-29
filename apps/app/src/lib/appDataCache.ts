@@ -2,13 +2,16 @@ import { createLogger } from './logger';
 
 type CacheEntry<T> = {
   value?: T;
-  promise?: Promise<T>;
   expiresAt: number;
   hydratedFromStorage?: boolean;
 };
 
 const defaultTtlMs = 60 * 1000;
 const defaultMaxStaleMs = 24 * 60 * 60 * 1000;
+const teamCreateRevisionPrefix = 'allplays:team-create-revision:';
+const creatorCachePrefixes = ['parent-schedule-scope:', 'teams-summary-bootstrap:', 'app-schedule-summary:', 'home-secondary:'];
+const creatorRevisions = new Map<string, string | null>();
+const inFlight = new Map<string, Map<string, Promise<unknown>>>();
 const storagePrefix = 'allplays:appDataCache:';
 const cache = new Map<string, CacheEntry<unknown>>();
 let cacheInvalidationVersion = 0;
@@ -45,13 +48,16 @@ type LoadCachedAppDataOptions<T> = {
 
 type StoredCacheEntry = {
   version: 2;
+  teamCreateRevision?: string;
   value: unknown;
   expiresAt: number;
 };
 
 /** Opaque snapshot of the same invalidation boundary used by cache-owned requests. */
 export function getAppDataCacheInvalidationToken(key: string): string {
-  return `${cacheInvalidationVersion}:${getCacheKeyInvalidationVersion(key)}`;
+  const uid = getCreatorCacheUid(key);
+  const revision = uid ? getTeamCreateRevision(uid) : null;
+  return `${cacheInvalidationVersion}:${getCacheKeyInvalidationVersion(key)}${revision === null ? '' : ':' + revision}`;
 }
 
 export function getParentScheduleSummaryCacheKey(userId: string) {
@@ -70,7 +76,49 @@ export function getParentScheduleScopeCacheKey(userId: string) {
   return `parent-schedule-scope:${userId}`;
 }
 
+function getCreatorCacheUid(key: string) {
+  const prefix = creatorCachePrefixes.find((candidate) => key.startsWith(candidate));
+  return prefix ? key.slice(prefix.length) : '';
+}
+
+function teamCreateRevisionKey(uid: string) {
+  return teamCreateRevisionPrefix + encodeURIComponent(uid);
+}
+
+// undefined means storage could not be checked, not that the revision was removed.
+function syncTeamCreateRevision(uid: string): string | null | undefined {
+  let revision;
+  try {
+    revision = getCacheStorage()?.getItem(teamCreateRevisionKey(uid));
+  } catch {
+    return undefined;
+  }
+  if (revision !== undefined && revision !== (creatorRevisions.get(uid) ?? null)) {
+    creatorRevisions.set(uid, revision);
+    for (const prefix of creatorCachePrefixes) retireMemoryEntry(prefix + uid);
+  }
+  return revision;
+}
+
+export function getTeamCreateRevision(uid: string): string | null {
+  return syncTeamCreateRevision(uid) ?? creatorRevisions.get(uid) ?? null;
+}
+
+export function subscribeTeamCreateRevision(uid: string, onStorage: (revision: string | null) => void): () => void {
+  const key = teamCreateRevisionKey(uid);
+  const listener = (event: StorageEvent) => {
+    if ((event.key !== key && event.key !== null)
+      || (event.storageArea && event.storageArea !== getCacheStorage())) return;
+    const revision = syncTeamCreateRevision(uid);
+    if (revision !== undefined) onStorage(revision);
+  };
+  window.addEventListener('storage', listener);
+  return () => window.removeEventListener('storage', listener);
+}
+
 export function getCachedAppData<T>(key: string, { maxStaleMs = defaultMaxStaleMs }: { maxStaleMs?: number } = {}): T | null {
+  const uid = getCreatorCacheUid(key);
+  const revision = uid ? syncTeamCreateRevision(uid) : null;
   const now = Date.now();
   const entry = cache.get(key) as CacheEntry<T> | undefined;
   if (entry && hasCachedValue(entry)) {
@@ -80,7 +128,7 @@ export function getCachedAppData<T>(key: string, { maxStaleMs = defaultMaxStaleM
     return null;
   }
 
-  const stored = readStoredCacheEntry<T>(key, now, maxStaleMs);
+  const stored = readStoredCacheEntry<T>(key, now, maxStaleMs, revision);
   if (!stored) return null;
   cache.set(key, stored);
   return stored.value as T;
@@ -103,17 +151,19 @@ export function loadCachedAppData<T>(
     shouldCache
   }: LoadCachedAppDataOptions<T> = {}
 ): Promise<T> {
+  const uid = getCreatorCacheUid(key);
+  const revision = uid ? syncTeamCreateRevision(uid) : null;
   const now = Date.now();
-  const existing = hydrateMemoryCache<T>(key, now, maxStaleMs);
+  const existing = hydrateMemoryCache<T>(key, now, maxStaleMs, revision);
   // Keep request ownership separate from the shared value so one scope cannot
   // replace another scope's in-flight marker when it commits to the base key.
-  const inFlightKey = `${key}:in-flight:${inFlightScope || 'default'}`;
-  const inFlightEntry = cache.get(inFlightKey) as CacheEntry<T> | undefined;
+  const scope = inFlightScope || 'default';
+  const pending = inFlight.get(key)?.get(scope) as Promise<T> | undefined;
   if (!force && existing && hasCachedValue(existing) && existing.expiresAt > now) {
     return Promise.resolve(existing.value);
   }
-  if (!force && inFlightEntry?.promise) {
-    return inFlightEntry.promise;
+  if (!force && pending) {
+    return pending;
   }
   if (
     !force
@@ -122,10 +172,10 @@ export function loadCachedAppData<T>(
     && hasCachedValue(existing)
     && existing.expiresAt + maxStaleMs > now
   ) {
-    const refreshPromise = loadAndStoreCachedAppData(key, loader, existing, {
+    const refreshPromise = loadAndStoreCachedAppData(key, loader, uid, revision, {
       ttlMs,
       persist,
-      inFlightKey,
+      scope,
       onRefresh: onRefresh || onBackgroundRefresh
         ? (value) => {
           onRefresh?.(value);
@@ -142,16 +192,14 @@ export function loadCachedAppData<T>(
     return Promise.resolve(existing.value as T);
   }
 
-  return loadAndStoreCachedAppData(key, loader, existing, { ttlMs, persist, inFlightKey, onRefresh, shouldCache });
+  return loadAndStoreCachedAppData(key, loader, uid, revision, { ttlMs, persist, scope, onRefresh, shouldCache });
 }
 
 export function clearAppDataCache(prefix = '') {
   cacheInvalidationVersion += 1;
-  [...cache.keys()].forEach((key) => {
-    if (!prefix || key.startsWith(prefix)) {
-      cache.delete(key);
-    }
-  });
+  for (const key of new Set([...cache.keys(), ...inFlight.keys()])) {
+    if (!prefix || key.startsWith(prefix)) retireMemoryEntry(key);
+  }
 
   removeStoredCacheEntries(prefix);
   cacheClearListeners.forEach((listener) => {
@@ -165,28 +213,30 @@ export function clearAppDataCache(prefix = '') {
 
 export function invalidateCachedAppData(key: string) {
   cacheKeyInvalidationVersions.set(key, getCacheKeyInvalidationVersion(key) + 1);
-  [...cache.keys()].forEach((cacheKey) => {
-    if (cacheKey === key || cacheKey.startsWith(`${key}:in-flight:`)) {
-      cache.delete(cacheKey);
-    }
-  });
+  retireMemoryEntry(key);
   removeStoredCacheEntry(key);
+}
+
+function retireMemoryEntry(key: string) {
+  cache.delete(key);
+  inFlight.delete(key);
 }
 
 function loadAndStoreCachedAppData<T>(
   key: string,
   loader: () => Promise<T>,
-  existing: CacheEntry<T> | undefined,
+  uid: string,
+  revision: string | null | undefined,
   {
     ttlMs,
     persist,
-    inFlightKey,
+    scope,
     onRefresh,
     shouldCache
   }: {
     ttlMs: number;
     persist: boolean;
-    inFlightKey: string;
+    scope: string;
     onRefresh?: (value: T) => void;
     shouldCache?: (value: T) => boolean;
   }
@@ -194,24 +244,23 @@ function loadAndStoreCachedAppData<T>(
   const loadInvalidationVersion = cacheInvalidationVersion;
   const loadKeyInvalidationVersion = getCacheKeyInvalidationVersion(key);
   const loadGeneration = getNextCacheKeyLoadGeneration(key);
+  const lastSeenRevision = creatorRevisions.get(uid);
+  const requests = inFlight.get(key) ?? new Map<string, Promise<unknown>>();
+  inFlight.set(key, requests);
+  const finish = () => {
+    if (requests.get(scope) === promise) requests.delete(scope);
+    if (!requests.size && inFlight.get(key) === requests) inFlight.delete(key);
+  };
   const promise = loader().then((value) => {
+    const currentRevision = uid ? syncTeamCreateRevision(uid) : null;
+    finish();
     if (
       loadInvalidationVersion !== cacheInvalidationVersion
       || loadKeyInvalidationVersion !== getCacheKeyInvalidationVersion(key)
+      || currentRevision !== revision
+      || (revision === undefined && creatorRevisions.get(uid) !== lastSeenRevision)
+      || (shouldCache && !shouldCache(value))
     ) {
-      const current = cache.get(inFlightKey);
-      if (current?.promise === promise) {
-        cache.delete(inFlightKey);
-      }
-      onRefresh?.(value);
-      return value;
-    }
-
-    if (shouldCache && !shouldCache(value)) {
-      const current = cache.get(inFlightKey);
-      if (current?.promise === promise) {
-        cache.delete(inFlightKey);
-      }
       onRefresh?.(value);
       return value;
     }
@@ -221,10 +270,6 @@ function loadAndStoreCachedAppData<T>(
       expiresAt: Date.now() + ttlMs,
       hydratedFromStorage: false
     };
-    const current = cache.get(inFlightKey);
-    if (current?.promise === promise) {
-      cache.delete(inFlightKey);
-    }
     // A successful newer request wins regardless of completion order. Partial
     // and failed requests never advance the committed generation, so an older successful
     // request may still supply the best available cached value.
@@ -234,22 +279,15 @@ function loadAndStoreCachedAppData<T>(
     }
     cache.set(key, entry);
     cacheKeyCommittedGenerations.set(key, loadGeneration);
-    if (persist) writeStoredCacheEntry(key, entry);
+    if (persist && revision !== undefined) writeStoredCacheEntry(key, entry, revision);
     onRefresh?.(value);
     return value;
   }).catch((error) => {
-    const current = cache.get(inFlightKey);
-    if (current?.promise === promise) {
-      cache.delete(inFlightKey);
-    }
+    finish();
     throw error;
   });
 
-  cache.set(inFlightKey, {
-    promise,
-    expiresAt: existing?.expiresAt ?? Date.now() + ttlMs,
-    hydratedFromStorage: existing?.hydratedFromStorage
-  });
+  if (inFlight.get(key) === requests) requests.set(scope, promise);
   return promise;
 }
 
@@ -267,18 +305,18 @@ function getCacheKeyInvalidationVersion(key: string) {
   return cacheKeyInvalidationVersions.get(key) ?? 0;
 }
 
-function hydrateMemoryCache<T>(key: string, now: number, maxStaleMs: number) {
+function hydrateMemoryCache<T>(key: string, now: number, maxStaleMs: number, revision: string | null | undefined) {
   const existing = cache.get(key) as CacheEntry<T> | undefined;
   if (existing) return existing;
 
-  const stored = readStoredCacheEntry<T>(key, now, maxStaleMs);
+  const stored = readStoredCacheEntry<T>(key, now, maxStaleMs, revision);
   if (!stored) return undefined;
   cache.set(key, stored);
   return stored;
 }
 
-function readStoredCacheEntry<T>(key: string, now: number, maxStaleMs: number): CacheEntry<T> | null {
-  if (getCacheKeyInvalidationVersion(key) > 0) return null;
+function readStoredCacheEntry<T>(key: string, now: number, maxStaleMs: number, revision: string | null | undefined): CacheEntry<T> | null {
+  if (revision === undefined || getCacheKeyInvalidationVersion(key) > 0) return null;
 
   const storage = getCacheStorage();
   if (!storage) return null;
@@ -290,17 +328,19 @@ function readStoredCacheEntry<T>(key: string, now: number, maxStaleMs: number): 
     parsed = raw ? JSON.parse(raw, reviveCacheValue) : null;
   } catch (error) {
     logger.warn('Unable to read cached data.', { error });
-    storage.removeItem(storageKey);
+    removeStoredCacheEntry(key);
     return null;
   }
 
   if (!parsed || parsed.version !== 2 || !Number.isFinite(parsed.expiresAt)) {
-    storage.removeItem(storageKey);
+    removeStoredCacheEntry(key);
     return null;
   }
 
+  if ((parsed.teamCreateRevision ?? null) !== revision) return null;
+
   if (parsed.expiresAt + maxStaleMs <= now) {
-    storage.removeItem(storageKey);
+    removeStoredCacheEntry(key);
     return null;
   }
 
@@ -311,7 +351,7 @@ function readStoredCacheEntry<T>(key: string, now: number, maxStaleMs: number): 
   };
 }
 
-function writeStoredCacheEntry<T>(key: string, entry: CacheEntry<T>) {
+function writeStoredCacheEntry<T>(key: string, entry: CacheEntry<T>, revision: string | null) {
   if (!hasCachedValue(entry)) return;
 
   const storage = getCacheStorage();
@@ -321,7 +361,8 @@ function writeStoredCacheEntry<T>(key: string, entry: CacheEntry<T>) {
     const stored: StoredCacheEntry = {
       version: 2,
       value: entry.value,
-      expiresAt: entry.expiresAt
+      expiresAt: entry.expiresAt,
+      ...(revision === null ? {} : { teamCreateRevision: revision })
     };
     storage.setItem(toStorageKey(key), JSON.stringify(stored, replaceCacheValue));
   } catch (error) {

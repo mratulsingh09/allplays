@@ -1,4 +1,4 @@
-import { auth, db, doc } from './firebase.js?v=4433197';
+import { auth, db, doc } from './firebase.js?v=4433199';
 import { getDocFromServer } from './vendor/firebase-firestore.js';
 
 export function validPacketId(id) {

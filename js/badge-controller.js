@@ -1,6 +1,6 @@
-import { checkAuth } from './auth.js?v=4433230';
-import { getUserTeamsWithAccess, getGames } from './db.js?v=4433225';
-import { functions, httpsCallable } from './firebase.js?v=4433197';
+import { checkAuth } from './auth.js?v=4433236';
+import { getUserTeamsWithAccess, getGames } from './db.js?v=4433232';
+import { functions, httpsCallable } from './firebase.js?v=4433199';
 const $ = id => document.getElementById(id);
 const configure = httpsCallable(functions, 'configureBadgeScoreController');
 let activeUser = null;

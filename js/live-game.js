@@ -20,12 +20,12 @@ import {
   updateGame,
   uploadGameClip,
   deleteUploadedMediaObjects
-} from './db.js?v=4433225';
-import { getUrlParams, escapeHtml, renderHeader, renderFooter, formatShortDate, formatTime, shareOrCopy } from './utils.js?v=443401';
+} from './db.js?v=4433232';
+import { getUrlParams, escapeHtml, renderHeader, renderFooter, formatShortDate, formatTime, shareOrCopy } from './utils.js?v=443407';
 import { hasFullTeamAccess } from './team-access.js?v=44339';
 import { buildScoreLinkedClipRecord, isScoredPlayEvent, validateGameClipFile } from './game-clips.js?v=1';
 import { computePanelVisibility } from './live-stream-utils.js?v=2';
-import { checkAuth } from './auth.js?v=4433230';
+import { checkAuth } from './auth.js?v=4433236';
 import { isViewerChatEnabled } from './live-game-chat.js?v=4';
 import { createPlayAnnouncer } from './live-game-announcer.js?v=2';
 import {
@@ -40,10 +40,10 @@ import {
 import { BROADCAST_SETUP_STATUSES, BROADCAST_STREAM_STATUSES, MAX_HIGHLIGHT_CLIP_MS, buildBroadcastSetupSession, buildHighlightReelPlaylist, buildHighlightShareUrl, buildStreamScoreContext, canAccessNativeCameraCapture, canSaveBroadcastSetupSession, createHighlightClipDraft, hasActiveLiveLifecycle, hasCompletedReplayLifecycle, resolveBroadcastProviderMetadata, resolveBroadcastStreamControlState, resolveReplayVideoOptions, shouldReloadVideoPlayback } from './live-game-video.js?v=443322';
 import { resolvePublicProjectionVideoOptions, getOverlayLiveClockMs } from './live-game-overlay-model.js?v=39';
 import { buildGameReportShareUrl, buildGameWatchShareUrl } from './game-share-links.js?v=2';
-import { TEAM_PASS_FEATURES, canAccessPremiumFanFeature, getTeamEntitlementStatus, isRecordedReplayTeamPassGateEnabled, resolveTeamEntitlementSeasonId } from './team-entitlements.js?v=11';
+import { TEAM_PASS_FEATURES, canAccessPremiumFanFeature, getTeamEntitlementStatus, isRecordedReplayTeamPassGateEnabled, resolveTeamEntitlementSeasonId } from './team-entitlements.js?v=13';
 import { getAI, getGenerativeModel, GoogleAIBackend } from './firebase-ai.js?v=1';
 import { getApp } from './vendor/firebase-app.js';
-import { resolveOpponentDisplayName, normalizeLiveStatColumns, resolveLiveStatColumns, renderViewerLineupSections, renderOpponentStatsCards, applyResetEventState, applyViewerEventToState, shouldResetViewerFromGameDoc, collectVisibleLiveEventsSequentially } from './live-game-state.js?v=73';
+import { resolveOpponentDisplayName, normalizeLiveStatColumns, resolveLiveStatColumns, renderViewerLineupSections, renderOpponentStatsCards, applyResetEventState, applyViewerEventToState, shouldResetViewerFromGameDoc, collectVisibleLiveEventsSequentially } from './live-game-state.js?v=79';
 import { getDefaultLivePeriod } from './live-sport-config.js?v=2';
 import { BROADCAST_STREAM_HEARTBEAT_MS, buildBroadcastRuntimeSession } from './game-day-broadcast.js?v=5';
 import { createSafeImageElement, resolveSafeProfilePhotoUrl, resolveSafeProfilePhotoWriteUrl } from './safe-image-url.js?v=1';
@@ -55,7 +55,7 @@ import {
   postDiamondLiveReaction,
   subscribeLiveChat as subscribeDiamondLiveChat,
   subscribeReactions as subscribeDiamondReactions
-} from './diamond-live-engagement-subscriptions.js?v=4';
+} from './diamond-live-engagement-subscriptions.js?v=6';
 import {
   appendExcludePlayingTimeAiInstruction,
   filterPlayingTimeStatColumns,
@@ -151,6 +151,7 @@ const els = {
   awayScore: q('#away-score'),
   period: q('#period'),
   clock: q('#clock'),
+  clockUnavailable: q('#clock-unavailable'),
   liveBadge: q('#live-badge'),
   viewerCount: q('#viewer-count'),
   connectionBanner: q('#connection-banner'),
@@ -876,7 +877,7 @@ async function refreshVideoPanelNow({ force = false } = {}) {
     if (projection !== replayPlaybackProjection) setupVideoPanel(unavailable);
     replayPlaybackProjection = projection;
     try {
-      const { resolveAuthorizedReplayPlayback } = await import('./game-replay-playback.js?v=5');
+      const { resolveAuthorizedReplayPlayback } = await import('./game-replay-playback.js?v=7');
       if (requestId !== replayPlaybackRequestId) return false;
       const authorizedPlayback = await resolveAuthorizedReplayPlayback({
         teamId: state.teamId, gameId: state.gameId,
@@ -1915,10 +1916,14 @@ function initRecordedReplayControls() {
   }
 }
 
+function isManagedTeamInAwaySlot(game) {
+  return getTeamScorePair({ ...game, homeScore: 0, awayScore: 1 }).teamScore === 1;
+}
+
 function renderGameInfo() {
   const managedTeam = { name: state.team?.name || 'Home Team', photo: state.team?.photoUrl };
   const opponent = { name: resolveOpponentDisplayName(state.game), photo: state.game?.opponentTeamPhoto };
-  const venueAway = getTeamScorePair({ ...state.game, homeScore: 0, awayScore: 1 }).teamScore === 1;
+  const venueAway = isManagedTeamInAwaySlot(state.game);
   const [home, away] = venueAway ? [opponent, managedTeam] : [managedTeam, opponent];
   els.homeTeamName.textContent = home.name;
   els.awayTeamName.textContent = away.name;
@@ -1955,13 +1960,22 @@ function syncViewerClock(snapshot = {}, receivedAt = Date.now()) {
 }
 
 function renderViewerClock() {
+  const isActiveLive = !state.isReplay && hasActiveLiveLifecycle(state.game);
   if (!state.isReplay && state.liveClockSnapshot) {
     state.gameClockMs = getOverlayLiveClockMs({
       ...state.liveClockSnapshot,
-      isCompleted: !hasActiveLiveLifecycle(state.game)
+      isCompleted: !isActiveLive
     });
   }
-  if (els.clock) els.clock.textContent = formatClock(state.gameClockMs);
+
+  // Match the overlay's display ceiling without changing the underlying clock.
+  const clockUnavailable = isActiveLive && state.gameClockMs >= 6 * 60 * 60 * 1000;
+  if (els.clockUnavailable) els.clockUnavailable.hidden = !clockUnavailable;
+  if (els.clock) {
+    els.clock.textContent = clockUnavailable ? '--:--' : formatClock(state.gameClockMs);
+    if (clockUnavailable) els.clock.setAttribute('aria-hidden', 'true');
+    else els.clock.removeAttribute('aria-hidden');
+  }
 }
 
 function renderScoreboard(animate = false) {
@@ -3140,18 +3154,25 @@ function handleGameUpdate(gameDoc) {
   syncViewerClock(gameDoc);
   const gameStatus = String(gameDoc.status || '').trim().toLowerCase();
   const isCancelled = gameStatus === 'cancelled' || gameStatus === 'canceled';
+  const hasActiveLifecycle = hasActiveLiveLifecycle(gameDoc) && !isCancelled;
+  const placementChanged = hasActiveLifecycle
+    && !state.isReplay
+    && state.game?.trackingEngine !== DIAMOND_ENGINE
+    && gameDoc.trackingEngine !== DIAMOND_ENGINE
+    && isManagedTeamInAwaySlot(state.game) !== isManagedTeamInAwaySlot(gameDoc);
   state.game = isCancelled && gameDoc.liveStatus === 'live'
     ? { ...gameDoc, liveStatus: 'cancelled' }
     : gameDoc;
   refreshVideoPanel();
   renderGameInfo();
   const resetAt = getTimestampMs(gameDoc.liveResetAt) || 0;
-  if (resetAt > state.lastResetAt) {
-    state.lastResetAt = resetAt;
+  const hasNewReset = resetAt > state.lastResetAt;
+  if (hasNewReset || shouldResetViewerFromGameDoc(gameDoc, state)) {
+    if (hasNewReset) state.lastResetAt = resetAt;
     resetViewerStateFromGameDoc(gameDoc, 'Game reset. Waiting for plays...');
-  }
-  if (shouldResetViewerFromGameDoc(gameDoc, state)) {
-    resetViewerStateFromGameDoc(gameDoc, 'Game reset. Waiting for plays...');
+  } else if (placementChanged) {
+    // The retained scores belong to the teams, not the previous DOM slots.
+    [state.homeScore, state.awayScore] = [state.awayScore, state.homeScore];
   }
   if (gameDoc.liveLineup) {
     state.onCourt = Array.isArray(gameDoc.liveLineup.onCourt) ? gameDoc.liveLineup.onCourt : state.onCourt;
@@ -3159,8 +3180,8 @@ function handleGameUpdate(gameDoc) {
     renderLineup();
   }
   if (!state.events.length) {
-    state.homeScore = gameDoc.homeScore || state.homeScore;
-    state.awayScore = gameDoc.awayScore || state.awayScore;
+    state.homeScore = gameDoc.homeScore ?? state.homeScore;
+    state.awayScore = gameDoc.awayScore ?? state.awayScore;
     state.period = gameDoc.period || state.period;
     if (Number.isFinite(gameDoc.liveClockMs)) {
       state.gameClockMs = gameDoc.liveClockMs;
@@ -3168,9 +3189,10 @@ function handleGameUpdate(gameDoc) {
       state.gameClockMs = gameDoc.gameClockMs;
     }
     renderScoreboard();
+  } else if (placementChanged) {
+    renderScoreboard();
   }
 
-  const hasActiveLifecycle = hasActiveLiveLifecycle(gameDoc) && !isCancelled;
   const canUseEngagements = !state.isReplay
     && !isCancelled
     && isViewerChatEnabled(gameDoc, { isReplay: false });
@@ -3319,8 +3341,8 @@ async function init() {
   state.lastResetAt = getTimestampMs(game.liveResetAt) || 0;
   syncViewerClock(game);
 
-  const seasonId = resolveTeamEntitlementSeasonId({ game, team });
-  if (isRecordedReplayTeamPassGateEnabled({ game, team })) {
+  const seasonId = resolveTeamEntitlementSeasonId({ game, team: state.team });
+  if (isRecordedReplayTeamPassGateEnabled({ game, team: state.team })) {
     try {
       state.teamEntitlement = await getTeamEntitlementStatus({ teamId: state.teamId, seasonId });
     } catch (error) {
@@ -3332,7 +3354,7 @@ async function init() {
   }
 
   if (game.isPublicProjection === true) {
-    const { observeReplayPlaybackAuth, unavailableReplayPlayback, createReplayPlaybackRevalidator } = await import('./game-replay-playback.js?v=5');
+    const { observeReplayPlaybackAuth, unavailableReplayPlayback, createReplayPlaybackRevalidator } = await import('./game-replay-playback.js?v=7');
     if (state.isReplay && game.hasRecordedReplay !== false && hasCompletedReplayLifecycle(game)) {
       replayPlaybackRevalidator = createReplayPlaybackRevalidator({
         refresh: () => refreshVideoPanelNow(),

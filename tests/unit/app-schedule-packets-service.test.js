@@ -419,3 +419,30 @@ describe('React app practice packet service', () => {
         expect(practice.practiceHomePacket.blocks).toHaveLength(2);
     });
 });
+
+it.each(['sdk', 'rest'])('preserves dual-role staff packet lists and saves via %s', async route => {
+    const event = practiceEvent({ isTeamAdmin: true });
+    const actor = user({ roles: ['parent', 'coach'] });
+    const rows = ['a', 'b'].map(childId => ({ childId, parentUserId: 'u', status: 'completed' }));
+    const request = vi.fn(async url => ({
+        ok: true, json: async () => url.includes('packetCompletions') ? {
+            documents: rows.map(row => ({
+                name: 'packetCompletions/u__' + row.childId,
+                fields: Object.fromEntries(Object.entries(row).map(([k, stringValue]) => [k, { stringValue }]))
+            }))
+        } : {}
+    }));
+    if (route === 'rest') {
+        installWindow('capacitor:');
+        authMocks.getNativeAuthIdToken.mockResolvedValue('test');
+        vi.stubGlobal('fetch', request);
+        dbMocks.getPracticePacketCompletions.mockRejectedValue(Error('offline'));
+        dbMocks.updatePracticeSession.mockRejectedValue(Error('offline'));
+    } else dbMocks.getPracticePacketCompletions.mockResolvedValue(rows);
+    expect((await loadStaffPracticePacket(event, [event], actor)).completions).toMatchObject(rows);
+    const saved = await saveStaffPracticePacket(event, actor, { blocks: [{ drillTitle: 'Drill', duration: 2 }] });
+    expect(saved.completions).toMatchObject(rows);
+    expect(dbMocks.updatePracticeSession).toHaveBeenCalledWith('team-1', 'session-1', expect.objectContaining({ homePacketGenerated: true }));
+    if (route === 'rest') expect(request.mock.calls.some(([url, options]) =>
+        url.includes('/practiceSessions/session-1?') && options.method === 'PATCH')).toBe(true);
+});

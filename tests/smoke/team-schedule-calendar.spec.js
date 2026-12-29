@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { serializePublicGame } from '../../functions/public-team-api-core.cjs';
 import { test, expect } from '@playwright/test';
 
 function buildUrl(baseURL, path) {
@@ -43,6 +45,7 @@ function buildDbStub({
     games,
     trackedUids,
     publicCalendarEvents = [],
+    players = [],
     configs = [],
     configReadMode = 'success',
     privateRsvps = [],
@@ -68,12 +71,16 @@ export async function getTeam(teamId) {
 }
 
 export async function getPlayers() {
-    return [];
+    return ${JSON.stringify(players)};
 }
 
 export async function getLiveEvents() { return []; }
-export async function getGameEvents() { return window.__teamEvents || []; }
-export async function getGames() {
+export async function getGameEvents(teamId, gameId) {
+    if (window.__readEvents) return window.__readEvents(gameId);
+    return window.__teamEvents || [];
+}
+export async function getGames(teamId, options) {
+    window.__preferPublicGames = options?.preferPublicProjection;
     return clone(games);
 }
 
@@ -87,6 +94,7 @@ export async function getPublicTeamCalendarEvents() {
 
 export async function getConfigs() {
     window.__getConfigsCalls = (window.__getConfigsCalls || 0) + 1;
+    if (configReadMode === 'defer') await new Promise(resolve => { window.releaseConfig = resolve; });
     if (configReadMode === 'reject') {
         throw new Error('classic config unavailable');
     }
@@ -180,7 +188,7 @@ export async function getPlayerTrackingStatuses() {
 	`;
 }
 
-function buildUtilsStub({ calendarEvents, teamId = 'team-a', rejectCalendar = false }) {
+function buildUtilsStub({ calendarEvents, teamId = 'team-a', rejectCalendar = false, realSeasons = false }) {
     return `
 const calendarEvents = ${JSON.stringify(calendarEvents)};
 
@@ -253,9 +261,9 @@ export function expandRecurrence(events = []) {
     return Array.isArray(events) ? events : [];
 }
 
-export function escapeHtml(value) {
-    return String(value ?? '');
-}
+${realSeasons
+    ? "export { escapeHtml } from './utils.js';"
+    : "export function escapeHtml(value) { return String(value ?? ''); }"}
 
 export async function shareOrCopy(input) { window.__lastShare = input; return { status: 'copied' }; }
 `;
@@ -386,7 +394,7 @@ export function listSeasonLabels(games) {
 }
 `;
 
-function buildFirebaseStub({ deferPrivateCalendarToken = false } = {}) {
+function buildFirebaseStub({ pointsByGame = {}, deferPrivateCalendarToken = false } = {}) {
     return `
 export const db = {};
 export const functions = {};
@@ -438,6 +446,13 @@ export function orderBy() {
 }
 
 export async function getDocs(ref) {
+    const pointsByGame = ${JSON.stringify(pointsByGame)};
+    const gameId = ref?.path?.endsWith('/aggregatedStats') ? ref.path.split('/').at(-2) : null;
+    if (gameId && pointsByGame[gameId] != null) {
+        if (window.__statsGate) await window.__statsGate;
+        const docs = [{ id: 'p1', data: () => ({ stats: { pts: pointsByGame[gameId] } }) }];
+        return { empty: false, docs, forEach: callback => docs.forEach(callback) };
+    }
     if (String(ref?.path || '').endsWith('/statTrackerConfigs')) {
         window.__getConfigsCalls = (window.__getConfigsCalls || 0) + 1;
     }
@@ -568,16 +583,18 @@ document.head.appendChild(smokeStyles);
         contentType: 'application/javascript',
         body: NATIVE_STUB
     }));
-    await page.route(/\/js\/stat-leaderboards\.js(?:\?v=\d+)?$/, (route) => route.fulfill({
-        status: 200,
-        contentType: 'application/javascript',
-        body: scenario.enableAnalyticsLoad ? ANALYTICS_STAT_STUB : STAT_STUB
-    }));
-    await page.route('**/js/season-record.js', (route) => route.fulfill({
-        status: 200,
-        contentType: 'application/javascript',
-        body: SEASON_RECORD_STUB
-    }));
+    if (!scenario.realSeasons) {
+        await page.route(/\/js\/stat-leaderboards\.js(?:\?v=\d+)?$/, (route) => route.fulfill({
+            status: 200,
+            contentType: 'application/javascript',
+            body: scenario.enableAnalyticsLoad ? ANALYTICS_STAT_STUB : STAT_STUB
+        }));
+        await page.route('**/js/season-record.js', (route) => route.fulfill({
+            status: 200,
+            contentType: 'application/javascript',
+            body: SEASON_RECORD_STUB
+        }));
+    }
     await page.route('**/js/auth.js?v=*', (route) => route.fulfill({
         status: 200,
         contentType: 'application/javascript',
@@ -1355,3 +1372,198 @@ test('team skips an early final in Next Game and keeps its calendar details in P
     await expect(page.locator('#schedule-day-modal-content')).toContainText('Next fixture');
     await expect(page.locator('#schedule-day-modal-content')).not.toContainText('Final fixture');
 });
+
+const winter = `Winter 2 < 3 & 4 > 1 "&amp;" 'A'`;
+const seasonGame = { type: 'game', status: 'completed', opponent: 'Rivals', homeScore: 4, awayScore: 1 };
+const seasonGames = [
+    { ...seasonGame, id: 'win', date: '2021-07-01T12:00:00Z', seasonLabel: `  ${winter}  `, hasRecordedReplay: true },
+    { ...seasonGame, id: 'loss', date: '2020-07-01T23:00:00-07:00', homeScore: 0, seasonLabel: '  ' }
+];
+
+async function openSeasonPage(page, baseURL, overrides = {}) {
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('dialog', async dialog => {
+        errors.push(dialog.message());
+        await dialog.dismiss();
+    });
+    await page.route('**/*', route => new URL(route.request().url()).origin === new URL(baseURL).origin
+        ? route.continue() : route.abort());
+    await mockTeamPageModules(page, {
+        team: { name: 'Team A', sport: 'Soccer' }, trackedUids: [], calendarEvents: [],
+        games: seasonGames, realSeasons: true, enableAnalyticsLoad: true,
+        players: [{ id: 'p1', name: 'Player 1' }], pointsByGame: { win: 4, loss: 2 },
+        configs: [{ columns: ['PTS'], statDefinitions: [
+            { id: 'pts', acronym: 'PTS', label: 'PTS', visibility: 'public', scope: 'player', topStat: true }
+        ] }],
+        ...overrides
+    });
+    await page.addInitScript(() => {
+        window.__teamEvents = [{
+            id: 'score-1', type: 'goal', statKey: 'goals', isOpponent: false, value: 1,
+            period: 'H2', gameTime: '41:04', timestamp: 1772400160000
+        }];
+    });
+    await page.goto(buildUrl(baseURL, '/team.html#teamId=team-a'), { waitUntil: 'domcontentloaded' });
+    return errors;
+}
+
+async function expectSeason(page, selected, tally, labels = [winter, '2020']) {
+    const title = page.locator('#season-record-title');
+    const filter = page.locator('#season-record-filter');
+    const heading = `Season Record (${selected})`;
+    await expect(title).toHaveText(heading);
+    expect(await title.textContent()).toBe(heading);
+    await expect(title).toHaveAccessibleName(heading.replace(/\s+/g, ' '));
+    await expect(title.locator('*')).toHaveCount(0);
+    await expect(filter).toHaveValue(selected);
+    expect(await filter.locator('option').evaluateAll(options =>
+        options.map(option => [option.textContent, option.value, option.childElementCount])
+    )).toEqual(labels.map(label => [label, label, 0]));
+    await expect(page.locator('#season-record-value')).toHaveText(tally);
+}
+
+async function expectSeasonPanels(page, win) {
+    const graphs = page.locator('#team-performance-graphs');
+    const gallery = page.locator('#team-videos');
+    const leaders = page.locator('#configured-team-leaderboards-section');
+    const summary = win ? '1 wins, 0 losses, 0 ties' : '0 wins, 1 losses, 0 ties';
+    await expect(graphs.getByRole('img', { name: summary })).toHaveCount(1);
+    await expect(leaders).toContainText('Configured Stat Leaders');
+    await expect(leaders.getByText('PTS', { exact: true })).toBeAttached();
+    await expect(leaders.getByRole('link')).toHaveAccessibleName(win ? /Player 1.* 4$/ : /Player 1.* 2$/);
+    await gallery.scrollIntoViewIfNeeded();
+    await expect(gallery.getByRole('heading')).toHaveText('Videos');
+    if (win) {
+        await expect(gallery.getByRole('link')).toHaveAttribute('href', /action=score-1&actionMode=play/);
+    } else {
+        await expect(gallery).toContainText('No playable scoring highlights this season.');
+        await expect(gallery.getByRole('link')).toHaveCount(0);
+    }
+    for (const panel of [graphs, gallery, leaders]) await expect(panel).not.toContainText('Winter');
+}
+
+for (const width of [390, 1280]) {
+    test(`season text and selected results stay consistent at ${width}px`, async ({ page, baseURL }) => {
+        await page.setViewportSize({ width, height: 844 });
+        const errors = await openSeasonPage(page, baseURL);
+        const filter = page.locator('#season-record-filter');
+        await expectSeason(page, winter, '1-0');
+        await page.locator('#team-videos').scrollIntoViewIfNeeded();
+        await page.waitForFunction(() => !!window.finishTiming);
+        await expect(page.locator('#team-videos')).toContainText('Loading scoring highlights…');
+        await page.evaluate(() => window.finishTiming());
+        await expectSeasonPanels(page, true);
+        if (width === 1280) {
+            await filter.press('ArrowDown');
+            await expect(filter).toBeFocused();
+        } else {
+            await filter.selectOption('2020');
+        }
+        await expectSeason(page, '2020', '0-1');
+        await expectSeasonPanels(page, false);
+        await filter.selectOption(winter);
+        await expectSeason(page, winter, '1-0');
+        await expectSeasonPanels(page, true);
+        expect(errors).toEqual([]);
+    });
+}
+
+for (const projected of [true, false]) {
+    test(`season text matches the ${projected ? 'public' : 'direct'} game key`, async ({ page, baseURL }) => {
+        const label = winter + '   ' + 'B'.repeat(100);
+        const games = [{ ...seasonGames[0], seasonLabel: label }, seasonGames[1]];
+        const db = readFileSync(new URL('../../js/db.js', import.meta.url), 'utf8');
+        const mapper = db.match(/function mapPublicGameProjection\([\s\S]*?\n}/)[0];
+        const map = new Function('mapExactPublicDiamondEnvelope', `${mapper}; return mapPublicGameProjection;`)(() => null);
+        const errors = await openSeasonPage(page, baseURL, {
+            authenticatedManager: !projected,
+            games: projected ? games.map(game => map(serializePublicGame(game), 'team-a')) : games
+        });
+        await expect(page.locator('#season-record-title')).toBeVisible();
+        expect(await page.evaluate(() => window.__preferPublicGames)).toBe(projected);
+        const key = projected ? label.replace(/\s+/g, ' ').slice(0, 100) : label;
+        await expectSeason(page, key, '1-0', [key, '2020']);
+        expect(errors).toEqual([]);
+    });
+}
+
+for (const empty of [true, false]) {
+    test(`season defaults to the current year ${empty ? 'without games' : 'before a named season'}`, async ({ page, baseURL }) => {
+        const year = String(new Date().getUTCFullYear());
+        const games = empty ? [] : [seasonGames[0], { ...seasonGames[1], date: `${year}-07-01T12:00:00Z` }];
+        const errors = await openSeasonPage(page, baseURL, { games });
+        await expectSeason(page, year, empty ? '0-0' : '0-1', empty ? [year] : [winter, year]);
+        if (empty) await expect(page.locator('#season-record-played')).toHaveText('No countable games completed yet');
+        expect(errors).toEqual([]);
+    });
+}
+
+for (const [mode, width] of [['reject', 390], ['reject', 1280], ['defer', 390], ['missing', 1280]]) {
+    test(`season record works independently of stats: ${mode} at ${width}px`, async ({ page, baseURL }) => {
+        await page.setViewportSize({ width, height: 844 });
+        if (mode === 'defer') {
+            await page.addInitScript(() => {
+                window.__statsGate = new Promise(resolve => { window.releaseStats = resolve; });
+            });
+        }
+        const rejected = mode === 'reject' && page.waitForEvent('console', msg => msg.text().includes('classic config unavailable'));
+        const errors = await openSeasonPage(page, baseURL, mode === 'missing' ? { configs: [] } : { configReadMode: mode });
+        await expectSeason(page, winter, '1-0');
+        await page.locator('#season-record-filter').selectOption('2020');
+        await expectSeason(page, '2020', '0-1');
+        if (mode === 'defer') {
+            await page.evaluate(() => window.releaseConfig());
+            await expectSeason(page, '2020', '0-1');
+            await page.evaluate(() => window.releaseStats());
+            await expect(page.locator('#configured-team-leaderboards-section')).toContainText('Configured Stat Leaders');
+        } else {
+            if (rejected) await rejected;
+            await expect(page.locator('#configured-team-leaderboards-section')).toHaveText('');
+        }
+        await expectSeason(page, '2020', '0-1');
+        await page.locator('#season-record-filter').selectOption(winter);
+        await expectSeason(page, winter, '1-0');
+        expect(errors).toEqual([]);
+    });
+}
+
+for (const first of ['previous', 'current']) {
+    test(`season videos ignore retired reads when ${first} finishes first`, async ({ page, baseURL }) => {
+        await page.addInitScript(() => {
+            window.pending = {};
+            window.__readEvents = id => new Promise((resolve, reject) => {
+                window.pending[id] = { resolve, reject };
+            });
+        });
+        const errors = await openSeasonPage(page, baseURL, {
+            games: seasonGames.map(game => ({ ...game, hasRecordedReplay: true }))
+        });
+        const gallery = page.locator('#team-videos');
+        await gallery.scrollIntoViewIfNeeded();
+        await page.waitForFunction(() => !!window.pending.win);
+        await page.locator('#season-record-filter').selectOption('2020');
+        await gallery.scrollIntoViewIfNeeded();
+        await page.waitForFunction(() => !!window.pending.loss);
+        if (first === 'previous') {
+            await page.evaluate(() => window.pending.win.reject(new Error('unavailable')));
+            await expect(gallery).toContainText('Loading scoring highlights…');
+            await page.evaluate(() => window.pending.loss.resolve([]));
+            await expectSeasonPanels(page, false);
+        } else {
+            await page.evaluate(() => window.pending.loss.reject(new Error('unavailable')));
+            const retry = gallery.getByRole('button', { name: 'Retry' });
+            await expect(retry).toBeVisible();
+            await page.evaluate(() => {
+                window.pending.win.resolve([]);
+                window.__readEvents = () => window.__teamEvents;
+            });
+            await retry.click();
+            await page.waitForFunction(() => !!window.finishTiming);
+            await page.evaluate(() => window.finishTiming());
+            await expect(gallery.getByRole('link')).toHaveAttribute('href', /gameId=loss.*action=score-1/);
+        }
+        await expectSeason(page, '2020', '0-1');
+        expect(errors).toEqual([]);
+    });
+}
