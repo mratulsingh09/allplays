@@ -243,6 +243,9 @@ export async function withClassicProducer({ db, teamId, gameId, uid, game }, run
     const record = new Function(...Object.keys(bindings), `
         let { homeScore, awayScore } = currentGame;
         ${fn('isVolleyballGame', 'getTeamServingLabel')}
+        ${fn('usesAwayBaseballScoreOrder', 'mapTrackerScores')}
+        ${fn('mapTrackerScores', 'initializeTrackerScores')}
+        ${fn('broadcastTrackerLiveEvent', 'scheduleScoreSync')}
         ${fn('scheduleScoreSync', 'buildOpponentStatsSnapshot')}
         ${fn('scheduleLiveHasData', 'clearLiveSyncTimeouts')}
         ${block(classic, '        function getGameTime(', '\n        function renderGameLog(', '\n        }')}

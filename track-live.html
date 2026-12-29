@@ -1611,8 +1611,8 @@
         function initializeTrackerScores(game) {
             const { teamScore, opponentScore } = getTeamScorePair(game);
             ({ homeScore, awayScore } = mapTrackerScores({
-                homeScore: teamScore ?? 0,
-                awayScore: opponentScore ?? 0
+                homeScore: teamScore || 0,
+                awayScore: opponentScore || 0
             }, usesAwayBaseballScoreOrder(game)));
             gameState.servingTeam = game.servingTeam === 'away' ? 'away' : 'home';
             updateScoreDisplay();
