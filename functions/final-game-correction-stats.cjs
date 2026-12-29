@@ -14,11 +14,11 @@ const scalar = (value) => value === null || Number.isFinite(value) ||
 const metadata = new Set(('proto prototype constructor id name firstname lastname fullname number notes photourl ' +
   'playerid playername jersey jerseynumber teamid didnotplay participated participationstatus participationsource ' +
   'time timems min mins minute minutes playingtime playingtimems minutesplayed secondsplayed ' +
-  'updatedat createdat livestatsversion livestatsepoch').split(' '));
+  'updatedat createdat livestatsversion livestatsepoch diamondcoverage').split(' '));
 function safeKey(key) {
   const id = slug(key).replaceAll('_', '');
   return key === key.trim() && !!id && !/[./]/.test(key) && !/^__.*__$/s.test(key) &&
-    !/^(opponent|metadata|clock|liveclock)/.test(id) && !metadata.has(id);
+    !/^(opponent|metadata|(live|game|shot|saved)?clock)/.test(id) && !/revisions?$/.test(id) && !metadata.has(id);
 }
 
 function normalize(doc) {
@@ -39,7 +39,9 @@ function normalize(doc) {
   const supplied = new Set();
   for (const definition of Array.isArray(raw.statDefinitions) ? raw.statDefinitions : []) {
     const { id, acronym, label, scope, visibility, formula, type } = definition;
-    add(slug(id || text(acronym || label) || 'Stat'), {
+    const normalizedLabel = text(label || acronym) || 'Stat';
+    const normalizedAcronym = text(acronym) || normalizedLabel;
+    add(slug(id || normalizedAcronym), {
       team: lower(scope) === 'team', private: lower(visibility) === 'private',
       derived: !!text(formula) || lower(type) === 'derived'
     }, supplied);
@@ -61,10 +63,14 @@ function publicTargets(config, docs) {
   if (!config) return new Map(groups.flatMap((keys) => keys.map((id) => [id, { winner: id, aliases: keys }])));
   const raw = new Set();
   const projected = new Set();
+  let implicitFouls = false;
   for (const doc of docs) {
     for (const [key, value] of entries(doc.data())) {
       raw.add(key.toLowerCase());
-      if (scalar(value)) projected.add(key.toLowerCase());
+      if (!scalar(value)) continue;
+      projected.add(key.toLowerCase());
+      // Unlike configured aliases, the extra report column checks literal .fouls.
+      if (key === 'fouls') implicitFouls = true;
     }
   }
   // Use slugs for policy and collisions, not to substitute an unselected public key.
@@ -81,7 +87,9 @@ function publicTargets(config, docs) {
     choices.set(id, !choices.has(id) && agreed && safeKey(winner) &&
       safeKey(column) && allowed(slug(column)) && allowed(id) ? { winner, aliases: keys } : null);
   }
-  if (!choices.has('fouls') && allowed('fouls')) choices.set('fouls', { winner: 'fouls', aliases: groups[4] });
+  if (implicitFouls && !choices.has('fouls') && allowed('fouls')) {
+    choices.set('fouls', { winner: 'fouls', aliases: groups[4] });
+  }
   return choices;
 }
 

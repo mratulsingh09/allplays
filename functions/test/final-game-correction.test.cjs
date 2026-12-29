@@ -638,6 +638,75 @@ test('D3: public count targets require the report-selected spelling', async () =
   }
 });
 
+test('D3: implicit fouls requires the literal key in both report projections', async () => {
+  const { resolveReportStatColumns } = await import('../../js/game-report-stats.js');
+  for (const [explicit, stats, other, selected] of [
+    [false, { Fouls: 2, reb: 3 }, {}, false],
+    [false, { Fouls: 2, reb: 3 }, { fouls: {} }, false],
+    [false, { fouls: 2, reb: 3 }, {}, true],
+    [true, { Fouls: 2, reb: 3 }, {}, true]
+  ]) {
+    const h = harness();
+    const config = { name: 'Config', columns: explicit ? ['PTS', 'REB', 'Fouls'] : ['PTS', 'REB'] };
+    h.records.set(catalog + '/a', [config, h.version]);
+    h.records.set(publicStats + '/a', [{ stats }, h.version]);
+    h.records.set(publicStats + '/b', [{ stats: other }, h.version]);
+    const reportsFouls = (b) => resolveReportStatColumns({
+      statsMap: { a: stats, b }, resolvedConfig: config
+    }).statKeys.includes('fouls');
+    assert.equal(reportsFouls(other), selected || Object.hasOwn(other, 'fouls'));
+    assert.equal(reportsFouls({}), selected); // The React projection drops the object-valued leaf.
+    assert.deepEqual((await h.begin()).players, [
+      { playerId: 'a', stats: selected ? stats : { reb: 3 }, didNotPlay: false, timeMs: null }
+    ]);
+  }
+});
+
+test('D3: blank acronyms retain report definition policy and duplicate checks', async () => {
+  const { normalizeStatTrackerConfig } = await import('../../js/stat-leaderboards.js');
+  const points = { label: ' Points ', acronym: '   ' };
+  for (const statDefinitions of [
+    [{ ...points, formula: 'reb+1' }], [{ ...points, visibility: 'private' }],
+    [{ ...points, scope: 'team' }], [{ id: 'points' }, points]
+  ]) {
+    const h = harness();
+    const config = { name: 'Config', columns: ['PTS', 'REB'], statDefinitions };
+    const policy = normalizeStatTrackerConfig(config).statDefinitions.find(({ id }) => id === 'points');
+    assert.equal(policy.acronym, 'Points');
+    assert.ok(policy.type === 'derived' || policy.visibility === 'private' ||
+      policy.scope === 'team' || statDefinitions.length > 1);
+    h.records.set(catalog + '/a', [config, h.version]);
+    h.records.set(publicStats + '/a', [{ stats: { points: 8, reb: 2 } }, h.version]);
+    h.records.set(privateStats + '/b', [{ stats: { points: 4 } }, h.version]);
+    h.records.set(singleton, [{ stats: { points: 5 } }, h.version]);
+    const draft = await h.begin();
+    const players = [{ playerId: 'a', stats: { reb: 2 }, didNotPlay: false, timeMs: null }];
+    if (policy.visibility === 'private') {
+      players.push({ playerId: 'b', stats: { points: 4 }, didNotPlay: false, timeMs: null });
+    }
+    assert.deepEqual(draft.players, players);
+    assert.deepEqual(draft.teamStats, policy.scope === 'team' ? { points: 5 } : {});
+  }
+});
+
+test('D3: clock and revision metadata are not counts in any store', async () => {
+  const stats = { reb: 2, clockMs: 1, liveClockMs: 2, gameClockMs: 3, game_clock: 4, shotClockMs: 5,
+    timeMs: 6, liveStatsVersion: 7, diamondSourceRevision: 8, source_revision: 9, diamondCoverage: 10, savedClockMs: 11 };
+  for (const [path, policy] of [[publicStats + '/a', {}], [privateStats + '/a', { visibility: 'private' }],
+    [singleton, { scope: 'team' }]]) {
+    const h = harness();
+    const columns = Object.keys(stats);
+    h.records.set(catalog + '/a', [{ name: 'Config', columns,
+      statDefinitions: columns.map((id) => ({ id, ...policy })) }, h.version]);
+    h.records.set(path, [{ stats }, h.version]);
+    const draft = await h.begin();
+    assert.deepEqual(draft.players, path === singleton ? [] : [
+      { playerId: 'a', stats: { reb: 2 }, didNotPlay: false, timeMs: null }
+    ]);
+    assert.deepEqual(draft.teamStats, path === singleton ? { reb: 2 } : {});
+  }
+});
+
 test('D3/D4: preserve exact private and team keys, respect both epochs and count invalid collisions', async () => {
   const h = harness();
   Object.assign(h.game, { liveResetEventId: ' reset ', liveResetAt: 1234, statTrackerConfigId: ' override ' });
