@@ -1,3 +1,4 @@
+import { teamScheduleHelpers } from './team-schedule-extract.js';
 import { boundedMap } from '../../js/bounded-map.js';
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -82,6 +83,7 @@ function buildGetNextGame(overrides = {}) {
 
     const createGetNextGame = new Function('deps', `
         const { showPractices } = deps;
+        ${teamScheduleHelpers(source)}
         return function(allEvents) {
 ${body}
         };
@@ -239,4 +241,14 @@ it('stops starting queued RSVP reads after auth changes', async () => {
     const events = await getAllEvents({calendarUrls:[]}, Array.from({length:30}, (_, i) => ({id:`game-${i}`, date:'2099-03-10', type:'game'})));
     expect(events).toBeNull();
     expect(reads).toBe(1);
+});
+
+it('does not select a liveStatus-only early final before or after team hydration', async () => {
+    const games = [
+        { id: 'final', type: 'game', status: 'scheduled', liveStatus: 'final', opponent: 'Final fixture', date: '2099-03-10T18:00:00Z' },
+        { id: 'next', type: 'game', status: 'scheduled', opponent: 'Next fixture', date: '2099-03-10T19:00:00Z' }
+    ];
+    expect(buildInitialNextGame()(games)?.opponent).toBe('Next fixture');
+    const hydrated = await buildGetAllEvents()({ calendarUrls: [] }, games);
+    expect(buildGetNextGame()(hydrated)?.id).toBe('next');
 });

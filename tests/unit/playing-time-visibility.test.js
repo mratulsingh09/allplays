@@ -138,7 +138,7 @@ describe('legacy dashboard, match report, live viewer, team, player, and tracker
         expect(html).toContain('appendExcludePlayingTimeAiInstruction(');
         // Post-game stat editor still keeps raw timeMap so tracking data is preserved on stat corrections.
         expect(html).toContain('setupPostGameStatEditor({');
-        expect(html).toContain('timeMap,\n                        resolvedConfig');
+        expect(html).toMatch(/setupPostGameStatEditor\(\{[^}]*timeMap,\s*resolvedConfig/);
     });
 
     it('hides Playing Time Insights in team.html when excludePlayingTime is enabled', () => {
