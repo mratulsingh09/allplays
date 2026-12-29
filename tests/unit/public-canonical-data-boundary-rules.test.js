@@ -3,13 +3,16 @@ import {
     classicBroadcast, ids, resetClassicGame, stored, watchClassicGame, watchTargets, withClassicEmulator, withClassicProducer
 } from './helpers/classic-volleyball-emulator.js';
 import { getApps } from '../../js/vendor/firebase-app.js';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     assertFails,
     assertSucceeds,
     initializeTestEnvironment
 } from '@firebase/rules-unit-testing';
+import * as firestoreSdk from 'firebase/firestore';
 import {
+    disableNetwork,
+    enableNetwork,
     collection,
     deleteDoc,
     deleteField,
@@ -36,6 +39,26 @@ import { persistLiveAggregateSnapshot, persistLiveEpochWrites } from '../../js/l
 import { buildResumeLogFromLiveEvents } from '../../js/live-tracker-resume.js';
 
 const rules = readFileSync(new URL('../../firestore.rules', import.meta.url), 'utf8');
+
+// Bind the actual readers to one rules-context client and this suite's modular SDK.
+async function bindCanonicalReaders(db) {
+    vi.resetModules();
+    vi.doMock('../../js/firebase.js?v=4433199', () => ({
+        ...firestoreSdk, db, auth: {}, storage: {}, functions: {},
+        httpsCallable: (_functions, name) => { throw new Error(`Unexpected callable: ${name}`); },
+        ref: () => {}, uploadBytes: () => {}, getDownloadURL: () => {}, deleteObject: () => {}
+    }));
+    vi.doMock('../../js/firebase-images.js?v=18', () => ({
+        imageStorage: {}, ensureImageAuth: () => {}, requireImageAuth: () => {}
+    }));
+    try {
+        return await import('../../js/db.js?v=4433236');
+    } finally {
+        vi.doUnmock('../../js/firebase.js?v=4433199');
+        vi.doUnmock('../../js/firebase-images.js?v=18');
+        vi.resetModules();
+    }
+}
 
 describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('public canonical Firestore data boundary', () => {
     let testEnv;
@@ -165,6 +188,63 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('public canonical Firestor
             email_verified: emailVerified
         }).firestore();
     }
+
+    it('reports real SDK evidence across online, cached and reconnected canonical reads', async () => {
+        const client = authedDb('owner-1');
+        const independent = await bindCanonicalReaders(authedDb('owner-1'));
+        const { getTeam, getGame, getUserProfile } = await bindCanonicalReaders(client);
+        const gamePath = 'teams/public-team/games/game-1';
+        const coldPath = 'teams/public-team/games/cold-game';
+        const inputs = (readers) => [
+            ['teams/public-team', readers.getTeam, ['public-team'], 'name', 'Public Falcons', 'New label'],
+            [gamePath, readers.getGame, ['public-team', 'game-1'], 'status', 'scheduled', 'completed'],
+            ['users/owner-1', readers.getUserProfile, ['owner-1'], 'isAdmin', false, true]
+        ];
+        async function check(readers, advanced, fromCache) {
+            for (const [path, read, args, key, original, updated] of inputs(readers)) {
+                const onCanonicalRead = vi.fn();
+                expect(await read(...args, { onCanonicalRead })).toMatchObject({ [key]: advanced ? updated : original });
+                expect(onCanonicalRead).toHaveBeenCalledExactlyOnceWith({
+                    path, metadata: { fromCache, hasPendingWrites: false }
+                });
+            }
+        }
+        const primary = { getTeam, getGame, getUserProfile };
+        await check(primary, false, false);
+        try {
+            await disableNetwork(client);
+            await testEnv.withSecurityRulesDisabled(async (context) => {
+                const writer = context.firestore();
+                for (const [path, , , key, , value] of inputs(primary)) {
+                    await updateDoc(doc(writer, path), { [key]: value });
+                }
+            });
+            await check(primary, false, true);
+            const onCanonicalRead = vi.fn();
+            await expect(getGame('public-team', 'cold-game', { onCanonicalRead })).rejects.toMatchObject({ code: 'unavailable' });
+            expect(onCanonicalRead).not.toHaveBeenCalled();
+            await check(independent, true, false);
+        } finally {
+            await enableNetwork(client);
+        }
+        await check(primary, true, false);
+        const onCanonicalRead = vi.fn();
+        await expect(getGame('public-team', 'cold-game', { onCanonicalRead })).resolves.toBeNull();
+        expect(onCanonicalRead).not.toHaveBeenCalled();
+        await testEnv.withSecurityRulesDisabled((context) => setDoc(doc(context.firestore(), coldPath), { status: 'scheduled' }));
+        await expect(getGame('public-team', 'cold-game', { onCanonicalRead })).resolves.toMatchObject({ status: 'scheduled' });
+        expect(onCanonicalRead).toHaveBeenCalledExactlyOnceWith({
+            path: coldPath, metadata: { fromCache: false, hasPendingWrites: false }
+        });
+    }, 30_000);
+
+    it('keeps canonical profile reads scoped to the subject and global admin', async () => {
+        const path = 'users/unrelated-1';
+        await assertSucceeds(getDoc(doc(authedDb('unrelated-1'), path)));
+        await assertSucceeds(getDoc(doc(authedDb('admin-1'), path)));
+        await assertFails(getDoc(doc(authedDb('owner-1'), path)));
+        await assertFails(getDoc(doc(testEnv.unauthenticatedContext().firestore(), path)));
+    });
 
     describe('Classic volleyball emulator producer', () => {
         const uid = 'classic-owner', teamId = 'classic-private';
