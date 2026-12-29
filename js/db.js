@@ -849,7 +849,7 @@ export async function uploadStatSheetPhoto(teamId, gameId, file, options = {}) {
         : downloadURL;
 }
 
-import { resolveZip } from './utils.js?v=443411'; // Import resolveZip
+import { resolveZip } from './utils.js?v=443412'; // Import resolveZip
 
 function normalizePublicTeamSearchValue(value, { uppercase = false } = {}) {
     const normalized = String(value || '').trim();
@@ -1175,9 +1175,9 @@ function isPublicProjectionTransportFallbackError(error) {
 // Evidence belongs to this returned snapshot, not the document data or a fallback.
 function notifyCanonicalRead(onCanonicalRead, snapshot, expectedPath) {
     if (typeof onCanonicalRead !== 'function') return;
-    const path = snapshot.ref?.path;
-    if (!path || path !== expectedPath) return;
     try {
+        const path = snapshot.ref?.path;
+        if (!path || path !== expectedPath) return;
         onCanonicalRead({
             path,
             metadata: {
@@ -2173,7 +2173,7 @@ export async function getUserProfile(userId, options = {}) {
     const snap = await getDoc(docRef);
     if (!snap.exists()) return null;
     const profile = snap.data();
-    notifyCanonicalRead(onCanonicalRead, snap, `users/${userId}`);
+    if (profile != null) notifyCanonicalRead(onCanonicalRead, snap, `users/${userId}`);
     return profile;
 }
 

@@ -52,7 +52,7 @@ async function bindCanonicalReaders(db) {
         imageStorage: {}, ensureImageAuth: () => {}, requireImageAuth: () => {}
     }));
     try {
-        return await import('../../js/db.js?v=4433236');
+        return await import('../../js/db.js?v=4433237');
     } finally {
         vi.doUnmock('../../js/firebase.js?v=4433199');
         vi.doUnmock('../../js/firebase-images.js?v=18');

@@ -18,7 +18,7 @@ const mocks = vi.hoisted(() => ({
     checkAuth: vi.fn()
 }));
 
-vi.mock('../../js/db.js?v=4433236', () => ({
+vi.mock('../../js/db.js?v=4433237', () => ({
     getDelegatedTeamContext: mocks.getDelegatedTeamContext,
     getTeamMediaFolders: mocks.getTeamMediaFolders,
     getTeamMediaItemsPage: mocks.getTeamMediaItemsPage,
@@ -38,7 +38,7 @@ vi.mock('../../js/db.js?v=4433236', () => ({
     updateTeamMediaItem: vi.fn()
 }));
 
-vi.mock('../../js/auth.js?v=4433240', () => ({
+vi.mock('../../js/auth.js?v=4433241', () => ({
     checkAuth: mocks.checkAuth
 }));
 

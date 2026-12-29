@@ -1,4 +1,4 @@
-import { escapeHtml } from './utils.js?v=443411';
+import { escapeHtml } from './utils.js?v=443412';
 import { normalizeTeamPermissions } from './team-access.js?v=44339';
 
 function normalizeEmail(value) {

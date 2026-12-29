@@ -105,7 +105,7 @@ const {
   getTeams,
   getUserTeamsWithAccess,
   getUserProfile
-} = await import('../../js/db.js?v=4433236');
+} = await import('../../js/db.js?v=4433237');
 
 describe('team access query resilience', () => {
   beforeEach(() => {
@@ -1678,6 +1678,10 @@ describe.each(readers)('%s canonical read evidence', (kind, read, args, path, pr
       expect(onCanonicalRead).not.toHaveBeenCalled();
       await expect(read(...args, { includeInactive: true, onCanonicalRead })).resolves.toMatchObject({ active: false });
       expect(onCanonicalRead).toHaveBeenCalledExactlyOnceWith({ path, metadata: cached });
+    } else if (kind === 'profile') {
+      readDoc.mockResolvedValue(snapshot(path, fresh, null));
+      await expect(read(...args, { onCanonicalRead })).resolves.toBeNull();
+      expect(onCanonicalRead).not.toHaveBeenCalled();
     }
   });
 
