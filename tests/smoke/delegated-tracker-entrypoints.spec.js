@@ -566,13 +566,14 @@ async function runTransaction(_db, callback) {
 
 // Exercise the real pages with local persistence and intercept the mail assignment
 // itself: an external protocol launch is not necessarily a network request.
-for (const [file, sport, title] of [
+for (const [file, sport, title, sendEmail = false] of [
     ['track-live', 'Soccer', '#game-title'],
+    ['track-live', 'Soccer', '#game-title', true],
     ['track-basketball', 'Basketball', '#game-subtitle'],
     ['live-tracker', 'Basketball', '#game-subtitle']
 ]) {
     for (const width of [390, 1280]) {
-        test(`${file} Finish drafts are opt-in at ${width}px`, async ({ page }) => {
+        test(`${file} Finish drafts are opt-in at ${width}px (${sendEmail ? 'checked' : 'unchecked'} save)`, async ({ page }) => {
             const modal = file === 'track-live';
             await page.setViewportSize({ width, height: 800 });
             await page.addInitScript(() => {
@@ -605,7 +606,7 @@ for (const [file, sport, title] of [
                 const original = await response.text();
                 const assignment = file === 'live-tracker' ? 'window.location.href = href;' : 'window.location.href = mailto;';
                 expect(original).toContain(assignment);
-                const body = original.replace(assignment, file === 'live-tracker'
+                const body = original.replaceAll(assignment, file === 'live-tracker'
                     ? "if (href.startsWith('mailto:')) window.finishDrafts.push(href); else window.location.href = href;"
                     : 'window.finishDrafts.push(mailto);');
                 await route.fulfill({ response, body });
@@ -642,6 +643,7 @@ for (const [file, sport, title] of [
             await leave.click();
             await finish.click();
             await expect(email).not.toBeChecked();
+            if (sendEmail) await email.check();
             await page.locator(modal ? '#finalHomeScore' : '#home-final').fill('3');
             await page.evaluate(() => { window.denyFinishWrite = false; });
             await page.route('**/game.html', route => route.fulfill({
@@ -656,7 +658,9 @@ for (const [file, sport, title] of [
             await expect(page.getByRole('heading', { name: 'Saved game' })).toBeVisible();
             await expect(page).toHaveURL(/\/game\.html#teamId=team-1&gameId=game-1$/);
             const saved = await page.evaluate(() => JSON.parse(sessionStorage.getItem('finish-email-proof')));
-            expect(saved.drafts).toEqual([]);
+            expect(saved.drafts).toEqual(sendEmail
+                ? [expect.stringMatching(/^mailto:helper@example\.com\?subject=/)]
+                : []);
             expect(saved.writes).toEqual([expect.objectContaining({ status: 'completed', homeScore: 3, awayScore: 0 })]);
         });
     }
