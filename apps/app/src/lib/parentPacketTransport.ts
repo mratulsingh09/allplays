@@ -1,3 +1,4 @@
+import type { DocumentSnapshot, QuerySnapshot, SnapshotMetadata, Timestamp } from 'firebase/firestore';
 import { assertPacketSession, firebaseAuth, packetToken, type PacketSession } from './authService';
 import { getPrimaryAppCheckHeaders } from './adapters/legacyFirebaseAppCheck';
 import * as db from './adapters/legacyScheduleDb';
@@ -219,4 +220,170 @@ export function runPacketOperation<T>(original: PacketSession, caller: Caller, w
       step(() => work(op)).then(value => { check(); finish(() => resolve(value)); }).catch(stop);
     } catch { stop(); }
   });
+}
+
+type InventoryScope = { teamId: string; childIds: readonly string[] };
+type InventoryRow = { path: string; id: string; data: Record<string, unknown> };
+type Source = { kind: 'document'; path: string } | { kind: 'list'; path: string } | { kind: 'group'; field: 'homeTeamId' | 'awayTeamId' };
+const maxRows = 8000,
+  maxQuery = 2000;
+
+function evidence(condition: unknown): asserts condition {
+  if (!condition) throw Error('Invalid packet evidence');
+}
+
+function plain(value: unknown): value is Record<string, unknown> {
+  return record(value) && [null, Object.prototype].includes(Object.getPrototypeOf(value));
+}
+
+function inspectValue(value: unknown) {
+  if (typeof value === 'number') {
+    evidence(Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value)));
+  } else if (value instanceof db.Timestamp) {
+    const { seconds, nanoseconds } = value as Timestamp;
+    evidence(Number.isInteger(seconds) && seconds >= -62135596800 && seconds <= 253402300799);
+    evidence(Number.isInteger(nanoseconds) && nanoseconds >= 0 && nanoseconds < 1e9);
+  } else if (Array.isArray(value)) {
+    for (const item of value) inspectValue(item);
+  } else if (plain(value)) {
+    Object.values(value).forEach(inspectValue);
+  } else {
+    // SDK references, bytes and geographic points are opaque, not field maps.
+    evidence(value !== undefined);
+  }
+}
+
+function checkFields(data: InventoryRow['data']) {
+  inspectValue(data);
+  const text = (v: unknown) => typeof v === 'string' && !!v.trim();
+  for (const key of ['active', 'archived', 'hasCalendarSources', 'homePacketGenerated', 'isSharedGame']) {
+    if (key in data) evidence(typeof data[key] === 'boolean');
+  }
+  for (const key of ['type', 'status', 'calendarEventUid', 'uid', 'sharedGameId', 'sharedGamePath', '_sharedGamePath']) {
+    if (key in data) evidence(text(data[key]));
+  }
+  for (const key of [
+    'eventId',
+    'sharedScheduleId',
+    'sharedScheduleSourceTeamId',
+    'sharedScheduleOpponentTeamId',
+    'sharedScheduleOpponentGameId'
+  ]) {
+    if (key in data && data[key] !== null) evidence(text(data[key]));
+  }
+  if ('calendarUrls' in data) evidence(Array.isArray(data.calendarUrls) && data.calendarUrls.every(text));
+  const content = data.homePacketContent;
+  if ('homePacketContent' in data && content !== null) evidence(plain(content) && Array.isArray(content.blocks));
+}
+
+// A fresh collector per pass: no projection, cross-source deduplication or partial result.
+function collector(teamId: string) {
+  let count = 0;
+  return (source: Source, rows: InventoryRow[]) => {
+    count += rows.length;
+    evidence(count <= maxRows && (source.kind === 'document' ? rows.length === 1 : rows.length <= maxQuery));
+    const seen = new Set<string>();
+    for (const { path, id, data } of rows) {
+      evidence(typeof path === 'string');
+      const parts = path.split('/');
+      evidence(parts.length % 2 === 0 && parts.every(db.validPacketId) && parts.pop() === id);
+      evidence(!seen.has(path) && plain(data) && (!('id' in data) || data.id === id));
+      seen.add(path);
+      if (source.kind === 'group') {
+        evidence(parts.pop() === 'sharedGames' && data[source.field] === teamId);
+      } else {
+        evidence(path === (source.kind === 'document' ? source.path : source.path + '/' + id));
+        evidence(!('teamId' in data) || data.teamId === teamId);
+      }
+      if (source.kind !== 'document') evidence(data.date instanceof db.Timestamp);
+      checkFields(data);
+    }
+    return rows;
+  };
+}
+
+function confirmed({ fromCache, hasPendingWrites }: SnapshotMetadata) {
+  evidence(fromCache === false && hasPendingWrites === false);
+}
+
+function sdkRow(snapshot: DocumentSnapshot): InventoryRow {
+  confirmed(snapshot.metadata);
+  evidence(snapshot.exists() === true);
+  return { path: snapshot.ref.path, id: snapshot.id, data: snapshot.data() };
+}
+
+class SdkReadFailure extends Error {
+  constructor(readonly cause: unknown) {
+    super('Packet read failed');
+  }
+}
+
+async function sdkSource(op: PacketOperation, teamId: string, source: Source) {
+  // Only a rejected read is a transport failure. Neither preparation nor invalid evidence is retryable here.
+  function read<T>(start: () => Promise<T>) {
+    return op.step(() => start().catch(rejected), true);
+  }
+  function rejected(cause: unknown): never {
+    throw new SdkReadFailure(cause);
+  }
+  if (source.kind === 'document') {
+    const ref = db.doc(db.db, source.path);
+    const snapshot = await read<DocumentSnapshot>(() => db.getDoc(ref));
+    op.check(true);
+    return [sdkRow(snapshot)];
+  }
+  const query =
+    source.kind === 'list'
+      ? db.collection(db.db, source.path)
+      : db.query(db.collectionGroup(db.db, 'sharedGames'), db.where(source.field, '==', teamId));
+  const result = await read<QuerySnapshot>(() => db.getDocs(query));
+  op.check(true);
+  confirmed(result.metadata);
+  const docs = result.docs;
+  evidence(Array.isArray(docs) && docs.length <= maxQuery && docs.length === result.size && result.empty === (docs.length === 0));
+  return Array.from(docs, (snapshot, i) => {
+    evidence(Object.prototype.hasOwnProperty.call(docs, i));
+    return sdkRow(snapshot);
+  });
+}
+
+async function sdkInventory(op: PacketOperation, { teamId, childIds }: InventoryScope) {
+  op.check(true);
+  const collect = collector(teamId);
+  async function load(source: Source) {
+    op.check(true);
+    const rows = await sdkSource(op, teamId, source);
+    op.check(true);
+    return collect(source, rows);
+  }
+  const root = 'teams/' + teamId;
+  const [team] = await load({ kind: 'document', path: root });
+  const players: InventoryRow[] = [];
+  for (const id of childIds) players.push(...(await load({ kind: 'document', path: root + '/players/' + id })));
+  const games = await load({ kind: 'list', path: root + '/games' });
+  const sessions = await load({ kind: 'list', path: root + '/practiceSessions' });
+  const home = await load({ kind: 'group', field: 'homeTeamId' });
+  const away = await load({ kind: 'group', field: 'awayTeamId' });
+  op.check(true);
+  return { team, players, games, sessions, home, away };
+}
+
+/** Internal only. A complete read is neither an eligibility decision nor a transactional snapshot. */
+export async function readPacketInventory(original: PacketSession, caller: Caller, route: 'sdk', input: InventoryScope) {
+  let scope: InventoryScope;
+  try {
+    const { teamId, childIds } = input;
+    evidence(route === 'sdk' && db.validPacketId(original.uid) && db.validPacketId(teamId));
+    evidence(Array.isArray(childIds) && childIds.length > 0 && childIds.length < maxRows);
+    const ids = new Set<string>();
+    for (let i = 0, n = childIds.length; i < n; i++) {
+      const id = childIds[i];
+      evidence(Object.prototype.hasOwnProperty.call(childIds, i) && db.validPacketId(id) && !ids.has(id));
+      ids.add(id);
+    }
+    scope = { teamId, childIds: [...ids] };
+  } catch {
+    throw Error('Practice packet unavailable.');
+  }
+  return runPacketOperation(original, caller, (op) => sdkInventory(op, scope));
 }

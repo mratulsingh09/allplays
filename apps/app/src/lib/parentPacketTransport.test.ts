@@ -1,14 +1,20 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import * as runtime from './nativeRuntime';
+import { initializeApp, deleteApp } from 'firebase/app';
+import { Timestamp, GeoPoint, Bytes, doc, getFirestore } from 'firebase/firestore';
 import { capturePacketSession, packetToken } from './authService';
-import { runPacketOperation as run, sdkPackets as sdk, nativePackets as rest } from './parentPacketTransport';
+import { readPacketInventory as inventory, runPacketOperation as run, sdkPackets as sdk, nativePackets as rest } from './parentPacketTransport';
 
 const { auth, read, save, check, token } = vi.hoisted(() => ({
   auth: { currentUser: null as unknown, app: { options: { projectId: 'demo-allplays' } } },
   read: vi.fn(), save: vi.fn(), check: vi.fn(), token: vi.fn()
 }));
+const { raw, ref } = vi.hoisted(() => ({ raw: vi.fn(), ref: vi.fn() }));
 vi.mock('./firebaseAuthRuntime', () => ({ auth, onAuthStateChanged: vi.fn() }));
 vi.mock('./adapters/legacyFirebaseAppCheck', () => ({ getPrimaryAppCheckHeaders: check }));
 vi.mock('./adapters/legacyScheduleDb', async () => ({
+  db: {}, Timestamp: (await import('firebase/firestore')).Timestamp, doc: ref, collection: ref, collectionGroup: ref,
+  where: (...args: unknown[]) => args, query: (...args: unknown[]) => args, getDoc: raw, getDocs: raw,
   ...await import('@legacy/parent-packet-completion.js'), upsertPracticePacketCompletion: save
 }));
 vi.mock('@legacy/firebase.js?v=4433199', () => ({ auth, db: {}, doc: (_: unknown, ...parts: string[]) => parts.join('/') }));
@@ -28,7 +34,7 @@ const snapshot = (id: string, data?: unknown) => ({
 });
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  let reject!: () => void;
+  let reject!: (reason?: unknown) => void;
   const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
   return { promise, resolve, reject };
 }
@@ -37,6 +43,7 @@ const replace = () => (auth.currentUser = { uid, getIdToken: token });
 const capture = () => capturePacketSession(uid);
 beforeEach(() => {
   vi.resetAllMocks();
+  ref.mockImplementation((_, ...parts) => parts.join('/'));
   replace();
   token.mockResolvedValue('test');
   check.mockImplementation(async h => h);
@@ -263,4 +270,232 @@ it.each([false, true])('keeps ordinary packet work independent of retired SDK wo
   token.mockResolvedValueOnce(' ');
   await expect(run(s, caller(), op => packetToken(s, true, op.check, op))).rejects.toThrow(unavailable);
   expect(vi.getTimerCount()).toBe(0);
+});
+
+const teamId = '球%2F?', root = 'teams/' + teamId, children = ['z?', 'a%'];
+const scope = { teamId, childIds: children };
+const starts = [root, ...children.map(c => root + '/players/' + c), root + '/games', root + '/practiceSessions',
+  ...['homeTeamId', 'awayTeamId'].map(k => ['sharedGames', [k, '==', teamId]])];
+const date = new Timestamp(-1, 123456789), dual = { date, homeTeamId: teamId, awayTeamId: teamId };
+const shared = 'organizations/o/sharedGames/s';
+const physical = (path: string, data: unknown = {}) => ({ ...snapshot(path.split('/').pop()!, data), ref: { path } });
+const list = (...docs: unknown[]) => ({ docs, empty: !docs.length, size: docs.length, metadata: snapshot('').metadata });
+const source = () => [physical(root), ...children.map(c => physical(root + '/players/' + c)),
+  list(physical(root + '/games/g', { date })), list(physical(root + '/practiceSessions/p', { date })),
+  list(physical(shared, dual)), list(physical(shared, dual))];
+function provide(rows: unknown[] = source()) {
+  raw.mockReset().mockImplementation(async () => {
+    const row = rows[raw.mock.calls.length - 1];
+    if (row instanceof Error) throw row;
+    return row;
+  });
+}
+const attempt = () => inventory(capture(), caller(), 'sdk', scope);
+const dispatched = () => raw.mock.calls.map(([ref]) => ref);
+
+it('copies literal scope before callbacks, retaining physical order, clears, dual membership and precise SDK values', async () => {
+  const app = initializeApp({ projectId: 'demo-allplays' }, 'packet-values');
+  const nested = [new Timestamp(-1, 123456788), new GeoPoint(0, 1), Bytes.fromBase64String('AA=='), doc(getFirestore(app), root), 1.25];
+  const last = {
+    date, id: 's', eventId: null, homePacketGenerated: false, homePacketContent: { blocks: [{ nested }] },
+    sharedScheduleId: null, sharedScheduleSourceTeamId: null, sharedScheduleOpponentTeamId: null, sharedScheduleOpponentGameId: null
+  };
+  const first = { date, eventId: ' raw ', active: false, sharedGameId: 'other', sharedGamePath: shared, homePacketContent: null };
+  const other = physical('tournaments/t/sharedGames/s', { ...dual, teamId: 'external' });
+  const rows = source();
+  rows[3] = list(physical(root + '/games/z', first), physical(root + '/games/a', { date }));
+  rows[4] = list(physical(root + '/practiceSessions/s', last));
+  rows[5] = list(other, physical(shared, dual));
+  rows[6] = list(physical(shared, dual), other);
+  provide(rows);
+  const gate = deferred<unknown>(), c = caller(), params = { teamId, childIds: [...children] };
+  c.check.mockImplementationOnce(() => { params.teamId = 'changed'; params.childIds.reverse(); });
+  raw.mockReturnValueOnce(gate.promise);
+  const pending = inventory(capture(), c, 'sdk', params);
+  params.childIds.length = 0;
+  gate.resolve(rows[0]);
+  const batch = await pending;
+  expect(dispatched()).toEqual(starts);
+  expect(batch.team).toStrictEqual({ id: teamId, path: root, data: {} });
+  expect(batch.players.map(r => r.id)).toEqual(children);
+  expect(batch.games.map(r => r.data)).toStrictEqual([first, { date }]);
+  expect(batch.sessions[0].data).toStrictEqual(last);
+  expect(batch.home.map(r => r.path)).toEqual([other.ref.path, shared]);
+  expect(batch.away).toEqual([...batch.home].reverse());
+  await deleteApp(app);
+});
+
+it('refuses invalid admission, copy and reference failures without starting', async () => {
+  const s = capture();
+  for (const childIds of [[], [...children, children[0]], Array(2), ['..'], [' a'], [3], 'a', Array.from({ length: 8000 }, (_, i) => String(i))])
+    await expect(inventory(s, caller(), 'sdk', { teamId, childIds: childIds as string[] })).rejects.toThrow(unavailable);
+  for (const bad of [{ ...scope, teamId: 'a/b' }, { ...scope, get teamId(): string { throw Error('private'); } }])
+    await expect(inventory(s, caller(), 'sdk', bad)).rejects.toThrow(unavailable);
+  for (const route of ['auto', 'rest']) await expect(inventory(s, caller(), route as 'sdk', scope)).rejects.toThrow(unavailable);
+
+  ref.mockImplementationOnce(() => { throw Error('unavailable'); });
+  await expect(attempt()).rejects.toThrow(unavailable);
+  ref.mockImplementationOnce(() => { replace(); return root; });
+  await expect(attempt()).rejects.toThrow(unavailable);
+  expect(raw).not.toHaveBeenCalled();
+});
+
+it('requires an SDK user even with an otherwise valid native handle', async () => {
+  const s = { ...capture(), sdk: null, provider: 'native-plugin' as const };
+  auth.currentUser = null;
+  const native = vi.spyOn(runtime, 'isNativeRuntime').mockReturnValue(true);
+  const key = 'allplays-native-auth-session';
+  localStorage.setItem(key, JSON.stringify({ uid, provider: s.provider }));
+  try {
+    await expect(run(s, caller(), async () => true)).resolves.toBe(true);
+    await expect(inventory(s, caller(), 'sdk', scope)).rejects.toThrow(unavailable);
+    expect(raw).not.toHaveBeenCalled();
+  } finally {
+    localStorage.removeItem(key);
+    native.mockRestore();
+  }
+});
+
+async function refused(index: number, value: unknown) {
+  const rows: unknown[] = source();
+  rows[index] = value;
+  provide(rows);
+  await expect(attempt()).rejects.toThrow(unavailable);
+  expect(dispatched()).toEqual(starts.slice(0, index + 1));
+}
+it('rejects inconsistent or unconfirmed evidence at every level, then restarts from the team', async () => {
+  const doc = physical(shared, dual);
+  await refused(2, { ...source()[2], metadata: undefined });
+  await refused(6, list({ ...doc, metadata: undefined }));
+  for (const i of starts.keys()) {
+    await refused(i, undefined);
+    if (i < 3) await refused(i, { ...source()[i], exists: () => false });
+  }
+  for (const key of ['fromCache', 'hasPendingWrites']) for (const value of [true, undefined]) {
+    const metadata = { ...doc.metadata, [key]: value };
+    await refused(2, { ...source()[2], metadata });
+    await refused(3, { ...source()[3], metadata });
+    await refused(6, list({ ...doc, metadata }));
+  }
+  for (const bad of [{ size: 2 }, { empty: true }, { docs: Array(1) }, { docs: null }, { metadata: undefined }])
+    await refused(6, { ...list(doc), ...bad });
+  await refused(1, source()[2]);
+  await refused(0, physical(root, { teamId: 'wrong' }));
+  await refused(3, list(physical(root + '/games/nested/g', { date })));
+  await refused(4, list(physical(root + '/practiceSessions/s', { eventId: null })));
+  for (const path of ['a/sharedGames/s', 'a//sharedGames/s', 'a/b/games/s']) await refused(6, list(physical(path, dual)));
+  for (const bad of [list(doc, doc), list({ ...doc, id: 'other' }), list(physical(shared, [])), list(physical(shared, { date, homeTeamId: teamId }))])
+    await refused(6, bad);
+  provide();
+  expect((await attempt()).away).toHaveLength(1);
+  expect(dispatched()).toEqual(starts);
+});
+
+it('rejects malformed populated fields and unsafe nested values even in the last source', async () => {
+  const bad = (fields: object) => refused(6, list(physical(shared, { ...dual, ...fields })));
+  for (const key of ['active', 'archived', 'hasCalendarSources', 'homePacketGenerated', 'isSharedGame', 'type', 'status', 'calendarEventUid',
+    'uid', 'sharedGameId', 'sharedGamePath', '_sharedGamePath', 'sharedScheduleId', 'sharedScheduleSourceTeamId',
+    'sharedScheduleOpponentTeamId', 'sharedScheduleOpponentGameId']) await bad({ [key]: ' ' });
+  for (const id of [null, '', 1, 'other']) await bad({ id });
+  for (const eventId of ['', ' ', 0, false]) await bad({ eventId });
+  for (const calendarUrls of [null, [' '], [4]]) await bad({ calendarUrls });
+  for (const homePacketContent of [[], {}, { blocks: null }]) await bad({ homePacketContent });
+  for (const date of [null, new Date(), '2026-02-29', { seconds: 1, nanoseconds: 0 }]) await bad({ date });
+  const invalidTimes = [{ seconds: 253402300800 }, { seconds: -62135596801 }, { seconds: 1.2 },
+    { nanoseconds: -1 }, { nanoseconds: 1e9 }, { nanoseconds: 0.5 }];
+  for (const fields of invalidTimes) await bad({ nested: [Object.assign(new Timestamp(0, 0), fields)] });
+  for (const value of [NaN, Infinity, 2 ** 53]) await bad({ nested: [{ value }] });
+});
+
+it('counts every membership, including required rows, and proves remaining emptiness at the limit', async () => {
+  const sized = (n: number) => list(...Array.from({ length: n }, (_, i) => physical('a/' + i + '/sharedGames/s', dual)));
+  const direct = (key: string) => list(...Array.from({ length: 2000 }, (_, i) => physical(root + '/' + key + '/' + i, { date })));
+  const prefix = [...source().slice(0, 3), direct('games'), direct('practiceSessions')];
+  for (const [home, away] of [[2000, 1997], [1997, 2000], [0, 0]]) {
+    provide([...prefix, sized(home), sized(away)]);
+    expect((await attempt()).away).toHaveLength(away);
+  }
+  await refused(5, sized(2001));
+  provide([...prefix, sized(2000), sized(1998)]);
+  await expect(attempt()).rejects.toThrow(unavailable);
+  const ids = Array.from({ length: 7999 }, (_, i) => String(i));
+  const full = [physical(root), ...ids.map(i => physical(root + '/players/' + i))];
+  for (const tail of [[list(), list(), list(), list()], [list(), list(), sized(1)], [list(), Error('offline')]]) {
+    provide([...full, ...tail]);
+    const result = inventory(capture(), caller(), 'sdk', { teamId, childIds: ids });
+    if (tail.length === 4) expect((await result).players).toHaveLength(7999);
+    else await expect(result).rejects.toThrow(unavailable);
+    expect(raw).toHaveBeenCalledTimes(8000 + tail.length);
+  }
+}, 15000);
+
+it.each([...starts.keys()])('guards held SDK read %i without a hedge or stale continuation', async index => {
+  vi.useFakeTimers();
+  const logs = (['log', 'warn', 'error'] as const).map(key => vi.spyOn(console, key));
+  for (const outcome of ['success', 'permission-denied', 'unavailable', 'abort', 'check', 'cutoff', 'ceiling', 'logout', 'same', 'other']) {
+    const ctl = new AbortController(), c = caller(outcome === 'cutoff' ? 900 : 30000, ctl);
+    const remove = vi.spyOn(c.signal, 'removeEventListener'), settled = vi.fn(), gate = deferred<unknown>();
+    const rows = source(), held: unknown[] = [...rows];
+    const consumed = vi.fn();
+    const stale = index < 3 ? { ...rows[index], data: consumed } : { ...rows[index], get docs() { return consumed(); } };
+    held[index] = gate.promise;
+    provide(held);
+    const pending = inventory(capture(), c, 'sdk', scope).finally(settled);
+    const result = outcome === 'success' ? expect(pending).resolves.toHaveProperty('away') : expect(pending).rejects.toThrow(unavailable);
+    await vi.advanceTimersByTimeAsync(751);
+    expect(dispatched()).toEqual(starts.slice(0, index + 1));
+    expect(settled).not.toHaveBeenCalled();
+    if (outcome === 'success') gate.resolve(rows[index]);
+    if (['permission-denied', 'unavailable'].includes(outcome)) gate.reject(Object.assign(Error('unavailable retry'), { code: outcome }));
+    if (outcome === 'abort') ctl.abort();
+    if (outcome === 'check') c.check.mockImplementation(() => { throw Error('private'); });
+    if (outcome === 'logout') auth.currentUser = null;
+    if (outcome === 'same') { replace(); gate.resolve(stale); }
+    if (outcome === 'other') auth.currentUser = { uid: 'other' };
+    await vi.advanceTimersByTimeAsync(outcome === 'ceiling' ? 14249 : 149);
+    await result;
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(dispatched()).toEqual(outcome === 'success' ? starts : starts.slice(0, index + 1));
+    replace();
+    provide();
+    const fresh = attempt();
+    // Both orders of late success and rejection relative to the fresh batch.
+    if (index % 2) await fresh;
+    if (index % 4 < 2) gate.reject(Error('late')); else gate.resolve(stale);
+    expect((await fresh).team.path).toBe(root);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dispatched()).toEqual(starts);
+    expect(consumed).not.toHaveBeenCalled();
+    expect(settled).toHaveBeenCalledTimes(1);
+  }
+  for (const fn of [...logs, request, check, token, read, save]) expect(fn).not.toHaveBeenCalled();
+  vi.restoreAllMocks();
+});
+
+it.each([true, false])('preserves ordinary SDK and native traffic alongside late inventory (reject: %s)', async reject => {
+  const s = capture(), ctl = new AbortController(), held = deferred<unknown>(), release = deferred<void>();
+  raw.mockReturnValueOnce(held.promise);
+  const old = inventory(s, caller(30000, ctl), 'sdk', scope);
+  const status = { ...input, status: 'completed' };
+  read.mockImplementation(async p => { await release.promise; return p === path ? snapshot(id, status) : snapshot(uid, {}); });
+  save.mockReturnValue(release.promise);
+  request.mockImplementation(async (u, init) => {
+    await release.promise;
+    return init.body ? reply({ name, ...JSON.parse(init.body) }) : u === url ? reply() : reply({ name: base + 'users/' + uid, fields: {} });
+  });
+  const ordinary = [sdk, rest].map(api => Promise.all([api.profile(s), api.read(s, target), api.write(s, target, input)]));
+  ctl.abort();
+  await expect(old).rejects.toThrow(unavailable);
+  provide();
+  if (reject) held.reject(Error('late'));
+  await attempt();
+  if (!reject) held.resolve(source()[0]);
+  release.resolve();
+  for (const result of ordinary) expect(await result).toEqual([{}, { ...status, id }, undefined]);
+  expect(read.mock.calls.flat()).toEqual(['users/' + uid, path]);
+  expect(save.mock.calls).toEqual([[target.teamId, target.sessionId, { ...input, parentName: 'Parent', childName: null }]]);
+  expect(request.mock.calls.map(([u, i]) => [u.split('?')[0], i.method])).toEqual([
+    ['https://firestore.googleapis.com/v1/' + base + 'users/u%3F%25', 'GET'], [url, 'GET'], [url, 'PATCH']]);
+  expect(dispatched()).toEqual(starts);
 });
