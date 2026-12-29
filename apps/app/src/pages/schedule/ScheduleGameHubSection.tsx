@@ -32,6 +32,7 @@ import {
   type ParentPracticePacketChild,
   type ScheduleHomeScoringPlayer,
 } from '../../lib/scheduleService';
+import { assertPacketSession, capturePacketSession } from '../../lib/authService';
 import { getLiveScoreBlockReason, isFinalGame, LiveScorePublishingClosedError } from '../../lib/liveScoreEligibility';
 import type { PlayerGameStatResult, LineupDraftPreviewResult } from '../../lib/scheduleGameDayService';
 import { openPublicUrl, sharePublicUrl } from '../../lib/publicActions';
@@ -3494,35 +3495,49 @@ function LiveScoreEditor({ auth, event, homePlayers, loadingHomePlayers, showSti
     const previousScore = { homeScore: savedHomeScore, awayScore: savedAwayScore };
     setSaving(true);
     setStatus(null);
+    let assertCurrent: (() => void) | undefined;
+    const isCurrent = () => {
+      try {
+        assertCurrent?.();
+        return true;
+      } catch {
+        return false;
+      }
+    };
     try {
+      // Navigation can remove the editor without ending the signed-in session.
+      const session = capturePacketSession(auth.user.uid);
+      assertCurrent = () => assertPacketSession(session);
       const payload = await updateGameScore(event.teamId, event.id, nextScore, auth.user);
-      if (!mountedRef.current) return;
+      if (!isCurrent()) return;
       const nextHomeScore = Number(payload.homeScore ?? nextScore.homeScore);
       const nextAwayScore = Number(payload.awayScore ?? nextScore.awayScore);
-      pendingLocalSaveRef.current = { homeScore: nextHomeScore, awayScore: nextAwayScore };
-      lastAutosaveFailureRef.current = null;
-      onScoreUpdated(nextHomeScore, nextAwayScore);
+      if (mountedRef.current) {
+        pendingLocalSaveRef.current = { homeScore: nextHomeScore, awayScore: nextAwayScore };
+        lastAutosaveFailureRef.current = null;
+        onScoreUpdated(nextHomeScore, nextAwayScore);
+      }
       if ((nextHomeScore !== previousScore.homeScore || nextAwayScore !== previousScore.awayScore) && !getLiveScoreBlockReason({ date, status: gameStatus, liveStatus })) {
         try {
           const { publishLiveScoreUpdateEvent } = await loadScheduleGameDayService();
-          if (!mountedRef.current) return;
-          const published = await publishLiveScoreUpdateEvent(event.teamId, event.id, { homeScore: nextHomeScore, awayScore: nextAwayScore }, auth.user, previousScore);
-          if (!mountedRef.current) return;
+          if (!isCurrent()) return;
+          const published = await publishLiveScoreUpdateEvent(event.teamId, event.id, { homeScore: nextHomeScore, awayScore: nextAwayScore }, auth.user, previousScore, assertCurrent);
+          if (!mountedRef.current || !isCurrent()) return;
           if (published?.committedLifecycle?.liveStatus === 'live') onLiveStatusUpdated();
           setStatus({ tone: 'success', message: published?.committedLifecycle ? 'Score autosaved and posted to live play-by-play.' : 'Score autosaved.' });
           return;
         } catch (publishError) {
-          if (!mountedRef.current) return;
+          if (!isCurrent()) return;
           if (!(publishError instanceof LiveScorePublishingClosedError)) {
             logger.warn('Score saved but live play-by-play posting failed.', { error: publishError });
-            setStatus({ tone: 'warning', message: 'Score autosaved. Live play-by-play post failed.' });
+            if (mountedRef.current) setStatus({ tone: 'warning', message: 'Score autosaved. Live play-by-play post failed.' });
             return;
           }
         }
       }
-      setStatus({ tone: 'success', message: 'Score autosaved.' });
+      if (mountedRef.current) setStatus({ tone: 'success', message: 'Score autosaved.' });
     } catch (error: any) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || !isCurrent()) return;
       lastAutosaveFailureRef.current = nextScore;
       setStatus({ tone: 'error', message: error?.message || 'Unable to autosave score.' });
     } finally {

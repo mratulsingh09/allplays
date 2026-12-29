@@ -147,6 +147,26 @@ async function mockScheduleModules(page, options = {}) {
         }
     }, { blockPopup: options.blockPopup === true });
 
+    // The schedule fixture supplies its own signed-in user rather than Firebase Auth.
+    await page.route(/\/src\/lib\/authService\.ts(\?.*)?$/, async (route) => {
+        const url = new URL(route.request().url());
+        if (url.searchParams.has('schedule-smoke-original')) return route.fallback();
+        url.searchParams.set('schedule-smoke-original', '1');
+        await route.fulfill({
+            contentType: 'application/javascript',
+            body: `
+                export * from ${JSON.stringify(url.pathname + url.search)};
+                export function capturePacketSession(uid) {
+                    if (uid !== 'user-1') throw new Error('Unexpected fixture account');
+                    return { uid };
+                }
+                export function assertPacketSession(session) {
+                    if (session.uid !== 'user-1') throw new Error('Unexpected fixture account');
+                }
+            `
+        });
+    });
+
     await page.route(/\/src\/lib\/useAuth\.ts(\?.*)?$/, async (route) => {
         await route.fulfill({
             status: 200,

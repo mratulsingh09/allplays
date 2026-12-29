@@ -4571,6 +4571,28 @@ describe('live score publishing', () => {
     });
   });
 
+  it('does not write play-by-play when the session changes during the transaction read', async () => {
+    let generation = 1;
+    const guard = (expected: number) => () => {
+      if (generation !== expected) throw new Error('Session changed');
+    };
+    const game = { exists: () => true, data: () => ({ status: 'scheduled', date: new Date() }) };
+    mocks.transactionGet.mockImplementationOnce(async () => {
+      generation += 1;
+      return game;
+    }).mockResolvedValueOnce(game);
+
+    await expect(publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 12, awayScore: 8 }, user, null, guard(1)))
+      .rejects.toThrow('Session changed');
+    expect(mocks.transactionSet).not.toHaveBeenCalled();
+    expect(invalidateCachedAppData).not.toHaveBeenCalled();
+
+    await publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 13, awayScore: 8 }, user, null, guard(2));
+    expect(mocks.transactionSet.mock.calls.filter(([ref]) => ref.path.includes('/liveEvents/'))).toEqual([
+      [expect.anything(), expect.objectContaining({ homeScore: 13, awayScore: 8 })]
+    ]);
+  });
+
   it('invalidates the schedule caches after publishing a score so lists show the new score (#5326)', async () => {
     await publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 12, awayScore: 8 }, user, { homeScore: 10, awayScore: 8 });
 
@@ -4939,6 +4961,30 @@ describe('native live publishing fallbacks', () => {
       .rejects.toMatchObject({ message: expect.stringContaining('Permission denied.'), status: 403 });
     expect(globalThis.fetch).toHaveBeenCalledTimes(1);
     expect(localStorageState['allplays.pendingLivePublishQueue.v1']).toBeUndefined();
+  });
+
+  it.each(['read succeeds', 'read fails'])('does not commit or queue native play-by-play for a retired session (%s)', async (outcome) => {
+    let current = true;
+    const assertCurrent = () => {
+      if (!current) throw new Error('Session changed');
+    };
+    vi.mocked(globalThis.fetch).mockImplementationOnce(async () => {
+      current = false;
+      if (outcome === 'read fails') throw new Error('Failed to fetch');
+      return {
+        ok: true, json: async () => ({
+          name: 'projects/allplays-test/databases/(default)/documents/teams/team-1/games/game-1',
+          updateTime: '2026-06-19T16:00:00.000Z',
+          fields: { status: { stringValue: 'scheduled' } }
+        })
+      } as Response;
+    });
+
+    await expect(publishLiveScoreUpdateEvent('team-1', 'game-1', { homeScore: 12, awayScore: 8 }, user, null, assertCurrent))
+      .rejects.toThrow('Session changed');
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(localStorageState['allplays.pendingLivePublishQueue.v1']).toBeUndefined();
+    expect(invalidateCachedAppData).not.toHaveBeenCalled();
   });
 
   it('publishes native live score updates from mapped Firestore documents', async () => {

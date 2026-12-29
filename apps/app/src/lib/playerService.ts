@@ -878,7 +878,7 @@ export async function loadParentPlayerDetail(user: AuthUser | null, teamId: stri
   const reportGameEvents = new Set(recentGameEvents.filter((event) => isLiveScheduleEvent(event) || isPastOrCompleted(event)).slice(0, 6));
   // A live game stays out of payouts until finalized, even after its live label expires.
   const incentiveGameEvents = new Set(
-    recentGameEvents.filter((event) => !hasLiveScheduleStatus(event) && isPastOrCompleted(event)).slice(0, 6)
+    recentGameEvents.filter((event) => isEligibleForGameIncentives(event)).slice(0, 6)
   );
   const gameEventsToLoad = recentGameEvents.filter((event) => reportGameEvents.has(event) || incentiveGameEvents.has(event));
   const authoritativeGames = access.isTeamStaff ? await getGames(resolvedTeamId).catch(() => []) : [];
@@ -3250,9 +3250,13 @@ function isPastOrCompleted(event: ParentScheduleEvent) {
   );
 }
 
-// Preserve the payout lifecycle check independently of the live display window.
-function hasLiveScheduleStatus(event: ParentScheduleEvent) {
-  return String(event.status || '').toLowerCase() === 'live' || String(event.liveStatus || '').toLowerCase() === 'live';
+// Payouts use stored lifecycle, not the live display window. Deferred stats
+// can exist on scheduled games, but older records may have no lifecycle fields.
+function isEligibleForGameIncentives(event: ParentScheduleEvent) {
+  const statuses = [event.status, event.liveStatus].map((value) => String(value || '').trim().toLowerCase());
+  if (statuses.some((status) => ['live', 'in_progress', 'in-progress'].includes(status))) return false;
+  if (statuses.some((status) => status === 'completed' || status === 'final')) return true;
+  return !statuses.includes('scheduled') && isPastOrCompleted(event);
 }
 
 function isLiveScheduleEvent(event: ParentScheduleEvent | Record<string, any>) {

@@ -107,6 +107,15 @@ const scheduleServiceMocks = vi.hoisted(() => ({
   updateParentScheduleRideRequestStatus: vi.fn()
 }));
 
+const scoreSession = vi.hoisted(() => ({ generation: 0 }));
+vi.mock('../lib/authService', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../lib/authService')>(),
+  capturePacketSession: (uid: string) => ({ uid, epoch: scoreSession.generation }),
+  assertPacketSession: (session: { epoch: number }) => {
+    if (session.epoch !== scoreSession.generation) throw new Error('Session changed');
+  }
+}));
+
 vi.mock('../lib/scheduleService', () => scheduleServiceMocks);
 vi.mock('../lib/scheduleGameDayService', () => ({
   loadAutoFilledLineupDraftPreviewForApp: scheduleServiceMocks.loadAutoFilledLineupDraftPreviewForApp,
@@ -2342,7 +2351,7 @@ describe('ScheduleEventDetail assignments', () => {
     await tray.findByText('Score autosaved and posted to live play-by-play.');
     expect(screen.queryByText(scoreSaveLockNotice)).toBeNull();
     expect(scheduleServiceMocks.publishLiveScoreUpdateEvent).toHaveBeenCalledExactlyOnceWith(
-      'team-1', 'game-1', { homeScore: 12, awayScore: 13 }, auth.user, { homeScore: 12, awayScore: 10 }
+      'team-1', 'game-1', { homeScore: 12, awayScore: 13 }, auth.user, { homeScore: 12, awayScore: 10 }, expect.any(Function)
     );
     expect(inlineUp).toHaveProperty('disabled', false);
     fireEvent.click(inlineUp);
@@ -2387,7 +2396,7 @@ describe('ScheduleEventDetail assignments', () => {
     await waitFor(() => {
       expect(scheduleServiceMocks.updateGameScore).toHaveBeenCalledWith('team-1', 'game-1', { homeScore: 42, awayScore: 38 }, auth.user);
     }, { timeout: 2000 });
-    expect(scheduleServiceMocks.publishLiveScoreUpdateEvent).toHaveBeenCalledWith('team-1', 'game-1', { homeScore: 42, awayScore: 38 }, auth.user, { homeScore: 41, awayScore: 38 });
+    expect(scheduleServiceMocks.publishLiveScoreUpdateEvent).toHaveBeenCalledWith('team-1', 'game-1', { homeScore: 42, awayScore: 38 }, auth.user, { homeScore: 41, awayScore: 38 }, expect.any(Function));
     await waitFor(() => {
       expect(within(tray).getByText('Score autosaved and posted to live play-by-play.')).toBeTruthy();
     });
@@ -8184,7 +8193,7 @@ describe('ScheduleEventDetail Live Score refresh reconciliation', () => {
         expect(scheduleServiceMocks.updateGameScore).toHaveBeenCalledExactlyOnceWith('team-1', 'game-1', { homeScore: 3, awayScore: 3 }, auth.user);
         expect(scheduleServiceMocks.publishLiveScoreUpdateEvent).toHaveBeenCalledTimes(posts ? 1 : 0);
         if (posts) expect(scheduleServiceMocks.publishLiveScoreUpdateEvent).toHaveBeenCalledWith(
-          'team-1', 'game-1', { homeScore: 3, awayScore: 3 }, auth.user, { homeScore: 3, awayScore: 2 }
+          'team-1', 'game-1', { homeScore: 3, awayScore: 3 }, auth.user, { homeScore: 3, awayScore: 2 }, expect.any(Function)
         );
         if (scenario !== 'publish failure') {
           expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('posting failed'), expect.anything());
@@ -8252,30 +8261,54 @@ describe('ScheduleEventDetail Live Score refresh reconciliation', () => {
     expect(await within(await screen.findByTestId('live-score-editor')).findByText('3-0')).toBeInTheDocument();
   });
 
-  it('does not publish an autosave after switching accounts while the score write is pending', async () => {
+  it('finishes publishing the score to the original game after leaving the game hub', async () => {
     scheduleServiceMocks.resolveCachedParentScheduleEvents.mockReturnValue([]);
-    scheduleServiceMocks.loadParentScheduleEventDetail
-      .mockResolvedValueOnce({ events: [liveScoreGame(1)], children: [] })
-      .mockResolvedValueOnce({ events: [liveScoreGame(7)], children: [] });
+    scheduleServiceMocks.loadParentScheduleEventDetail.mockResolvedValueOnce({
+      events: [liveScoreGame(1)], children: []
+    });
     let finish!: (score: { homeScore: number; awayScore: number }) => void;
     scheduleServiceMocks.updateGameScore.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
-    const route = (identity: AuthState) => (
-      <MemoryRouter initialEntries={['/schedule/team-1/game-1?childId=player-1&section=game']}>
-        <Routes>
-          <Route path="/schedule/:teamId/:eventId" element={<ScheduleEventDetail auth={identity} />} />
-        </Routes>
-      </MemoryRouter>
-    );
-    const view = render(route(auth));
+    scheduleServiceMocks.publishLiveScoreUpdateEvent.mockResolvedValueOnce({});
+    const view = renderScheduleEventDetailWithRouteControls();
     const editor = within(await screen.findByTestId('live-score-editor'));
     fireEvent.click(editor.getByRole('button', { name: 'Away score up' }));
     await waitFor(() => expect(scheduleServiceMocks.updateGameScore).toHaveBeenCalledTimes(1), { timeout: 2000 });
-    view.rerender(route({ ...auth, user: { ...auth.user!, uid: 'another-account' } }));
-    await waitFor(() => expectHubScore('3-7'));
+    view.unmount();
     await act(async () => finish({ homeScore: 3, awayScore: 2 }));
-    expectHubScore('3-7');
-    expect(scheduleServiceMocks.publishLiveScoreUpdateEvent).not.toHaveBeenCalled();
+    expect(scheduleServiceMocks.publishLiveScoreUpdateEvent).toHaveBeenCalledTimes(1);
+    expect(scheduleServiceMocks.publishLiveScoreUpdateEvent.mock.calls[0]?.slice(0, 5)).toEqual([
+      'team-1', 'game-1', { homeScore: 3, awayScore: 2 }, auth.user, { homeScore: 3, awayScore: 1 }
+    ]);
   });
+
+  it.each(['different account', 'same account after signing in again'])(
+    'does not publish a pending autosave for a retired session (%s)', async (scenario) => {
+      scheduleServiceMocks.resolveCachedParentScheduleEvents.mockReturnValue([]);
+      scheduleServiceMocks.loadParentScheduleEventDetail
+        .mockResolvedValueOnce({ events: [liveScoreGame(1)], children: [] })
+        .mockResolvedValueOnce({ events: [liveScoreGame(7)], children: [] });
+      let finish!: (score: { homeScore: number; awayScore: number }) => void;
+      scheduleServiceMocks.updateGameScore.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      const route = (identity: AuthState) => (
+        <MemoryRouter initialEntries={['/schedule/team-1/game-1?childId=player-1&section=game']}>
+          <Routes>
+            <Route path="/schedule/:teamId/:eventId" element={<ScheduleEventDetail auth={identity} />} />
+          </Routes>
+        </MemoryRouter>
+      );
+      const view = render(route(auth));
+      const editor = within(await screen.findByTestId('live-score-editor'));
+      fireEvent.click(editor.getByRole('button', { name: 'Away score up' }));
+      await waitFor(() => expect(scheduleServiceMocks.updateGameScore).toHaveBeenCalledTimes(1), { timeout: 2000 });
+      scoreSession.generation += 1;
+      if (scenario === 'different account') {
+        view.rerender(route({ ...auth, user: { ...auth.user!, uid: 'another-account' } }));
+        await waitFor(() => expectHubScore('3-7'));
+      }
+      await act(async () => finish({ homeScore: 3, awayScore: 2 }));
+      expectHubScore(scenario === 'different account' ? '3-7' : '3-1');
+      expect(scheduleServiceMocks.publishLiveScoreUpdateEvent).not.toHaveBeenCalled();
+    });
 
   it('does not protect a draft or failed Live Score save from a pending refresh', async () => {
     const { detail, resolveDetail } = deferCachedScoreRefresh(0);

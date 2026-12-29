@@ -6976,12 +6976,14 @@ async function runNativeScoreUpdatePublish(
   score: GameScoreSnapshot,
   user: AuthUser,
   previousScore?: Partial<GameScoreSnapshot> | null,
-  createdAt = new Date()
+  createdAt = new Date(),
+  assertCurrent?: () => void
 ) {
   const gamePath = `teams/${encodeURIComponent(teamId)}/games/${encodeURIComponent(gameId)}`;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      const snapshot = await nativeGetDocumentSnapshot(gamePath);
+      const snapshot = await nativeGetDocumentSnapshot(gamePath, assertCurrent);
+      assertCurrent?.();
       const currentGame = (snapshot.document || {}) as Record<string, unknown>;
       assertGameAllowsLivePublishing(currentGame);
       const lifecycleNow = new Date();
@@ -7026,7 +7028,8 @@ async function runNativeScoreUpdatePublish(
           },
           currentDocument: { exists: false }
         }
-      ]);
+      ], assertCurrent);
+      assertCurrent?.();
       updateLocalLiveGameSnapshot(teamId, gameId, (local) => ({
         ...local,
         homeScore: payload.homeScore,
@@ -7100,7 +7103,7 @@ async function flushPendingLivePublishQueue() {
   return livePublishQueueFlushPromise;
 }
 
-export async function publishLiveScoreUpdateEvent(teamId: string, gameId: string, score: GameScoreSnapshot, user: AuthUser, previousScore?: Partial<GameScoreSnapshot> | null) {
+export async function publishLiveScoreUpdateEvent(teamId: string, gameId: string, score: GameScoreSnapshot, user: AuthUser, previousScore?: Partial<GameScoreSnapshot> | null, assertCurrent?: () => void) {
   if (!teamId || !gameId) {
     throw new Error('A scheduled game is required before posting live play-by-play.');
   }
@@ -7108,23 +7111,28 @@ export async function publishLiveScoreUpdateEvent(teamId: string, gameId: string
     throw new Error('Sign in before posting live play-by-play.');
   }
 
+  assertCurrent?.();
   ensureLivePublishQueueFlushListener();
   const lockKey = `score-update:${teamId}:${gameId}`;
   return withLivePublishLock(lockKey, async () => {
+    assertCurrent?.();
     if (isNativeRuntime()) {
       await flushPendingLivePublishQueue().catch(() => undefined);
     }
 
+    assertCurrent?.();
     const createdAt = new Date();
     try {
       if (isNativeRuntime()) {
-        return await runNativeScoreUpdatePublish(teamId, gameId, score, user, previousScore, createdAt);
+        return await runNativeScoreUpdatePublish(teamId, gameId, score, user, previousScore, createdAt, assertCurrent);
       }
 
       const gamePath = `teams/${teamId}/games/${gameId}`;
       const { payload, committedLifecycle } = await withTimeout(runTransaction(db, async (transaction: any) => {
+        assertCurrent?.();
         const gameRef = doc(db, gamePath);
         const gameSnap = await transaction.get(gameRef);
+        assertCurrent?.();
         const gameData = (gameSnap.exists?.() ? gameSnap.data() || {} : {}) as Record<string, unknown>;
         assertGameAllowsLivePublishing(gameData);
         const lifecycleNow = new Date();
@@ -7153,6 +7161,7 @@ export async function publishLiveScoreUpdateEvent(teamId: string, gameId: string
         transaction.set(doc(db, `${gamePath}/liveEvents/${nextPayload.eventId}`), nextPayload);
         return { payload: nextPayload, committedLifecycle: resolveCommittedLiveStatus(gameData, liveGamePatch, lifecycleNow) };
       }) as Promise<{ payload: LiveScoreEventPayload; committedLifecycle: { liveStatus: 'live' } | null }>, 'Live score event');
+      assertCurrent?.();
       updateLocalLiveGameSnapshot(teamId, gameId, (local) => ({
         ...local,
         homeScore: payload.homeScore,
@@ -7164,6 +7173,7 @@ export async function publishLiveScoreUpdateEvent(teamId: string, gameId: string
         committedLifecycle
       };
     } catch (error) {
+      assertCurrent?.();
       if (error instanceof LiveScorePublishingClosedError || !isNativeRuntime()) throw error;
       logScheduleWarning('Queueing native live score event publish.', 'live-score-publish-queue', error, { fallback: 'queue', teamId, gameId });
       if (!isNativeOfflineError(error)) throw error;

@@ -1649,8 +1649,9 @@ describe('loadParentPlayerDetail custom roster fields', () => {
   it.each([
     { offset: 60, showLive: true },
     { offset: -30, showLive: true },
-    { offset: -73 * 60, showLive: false }
-  ])('excludes unfinished live games scheduled $offset minutes from now from incentives (#5319)', async ({ offset, showLive }) => {
+    { offset: -73 * 60, showLive: false },
+    { offset: -30, showLive: false, liveStatus: 'scheduled' }
+  ])('excludes unfinished games ($offset minutes from now, showLive=$showLive) from incentives (#5319)', async ({ offset, showLive, liveStatus = 'live' }) => {
     const now = Date.now();
     const liveGame = {
       eventKey: 'team-1-live-game-1-player-1',
@@ -1667,8 +1668,8 @@ describe('loadParentPlayerDetail custom roster fields', () => {
       isDbGame: true,
       isCancelled: false,
       status: 'scheduled',
-      liveStatus: 'live',
-      rawReplayLifecycle: { type: 'game', status: 'scheduled', liveStatus: 'live' },
+      liveStatus,
+      rawReplayLifecycle: { type: 'game', status: 'scheduled', liveStatus },
       homeScore: 3,
       awayScore: 0,
       assignments: [],
@@ -1682,15 +1683,19 @@ describe('loadParentPlayerDetail custom roster fields', () => {
       homeScore: null,
       awayScore: null
     };
-    const priorGames = Array.from({ length: 6 }, (_, index) => ({
-      ...liveGame,
-      eventKey: `team-1-prior-${index}-player-1`,
-      id: `prior-${index}`,
-      date: new Date(Math.min(now, liveGame.date.getTime()) - (index + 1) * 24 * 60 * 60 * 1000),
-      status: 'completed',
-      liveStatus: 'completed',
-      rawReplayLifecycle: { type: 'game', status: 'completed', liveStatus: 'completed' }
-    }));
+    const priorGames = Array.from({ length: 6 }, (_, index) => {
+      const status = index === 0 ? undefined : 'completed';
+      const liveStatus = index === 0 ? undefined : index === 1 ? 'scheduled' : 'completed';
+      return {
+        ...liveGame,
+        eventKey: `team-1-prior-${index}-player-1`,
+        id: `prior-${index}`,
+        date: new Date(Math.min(now, liveGame.date.getTime()) - (index + 1) * 24 * 60 * 60 * 1000),
+        status,
+        liveStatus,
+        rawReplayLifecycle: { type: 'game', status, liveStatus }
+      };
+    });
     const schedule = {
       children: [{ teamId: 'team-1', teamName: 'Comets', playerId: 'player-1', playerName: 'Sam Player' }],
       events: [futureGame, liveGame, ...priorGames]
