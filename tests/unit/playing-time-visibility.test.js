@@ -169,7 +169,7 @@ describe('legacy dashboard, match report, live viewer, team, player, and tracker
 
         const liveGameJs = readRepoFile('js/live-game.js');
         const liveGameHtml = readRepoFile('live-game.html');
-        expect(liveGameHtml).toContain('src="js/live-game.js?v=443396"');
+        expect(liveGameHtml).toContain('src="js/live-game.js?v=443399"');
         expect(liveGameJs).toContain("from './playing-time-visibility.js?v=1'");
         expect(liveGameJs).toContain('filterPlayingTimeStatsByPlayer(state.stats, excludePlayingTime)');
         expect(liveGameJs).toContain('filterPlayingTimeStatColumns(state.statColumns, excludePlayingTime)');

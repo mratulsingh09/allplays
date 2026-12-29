@@ -15,7 +15,7 @@ import {
     getTelemetryRouteDaily,
     getTelemetryEventDaily,
     getTelemetrySessions
-} from './db.js?v=4433230';
+} from './db.js?v=4433231';
 import {
     db,
     collection,
@@ -29,9 +29,9 @@ import {
     startAfter,
     updateDoc,
     serverTimestamp
-} from './firebase.js?v=4433197';
-import { renderHeader, renderFooter, escapeHtml } from './utils.js?v=443405';
-import { checkAuth } from './auth.js?v=4433234';
+} from './firebase.js?v=4433199';
+import { renderHeader, renderFooter, escapeHtml } from './utils.js?v=443406';
+import { checkAuth } from './auth.js?v=4433235';
 import { DEFAULT_ADMIN_PAGE_SIZE, buildBoundedAdminDashboardScope, loadAdminCollectionPage, loadInitialAdminBootstrap } from './admin-bootstrap.js?v=3';
 import { loadTelemetryOnTabActivation, reloadTelemetryDashboard } from './admin-telemetry-lazy-load.js?v=1';
 import {
@@ -60,7 +60,7 @@ import {
     normalizeAdminTeamSearchTerm,
     resolveAdminTeamSearchResult,
     searchAdminTeams
-} from './admin-team-search.js?v=9';
+} from './admin-team-search.js?v=11';
 import {
     createDebouncedAdminUserSearch,
     normalizeAdminSearchTerm,
@@ -73,7 +73,7 @@ import {
     formatPerformanceDuration,
     formatPerformanceValue
 } from './telemetry-performance.js?v=4';
-import { createAdminPremiumAccessControl } from './admin-premium-access-control.js?v=9';
+import { createAdminPremiumAccessControl } from './admin-premium-access-control.js?v=11';
 
 let allTeams = [];
 let allUsers = [];

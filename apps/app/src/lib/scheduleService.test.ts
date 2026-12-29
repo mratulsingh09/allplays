@@ -56,7 +56,7 @@ const mocks = vi.hoisted(() => {
 const packetIO = vi.hoisted(() => ({
   auth: { currentUser: { uid: 'u' } }, epoch: 0, native: false, get: vi.fn(), put: vi.fn()
 }));
-vi.mock('@legacy/firebase.js?v=4433197', () => ({
+vi.mock('@legacy/firebase.js?v=4433199', () => ({
   auth: packetIO.auth, db: {}, doc: (_: unknown, ...parts: string[]) => parts.join('/')
 }));
 vi.mock('@legacy/vendor/firebase-firestore.js', () => ({ getDocFromServer: packetIO.get }));

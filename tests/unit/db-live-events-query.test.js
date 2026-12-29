@@ -14,7 +14,7 @@ const firebaseMocks = vi.hoisted(() => ({
     query: vi.fn((collectionRef, ...constraints) => ({ collectionRef, constraints }))
 }));
 
-vi.mock('../../js/firebase.js?v=4433197', () => ({
+vi.mock('../../js/firebase.js?v=4433199', () => ({
     db: {},
     auth: { currentUser: null },
     storage: {},
@@ -63,7 +63,7 @@ const {
     getLiveEvents,
     getLiveChatHistory,
     getLiveReactions
-} = await import('../../js/db.js?v=4433230-live-events');
+} = await import('../../js/db.js?v=4433231-live-events');
 
 function createEventDocs(count) {
     return Array.from({ length: count }, (_, index) => ({

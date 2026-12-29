@@ -95,7 +95,7 @@ export async function replayVideoKey(videoId, cryptoProvider = globalThis.crypto
 /** Ask the server for stream-start timing of the game's current replay. */
 export async function syncReplayTiming({ teamId, gameId }, deps = {}) {
     try {
-        const firebase = deps.firebase || await import('./firebase.js?v=4433197');
+        const firebase = deps.firebase || await import('./firebase.js?v=4433199');
         const call = firebase.httpsCallable(firebase.functions, 'syncGameReplayTiming', { timeout: 15000 });
         const { data } = await call({ teamId, gameId });
         return data?.state === 'ready' && data.replayTiming ? data.replayTiming : null;
