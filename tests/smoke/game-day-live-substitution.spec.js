@@ -122,6 +122,7 @@ async function installModuleMocks(page) {
         }
 
         export async function updateGame(teamId, gameId, patch) {
+            if (patch.status === 'completed') await controls.call('complete', [teamId, gameId, clone(patch)]);
             const store = loadStore();
             const clonedPatch = clone(patch);
             store.game = { ...(store.game || {}), ...clonedPatch };
@@ -151,7 +152,7 @@ async function installModuleMocks(page) {
         }
 
         export async function getLiveEvents() {
-            return [];
+            return controls.call('history', [], []);
         }
 
         export function subscribeAggregatedStats(_teamId, _gameId, callback) {
@@ -834,4 +835,106 @@ test('keeps full and limited Game Day entry independent of RSVP refresh', async 
         await expect(page.locator('#rsvp-panel button')).toHaveCount(0);
         expect((await getStore(page)).rsvpReadCount ?? 0).toBe(0);
     }
+});
+
+for (const width of [390, 1280]) {
+    for (const historyFirst of [true, false]) {
+        test(`preserves Wrap-Up draft at ${width}px with ${historyFirst ? 'early' : 'late'} history`, async ({ page, baseURL }) => {
+            await page.setViewportSize({ width, height: 900 });
+            const scenario = createScenario();
+            Object.assign(scenario.game, { status: 'scheduled', liveStatus: 'scheduled', homeScore: 0, awayScore: 0 });
+            await seedScenario(page, baseURL, scenario);
+            const editor = buildUrl(baseURL, '/game-day.html?teamId=team-1&gameId=game-1');
+            await page.goto(editor);
+            await expect(page.locator('#pre-game-view')).toBeVisible();
+            await page.evaluate(() => window.gameDayTest.hold('history', 'wrapup'));
+            await page.getByRole('button', { name: 'Wrap-Up', exact: true }).click();
+            await page.waitForFunction(() => !!window.gameDayTest.holds.get('wrapup')?.resolve);
+
+            const home = page.locator('#wrapup-home-score');
+            const away = page.locator('#wrapup-away-score');
+            const notes = page.locator('#post-game-notes');
+            await expect(home).toHaveValue('0');
+            await expect(away).toHaveValue('0');
+            await expect(notes).toHaveValue('');
+            const releaseHistory = () => page.evaluate(() => window.gameDayTest.release('wrapup'));
+            if (historyFirst) await releaseHistory();
+
+            await home.fill('2');
+            await away.fill('1');
+            await notes.fill('  Final drill  ');
+            await notes.evaluate(el => el.setSelectionRange(4, 7));
+            if (!historyFirst) await releaseHistory();
+            await expect(home).toHaveValue('2');
+            await expect(away).toHaveValue('1');
+            await expect(notes).toHaveValue('  Final drill  ');
+            await expect(notes).toBeFocused();
+            expect(await notes.evaluate(el => [el.selectionStart, el.selectionEnd])).toEqual([4, 7]);
+
+            await page.route('**/game.html', route => route.fulfill({ body: 'Report destination fixture' }));
+            await page.locator('#wrapup-done-btn').click();
+            await expect(page).toHaveURL(/game\.html#teamId=team-1&gameId=game-1$/);
+            const saved = await getStore(page);
+            expect(saved.updateCalls).toEqual([{
+                teamId: 'team-1', gameId: 'game-1',
+                patch: {
+                    homeScore: 2, awayScore: 1, postGameNotes: 'Final drill',
+                    scoreOrientation: 'team-opponent', status: 'completed', liveStatus: 'completed'
+                }
+            }]);
+            expect(saved.game).toMatchObject(saved.updateCalls[0].patch);
+            await page.goto(editor);
+            await expect(notes).toHaveValue('Final drill');
+            await expect(home).toHaveValue('2');
+            await expect(away).toHaveValue('1');
+        });
+    }
+}
+
+test('refreshes clean Wrap-Up fields, retains a refused draft, and does not reopen after dismissal', async ({ page, baseURL }) => {
+    const scenario = createScenario();
+    Object.assign(scenario.game, {
+        status: 'completed', liveStatus: 'completed', isHome: false,
+        scoreOrientation: 'venue', homeScore: 4, awayScore: 7, postGameNotes: 'old'
+    });
+    await seedScenario(page, baseURL, scenario);
+    await page.goto(buildUrl(baseURL, '/game-day.html?teamId=team-1&gameId=game-1'));
+    const panel = page.locator('#wrapup-panel');
+    const home = page.locator('#wrapup-home-score');
+    const away = page.locator('#wrapup-away-score');
+    const notes = page.locator('#post-game-notes');
+    await expect(panel).toBeVisible();
+    await expect(home).toHaveValue('7');
+    await expect(away).toHaveValue('4');
+    await expect(notes).toHaveValue('old');
+    await home.fill('2');
+    const emitGame = patch => control(page, 'emit', 'game', 0, { ...scenario.game, ...patch });
+    await emitGame({ homeScore: 3, awayScore: 8, postGameNotes: 'new', rotationActual: { H1: { keeper: 'p3' } } });
+    await expect(home).toBeFocused();
+    await expect(home).toHaveValue('2');
+    await expect(away).toHaveValue('3');
+    await expect(notes).toHaveValue('new');
+
+    await control(page, 'hold', 'complete', 'refused');
+    await page.locator('#wrapup-done-btn').click();
+    await waitForHold(page, 'refused');
+    const dialog = page.waitForEvent('dialog').then(async alert => {
+        const message = alert.message();
+        await alert.accept();
+        return message;
+    });
+    await control(page, 'release', 'refused', 'Refused');
+    expect(await dialog).toBe('Error saving: Refused');
+    await expect(panel).toBeVisible();
+    await expect(home).toHaveValue('2');
+    await expect(away).toHaveValue('3');
+    expect((await getStore(page)).updateCalls).toEqual([]);
+
+    await panel.getByRole('button', { name: '×' }).click();
+    await emitGame({ homeScore: 2, awayScore: 9, postGameNotes: 'latest', rotationActual: { H2: { keeper: 'p3' } } });
+    await expect(panel).toBeHidden();
+    await page.getByRole('button', { name: 'Wrap-Up', exact: true }).click();
+    await expect(home).toHaveValue('9');
+    await expect(away).toHaveValue('2');
+    await expect(notes).toHaveValue('latest');
 });

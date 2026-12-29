@@ -1217,7 +1217,10 @@
                 }
                 markAiChatContextDirty();
                 updateScoreDisplay();
-                if (liveStateUpdate.hasLineupChange) {
+                if (state.mode === 'wrapup') {
+                    if (liveStateUpdate.hasLineupChange) renderPreGame();
+                    if (isWrapupOpen()) renderWrapup();
+                } else if (liveStateUpdate.hasLineupChange) {
                     renderCurrentMode();
                 }
                 // Detect transitions
@@ -1272,7 +1275,6 @@
                 if (state.mode === 'wrapup') {
                     state.liveEvents = state.completedLiveEvents;
                     markAiChatContextDirty();
-                    renderWrapup();
                 }
             } catch (err) {
                 console.error('getLiveEvents error', err);
@@ -1307,6 +1309,7 @@
 
         // ==================== MODE SWITCHING ====================
         window.setMode = function(mode) {
+            if (mode === 'wrapup' && isWrapupOpen()) return;
             state.mode = mode;
             if (mode === 'gameday' && state.liveEventsSubscriptionActive) {
                 state.liveEvents = state.boundedLiveEvents;
@@ -1326,7 +1329,7 @@
         function renderCurrentMode() {
             document.getElementById('pre-game-view').classList.add('hidden');
             document.getElementById('game-day-view').classList.add('hidden');
-            document.getElementById('wrapup-panel').classList.add('hidden');
+            closeWrapup();
 
             if (state.mode === 'pregame') {
                 document.getElementById('pre-game-view').classList.remove('hidden');
@@ -1337,7 +1340,7 @@
             } else if (state.mode === 'wrapup') {
                 document.getElementById('pre-game-view').classList.remove('hidden');
                 renderPreGame();
-                document.getElementById('wrapup-panel').classList.remove('hidden');
+                wrapupPanel.classList.remove('hidden');
                 renderWrapup();
             }
             renderGameDayBroadcastEntryPoints();
@@ -2375,10 +2378,6 @@ Respond ONLY with valid JSON.`;
             document.getElementById('gd-away-score').textContent = state.score.away;
             document.getElementById('score-home-display').textContent = state.score.home;
             document.getElementById('score-away-display').textContent = state.score.away;
-            if (document.getElementById('wrapup-home-score')) {
-                document.getElementById('wrapup-home-score').value = state.score.home;
-                document.getElementById('wrapup-away-score').value = state.score.away;
-            }
         }
 
         function getGameDayPeriods() {
@@ -2763,19 +2762,41 @@ Respond ONLY with valid JSON.`;
         }
 
         // ==================== WRAP-UP ====================
+        const wrapupFields = {
+            'wrapup-home-score': 'homeScore',
+            'wrapup-away-score': 'awayScore',
+            'post-game-notes': 'postGameNotes'
+        };
+        const editedWrapupFields = new Set();
+        const wrapupPanel = document.getElementById('wrapup-panel');
+        wrapupPanel.addEventListener('input', ({ target }) => {
+            if (isWrapupOpen() && Object.hasOwn(wrapupFields, target.id)) {
+                editedWrapupFields.add(target.id);
+            }
+        });
+
+        function isWrapupOpen() {
+            return state.mode === 'wrapup' && !wrapupPanel.classList.contains('hidden');
+        }
+
         function renderWrapup() {
             const wrapupFormState = getWrapupFormState({
                 score: state.score,
                 game: state.game
             });
-            document.getElementById('wrapup-home-score').value = wrapupFormState.homeScore;
-            document.getElementById('wrapup-away-score').value = wrapupFormState.awayScore;
-            document.getElementById('post-game-notes').value = wrapupFormState.postGameNotes;
+            for (const [id, key] of Object.entries(wrapupFields)) {
+                if (editedWrapupFields.has(id)) continue;
+                const field = document.getElementById(id);
+                const value = String(wrapupFormState[key]);
+                if (field.value !== value) field.value = value;
+            }
         }
 
-        window.closeWrapup = function() {
-            document.getElementById('wrapup-panel').classList.add('hidden');
-        };
+        function closeWrapup() {
+            wrapupPanel.classList.add('hidden');
+            editedWrapupFields.clear();
+        }
+        window.closeWrapup = closeWrapup;
 
         window.analyzeGame = async function() {
             const status = document.getElementById('wrapup-ai-status');
