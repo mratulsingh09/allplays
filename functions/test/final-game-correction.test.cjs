@@ -1142,9 +1142,21 @@ test('C4: count-only is local; fresh mixed saves mirror the score from either en
     report.indexOf('        function resolveGameReportScoreView('),
     report.indexOf('        function formatMMSS(')
   ) + 'return resolveGameReportScoreView;')(getTeamScorePair);
-  for (const options of [{}, { legacy: true }, { tie: true }]) {
+  for (const { options, initialScore, aliasFree } of [
+    { options: {}, initialScore: [38, 42] },
+    { options: { legacy: true }, initialScore: [42, 38] },
+    { options: { tie: true }, initialScore: [38, 38] },
+    { options: {}, initialScore: [38, 42], aliasFree: true },
+  ]) {
     for (const [from, other, local, remote] of [[ids, peer, gamePath, peerGame], [peer, ids, peerGame, gamePath]]) {
-      const h = seedCounts(seedCounts(await linked()), peerGame, peerTeam);
+      const h = seedCounts(seedCounts(await linked(options)), peerGame, peerTeam);
+      assert.deepEqual([h.game.homeScore, h.game.awayScore], initialScore);
+      if (aliasFree) {
+        for (const game of [h.game, h.record(peerGame)[0]]) {
+          delete game.teamScore;
+          delete game.opponentScore;
+        }
+      }
       const path = local + '/aggregatedStats/a';
       const expected = store(h);
       expected[path].stats.points = 0;
