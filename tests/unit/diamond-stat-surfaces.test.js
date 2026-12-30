@@ -47,7 +47,8 @@ describe('legacy Diamond stat surface contracts', () => {
             expect(source).toContain('loadCompleteDiamondReportEvents({');
             expect(source).toContain('if (diamondGame) {');
             expect(source).toContain('} else {');
-            expect(source).toContain('collection(db, `teams/${teamId}/games/${gameId}/events`)');
+            expect(source).toContain('decodeSharedGameSyntheticId(gameId) || `teams/${teamId}/games/${gameId}`');
+            expect(source).toContain("query(collection(db, `${classicGamePath}/events`), orderBy('timestamp', 'asc'))");
         }
         expect(gameSource.match(/teams\/\$\{teamId\}\/games\/\$\{gameId\}\/events/g)).toHaveLength(1);
         expect(playerSource.match(/teams\/\$\{teamId\}\/games\/\$\{gameId\}\/events/g)).toHaveLength(1);
