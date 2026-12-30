@@ -1,10 +1,6 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
-function isIdentifierStart(character) {
-    return /[A-Za-z_]/.test(character || '');
-}
-
 function isIdentifierCharacter(character) {
     return /[A-Za-z0-9_$]/.test(character || '');
 }
@@ -75,96 +71,49 @@ function minifyFirestoreRulesSource(rulesSource) {
     return result;
 }
 
-function collectFirestoreRuleFunctionNames(rulesSource) {
-    const names = [];
-    let quote = '';
-    let escaped = false;
+// Matches quoted spans before identifiers, so escaped quotes and rule-like text
+// inside literals are invisible to both the identifier scan and the pruner.
+const quotedSpan = /"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'/g;
 
-    for (let index = 0; index < rulesSource.length; index += 1) {
-        const character = rulesSource[index];
-        if (quote) {
-            if (escaped) {
-                escaped = false;
-            } else if (character === '\\') {
-                escaped = true;
-            } else if (character === quote) {
-                quote = '';
-            }
-            continue;
-        }
-
-        if (character === '"' || character === "'") {
-            quote = character;
-            continue;
-        }
-
-        if (!rulesSource.startsWith('function ', index)) continue;
-        const nameStart = index + 'function '.length;
-        if (!isIdentifierStart(rulesSource[nameStart])) continue;
-        let nameEnd = nameStart + 1;
-        while (isIdentifierCharacter(rulesSource[nameEnd])) nameEnd += 1;
-        if (rulesSource[nameEnd] !== '(') continue;
-        names.push(rulesSource.slice(nameStart, nameEnd));
-        index = nameEnd - 1;
-    }
-
-    return names;
+function scanIdentifiers(source) {
+    const tokens = new RegExp(quotedSpan.source + '|([A-Za-z_][A-Za-z0-9_$]*)', 'g');
+    return [...source.matchAll(tokens)].filter((token) => token[1]).map((token) => {
+        const { 1: name, index: start } = token;
+        const end = start + name.length;
+        const prefix = start - 'function '.length;
+        const bare = source[end] === '(' && source[start - 1] !== '.' && source[start - 1] !== '$';
+        const declaration = bare && prefix >= 0 && source.startsWith('function ', prefix)
+            && !isIdentifierCharacter(source[prefix - 1]) && source[prefix - 1] !== '.';
+        return { name, start, end, bare, declaration };
+    });
 }
 
-function shortenFirestoreRuleFunctionNames(rulesSource) {
-    const names = collectFirestoreRuleFunctionNames(rulesSource);
-    const replacements = new Map(names.map((name, index) => [name, `f${index.toString(36)}`]));
-    let result = '';
-    let quote = '';
-    let escaped = false;
-
-    for (let index = 0; index < rulesSource.length;) {
-        const character = rulesSource[index];
-        if (quote) {
-            result += character;
-            index += 1;
-            if (escaped) {
-                escaped = false;
-            } else if (character === '\\') {
-                escaped = true;
-            } else if (character === quote) {
-                quote = '';
-            }
-            continue;
-        }
-
-        if (character === '"' || character === "'") {
-            quote = character;
-            result += character;
-            index += 1;
-            continue;
-        }
-
-        if (!isIdentifierStart(character)) {
-            result += character;
-            index += 1;
-            continue;
-        }
-
-        let identifierEnd = index + 1;
-        while (isIdentifierCharacter(rulesSource[identifierEnd])) identifierEnd += 1;
-        const identifier = rulesSource.slice(index, identifierEnd);
-        const previousCharacter = result[result.length - 1] || '';
-        const replacement = replacements.get(identifier);
-        if (
-            replacement
-            && rulesSource[identifierEnd] === '('
-            && previousCharacter !== '.'
-            && previousCharacter !== '$'
-        ) {
-            result += replacement;
-        } else {
-            result += identifier;
-        }
-        index = identifierEnd;
+function shortenFirestoreRuleFunctionNames(rulesSource, reserved) {
+    const tokens = scanIdentifiers(rulesSource);
+    const counts = new Map(tokens.filter(({ declaration }) => declaration).map(({ name }) => [name, 0]));
+    for (const { name, bare, declaration } of tokens) {
+        if (bare && !declaration && counts.has(name)) counts.set(name, counts.get(name) + 1);
     }
 
-    return result;
+    const replacements = new Map();
+    let slot = 0;
+    for (const [name] of [...counts].sort((a, b) => b[1] - a[1])) {
+        let alias;
+        do {
+            alias = slot < 26 ? String.fromCharCode(65 + slot) : 'f' + (slot - 26).toString(36);
+            slot += 1;
+        } while (reserved.has(alias));
+        replacements.set(name, alias);
+    }
+
+    let result = '';
+    let cursor = 0;
+    for (const { name, start, end, bare } of tokens) {
+        if (!bare || !replacements.has(name)) continue;
+        result += rulesSource.slice(cursor, start) + replacements.get(name);
+        cursor = end;
+    }
+    return result + rulesSource.slice(cursor);
 }
 
 // An `allow <methods>: if false;` statement can never grant access: a request is
@@ -174,19 +123,31 @@ function shortenFirestoreRuleFunctionNames(rulesSource) {
 // Firestore rejects empty match bodies, so match blocks left without any
 // declaration (which likewise grant nothing) are removed too, innermost first.
 function dropNoOpDenyStatements(minified) {
-    let result = minified.replace(/(?<=^|[{;}])allow [a-z]+(?:,[a-z]+)*:if false;/g, '');
+    const literals = [];
+    // A tab cannot occur in minified code outside a literal and cannot match
+    // the whitespace-free paths in the empty-match pattern.
+    let result = minified.replace(quotedSpan, (literal) => {
+        literals.push(literal);
+        return '\t';
+    }).replace(/(?<=^|[{;}])allow [a-z]+(?:,[a-z]+)*:if false;/g, '');
     const emptyMatch = /match (?:\/(?:\{[^{}\s]*\}|[^/{};\s]+))+\{\}/g;
     let previous;
     do {
         previous = result;
         result = result.replace(emptyMatch, '');
     } while (result !== previous);
-    return result;
+    let index = 0;
+    return result.replace(/\t/g, () => literals[index++]);
+}
+
+export function prepareFirestoreRulesForRenaming(rulesSource) {
+    return dropNoOpDenyStatements(minifyFirestoreRulesSource(rulesSource));
 }
 
 export function compactFirestoreRules(rulesSource) {
-    const minified = dropNoOpDenyStatements(minifyFirestoreRulesSource(rulesSource));
-    return `${shortenFirestoreRuleFunctionNames(minified)}\n`;
+    const minified = minifyFirestoreRulesSource(rulesSource);
+    const reserved = new Set(scanIdentifiers(minified).map(({ name }) => name));
+    return `${shortenFirestoreRuleFunctionNames(dropNoOpDenyStatements(minified), reserved)}\n`;
 }
 
 function main() {

@@ -10,6 +10,7 @@ import {
     deleteDoc,
     doc,
     getDoc,
+    getDocFromServer,
     setDoc,
     updateDoc
 } from 'firebase/firestore';
@@ -542,5 +543,104 @@ describe('certificate defaults Firestore rules', () => {
                 status: 'archived'
             }));
         });
+    });
+});
+
+describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('certificate defaults artifact parity', () => {
+    const rawCompatibility = buildCertificateDefaultsCompatibilityRules(rules);
+    const initialize = (source) => initializeTestEnvironment({
+        projectId: 'demo-allplays', firestore: { rules: source }
+    });
+    const email = ['certificate-admin', 'example.invalid'].join('@');
+    const denied = (operation) => expect(operation).rejects.toMatchObject({ code: 'permission-denied' });
+    const actors = [
+        ['owner', true, { email_verified: false }],
+        ['team-admin', true, { email, email_verified: true }],
+        ['global-admin', true],
+        ['unverified-admin', false, { email, email_verified: false }],
+        ['other-coach', false], ['assistant', false], ['parent', false], ['second-parent', false],
+        ['player', false], ['scorekeeper', false], ['volunteer', false], ['newcomer', false], [null, false]
+    ];
+    const path = 'teams/matrix/settings/certificateDefaults';
+    const ordinary = { signers: [] };
+    const saved = {
+        ...ordinary,
+        retiredSignatureImagePaths: ['certificate-signatures/teams/matrix/retired.png'],
+        retiredSignatureImageObjectKeys: ['bucket\nretired.png\n1700000000000000']
+    };
+    const updated = { signers: [{ title: 'Coach' }] };
+
+    afterAll(async () => {
+        const restored = await initialize(rules);
+        await restored.cleanup();
+    }, 60000);
+
+    describe.each([
+        ['raw final', rules, false],
+        ['compact final', compactFirestoreRules(rules), false],
+        ['raw compatibility', rawCompatibility, true],
+        ['compact compatibility', compatibilityRules, true]
+    ])('%s', (_variant, source, writable) => {
+        let env;
+        beforeAll(async () => { env = await initialize(source); }, 60000);
+        afterAll(async () => {
+            if (!env) return;
+            try { await env.clearFirestore(); } finally { await env.cleanup(); }
+        }, 60000);
+
+        it.each(actors)('retains the exact read and mutation contract for %s', async (id, readable, claims) => {
+            await env.clearFirestore();
+            const seed = (entries) => env.withSecurityRulesDisabled(async (context) => {
+                const db = context.firestore();
+                await Promise.all(Object.entries(entries).map(([key, value]) => setDoc(doc(db, key), value)));
+            });
+            const verify = (expected) => env.withSecurityRulesDisabled(async (context) => {
+                const snapshot = await getDocFromServer(doc(context.firestore(), path));
+                expect(snapshot.exists()).toBe(expected !== undefined);
+                expect(snapshot.data()).toStrictEqual(expected);
+            });
+            await seed({
+                'teams/matrix': {
+                    ownerId: 'owner', adminEmails: [email],
+                    teamPermissions: {
+                        scorekeeping: { mode: 'selected', memberIds: ['scorekeeper'] },
+                        videography: { mode: 'selected', memberIds: ['volunteer'] }
+                    }
+                },
+                'teams/other': { ownerId: 'other-coach' },
+                'teams/matrix/players/fixture': { userId: 'player' },
+                'users/global-admin': { isAdmin: true },
+                'users/assistant': { coachOf: ['matrix'] },
+                'users/parent': { parentPlayerKeys: ['matrix::fixture'] },
+                'users/second-parent': { parentPlayerKeys: ['matrix::fixture'] },
+                'users/player': { playerKeys: ['matrix::fixture'] }
+            });
+            const client = id ? env.authenticatedContext(id, claims) : env.unauthenticatedContext();
+            const ref = doc(client.firestore(), path);
+            const write = readable && writable ? assertSucceeds : denied;
+
+            for (const field of ['retiredSignatureImagePaths', 'retiredSignatureImageObjectKeys']) {
+                await denied(setDoc(ref, { ...ordinary, [field]: saved[field] }));
+                await verify(undefined);
+            }
+            await write(setDoc(ref, ordinary));
+            await verify(readable && writable ? ordinary : undefined);
+            await seed({ [path]: saved });
+            if (readable) expect((await getDocFromServer(ref)).data()).toStrictEqual(saved);
+            else await denied(getDocFromServer(ref));
+
+            await write(updateDoc(ref, updated));
+            const expected = readable && writable ? { ...saved, ...updated } : saved;
+            await verify(expected);
+            for (const patch of [
+                { retiredSignatureImagePaths: [] }, { retiredSignatureImageObjectKeys: ['other'] },
+                { signers: [{ signatureImagePath: 'certificate-signatures/teams/matrix/current.png' }] }
+            ]) {
+                await denied(updateDoc(ref, patch));
+                await verify(expected);
+            }
+            await denied(deleteDoc(ref));
+            await verify(expected);
+        }, 30000);
     });
 });
