@@ -6338,6 +6338,22 @@ exports.getPublicTeamPassStatus = functions.https.onCall(async (data, context = 
 });
 
 exports.saveAthleteProfileProjection = functions.https.onCall(saveAthleteProfileProjectionHandler);
+// Enabling fresh privacy transitions requires independent rollout evidence.
+const ATHLETE_PROFILE_PRIVACY_ENABLED = false;
+const athletePrivacyFunctions = require('./athlete-profile-privacy-callable.cjs').registerAthleteProfilePrivacy(functions, {
+  firestore,
+  auth: admin.auth(),
+  FieldValue: FirestoreFieldValue,
+  assertSensitiveWrite: assertSensitiveEmailVerified,
+  getBuckets: () => ({
+    primaryBucket: admin.storage().bucket(),
+    imageBucket: admin.storage().bucket(process.env.IMAGE_STORAGE_BUCKET || 'game-flow-img.firebasestorage.app')
+  }),
+  enabled: ATHLETE_PROFILE_PRIVACY_ENABLED
+});
+exports.getAthleteProfilePrivacyVersion = athletePrivacyFunctions.getAthleteProfilePrivacyVersion;
+exports.updateAthleteProfilePrivacy = athletePrivacyFunctions.updateAthleteProfilePrivacy;
+exports.witnessAthleteProfilePrivacyCommit = athletePrivacyFunctions.witnessAthleteProfilePrivacyCommit;
 exports.mutateStructuredMediaIdentity = functions.https.onCall(mutateStructuredMediaIdentityHandler);
 
 function toReplayArchiveHttpsError(error, fallbackCode = 'internal') {
