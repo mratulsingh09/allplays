@@ -16,7 +16,7 @@ describe('legacy Game Day coaches-only notes wiring', () => {
     });
 
     it('uses the focused private-note module instead of the parent-readable game update path', () => {
-        expect(source).toContain("from './js/coaches-only-game-notes.js?v=1'");
+        expect(source).toContain("from './js/coaches-only-game-notes.js?v=2'");
         expect(source).toContain("import { doc, getDocFromServer, serverTimestamp, setDoc } from './js/vendor/firebase-firestore.js';");
         expect(source).toContain('await loadCoachesOnlyGameNote({');
         expect(source).toContain('await saveCoachesOnlyGameNote({');
