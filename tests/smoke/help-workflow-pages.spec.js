@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test';
-import { readFileSync, readdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { browserSpecifier } from '../helpers/browser-release.js';
@@ -308,6 +310,26 @@ if (loopback(process.env.SMOKE_BASE_URL || 'http://127.0.0.1')) {
             await verify('help.html', [member, null]);
         });
     }
+
+    test('generated Help index and article each initialize chrome once', async ({ page, baseURL }) => {
+        const root = mkdtempSync(resolve(tmpdir(), 'allplays-help-'));
+        try {
+            mkdirSync(resolve(root, 'scripts'));
+            mkdirSync(resolve(root, 'workflow-docs'));
+            const generator = 'scripts/build-help-workflow-html-loop.mjs';
+            copyFileSync(resolve(REPO_ROOT, generator), resolve(root, generator));
+            writeFileSync(resolve(root, 'workflow-docs/example.md'), '# Example workflow\n\n## First step\nRead the guide.\n');
+            execFileSync(process.execPath, [resolve(root, generator)], { timeout: 10000 });
+            const { verify } = await traceChrome(page, baseURL);
+            for (const file of ['help.html', 'workflow-example.html']) {
+                await page.route(new URL(file, baseURL).href, route => route.fulfill({ path: resolve(root, file) }));
+                await page.goto('/' + file);
+                await verify(file, [null, member, null]);
+            }
+        } finally {
+            rmSync(root, { recursive: true, force: true });
+        }
+    });
 
     test('Help article remains readable through one interrupted entry load', async ({ page, baseURL }) => {
         const { verify, entry, requests } = await traceChrome(page, baseURL);

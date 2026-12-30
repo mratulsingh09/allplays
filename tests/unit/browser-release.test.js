@@ -83,7 +83,9 @@ it('requires one live Help initializer in both generator outputs', () => {
     check(files[generator]);
     expect(() => check(files[generator].replace('function standardChromeScript', 'function other'))).toThrow(/build-help.*template/);
     for (const [i, site] of ['renderArticle', 'renderIndex'].entries()) {
-        for (const replacement of ['', `<!-- ${call} -->`, call + call]) {
+        const argumentCall = call.replace('()', '(null)');
+        for (const replacement of ['', `<!-- ${call} -->`, call + call, call + argumentCall,
+            argumentCall + call, argumentCall, '${standardChromeScript() + standardChromeScript(null)}']) {
             const source = parts[0] + (i ? call : replacement) + parts[1] + (i ? replacement : call) + parts[2];
             expect(() => check(source)).toThrow(new RegExp('build-help.*' + site));
         }
@@ -126,6 +128,33 @@ it('checks the exact Help module shape, both hops and every binding', () => {
     }
     const [first, second, last] = files[bridge].trim().split('\n');
     expect(() => check({ [bridge]: [second, first, last].join('\n') })).toThrow(/help-workflow-chrome.*auth/);
+});
+
+it.each([generator, mirror])('checks classic inline scripts in %s but ignores data scripts', file => {
+    const files = { [authPath]: '', [utils]: '', ...readSnapshot([file, bridge]) };
+    const required = chrome.filter(([path]) => path === file);
+    const check = source => checkRelease({ ...files, [file]: source }, required);
+    const source = files[file];
+    const marker = file === generator ? '${standardChromeScript()}' : '</body>';
+    expect(source).toContain(marker);
+    const parts = source.split(marker);
+    expect(parts).toHaveLength(file === generator ? 3 : 2);
+    const inject = (script, i) => {
+        const updated = [...parts];
+        updated[i] += script;
+        check(updated.join(marker));
+    };
+    const url = browserSpecifier(authPath, './');
+    check(source);
+    for (let i = 0; i < parts.length - 1; i++) {
+        inject(`<script type="application/json">["import('${url}')"]</script>`, i);
+        for (const type of ['', ' type="Text/JavaScript"']) {
+            for (const path of [url, url.replace(/\d+$/, '0')]) {
+                expect(() => inject(`<script${type}>import('${path}');</script>`, i), path)
+                    .toThrow(/expected only one static js\/help-workflow-chrome/);
+            }
+        }
+    }
 });
 
 it('discovers additional workflow mirrors in the default tracked inventory', () => {

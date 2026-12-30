@@ -81,21 +81,30 @@ export function readSnapshot(paths, read = readFileSync) {
 function generatorHtml(source) {
     const functions = parseAst(source).body.filter(node => node.type === 'FunctionDeclaration');
     const template = name => functions.find(node => node.id.name === name)?.body.body.find(node => node.type === 'ReturnStatement')?.argument;
-    for (const name of ['renderArticle', 'renderIndex']) {
-        const output = template(name);
-        const html = output?.quasis?.map(({ value }, i) => {
-            const call = output.expressions[i];
-            const live = call?.type === 'CallExpression' && call.callee.name === 'standardChromeScript' && !call.arguments.length;
-            return value.cooked + (live ? `<script data-chrome="${call.start}"></script>` : '');
-        }).join('');
-        const fragment = JSDOM.fragment(html || '');
-        const sites = fragment.querySelectorAll('script[data-chrome]');
-        if (sites.length !== 1 || !output.expressions.some(call => String(call.start) === sites[0].dataset.chrome) ||
-            fragment.querySelector('script[type="module" i]')) throw Error(`expected one ${name} render site`);
-    }
     const script = template('standardChromeScript');
     if (script?.quasis?.length !== 1) throw Error('missing standardChromeScript template');
-    return script.quasis[0].value.cooked;
+    const isChromeCall = node => node?.type === 'CallExpression' && node.callee.name === 'standardChromeScript';
+    function markers(node) {
+        if (!node || typeof node !== 'object') return '';
+        return (isChromeCall(node) ? `<script data-chrome="${node.start}"></script>` : '') +
+            Object.values(node).map(markers).join('');
+    }
+    return ['renderArticle', 'renderIndex'].map(name => {
+        const output = template(name);
+        const html = output?.quasis?.map(({ value }, i) => value.cooked + markers(output.expressions[i])).join('');
+        const fragment = JSDOM.fragment(html || '');
+        const sites = fragment.querySelectorAll('script[data-chrome]');
+        const call = sites.length === 1 && output?.expressions.find(node => String(node.start) === sites[0].dataset.chrome);
+        if (!isChromeCall(call) || call.arguments.length || fragment.querySelector('script[type="module" i]'))
+            throw Error(`expected one ${name} render site`);
+        sites[0].replaceWith(JSDOM.fragment(script.quasis[0].value.cooked));
+        return fragment;
+    });
+}
+
+function isClassicScript(script) {
+    const type = script.getAttribute('type') ?? (script.getAttribute('language') ? 'text/' + script.getAttribute('language') : '');
+    return !type.trim() || /^(?:application\/(?:x-)?(?:java|ecma)script|text\/(?:(?:x-)?(?:java|ecma)script|javascript1\.[0-5]|jscript|livescript))$/i.test(type.trim());
 }
 
 function resolve(consumer, path, kind) {
@@ -122,7 +131,12 @@ function checkBridge([auth, utils, output, ...extra]) {
         throw Error(`expected only local exports after auth.js and utils.js imports: ${chromeNames}`);
 }
 
-function scan(consumer, source) {
+function scan(consumer, source, rendered) {
+    if (consumer === generator && !rendered) {
+        // Check each emitted document independently; share identical edges in the version inventory.
+        const edges = generatorHtml(source).flatMap(fragment => scan(consumer, source, fragment));
+        return [...new Map(edges.map(edge => [JSON.stringify(edge), edge])).values()];
+    }
     const edges = [];
     const help = consumer === generator || /^(help|workflow-.*)\.html$/.test(consumer);
     const imports = [];
@@ -151,10 +165,12 @@ function scan(consumer, source) {
         if (consumer === bridge) checkBridge(ast.body);
         walk(ast);
     } else {
-        const fragment = JSDOM.fragment(consumer === generator ? generatorHtml(source) : source);
-        for (const script of fragment.querySelectorAll('script[type="module" i]')) {
-            if (script.hasAttribute('src')) add('src', script.getAttribute('src'));
-            else walk(parseAst(script.textContent));
+        const fragment = rendered ?? JSDOM.fragment(source);
+        for (const script of fragment.querySelectorAll('script')) {
+            const module = script.matches('script[type="module" i]');
+            if (module && script.hasAttribute('src')) add('src', script.getAttribute('src'));
+            else if (!script.hasAttribute('src') && (module || (help && !script.hasAttribute('nomodule') && isClassicScript(script))))
+                walk(parseAst(script.textContent));
         }
         for (const link of fragment.querySelectorAll('link[rel~="modulepreload" i][href]')) add('preload', link.getAttribute('href'));
         if (help && (imports.length !== 1 || imports[0].type !== 'ImportDeclaration' || imports[0].attributes?.length ||
