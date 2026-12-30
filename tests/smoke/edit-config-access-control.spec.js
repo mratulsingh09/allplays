@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { browserSpecifier } from '../helpers/browser-release.js';
 import { openConfig } from './browser-release-routes.js';
 import { test, expect } from '@playwright/test';
@@ -16,29 +17,7 @@ export function renderTeamAdminBanner(container, { team, active = 'stats', unrea
 }
 `;
 
-const STAT_LEADERBOARDS_STUB = `
-export function parseAdvancedStatDefinitions(input) {
-    if (!input || !String(input).trim()) return [];
-    return String(input)
-        .split('\\n')
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .map((line) => {
-            const [head] = line.split('|');
-            const [label, statId = ''] = head.split('=');
-            return {
-                id: statId.trim(),
-                label: label.trim(),
-                acronym: label.trim(),
-                type: 'base'
-            };
-        });
-}
-
-export function validateStatDefinitionsForPublicLeaderboards() {
-    return { valid: true, errors: [] };
-}
-`;
+const leaderboard = readFileSync('js/stat-leaderboards.js', 'utf8');
 
 const STAT_CONFIG_PRESETS_STUB = `
 const presets = {
@@ -150,6 +129,14 @@ async function mockDependencies(page, { user, team }) {
     }));
     await page.route(/\/js\/db\.js(?:\?v=\d+)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: buildDbStub(team) }));
     await page.route(/\/js\/utils\.js(?:\?v=\d+)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: UTILS_STUB }));
+    await page.route(url => url.pathname + url.search === browserSpecifier('js/firebase.js', '/'), route => route.fulfill({
+        contentType: 'application/javascript', body: `
+            import { checkAuth } from '${browserSpecifier('js/auth.js', '/')}';
+            export const auth = {};
+            checkAuth(user => auth.currentUser = user);
+            export const onAuthStateChanged = (instance, callback) => callback(instance.currentUser);
+        `
+    }));
     await page.route('**/js/auth.js?v=*', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: buildAuthStub(user) }));
     await page.route(/\/js\/team-admin-banner\.js(?:\?v=\d+)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: TEAM_ADMIN_BANNER_STUB }));
 }
@@ -169,7 +156,7 @@ test('team coach with case-different auth email can open stat config editor with
         }
     });
 
-    await openConfig(page, baseURL, STAT_LEADERBOARDS_STUB, STAT_CONFIG_PRESETS_STUB);
+    await openConfig(page, baseURL, leaderboard, STAT_CONFIG_PRESETS_STUB);
 
     await expect(page).toHaveURL(/edit-config\.html#teamId=team-a$/);
     await expect(page.locator('#team-name-display')).toHaveText('Team A');
@@ -193,7 +180,7 @@ test('platform admin outside owner and adminEmails can open stat config editor w
         }
     });
 
-    await openConfig(page, baseURL, STAT_LEADERBOARDS_STUB, STAT_CONFIG_PRESETS_STUB);
+    await openConfig(page, baseURL, leaderboard, STAT_CONFIG_PRESETS_STUB);
 
     await expect(page).toHaveURL(/edit-config\.html#teamId=team-a$/);
     await expect(page.locator('#team-name-display')).toHaveText('Team A');
@@ -222,7 +209,7 @@ test('legacy-normalized coach is denied and redirected by real stat config acces
         await dialog.accept();
     });
 
-    await openConfig(page, baseURL, STAT_LEADERBOARDS_STUB, STAT_CONFIG_PRESETS_STUB);
+    await openConfig(page, baseURL, leaderboard, STAT_CONFIG_PRESETS_STUB);
 
     await expect(page).toHaveURL(/dashboard\.html$/);
     await expect(page.locator('h1')).toHaveText('Dashboard');
@@ -250,7 +237,7 @@ test('non-owner non-admin user absent from adminEmails is denied by real stat co
         await dialog.accept();
     });
 
-    await openConfig(page, baseURL, STAT_LEADERBOARDS_STUB, STAT_CONFIG_PRESETS_STUB);
+    await openConfig(page, baseURL, leaderboard, STAT_CONFIG_PRESETS_STUB);
 
     await expect(page).toHaveURL(/index\.html$/);
     await expect(page.locator('h1')).toHaveText('Home');
@@ -260,7 +247,7 @@ test('non-owner non-admin user absent from adminEmails is denied by real stat co
 test('signed-out editors return to sign in', async ({ page, baseURL }) => {
     await mockDependencies(page, { user: null, team: null });
     await page.route('**/app/', route => route.fulfill({ contentType: 'text/html', body: '<h1>Sign in</h1>' }));
-    await openConfig(page, baseURL, STAT_LEADERBOARDS_STUB, STAT_CONFIG_PRESETS_STUB);
+    await openConfig(page, baseURL, leaderboard, STAT_CONFIG_PRESETS_STUB);
     await expect(page).toHaveURL(/\/app\/#\/auth$/);
     await expect(page.locator('h1')).toHaveText('Sign in');
 });

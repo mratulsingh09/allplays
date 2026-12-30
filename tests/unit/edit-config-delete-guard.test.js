@@ -33,15 +33,11 @@ describe('edit config delete guard', () => {
     it('surfaces a clear alert when deletion is blocked', () => {
         const source = readEditConfigSource();
 
-        const start = source.indexOf("btn.addEventListener('click', async (e) => {");
-        const end = source.indexOf('        });', start) + '        });'.length;
-        expect(start).toBeGreaterThanOrEqual(0);
-        expect(end).toBeGreaterThan(start);
-
-        const block = source.slice(start, end);
+        expect(source).toContain("await mutate('delete', teamId => deleteConfig(teamId, id), id)");
+        const block = source.slice(source.indexOf('async function mutate('), source.indexOf("form.addEventListener('submit'"));
         expect(block).toContain('try {');
-        expect(block).toContain('await deleteConfig(currentTeamId, e.target.dataset.id);');
-        expect(block).toContain('loadConfigs();');
+        expect(block).toContain('await write(owner.teamId)');
+        expect(block).toContain('await loadConfigs(');
         expect(block).toContain('} catch (error) {');
         expect(block).toContain("alert(error?.message || 'Error deleting config.');");
     });
@@ -74,4 +70,15 @@ describe('edit config delete guard', () => {
             ['teamIds:CONTAINS', 'statTrackerConfigId:ASCENDING']
         ]));
     });
+});
+
+it('keeps malformed callable replies distinct from an already completed action', async () => {
+    const db = readDbSource();
+    const source = db.slice(db.indexOf('export async function deleteConfig('), db.indexOf('// Stats\nexport async function logStatEvent'));
+    const run = new Function('httpsCallable', 'functions', source.replaceAll('export async', 'async') + '\nreturn { deleteConfig, resetTeamStatConfigs };');
+    const actions = data => run(() => async () => ({ data }), {});
+    await expect(actions({ deleted: false }).deleteConfig('a', 'first')).resolves.toBe(false);
+    await expect(actions({ resetCount: '0' }).resetTeamStatConfigs('a')).resolves.toBe(0);
+    await expect(actions({ deleted: 'false' }).deleteConfig('a', 'first')).rejects.toThrow('deletion response is invalid');
+    await expect(actions({ resetCount: -1 }).resetTeamStatConfigs('a')).rejects.toThrow('reset response is invalid');
 });

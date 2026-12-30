@@ -1,3 +1,5 @@
+import { browserSpecifier } from '../helpers/browser-release.js';
+import { readFileSync } from 'node:fs';
 import { openConfig } from './browser-release-routes.js';
 import { test, expect } from '@playwright/test';
 
@@ -138,59 +140,7 @@ export function getEditConfigAccessDecision(user, team, teamId) {
 }
 `;
 
-const STAT_LEADERBOARDS_STUB = `
-function normalizeStatId(value) {
-    return String(value || '').trim().toLowerCase().replace(/[^a-z0-9_]+/g, '');
-}
-
-export function parseAdvancedStatDefinitions(input) {
-    if (!input || !String(input).trim()) return [];
-    return String(input)
-        .split('\\n')
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .map((line) => {
-            const [head, ...segments] = line.split('|');
-            const [label, statId = ''] = head.split('=');
-            const attributes = {};
-            segments.forEach((segment) => {
-                const [key, ...rawValue] = segment.split('=');
-                if (!key || rawValue.length === 0) return;
-                attributes[key.trim()] = rawValue.join('=').trim();
-            });
-            const formula = attributes.formula || '';
-            const definition = {
-                id: normalizeStatId(statId || label),
-                label: label.trim(),
-                acronym: label.trim(),
-                type: formula ? 'derived' : 'base',
-                formula: formula || null,
-                group: attributes.group || 'General',
-                scope: attributes.scope === 'team' ? 'team' : 'player',
-                visibility: attributes.visibility === 'private' ? 'private' : 'public',
-                format: attributes.format === 'percentage' ? 'percentage' : 'number',
-                precision: Number.parseInt(attributes.precision || (formula ? '2' : '0'), 10),
-                rankingOrder: attributes.rankingOrder === 'asc' ? 'asc' : 'desc',
-                topStat: attributes.topStat === 'true'
-            };
-            return definition;
-        });
-}
-
-export function validateStatDefinitionsForPublicLeaderboards(statDefinitions = []) {
-    const invalidTopStats = (Array.isArray(statDefinitions) ? statDefinitions : [])
-        .filter((definition) => definition?.topStat && (definition.scope !== 'player' || definition.visibility !== 'public'));
-
-    if (!invalidTopStats.length) return { valid: true, errors: [] };
-
-    return {
-        valid: false,
-        errors: invalidTopStats.map((definition) => (
-            (definition.label || definition.id || 'Stat') + ' cannot be a Top Stat unless visibility is public and scope is player.'
-        ))
-    };
-}
-`;
+const leaderboard = readFileSync('js/stat-leaderboards.js', 'utf8');
 
 const STAT_CONFIG_PRESETS_STUB = `
 const presets = {
@@ -232,6 +182,14 @@ async function mockDependencies(page) {
     }));
     await page.route(/\/js\/db\.js(?:\?v=\d+)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: DB_STUB }));
     await page.route(/\/js\/utils\.js(?:\?v=\d+)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: UTILS_STUB }));
+    await page.route(url => url.pathname + url.search === browserSpecifier('js/firebase.js', '/'), route => route.fulfill({
+        contentType: 'application/javascript', body: `
+            import { checkAuth } from '${browserSpecifier('js/auth.js', '/')}';
+            export const auth = {};
+            checkAuth(user => auth.currentUser = user);
+            export const onAuthStateChanged = (instance, callback) => callback(instance.currentUser);
+        `
+    }));
     await page.route('**/js/auth.js?v=*', (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: AUTH_STUB }));
     await page.route(/\/js\/edit-config-access\.js(?:\?v=\d+)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: EDIT_CONFIG_ACCESS_STUB }));
     await page.route(/\/js\/team-admin-banner\.js(?:\?v=\d+)?$/, (route) => route.fulfill({ status: 200, contentType: 'application/javascript', body: TEAM_ADMIN_BANNER_STUB }));
@@ -240,7 +198,7 @@ async function mockDependencies(page) {
 test('platform admin saves advanced stat definition metadata through edit-config controls', async ({ page, baseURL }) => {
     await mockDependencies(page);
 
-    await openConfig(page, baseURL, STAT_LEADERBOARDS_STUB, STAT_CONFIG_PRESETS_STUB);
+    await openConfig(page, baseURL, leaderboard, STAT_CONFIG_PRESETS_STUB);
 
     await page.fill('#configName', 'Advanced Metadata Config');
     await page.fill('#columns', 'PTS');
@@ -297,7 +255,7 @@ test('platform admin invalid Top Stat controls do not mutate or save config', as
         await dialog.accept();
     });
 
-    await openConfig(page, baseURL, STAT_LEADERBOARDS_STUB, STAT_CONFIG_PRESETS_STUB);
+    await openConfig(page, baseURL, leaderboard, STAT_CONFIG_PRESETS_STUB);
 
     await page.fill('#configName', 'Invalid Top Stat Config');
     await page.fill('#statDefinitionLabel', 'Team Rating');
@@ -326,7 +284,7 @@ test('platform admin can manage stats configs from the edit-config workflow', as
         await dialog.accept();
     });
 
-    await openConfig(page, baseURL, STAT_LEADERBOARDS_STUB, STAT_CONFIG_PRESETS_STUB);
+    await openConfig(page, baseURL, leaderboard, STAT_CONFIG_PRESETS_STUB);
 
     await expect(page).toHaveURL(/edit-config\.html#teamId=team-a$/);
     await expect(page.locator('#team-name-display')).toHaveText('Team A');

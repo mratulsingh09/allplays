@@ -1,3 +1,6 @@
+import { getEditConfigAccessDecision } from '../../js/edit-config-access.js';
+import { getStatConfigPresetOptions, getStatConfigPresetById } from '../../js/stat-config-presets.js';
+import { normalizeStatTrackerConfig } from '../../js/stat-leaderboards.js';
 import { test, expect } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { initializeTestEnvironment, assertFails } from '@firebase/rules-unit-testing';
@@ -78,8 +81,8 @@ async function seed(count = 41, { reset = false, legacy = false } = {}) {
     });
 }
 
-async function boot(page, uid = 'owner', { revokeAfterPage = false, acceptConfirm = false, url = trackerUrl } = {}) {
-    const user = uid ? { uid, email: `${uid}@example.com`, emailVerified: true, displayName: uid } : null;
+async function boot(page, uid = 'owner', { revokeAfterPage = false, acceptConfirm = false, url = trackerUrl, profile = {} } = {}) {
+    const user = uid ? { uid, email: `${uid}@example.com`, emailVerified: true, displayName: uid, ...profile } : null;
     const editor = url === editorUrl;
     if (!editor) await page.addInitScript(() => {
         const add = EventTarget.prototype.addEventListener;
@@ -108,6 +111,7 @@ async function boot(page, uid = 'owner', { revokeAfterPage = false, acceptConfir
     });
     await page.exposeFunction('__contractCallable', async (name, data) => {
         try {
+            if (editor && name === 'getPublicTeamProfile') return { data: { item: { id: 'team-1', name: 'Contract Comets', active: true } } };
             if (name !== 'getDelegatedTeamContext') throw Object.assign(new Error('Unsupported callable'), { code: 'permission-denied' });
             return { data: await callable(data, { auth: user ? { uid, token: { email: user.email } } : null }) };
         } catch (error) { return { error: { code: `functions/${error.code}`, message: error.message } }; }
@@ -135,8 +139,9 @@ async function boot(page, uid = 'owner', { revokeAfterPage = false, acceptConfir
             export * from '/js/vendor/firebase-storage.js';
             const app = initializeApp({ projectId: '${projectId}', apiKey: 'demo-only', appId: 'demo-only' });
             export const db = getFirestore(app);
-            connectFirestoreEmulator(db, '127.0.0.1', ${port}, ${user ? JSON.stringify({ mockUserToken: { sub: uid, email: user.email, email_verified: true } }) : '{}'});
+            connectFirestoreEmulator(db, '127.0.0.1', ${port}, ${user ? JSON.stringify({ mockUserToken: { sub: uid, email: user.email, email_verified: user.emailVerified } }) : '{}'});
             export const auth = { currentUser: ${JSON.stringify(user)} };
+            export const onAuthStateChanged = (instance, callback) => callback(instance.currentUser);
             export const storage = null;
             export const functions = {};
             export const httpsCallable = (_, name) => async data => {
@@ -144,7 +149,16 @@ async function boot(page, uid = 'owner', { revokeAfterPage = false, acceptConfir
                 if (result.error) throw Object.assign(new Error(result.error.message), result.error);
                 return result;
             };
-            ${editor ? '' : `window.__livePages = [];
+            ${editor ? `
+            import * as sdk from '/js/vendor/firebase-firestore.js';
+            window.network = online => online ? sdk.enableNetwork(db) : sdk.disableNetwork(db);
+            window.saves = 0;
+            export function addDoc(...args) { window.saves++; return sdk.addDoc(...args); }
+            export function updateDoc(...args) { window.saves++; return sdk.updateDoc(...args); }
+            export async function getDocs(q) {
+                if (window.failRead && --window.failRead === 0) throw Error('Interrupted list');
+                return sdkGetDocs(q);
+            }` : `window.__livePages = [];
             export async function getDocs(q) {
                 const snapshot = await sdkGetDocs(q);
                 if (snapshot.docs[0]?.ref.path.includes('/liveEvents/')) {
@@ -163,6 +177,7 @@ async function boot(page, uid = 'owner', { revokeAfterPage = false, acceptConfir
             export function escapeHtml(value) { const e = document.createElement('span'); e.textContent = String(value ?? ''); return e.innerHTML; }
             export function resolveZip() { throw new Error('ZIP export is outside this contract'); }
         ` });
+        if (editor && ['/dashboard.html', '/index.html', '/parent-dashboard.html', '/team.html'].includes(url.pathname)) return route.fulfill({ body: 'Local exit' });
         if (url.pathname === '/app/') return route.fulfill({ body: 'Local authentication destination' });
         return route.continue();
     });
@@ -389,7 +404,7 @@ async function verifyCreate(id, start, readBack = readConfigs) {
 }
 
 test.describe('settings editor', () => {
-    test.use({ serviceWorkers: 'block' });
+    test.use({ serviceWorkers: 'block', timezoneId: 'Pacific/Auckland' });
     test.beforeEach(seedEditor);
 
     test('signed out exits without initializing the editor', async ({ page }) => {
@@ -434,6 +449,227 @@ test.describe('settings editor', () => {
         await expect(page).toHaveURL(staticOrigin + editorUrl);
         expect(diagnostics).toEqual({ alerts: [], errors: [] });
     });
+    const teamPath = 'teams/team-1';
+    const target = configPath + '/target';
+    const base = { name: 'Seed', baseType: 'Basketball', columns: ['PTS', 'Score'], scoringColumn: 'Score',
+        statDefinitions: [
+            { id: 'rate_1', label: 'Rate', acronym: 'R', visibility: 'private', formula: 'Score/2', precision: 0 },
+            { id: 'effort', label: 'Rate', acronym: 'E', visibility: 'private' },
+            { id: 'total', label: 'Total', scope: 'team' }
+        ] };
+    const changeTeam = patch => privileged(db => updateDoc(doc(db, teamPath), patch));
+    const saves = page => page.evaluate(() => window.saves);
+    const editSeed = page => page.locator('.edit-btn[data-id="target"]');
+    const empty = { alerts: [], errors: [] };
+
+    for (const [uid, entry, write] of [
+        ['owner', true, true], ['staff', true, true], ['platform', true, true],
+        ['legacy', false, true], ['padded', false, true], ['unverifiedAdmin', true, false],
+        ...['unverifiedOwner', 'mismatch', 'different', 'assistant', 'otherCoach', 'scorekeeper',
+            'stream', 'linked', 'unlinked', 'player', 'newcomer', null].map(uid => [uid, false, false])
+    ]) test('settings entry and independent writes: ' + (uid || 'visitor'), async ({ page }) => {
+        const email = uid + '@example.com';
+        const emailVerified = !uid?.startsWith('unverified');
+        const profile = { isAdmin: uid === 'platform', emailVerified,
+            parentOf: [{ teamId: uid === 'linked' ? 'team-1' : 'elsewhere', playerId: 'p' }].filter(() => ['linked', 'unlinked'].includes(uid)),
+            parentTeamIds: uid === 'linked' ? ['team-1'] : [] };
+        const team = { ownerId: 'owner', adminEmails: ['staff@example.com', 'unverifiedadmin@example.com', ' padded@example.com '],
+            teamPermissions: { streaming: { mode: 'selected', memberIds: ['stream'] }, scorekeeping: { mode: 'selected', memberIds: ['scorekeeper'] } },
+            assistantCoachIds: ['assistant'] };
+        if (['legacy', 'unverifiedOwner', 'mismatch', 'different'].includes(uid)) Object.assign(team, {
+            ownerId: uid === 'different' ? 'owner' : '', ownerEmail: email,
+            ownerEmailLower: uid === 'mismatch' ? 'elsewhere@example.com' : email.toLowerCase()
+        });
+        await changeTeam(team);
+        await privileged(async db => {
+            await setDoc(doc(db, target), base);
+            if (uid) await setDoc(doc(db, 'users', uid), profile);
+            if (uid === 'otherCoach') await setDoc(doc(db, 'teams/other'), { ownerId: uid, name: 'Other' });
+            if (uid === 'player') await setDoc(doc(db, teamPath + '/players/player'), { userId: uid });
+        });
+        const user = uid && { uid, email, ...profile };
+        expect(getEditConfigAccessDecision(user, team, 'team-1').allowed).toBe(entry);
+        const diagnostics = await boot(page, uid, { url: editorUrl, profile });
+        if (!entry || !write) {
+            if (uid) {
+                const exit = ['legacy', 'padded'].includes(uid) ? 'dashboard' : uid === 'linked' ? 'parent-dashboard' : 'index';
+                await expect(page).toHaveURL(staticOrigin + '/' + exit + '.html');
+                await expect(page.locator('body')).toHaveText('Local exit');
+                expect(diagnostics).toEqual({ alerts: ['Team not found or access denied.'], errors: [] });
+            } else await expect(page).toHaveURL(staticOrigin + '/app/#/auth');
+            const db = (uid ? env.authenticatedContext(uid, { email, email_verified: emailVerified }) : env.unauthenticatedContext()).firestore();
+            const before = { original: control, target: base };
+            expect(await freshConfigs(db)).toEqual(before);
+            const create = setDoc(doc(db, configPath, 'new'), input);
+            if (write) await create; else await assertFails(create);
+            const update = updateDoc(doc(db, target), { name: 'Updated' });
+            if (write) await update; else await assertFails(update);
+            expect(await readConfigs()).toEqual(write ? { ...before, new: input, target: { ...base, name: 'Updated' } } : before);
+            return;
+        }
+
+        await expect(page).toHaveURL(staticOrigin + editorUrl);
+        await expect(page.locator('#team-name-display')).toHaveText('Contract Comets');
+        await expect(page.locator('#import-config-select')).toContainText(uid === 'owner' ? 'Seed' : 'No reusable schemas available');
+        await editSeed(page).click();
+        const textarea = page.locator('#advancedStatDefinitions');
+        const original = await textarea.inputValue();
+        await textarea.fill(original + '\nBad|scope=invalid');
+        await page.click('#save-config-btn');
+        await expect(page.locator('#save-config-btn')).toBeFocused();
+        expect(diagnostics.alerts.splice(0)).toEqual(['Check the stat configuration before saving.']);
+        expect(await saves(page)).toBe(0);
+        await textarea.fill(original);
+        await page.fill('#columns', 'Score, PTS');
+        const start = Date.now();
+        await page.click('#save-config-btn');
+        await expect(page.locator('#configName')).toHaveValue('');
+        const expected = normalizeStatTrackerConfig({ ...base, columns: ['Score', 'PTS'] });
+        const { updatedAt } = (await readConfigs()).target;
+        expect(updatedAt).toBeInstanceOf(Timestamp);
+        expect(updatedAt.toMillis()).toBeGreaterThanOrEqual(start);
+        const updated = { original: control, target: { ...expected, updatedAt } };
+        expect(await readConfigs()).toEqual(updated);
+        await page.fill('#configName', input.name);
+        await page.selectOption('#baseType', input.baseType);
+        await page.fill('#columns', 'PTS');
+        await textarea.fill('|||');
+        await page.click('#save-config-btn');
+        expect(diagnostics.alerts.splice(0)).toEqual(['Check the stat configuration before saving.']);
+        expect(await saves(page)).toBe(1);
+        await textarea.fill('PTS');
+        await page.click('#save-config-btn');
+        await expect(page.locator('#configName')).toHaveValue('');
+        const created = await readConfigs();
+        const id = Object.keys(created).find(key => !updated[key]);
+        await verifyCreate(id, start, () => ({ original: created.original, [id]: created[id] }));
+        expect(created).toEqual({ ...updated, [id]: created[id] });
+        expect(await saves(page)).toBe(2);
+        expect(diagnostics).toEqual(empty);
+    });
+
+    test('keyboard setup, preset round trips and legacy resave', async ({ page }) => {
+        const diagnostics = await boot(page, 'owner', { url: editorUrl });
+        await expect(page.locator('#import-config-select')).toContainText('Original');
+        await page.focus('#preset-select');
+        await page.keyboard.press('Tab');
+        await expect(page.locator('#apply-preset-btn')).toBeFocused();
+        await page.press('#configName', 'Enter');
+        await expect(page.locator('#configName')).toBeFocused();
+        expect(await saves(page)).toBe(0);
+        const expected = { original: control };
+        for (const { id } of getStatConfigPresetOptions()) {
+            await page.selectOption('#preset-select', id);
+            await page.press('#apply-preset-btn', 'Enter');
+            const preset = getStatConfigPresetById(id);
+            if (!preset.columns.length) {
+                await page.fill('#columns', 'PTS');
+                preset.columns.push('PTS');
+            }
+            if (id === 'basketball') preset.scoringColumn = 'PTS';
+            await page.press('#configName', 'Enter');
+            await expect(page.locator('#configName')).toHaveValue('');
+            const docs = await readConfigs();
+            const key = Object.keys(docs).find(k => !expected[k]);
+            expect(key).toMatch(/^[A-Za-z0-9]{20}$/);
+            expected[key] = { ...normalizeStatTrackerConfig(preset), createdAt: docs[key].createdAt };
+            expect(expected[key].createdAt).toBeInstanceOf(Timestamp);
+            expect(docs).toEqual(expected);
+        }
+        for (const [id, data] of Object.entries(expected)) {
+            await page.locator('.edit-btn[data-id="' + id + '"]').click();
+            await page.press('#configName', 'Enter');
+            await expect(page.locator('#configName')).toHaveValue('');
+            expected[id] = { ...normalizeStatTrackerConfig(data), updatedAt: expect.any(Timestamp) };
+            expect(await readConfigs()).toEqual(expected);
+        }
+        expect(await saves(page)).toBe(2 * Object.keys(expected).length - 1);
+        expect(diagnostics).toEqual(empty);
+    });
+
+    test('imports, reconnects, and updates only the acknowledged document', async ({ page }) => {
+        const source = 'teams/other/statTrackerConfigs/source';
+        await privileged(async db => {
+            await setDoc(doc(db, 'teams/other'), { ownerId: 'owner', name: 'Other', active: true });
+            await setDoc(doc(db, source), base);
+        });
+        const diagnostics = await boot(page, 'owner', { url: editorUrl });
+        await page.selectOption('#import-config-select', 'other::source');
+        await page.click('#load-import-config-btn');
+        await page.evaluate(() => window.network(false));
+        await page.click('#save-config-btn');
+        await expect(page.locator('#save-config-btn')).toBeDisabled();
+        const name = 'Long '.repeat(30).trim();
+        await page.fill('#configName', name);
+        await page.press('#configName', 'Enter');
+        await page.evaluate(() => document.querySelector('form').requestSubmit());
+        expect(await saves(page)).toBe(1);
+        expect(await readConfigs()).toEqual({ original: control });
+        await page.evaluate(() => window.network(true));
+        await expect(page.locator('#save-config-btn')).toHaveText('Save Changes');
+        await expect(page.locator('#configName')).toHaveValue(name);
+        const initial = await readConfigs();
+        const id = Object.keys(initial).find(key => key !== 'original');
+        const createdAt = initial[id].createdAt;
+        expect(createdAt).toBeInstanceOf(Timestamp);
+        const data = { ...normalizeStatTrackerConfig(base), createdAt };
+        expect(initial).toEqual({ original: control, [id]: data });
+        await page.press('#configName', 'Enter');
+        await expect(page.locator('#configName')).toHaveValue('');
+        expect(await saves(page)).toBe(2);
+        await page.reload();
+        const edit = page.locator('.edit-btn[data-id="' + id + '"]');
+        await edit.click();
+        await expect(page.locator('#configName')).toHaveValue(name);
+        await page.click('#cancel-edit-btn');
+        await edit.click();
+        await page.click('#save-config-btn');
+        await expect(page.locator('#configName')).toHaveValue('');
+        expect(await readConfigs()).toEqual({ original: control, [id]: { ...data, name, updatedAt: expect.any(Timestamp) } });
+        expect(await read(source)).toEqual(base);
+        expect(diagnostics).toEqual(empty);
+    });
+
+    for (const update of [false, true]) test('role recovery and committed refresh: ' + (update ? 'update' : 'create'), async ({ page }) => {
+        if (update) await privileged(db => setDoc(doc(db, target), base));
+        const before = await readConfigs();
+        const diagnostics = await boot(page, 'owner', { url: editorUrl });
+        await expect(page.locator('#import-config-select')).toContainText('Original');
+        if (update) await editSeed(page).click();
+        else await page.fill('#columns', 'PTS');
+        await page.fill('#configName', 'Retry');
+        await changeTeam({ ownerId: 'changed' });
+        await page.click('#save-config-btn');
+        await expect(page.locator('#save-config-btn')).toBeEnabled();
+        expect(diagnostics.alerts.splice(0)).toEqual([update ? 'Error updating config.' : 'Error creating config.']);
+        await expect(page.locator('#configName')).toHaveValue('Retry');
+        expect(await readConfigs()).toEqual(before);
+        await changeTeam({ ownerId: 'owner' });
+        await page.evaluate(() => { window.failRead = 1; });
+        await page.click('#save-config-btn');
+        await expect(page.locator('#config-list')).toContainText('Unable to load configurations.');
+        await expect(page.locator('#configName')).toHaveValue('');
+        expect(diagnostics.alerts.splice(0)).toEqual(['Config saved. Reload to refresh the list.']);
+        expect(await saves(page)).toBe(2);
+        const after = await readConfigs();
+        const id = update ? 'target' : Object.keys(after).find(key => key !== 'original');
+        const expected = normalizeStatTrackerConfig({ ...(update ? base : { columns: ['PTS'], baseType: 'Basketball', scoringColumn: 'PTS' }), name: 'Retry' });
+        expect(after).toEqual({ original: control, [id]: { ...expected, [update ? 'updatedAt' : 'createdAt']: expect.any(Timestamp) } });
+        await page.evaluate(() => { window.failRead = 2; });
+        await page.fill('#columns', 'PTS');
+        await page.fill('#configName', 'Another');
+        await page.click('#save-config-btn');
+        await expect(page.locator('#import-config-select')).toContainText('Unable to load reusable schemas');
+        expect(await saves(page)).toBe(3);
+        const final = await readConfigs();
+        expect(Object.keys(final)).toHaveLength(3);
+        const another = Object.keys(final).find(key => !after[key]);
+        expect(final).toEqual({ ...after, [another]: { ...normalizeStatTrackerConfig({
+            name: 'Another', baseType: 'Basketball', columns: ['PTS'], scoringColumn: 'PTS'
+        }), createdAt: expect.any(Timestamp) } });
+        expect(diagnostics).toEqual(empty);
+    });
+
 });
 
 test('native settings: permission change before SDK settlement, then clean recovery', async () => {
