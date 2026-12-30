@@ -204,6 +204,11 @@ My Teams computes card totals separately from family summaries: only complete cu
 
 Tournament backdate confirmation belongs to the current staff dialog, team, and account. Recheck the affected rows at confirmation, and let retired writes finish without refreshing or changing the active dialog.
 
+Athlete profile privacy holds pair a server-only operation with a hold bit on the
+profile; acquire and release them atomically. Primary Storage policy-dependent
+writes can read only the verification policy and profile, so they rely on the
+profile bit; direct profile edits resume only after the server binds the snapshot.
+
 ## 5) Deployment and Trust Flow
 
 ```text

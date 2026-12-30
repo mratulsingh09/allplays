@@ -5,12 +5,16 @@ service firebase.storage {
       return request.auth != null;
     }
 
+    function satisfiesVerificationClaims() {
+      return request.auth.token.get('email', null) == null ||
+        request.auth.token.get('email_verified', false) == true ||
+        request.auth.token.get('email_verification_exempt', false) == true;
+    }
+
     function isVerifiedForSensitiveWrite() {
       let policyPath = /databases/(default)/documents/securityPolicies/verifiedEmail;
       return isSignedIn() &&
-        (request.auth.token.get('email', null) == null ||
-         request.auth.token.get('email_verified', false) == true ||
-         request.auth.token.get('email_verification_exempt', false) == true ||
+        (satisfiesVerificationClaims() ||
          !firestore.exists(policyPath) ||
          firestore.get(policyPath).data.get('mode', 'observe') != 'enforce' ||
          request.auth.uid in firestore.get(policyPath).data.get('exemptUserIds', []));
@@ -248,11 +252,27 @@ service firebase.storage {
         firestore.get(profilePath).data.parentUserId == userId;
     }
 
+    function hasAthleteProfileMediaOperation(profileId) {
+      return firestore.exists(/databases/(default)/documents/athleteProfilePrivacyOperations/$(profileId));
+    }
+
     function canReadAthleteProfileMedia(userId, profileId) {
       let profilePath = /databases/(default)/documents/athleteProfiles/$(profileId);
       return athleteProfileMatchesPathOwner(userId, profileId) &&
         ((isSignedIn() && request.auth.uid == userId) ||
-         firestore.get(profilePath).data.get('privacy', 'private') == 'public');
+         (firestore.get(profilePath).data.get('privacy', 'private') == 'public' &&
+          !('mediaHold' in firestore.get(profilePath).data) &&
+          !hasAthleteProfileMediaOperation(profileId)));
+    }
+
+    function canMutateAthleteProfileMedia(userId, profileId) {
+      let profilePath = /databases/(default)/documents/athleteProfiles/$(profileId);
+      // A policy-dependent request has already spent one lookup on verification.
+      // The server must maintain the operation and the profile hold atomically.
+      return isVerifiedForSensitiveWrite() && request.auth.uid == userId &&
+        athleteProfileMatchesPathOwner(userId, profileId) &&
+        !('mediaHold' in firestore.get(profilePath).data) &&
+        (!satisfiesVerificationClaims() || !hasAthleteProfileMediaOperation(profileId));
     }
 
     match /team-media/{teamId}/{folderId}/{userId}/{fileName} {
@@ -415,15 +435,12 @@ service firebase.storage {
     match /athlete-profile-media/{userId}/{profileId}/{fileName} {
       allow get: if canReadAthleteProfileMedia(userId, profileId);
       allow list: if false;
-      allow create: if isVerifiedForSensitiveWrite() &&
-        request.auth.uid == userId &&
-        athleteProfileMatchesPathOwner(userId, profileId) &&
+      allow create: if canMutateAthleteProfileMedia(userId, profileId) &&
+        resource == null &&
         request.resource.size > 0 &&
         request.resource.size <= 100 * 1024 * 1024 &&
         isAllowedAthleteProfileMediaUploadType(request.resource.contentType);
-      allow delete: if isVerifiedForSensitiveWrite() &&
-        request.auth.uid == userId &&
-        athleteProfileMatchesPathOwner(userId, profileId);
+      allow delete: if canMutateAthleteProfileMedia(userId, profileId);
       allow update: if false;
     }
 
