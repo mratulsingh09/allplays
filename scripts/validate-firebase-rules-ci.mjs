@@ -1211,12 +1211,34 @@ export function validateFirebaseRulesCi(firestoreRules = readText('firestore.rul
     assertIncludes(storageRules, 'contentType.matches(\'image/.*\')', 'Chat fallback image content-type rules');
     assertIncludes(storageRules, 'contentType.matches(\'video/.*\')', 'Chat fallback video content-type rules');
     assertIncludes(chatFallbackRules, 'isAllowedChatAttachmentUpload(request.resource.contentType, request.resource.size);', 'Chat fallback create upload guard');
-    assertIncludes(storageRules, 'function athleteProfileMatchesPathOwner(userId, profileId)', 'Athlete profile media owner helper');
-    assertIncludes(storageRules, 'firestore.get(profilePath).data.parentUserId == userId;', 'Athlete profile media path owner match');
-    assertIncludes(storageRules, 'return athleteProfileMatchesPathOwner(userId, profileId) &&', 'Athlete profile media public read path owner guard');
-    assertIncludes(athleteProfileMediaRules, 'allow get: if canReadAthleteProfileMedia(userId, profileId);', 'Athlete profile media read guard');
-    assertIncludes(athleteProfileMediaRules, 'request.auth.uid == userId &&\n        athleteProfileMatchesPathOwner(userId, profileId) &&', 'Athlete profile media create owner guard');
-    assertIncludes(athleteProfileMediaRules, 'allow delete: if isVerifiedForSensitiveWrite() &&\n        request.auth.uid == userId &&\n        athleteProfileMatchesPathOwner(userId, profileId);', 'Athlete profile media delete owner guard');
+    const athleteProfiles = extractMatchBlock(firestoreRules, 'match /athleteProfiles/{profileId}');
+    const helper = (source, name) => source.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\s*\\}`))?.[0] ?? '';
+    const owner = helper(storageRules, 'athleteProfileMatchesPathOwner');
+    const read = helper(storageRules, 'canReadAthleteProfileMedia');
+    const mutate = helper(storageRules, 'canMutateAthleteProfileMedia');
+    assertIncludes(owner, 'firestore.get(profilePath).data.parentUserId == userId;', 'Athlete media stored owner');
+    assertIncludes(read, `return athleteProfileMatchesPathOwner(userId, profileId) &&
+        ((isSignedIn() && request.auth.uid == userId) ||
+         (firestore.get(profilePath).data.get('privacy', 'private') == 'public' &&
+          !('mediaHold' in firestore.get(profilePath).data) &&
+          !hasAthleteProfileMediaOperation(profileId)));`, 'Athlete media read branch order');
+    assertIncludes(mutate, `return isVerifiedForSensitiveWrite() && request.auth.uid == userId &&
+        athleteProfileMatchesPathOwner(userId, profileId) &&
+        !('mediaHold' in firestore.get(profilePath).data) &&
+        (!satisfiesVerificationClaims() || !hasAthleteProfileMediaOperation(profileId));`, 'Athlete media mutation branch order');
+    assertIncludes(helper(storageRules, 'isVerifiedForSensitiveWrite'), '(satisfiesVerificationClaims() ||', 'Athlete media verification short circuit');
+    assertIncludes(helper(storageRules, 'hasAthleteProfileMediaOperation'), 'firestore.exists(/databases/(default)/documents/athleteProfilePrivacyOperations/$(profileId))', 'Athlete media operation lookup');
+    assertIncludes(athleteProfileMediaRules, 'allow get: if canReadAthleteProfileMedia(userId, profileId);', 'Athlete media get guard');
+    assertIncludes(athleteProfileMediaRules, 'allow create: if canMutateAthleteProfileMedia(userId, profileId) &&\n        resource == null &&', 'Athlete media create guard');
+    assertIncludes(athleteProfileMediaRules, 'allow delete: if canMutateAthleteProfileMedia(userId, profileId);', 'Athlete media delete guard');
+    assertIncludes(athleteProfiles, "!('mediaHold' in request.resource.data) && !exists(operationPath())", 'Athlete profile create guard');
+    assertIncludes(athleteProfiles, 'canUpdateWithMediaHold() &&', 'Athlete profile update guard');
+    assertIncludes(helper(athleteProfiles, 'operationPath'), '/documents/athleteProfilePrivacyOperations/$(profileId)', 'Athlete profile operation path');
+    assertIncludes(helper(athleteProfiles, 'canUpdateWithMediaHold'), `!request.resource.data.diff(resource.data).affectedKeys().hasAny(['mediaHold']) &&
+          ((!('mediaHold' in resource.data) && !exists(op)) ||
+           (resource.data.get('mediaHold', false) == true &&
+            get(op).data.parentUserId == resource.data.parentUserId &&
+            get(op).data.boundUpdateTime is timestamp));`, 'Athlete profile hold and binding guard');
 
     assertIncludes(regressionGuards, 'npm run ci:firebase-rules', 'Regression guard workflow');
     assertIncludes(regressionGuards, 'npm run test:smoke:team-fallback', 'Regression guard workflow');
