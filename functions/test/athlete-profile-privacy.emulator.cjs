@@ -16,11 +16,15 @@ const st = require('firebase/storage');
 fs.setLogLevel('error');
 
 function setup(t) {
-  const identities = [], apps = [], docs = [], objects = [];
+  const identities = [], apps = [], docs = [], objects = [], ownedProfiles = [];
   t.after(async () => {
     await Promise.all(apps.map(deleteApp));
     for (const file of objects) await file.delete({ ignoreNotFound: true });
     // The entire demo backend is disposable. Delete only this case's refs.
+    for (const [doc, uid, created] of ownedProfiles) await db.runTransaction(async tx => {
+      const current = await tx.get(doc);
+      if (current.exists && current.data().parentUserId === uid && current.createTime.isEqual(created)) tx.delete(doc);
+    });
     for (const doc of docs.reverse()) await doc.delete();
     for (const uid of identities) await adminApp.auth().deleteUser(uid);
   });
@@ -48,7 +52,9 @@ function setup(t) {
       identities.push(uid);
       await signInWithEmailAndPassword(auth, email, password);
     }
-    return { uid, auth, firestore, storage, async call(name, payload) {
+    return { uid, auth, firestore, storage, async signInAs(target) {
+      await signInWithEmailAndPassword(auth, target.uid + '@fixture.invalid', 'fixture-only');
+    }, async call(name, payload) {
       return (await httpsCallable(fn, name, { timeout: 30000 })(payload)).data;
     } };
   }
@@ -67,7 +73,7 @@ function setup(t) {
     });
     return { path, file, object, url: canonicalUrl(await st.getDownloadURL(object)), bytes };
   }
-  return { ref, client, profile, upload };
+  return { ref, client, profile, upload, ownedProfile: (...entry) => ownedProfiles.push(entry) };
 }
 
 const version = (actor, profile) => actor.call('getAthleteProfilePrivacyVersion', { profileId: profile.id });
@@ -131,19 +137,38 @@ test('T1–T2 real callable contract, privacy-safe failure envelopes and owner-o
   await assert.rejects(version(owner, row), denied('failed-precondition'));
 });
 
+async function assertScopedMediaAccess(owner, nonowners, fixtures, { held = false } = {}) {
+  for (const { index, media } of fixtures) {
+    const ownerObject = st.ref(owner.storage[index], media.path);
+    assert.deepEqual(new Uint8Array(await st.getBytes(ownerObject)), media.bytes);
+    assert.equal((await st.getMetadata(ownerObject)).fullPath === media.path, true);
+    for (const actor of nonowners) {
+      const object = st.ref(actor.storage[index], media.path);
+      await assert.rejects(st.getBytes(object), { code: 'storage/unauthorized' });
+      await assert.rejects(st.getMetadata(object), { code: 'storage/unauthorized' });
+    }
+    if (held) await assert.rejects(st.deleteObject(ownerObject), { code: 'storage/unauthorized' });
+  }
+}
+
 test('T3–T4/T6 both buckets: fail-closed adapter, private recovery, version witness and real deletion', short, async t => {
   const world = setup(t), owner = await world.client({}), guest = await world.client();
   const other = await world.client({}), row = await world.profile(owner), control = await world.profile(owner);
   const photo = await world.upload(owner, row, 0, 'photo.png', Uint8Array.of(1, 2, 3));
   const clip = await world.upload(owner, row, 1, 'clip.mp4', Uint8Array.of(4, 5, 6));
   const sibling = await world.upload(owner, control, 0, 'photo.png', Uint8Array.of(7, 8, 9));
+  const removed = await world.upload(owner, row, 1, 'removed.mp4', Uint8Array.of(10, 11, 12));
+  const fixtures = [{ index: 0, media: photo }, { index: 1, media: clip }, { index: 1, media: removed }];
   const [siblingBefore] = await sibling.file.getMetadata();
   const key = 'firebaseStorageDownloadTokens';
   await row.update({
     profilePhotoUrl: photo.url, profilePhotoPath: 'primary://' + photo.path,
+    clips: [clip, removed].map(media => ({ url: media.url, storagePath: media.path, source: 'upload' }))
+  });
+  await fs.updateDoc(fs.doc(owner.firestore, row.path), {
     clips: [{ url: clip.url, storagePath: clip.path, source: 'upload' }]
   });
-  for (const media of [photo, clip]) assert.equal((await fetch(loopbackUrl(media.url))).ok, true);
+  for (const { media } of fixtures) assert.equal((await fetch(loopbackUrl(media.url))).ok, true);
   const privateIntent = intent(row, 'private', (await version(owner, row)).expectedVersion);
   await assert.rejects(transition(owner, privateIntent, 'startUnmodifiedFixture'), denied('unavailable'));
   assert.equal((await operation(row).get()).data()?.phase, 'retryable');
@@ -156,16 +181,10 @@ test('T3–T4/T6 both buckets: fail-closed adapter, private recovery, version wi
   for (const actor of [owner, other]) {
     await assert.rejects(fs.getDocFromServer(fs.doc(actor.firestore, operation(row).path)), { code: 'permission-denied' });
   }
-  for (const [index, media] of [photo, clip].entries()) {
-    assert.deepEqual(new Uint8Array(await st.getBytes(media.object)), media.bytes);
-    for (const actor of [guest, other]) {
-      await assert.rejects(st.getMetadata(st.ref(actor.storage[index], media.path)), { code: 'storage/unauthorized' });
-    }
-    await assert.rejects(st.deleteObject(media.object), { code: 'storage/unauthorized' });
-  }
+  await assertScopedMediaAccess(owner, [guest, other], fixtures, { held: true });
   const [partial] = await photo.file.getMetadata();
   assert.equal(partial.metadata[key].split(',').length, 2);
-  const olds = [photo.url, clip.url];
+  const olds = [photo.url, clip.url, removed.url];
   for (const token of partial.metadata[key].split(',')) {
     const url = new URL(photo.url);
     url.searchParams.set('token', token);
@@ -191,7 +210,11 @@ test('T3–T4/T6 both buckets: fail-closed adapter, private recovery, version wi
   const receipt = await eventual(async () => (await receipts(row).get()).docs[0]?.data()?.committedProfileUpdateTime);
   assert.deepEqual(stamp(receipt), stamp(committed.updateTime));
   assert.deepEqual(await transition(owner, privateIntent), response);
-  for (const url of olds) assert.equal((await fetch(loopbackUrl(url))).ok, false);
+  const assertOldLinksDenied = async () => {
+    for (const url of olds) assert.equal((await fetch(loopbackUrl(url))).ok, false);
+  };
+  await assertOldLinksDenied();
+  await assertScopedMediaAccess(owner, [guest, other], fixtures);
   for (const [url, media] of [[committed.data().profilePhotoUrl, photo], [committed.data().clips[0].url, clip]]) {
     const reply = await fetch(loopbackUrl(url));
     assert.equal(reply.ok, true);
@@ -219,6 +242,17 @@ test('T3–T4/T6 both buckets: fail-closed adapter, private recovery, version wi
       return response.json();
     }, document => document?.name?.split('/').at(-1));
   assert.deepEqual(await native(owner.uid), [control.id]);
+  await fs.updateDoc(fs.doc(owner.firestore, row.path), {
+    privacy: 'private', athlete: { name: 'Same-state edit' }, updatedAt: fs.serverTimestamp()
+  });
+  const edited = (await row.get()).data();
+  assert.ok(edited.profilePhotoUrl === committed.data().profilePhotoUrl);
+  assert.ok(edited.clips[0].url === committed.data().clips[0].url);
+  assert.deepEqual((await fs.getDocsFromServer(publicRows)).docs.map(s => s.id), [control.id]);
+  assert.deepEqual(await native(owner.uid), [control.id]);
+  await assertOldLinksDenied();
+  await assertScopedMediaAccess(owner, [guest, other], fixtures);
+
   const publish = intent(row, 'public', (await version(owner, row)).expectedVersion);
   await assert.rejects(transition(owner, publish), denied('failed-precondition'));
   assert.equal((await transition(owner, publish, 'startFixture')).privacy, 'public');
@@ -228,6 +262,45 @@ test('T3–T4/T6 both buckets: fail-closed adapter, private recovery, version wi
   await fs.deleteDoc(fs.doc(owner.firestore, row.path));
   await eventual(async () => (await receipts(row).get()).empty);
   assert.equal((await control.get()).exists, true);
+});
+
+test('T6 held deletion and same-ID recreation survive old event delivery', short, async t => {
+  const world = setup(t), owner = await world.client({});
+  const row = await world.profile(owner, { privacy: 'private' }), control = await world.profile(owner);
+  const original = await row.get(), untouched = await control.get();
+  const controls = world.ref('privacyTestGates/' + row.id);
+  await controls.create({ captureWitness: true, repeatCleanup: true });
+  try {
+    const publish = intent(row, 'public', (await version(owner, row)).expectedVersion);
+    await transition(owner, publish, 'startFixture');
+    await eventual(async () => (await controls.get()).data()?.deferredWitness);
+    const media = await world.upload(owner, row, 0, 'photo.png', Uint8Array.of(1, 2));
+    await fs.updateDoc(fs.doc(owner.firestore, row.path), {
+      profilePhotoUrl: media.url, profilePhotoPath: 'primary://' + media.path
+    });
+    const interrupted = intent(row, 'private', (await version(owner, row)).expectedVersion);
+    await assert.rejects(transition(owner, interrupted, 'startUnmodifiedFixture'), denied('unavailable'));
+    assert.equal((await operation(row).get()).data()?.phase, 'retryable');
+    assert.equal((await row.get()).data().mediaHold, true);
+    const clientRow = fs.doc(owner.firestore, row.path);
+    await fs.deleteDoc(clientRow);
+    await eventual(async () => (await controls.get()).data()?.cleanupDone);
+    assert.equal((await operation(row).get()).exists, false);
+    assert.equal((await receipts(row).get()).size, 0);
+
+    await fs.setDoc(clientRow, { ...original.data(), athlete: { name: 'Recreated' } });
+    const recreated = await row.get();
+    assert.ok(!recreated.createTime.isEqual(original.createTime));
+    await assert.rejects(transition(owner, interrupted, 'recoverFixture'), denied('aborted'));
+    await controls.update({ releaseCleanup: true });
+    await eventual(async () => (await controls.get()).data()?.duplicateDone);
+    assert.ok((await row.get()).updateTime.isEqual(recreated.updateTime));
+    assert.ok((await control.get()).updateTime.isEqual(untouched.updateTime));
+    assert.equal((await operation(row).get()).exists, false);
+    assert.equal((await receipts(row).get()).size, 0);
+  } finally {
+    await controls.update({ releaseCleanup: true, repeatCleanup: false });
+  }
 });
 
 test('T5 real final Commit loses acknowledgement in both directions; only the genuine current event confirms', short, async t => {
@@ -307,8 +380,28 @@ function uiMedia(profile, editor) {
         + '\nreturn [isPersistedPublicProfileReady, getPersistedPublicProfileUrl, hasPersistedPrivateProfileShareUrl];')());
 }
 
+// Attach settlement handling before waiting for a gate: early rejection must
+// fail the test immediately rather than strand it until the runner timeout.
+function pausedOperation(action) {
+  const entered = Promise.withResolvers(), released = Promise.withResolvers();
+  const settled = Promise.resolve().then(() => action(async () => {
+    entered.resolve();
+    await released.promise;
+  })).then(value => ({ ok: true, value }), error => ({ ok: false, error }));
+  return {
+    release: released.resolve,
+    settled,
+    wait: () => Promise.race([
+      entered.promise,
+      settled.then(() => { throw new Error('Editor operation settled before reaching its test gate'); })
+    ])
+  };
+}
+
 for (const editor of ['builder', 'app']) {
-  test('T7–T8 ' + editor + ' SDK editor create, interrupted rotation, fresh reopen and same-state edit', short, async t => {
+  for (const switched of [false, true]) test('T7–T8 ' + editor + (switched
+    ? ' delayed SDK read and save reject after account/profile switch'
+    : ' SDK editor create, interrupted rotation, fresh reopen and same-state edit'), short, async t => {
     const world = setup(t), owner = await world.client({}), visitor = await world.client();
     const { bindAthleteSdkWriters } = await import('../../tests/support/athlete-profile-sdk-writer.js');
     const link = { teamId: randomUUID(), playerId: randomUUID() };
@@ -338,7 +431,7 @@ for (const editor of ['builder', 'app']) {
       return sdk.saveAthleteProfile(owner.uid, draft, { profileId, isNewProfile: pending });
     };
     const saved = await submit(draft, editor === 'builder' ? randomUUID() : undefined, true);
-    const row = world.ref('athleteProfiles/' + saved.id);
+    const row = db.doc('athleteProfiles/' + saved.id);
     t.after(async () => {
       for (const path of [saved.profilePhotoPath, saved.clips[0].storagePath]) {
         assert.ok(path.startsWith('primary://athlete-profile-media/' + owner.uid + '/' + row.id + '/'));
@@ -346,88 +439,112 @@ for (const editor of ['builder', 'app']) {
       }
     });
     const snap = await row.get();
+    world.ownedProfile(row, owner.uid, snap.createTime);
     assert.equal(snap.data().seasons[0].gamesPlayed, 0);
     assert.equal(Object.hasOwn(snap.data(), 'mediaUploadReservation'), false);
     assert.equal(snap.data().clips[0].storagePath === saved.clips[0].storagePath, true);
-    const start = Promise.withResolvers(), release = Promise.withResolvers();
-    const lateWriter = bindAthleteSdkWriters({
+    const reads = pausedOperation(pause => bindAthleteSdkWriters({
       context: { firestore: () => owner.firestore, storage: () => owner.storage[0] },
       uid: owner.uid, firestore: fs, firebaseStorage: st,
       afterRead: async ref => {
-        if (ref.path === row.path) {
-          start.resolve();
-          await release.promise;
-        }
+        if (ref.path !== row.path) return;
+        await pause();
+        if (switched) throw new Error('Synthetic late read rejection');
       }
-    });
-    const delayedRead = lateWriter.getAthleteProfile(row.id);
-    await start.promise;
-    const heldPublicRead = (await fs.getDocFromServer(fs.doc(visitor.firestore, row.path))).data();
-    const pause = Promise.withResolvers(), resume = Promise.withResolvers();
-    const staleWriter = bindAthleteSdkWriters({
-      context: { firestore: () => owner.firestore, storage: () => owner.storage[0] },
-      uid: owner.uid, firestore: fs, firebaseStorage: st,
-      beforeSet: async ref => {
-        if (ref.path === row.path) {
-          pause.resolve();
-          await resume.promise;
-        }
+    }).getAthleteProfile(row.id));
+    let writes;
+    try {
+      await reads.wait();
+      const heldPublicRead = (await fs.getDocFromServer(fs.doc(visitor.firestore, row.path))).data();
+      const oldDraft = {
+        ...draft, profilePhoto: {
+          url: saved.profilePhotoUrl, storagePath: saved.profilePhotoPath, mimeType: saved.profilePhotoMimeType
+        }, clips: saved.clips
+      };
+      writes = pausedOperation(pause => submit(oldDraft, row.id, false, bindAthleteSdkWriters({
+        context: { firestore: () => owner.firestore, storage: () => owner.storage[0] },
+        uid: owner.uid, firestore: fs, firebaseStorage: st,
+        beforeSet: ref => ref.path === row.path ? pause() : undefined
+      })));
+      await writes.wait();
+      const input = intent(row, 'private', (await version(owner, row)).expectedVersion);
+      await assert.rejects(transition(owner, input, 'startUnmodifiedFixture'), denied('unavailable'));
+      await transition(owner, input, 'recoverFixture');
+      if (!switched) reads.release();
+      const before = await version(owner, row);
+      const fresh = await writer.getAthleteProfile(row.id);
+      const reopened = await fs.getDocFromServer(fs.doc(owner.firestore, row.path));
+      assert.equal(reopened.metadata.hasPendingWrites, false);
+      assert.equal(reopened.metadata.fromCache, false);
+      assert.deepEqual(await version(owner, row), before);
+      assert.deepEqual(before.expectedVersion.updateTime, stamp((await row.get()).updateTime));
+      assert.equal(fresh.privacy, 'private');
+      const displayed = uiMedia(fresh, editor);
+      assert.ok(displayed.photo === fresh.profilePhotoUrl);
+      assert.ok(displayed.fragments[0].includes(fresh.clips[0].url.replaceAll('&', '&amp;')));
+      if (editor === 'app') assert.equal(displayed.share, false);
+      const capturedReads = [heldPublicRead];
+      if (!switched) {
+        const outcome = await reads.settled;
+        assert.equal(outcome.ok, true);
+        capturedReads.push(outcome.value);
       }
-    });
-    const oldDraft = {
-      ...draft, profilePhoto: {
-        url: saved.profilePhotoUrl, storagePath: saved.profilePhotoPath, mimeType: saved.profilePhotoMimeType
-      }, clips: saved.clips
-    };
-    const lateSave = submit(oldDraft, row.id, false, staleWriter);
-    await pause.promise;
-    const input = intent(row, 'private', (await version(owner, row)).expectedVersion);
-    await assert.rejects(transition(owner, input, 'startUnmodifiedFixture'), denied('unavailable'));
-    await transition(owner, input, 'recoverFixture');
-    release.resolve();
-    const heldOwnerRead = await delayedRead;
-    const before = await version(owner, row);
-    const fresh = await writer.getAthleteProfile(row.id);
-    const reopened = await fs.getDocFromServer(fs.doc(owner.firestore, row.path));
-    assert.equal(reopened.metadata.hasPendingWrites, false);
-    assert.equal(reopened.metadata.fromCache, false);
-    assert.deepEqual(await version(owner, row), before);
-    assert.deepEqual(before.expectedVersion.updateTime, stamp((await row.get()).updateTime));
-    assert.equal(fresh.privacy, 'private');
-    const displayed = uiMedia(fresh, editor);
-    assert.ok(displayed.photo === fresh.profilePhotoUrl);
-    assert.ok(displayed.fragments[0].includes(fresh.clips[0].url.replaceAll('&', '&amp;')));
-    if (editor === 'app') assert.equal(displayed.share, false);
-    for (const captured of [heldOwnerRead, heldPublicRead]) {
-      assert.equal(captured.privacy, 'public');
-      const staleUi = uiMedia(captured, editor);
-      assert.ok(staleUi.photo === captured.profilePhotoUrl);
-      assert.ok(staleUi.fragments[0].includes(captured.clips[0].url.replaceAll('&', '&amp;')));
-      assert.equal((await fetch(loopbackUrl(captured.profilePhotoUrl))).ok, false);
-      assert.equal((await fetch(loopbackUrl(captured.clips[0].url))).ok, false);
+      for (const captured of capturedReads) {
+        assert.equal(captured.privacy, 'public');
+        const staleUi = uiMedia(captured, editor);
+        assert.ok(staleUi.photo === captured.profilePhotoUrl);
+        assert.ok(staleUi.fragments[0].includes(captured.clips[0].url.replaceAll('&', '&amp;')));
+        assert.equal((await fetch(loopbackUrl(captured.profilePhotoUrl))).ok, false);
+        assert.equal((await fetch(loopbackUrl(captured.clips[0].url))).ok, false);
+      }
+      await assert.rejects(fs.getDocFromServer(fs.doc(visitor.firestore, row.path)), { code: 'permission-denied' });
+      await submit({
+        ...draft, privacy: fresh.privacy, profilePhoto: {
+          url: fresh.profilePhotoUrl, storagePath: fresh.profilePhotoPath, mimeType: fresh.profilePhotoMimeType
+        }, clips: fresh.clips
+      }, row.id, false);
+      const edited = (await row.get()).data();
+      assert.equal(edited.profilePhotoPath === fresh.profilePhotoPath, true);
+      assert.equal(edited.profilePhotoUrl === fresh.profilePhotoUrl, true);
+      assert.equal(edited.clips[0].url === fresh.clips[0].url, true);
+      assert.equal(edited.clips[0].storagePath === fresh.clips[0].storagePath, true);
+      assert.equal(edited.privacy, 'private');
+      assert.equal(edited.seasons[0].gamesPlayed, 0);
+      assert.deepEqual((await writer.listAthleteProfilesForParent(owner.uid)).map(profile => profile.id), [row.id]);
+      if (switched) {
+        const next = await world.client({}), nextRow = await world.profile(next, { privacy: 'private' });
+        const currentSnapshot = await nextRow.get(), priorEdit = await row.get();
+        await owner.signInAs(next);
+        const currentRef = fs.doc(owner.firestore, nextRow.path);
+        const current = await fs.getDocFromServer(currentRef);
+        assert.equal(current.data().parentUserId, next.uid);
+        reads.release();
+        writes.release();
+        const [read, write] = await Promise.all([reads.settled, writes.settled]);
+        assert.equal(read.error?.message, 'Synthetic late read rejection');
+        assert.equal(write.error?.code, 'permission-denied');
+        assert.ok((await fs.getDocFromServer(currentRef)).data().parentUserId === next.uid);
+        assert.ok((await nextRow.get()).updateTime.isEqual(currentSnapshot.updateTime));
+        await owner.signInAs(owner);
+        const readback = await fs.getDocFromServer(fs.doc(owner.firestore, row.path));
+        assert.equal(readback.data().privacy, 'private');
+        assert.ok(readback.data().profilePhotoUrl === fresh.profilePhotoUrl);
+        assert.ok(readback.data().clips[0].url === fresh.clips[0].url);
+        assert.ok((await row.get()).updateTime.isEqual(priorEdit.updateTime));
+      } else {
+        // Existing stale direct saves still block activation; this is local evidence only.
+        writes.release();
+        assert.equal((await writes.settled).ok, true);
+        const late = (await row.get()).data();
+        assert.equal(late.privacy, 'public');
+        assert.ok(late.profilePhotoUrl === saved.profilePhotoUrl);
+        assert.ok(late.clips[0].url === saved.clips[0].url);
+      }
+    } finally {
+      reads.release();
+      writes?.release();
+      await Promise.all([reads.settled, writes?.settled]);
     }
-    await assert.rejects(fs.getDocFromServer(fs.doc(visitor.firestore, row.path)), { code: 'permission-denied' });
-    await submit({
-      ...draft, privacy: fresh.privacy, profilePhoto: {
-        url: fresh.profilePhotoUrl, storagePath: fresh.profilePhotoPath, mimeType: fresh.profilePhotoMimeType
-      }, clips: fresh.clips
-    }, row.id, false);
-    const edited = (await row.get()).data();
-    assert.equal(edited.profilePhotoPath === fresh.profilePhotoPath, true);
-    assert.equal(edited.profilePhotoUrl === fresh.profilePhotoUrl, true);
-    assert.equal(edited.clips[0].url === fresh.clips[0].url, true);
-    assert.equal(edited.clips[0].storagePath === fresh.clips[0].storagePath, true);
-    assert.equal(edited.privacy, 'private');
-    assert.equal(edited.seasons[0].gamesPlayed, 0);
-    assert.deepEqual((await writer.listAthleteProfilesForParent(owner.uid)).map(profile => profile.id), [row.id]);
-    // This is explicitly an activation blocker, not a claim that a dark
-    // callable protects direct legacy writers against stale edits.
-    resume.resolve();
-    await lateSave;
-    const late = (await row.get()).data();
-    assert.equal(late.privacy, 'public');
-    assert.ok(late.profilePhotoUrl === saved.profilePhotoUrl);
-    assert.ok(late.clips[0].url === saved.clips[0].url);
     await fs.deleteDoc(fs.doc(owner.firestore, row.path));
     await eventual(async () => (await receipts(row).get()).empty);
   });

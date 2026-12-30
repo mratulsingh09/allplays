@@ -91,8 +91,24 @@ exports.startUnmodifiedFixture = registerAthleteProfilePrivacy(functions, { ...d
 exports.startFixture = registerAthleteProfilePrivacy(functions, { ...fixtureDeps, enabled: true }).updateAthleteProfilePrivacy;
 exports.recoverFixture = registerAthleteProfilePrivacy(functions, fixtureDeps).updateAthleteProfilePrivacy;
 exports.saveAthleteProfileProjection = functions.https.onCall(createAthleteProfileProjectionSaveHandler(deps));
+const cleanup = createDeletedAthleteProfilePrivacyHandler(deps);
 exports.cleanupDeletedAthleteProfilePrivacy = functions.firestore.document('athleteProfiles/{profileId}')
-  .onDelete(createDeletedAthleteProfilePrivacyHandler(deps));
+  .onDelete(async snapshot => {
+    await cleanup(snapshot);
+    const controls = gate(snapshot.id);
+    if (!(await controls.get()).data()?.repeatCleanup) return;
+    await controls.update({ cleanupDone: true });
+    if (!await waitForRelease(controls, 'releaseCleanup')) throw new Error('Synthetic cleanup gate expired');
+    await cleanup(snapshot);
+    const { deferredWitness } = (await controls.get()).data();
+    // Background triggers in the CLI are serialized. Re-deliver the recorded
+    // update only after the real deletion and owner recreation have completed.
+    const restore = ({ createTime, updateTime, fields }) => ({
+      id: snapshot.id, ref: snapshot.ref, exists: true, createTime, updateTime, data: () => fields
+    });
+    await witness({ before: restore(deferredWitness.before), after: restore(deferredWitness.after) });
+    await controls.update({ duplicateDone: true });
+  });
 
 const { createAthleteProfilePrivacyHandler, createAthletePrivacyReceiptWitness } = require('../athlete-profile-privacy-core.cjs');
 const transitionWithLoss = createAthleteProfilePrivacyHandler({ ...fixtureDeps, enabled: true });
@@ -108,20 +124,37 @@ exports.loseCommitFixture = functions.https.onCall(async (data, context) => {
   });
 });
 const witness = createAthletePrivacyReceiptWitness(deps);
+async function waitForRelease(controls, field) {
+  const until = Date.now() + 20000;
+  do {
+    const state = (await controls.get()).data();
+    if (!state) return false;
+    if (state[field]) return true;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  } while (Date.now() < until);
+  return false;
+}
+
 const stamp = t => ({ seconds: t.seconds, nanoseconds: t.nanoseconds });
 exports.witnessAthleteProfilePrivacyCommit = functions.runWith({ failurePolicy: true })
   .firestore.document('athleteProfiles/{profileId}').onUpdate(async change => {
     const { before, after } = change;
     const controls = gate(after.id);
-    if (!(await controls.get()).data()?.holdWitness ||
-        (after.data().mediaHold === true || before.data().privacy === after.data().privacy)) return witness(change);
+    const state = (await controls.get()).data();
+    if (after.data().mediaHold === true || before.data().privacy === after.data().privacy) return witness(change);
+    if (state?.captureWitness && !state.deferredWitness) {
+      const capture = snapshot => ({
+        createTime: snapshot.createTime, updateTime: snapshot.updateTime, fields: snapshot.data()
+      });
+      await controls.update({ deferredWitness: { before: capture(before), after: capture(after) } });
+      return;
+    }
+    if (!state?.holdWitness) return witness(change);
     await controls.update({
       before: stamp(before.updateTime), after: stamp(after.updateTime),
       eventBytes: Buffer.byteLength(JSON.stringify([before.data(), after.data()]))
     });
-    const until = Date.now() + 15000;
-    while (!(await controls.get()).data()?.release && Date.now() < until) {
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
-    if ((await controls.get()).data()?.release) await witness(change);
+    if (!await waitForRelease(controls, 'release')) throw new Error('Synthetic witness gate expired');
+    await witness(change);
+    await controls.update({ witnessDone: true });
   });

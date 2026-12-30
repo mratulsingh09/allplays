@@ -24,7 +24,16 @@ genuine delayed update event, including larger records. Local event payload
 measurements are not deployed delivery or capacity evidence. The unmodified
 Storage adapter fails closed on unconfirmed replacement in the emulator. A
 separate test-only adapter proves held recovery, actual token replacement in
-both simulated buckets, fresh reads, and old-link denial while private.
+both simulated buckets, fresh reads, and old-link denial while private, including
+a removed clip still in Storage. The owner/nonowner byte and metadata checks run
+while held, after private commit, and again after an ordinary private edit.
+Deletion while held is tested separately, with same-ID owner recreation and
+duplicate cleanup plus deferred witness delivery.
+
+The CI runner requires every named case to pass with no skips, failures, or
+cancellations. It emits only fixed case names and counts, not emulator or
+assertion output. Both local editor paths also test delayed rejection after an
+account and profile switch, with fresh readback of both profiles.
 
 An already-open editor can still submit a stale direct save, including public
 visibility. Local coverage reproduces this overlap; the server-only slice does
