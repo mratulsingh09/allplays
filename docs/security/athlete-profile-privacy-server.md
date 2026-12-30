@@ -1,9 +1,13 @@
 # Athlete profile privacy server handoff
 
-New transitions are off. The shipped callables are for verified, enabled owners:
+New transitions are off. Production registration of both callables and the
+witness is deferred together (#6530); deletion cleanup remains registered.
+Restore the three exports only with a reviewed deployment path for the witness
+retry policy, then verify the disabled release before considering activation.
+The staged callables are for verified, enabled owners:
 read the version of a finalized profile, finish eligible private work already
 in progress, or confirm a still-current witnessed commit. The version uses
-Firestore snapshot metadata, not client audit fields. The witness and deletion
+Firestore snapshot metadata, not client audit fields. Once registered, the witness and deletion
 cleanup stay active independently of the start flag. Neither editor calls the
 transition endpoint.
 
