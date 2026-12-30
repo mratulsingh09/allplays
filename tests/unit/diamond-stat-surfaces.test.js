@@ -47,10 +47,11 @@ describe('legacy Diamond stat surface contracts', () => {
             expect(source).toContain('loadCompleteDiamondReportEvents({');
             expect(source).toContain('if (diamondGame) {');
             expect(source).toContain('} else {');
-            expect(source).toContain('decodeSharedGameSyntheticId(gameId) || `teams/${teamId}/games/${gameId}`');
-            expect(source).toContain("query(collection(db, `${classicGamePath}/events`), orderBy('timestamp', 'asc'))");
         }
-        expect(gameSource.match(/teams\/\$\{teamId\}\/games\/\$\{gameId\}\/events/g)).toHaveLength(1);
+        expect(gameSource).toContain('decodeSharedGameSyntheticId(gameId) || `teams/${teamId}/games/${gameId}`');
+        expect(gameSource.match(/\$\{classicGamePath\}\/events/g)).toHaveLength(1);
+        expect(gameSource).toContain("query(collection(db, `${classicGamePath}/events`), orderBy('timestamp', 'asc'))");
+        expect(playerSource).toContain('collection(db, `teams/${teamId}/games/${gameId}/events`)');
         expect(playerSource.match(/teams\/\$\{teamId\}\/games\/\$\{gameId\}\/events/g)).toHaveLength(1);
         expect(playerSource).toContain('sourcePlayIds: diamondGame ? [...statData.sourcePlayIds] : null');
         expect(helperSource).toMatch(/await invoke\(["']getPublicDiamondGame["']/);
