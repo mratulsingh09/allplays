@@ -1,4 +1,4 @@
-import { checkAuth } from './auth.js?v=4433243';
+import { checkAuth } from './auth.js?v=4433244';
 import {
     getDelegatedTeamContext,
     getTeamMediaFolders,
@@ -17,7 +17,7 @@ import {
     bulkDeleteTeamMediaItems,
     setTeamMediaAlbumCover,
     updateTeamMediaItem
-} from './db.js?v=4433239';
+} from './db.js?v=4433240';
 import {
     canContributeTeamMedia,
     canDeleteTeamMediaItem,
