@@ -117,7 +117,8 @@ export function createScope(endpoint, actor, spec = {}, gate = () => {}, deadlin
         hold(key, value, stage = key) { return attempt(key, async () => { await gate(stage); return value; }); },
         add(uid) {
             s.live();
-            const ctx = s.env.authenticatedContext(uid); contexts.push(ctx);
+            if (s.plan.verifiedFixture === true) check(uid === s.actor);
+            const ctx = s.env.authenticatedContext(uid, fixtureClaims(s)); contexts.push(ctx);
             const db = ctx.firestore(), f = db._delegate; dbs.push(db);
             check(ctx.app === db.app && f.app === db.app._delegate && f.app.options.projectId === projectId &&
                 f._databaseId.projectId === projectId && f._databaseId.database === '(default)' && f._settings.host === endpoint && f._settings.ssl === false);
@@ -133,7 +134,7 @@ export function createScope(endpoint, actor, spec = {}, gate = () => {}, deadlin
             active.delete(s);
             if (running === s) running = undefined;
             const recover = teardownFailed || recovery ? null : (uid, plan) => createScope(endpoint, uid, plan, undefined, end, active);
-            return { primary, verdict, ok: !primary && verdict === 'success', recover };
+            return { primary, verdict, teardownFailed: !!teardownFailed, ok: !primary && verdict === 'success', recover };
         }
     };
     active.add(s);
@@ -223,6 +224,13 @@ function unique(text, marker) {
     const index = text.indexOf(marker);
     check(index >= 0 && index === text.lastIndexOf(marker)); return index;
 }
+function fixtureClaims(s) {
+    return s.plan?.verifiedFixture === true ? { email_verified: true } : undefined;
+}
+export function localToken(s) {
+    const { createMockUserToken } = createRequire(import.meta.url)('@firebase/util');
+    return createMockUserToken({ sub: s.actor, ...fixtureClaims(s) }, projectId);
+}
 export function loadBound(s, {legacy = source('js/db.js'), native = source('apps/app/src/lib/nativeFirestoreMutation.ts'),
     db = s.db, snapshot = s.sdk?.getDocFromServer} = {}) {
     const first = unique(legacy,'export async function getNotificationPreferencesForTeam(');
@@ -248,10 +256,9 @@ export function loadBound(s, {legacy = source('js/db.js'), native = source('apps
         setTimeout(fn, ms) { s.timeout = () => { s.timedOut = true; fn(); }; return setTimeout(s.timeout,ms); },
         clearTimeout(id) { s.timeout = null; clearTimeout(id); }
     };
-    const { createMockUserToken } = createRequire(import.meta.url)('@firebase/util');
     const commit = Function('firebaseAuth','getNativeAuthIdToken','getPrimaryAppCheckHeaders','window','fetch','Promise',
         stripTypeScriptTypes(mutation.replaceAll('export ','')) + '\nreturn commitNativeFirestoreWrites;')(
-        {app:{options:{projectId}}}, () => s.hold('auth',createMockUserToken({sub:s.actor},projectId)),
+        {app:{options:{projectId}}}, () => s.hold('auth',localToken(s)),
         headers => s.hold('headers',headers), window, (url,options) => dispatch(s,url,options), LocalPromise);
     return {read,commit};
 }
