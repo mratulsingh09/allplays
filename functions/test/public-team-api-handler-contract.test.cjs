@@ -495,13 +495,14 @@ async function loadScoreClients(httpsCallable) {
   const read = (path) => readFileSync(join(__dirname, '../..', path), 'utf8');
   const db = read('js/db.js');
   const { decodeSharedGameSyntheticId } = await import('../../js/shared-games.js');
-  const legacy = new Function('httpsCallable', 'functions', 'decodeSharedGameSyntheticId', [
+  const { publicReportTerminalStatus } = await import('../../js/final-game-lock.js?v=1');
+  const legacy = new Function('httpsCallable', 'functions', 'decodeSharedGameSyntheticId', 'publicReportTerminalStatus', [
     between(db, 'function mapExactPublicDiamondEnvelope(', 'async function getPublicGamesProjection('),
     between(db, 'async function getPublicGamesProjection(', 'export async function getPublicTeamCalendarEvents('),
     between(db, 'async function getAllPublicProjectionPages(', 'async function getRecurringPracticeMastersForDateRange('),
     between(db, 'function toPublicProjectionDate(', 'const PUBLIC_DIAMOND_UUID_V4_PATTERN'),
     'return { getPublicGamesProjection, getPublicGameProjection };'
-  ].join('\n'))(httpsCallable, {}, decodeSharedGameSyntheticId);
+  ].join('\n'))(httpsCallable, {}, decodeSharedGameSyntheticId, publicReportTerminalStatus);
 
   const { stripTypeScriptTypes } = require('node:module');
   const adapter = read('apps/app/src/lib/adapters/legacyPublicTeamsDb.ts');
