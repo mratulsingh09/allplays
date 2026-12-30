@@ -10,12 +10,21 @@ const entries = (row) => Object.entries(map(row?.stats) ? row.stats : {});
 const count = (value) => Number.isSafeInteger(value) && value >= 0;
 const scalar = (value) => value === null || Number.isFinite(value) ||
   typeof value === 'string' || typeof value === 'boolean';
-const metadata = new Set(('proto prototype constructor id name firstname lastname fullname number notes photourl ' +
-  'playerid playername playernumber jersey jerseynumber teamid gameid didnotplay participated participationstatus participationsource ' +
-  'time timems min mins minute minutes playingtime playingtimems minutesplayed secondsplayed ' +
-  'updatedat createdat livestatsversion livestatsepoch liveresetat livereseteventid diamondcoverage').split(' '));
+// Normalize only for the exclusion check; selected leaves retain their exact spelling.
+const reservedId = (key) => slug(key).replaceAll('_', '');
+const metadata = new Set([
+  ...Object.getOwnPropertyNames(Object.prototype).map(reservedId),
+  ...('proto prototype id name firstname lastname fullname number notes photourl ' +
+    'playerid playername playernumber jersey jerseynumber teamid gameid didnotplay participated participationstatus participationsource ' +
+    'time timems min mins minute minutes playingtime playingtimems minutesplayed secondsplayed ' +
+    'updatedat createdat livestatsversion livestatsepoch liveresetat livereseteventid diamondcoverage ' +
+    // Tracker event metadata is not a count even when configured and stored as a number.
+    'stats score homescore awayscore period createdby timestamp gametime scoreorientation ' +
+    'streamrelativetimestampms videotimestampcaptureactive videotimestampunavailablereason ' +
+    'type description text value statkey isopponent undodata eventid clientcreatedat note notetype oncourt bench').split(' ')
+]);
 function safeKey(key) {
-  const id = slug(key).replaceAll('_', '');
+  const id = reservedId(key);
   return key === key.trim() && !!id && !/[./]/.test(key) && !/^__.*__$/s.test(key) &&
     !/^(opponent|metadata|(live|game|shot|saved)?clock)/.test(id) && !/revisions?$/.test(id) && !metadata.has(id);
 }
@@ -196,4 +205,55 @@ function selectStatTargets(game, team, [catalog, publicRows, privateRows, teamDo
   return { players, teamTargets };
 }
 
-module.exports = { selectStatTargets };
+// Callable maps must contain only their own JSON fields.
+function patchKeys(value) {
+  if (!map(value)) return [];
+  const keys = Object.keys(value);
+  return keys.length === Reflect.ownKeys(value).length && keys.every((key) =>
+    Object.hasOwn(Object.getOwnPropertyDescriptor(value, key), 'value')) ? keys : [];
+}
+
+function parseCountEdits(patch, fields, validId, invalid) {
+  const parseStats = (stats) => {
+    const keys = patchKeys(stats);
+    if (!keys.length || keys.some((key) => !safeKey(key) || !count(stats[key]))) throw invalid();
+    return keys.map((key) => [key, stats[key]]);
+  };
+  const players = new Map();
+  if (fields.includes('players')) {
+    const rows = patch.players;
+    if (!Array.isArray(rows) || Object.getPrototypeOf(rows) !== Array.prototype ||
+        !rows.length || Reflect.ownKeys(rows).length !== rows.length + 1) throw invalid();
+    for (let i = 0; i < rows.length; i++) {
+      const row = Object.getOwnPropertyDescriptor(rows, i)?.value;
+      const keys = patchKeys(row);
+      if (keys.length !== 2 || !keys.includes('playerId') || !keys.includes('stats') ||
+          !validId(row.playerId) || players.has(row.playerId)) throw invalid();
+      players.set(row.playerId, parseStats(row.stats));
+    }
+  }
+  return { players, team: fields.includes('teamStats') ? parseStats(patch.teamStats) : [] };
+}
+
+function prepareCountUpdates(edits, targets, invalid) {
+  if (!edits.players.size && !edits.team.length) return [];
+  const { FieldPath, FieldValue } = require('firebase-admin/firestore');
+  const groups = new Map();
+  function add(leaves, selected, isTeam = false) {
+    for (const [key, value] of leaves) {
+      const target = selected?.get(key);
+      if (!target || target.value === value) throw invalid();
+      const { ref } = target;
+      if (!groups.has(ref.path)) groups.set(ref.path, { ref, args: [], isTeam });
+      groups.get(ref.path).args.push(new FieldPath('stats', key), value);
+    }
+  }
+  for (const [id, leaves] of edits.players) add(leaves, targets.players.get(id)?.stats);
+  add(edits.team, targets.teamTargets, true);
+  for (const { args, isTeam } of groups.values()) {
+    if (isTeam) args.push(new FieldPath('updatedAt'), FieldValue.serverTimestamp());
+  }
+  return groups.values();
+}
+
+module.exports = { selectStatTargets, patchKeys, parseCountEdits, prepareCountUpdates };
