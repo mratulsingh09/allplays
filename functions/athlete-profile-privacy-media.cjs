@@ -1,18 +1,17 @@
 const { randomUUID } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
+const { AthleteMediaFailure, isAthleteMediaSegment: id } = require('./athlete-profile-privacy-contract.cjs');
 
 const tokenField = 'firebaseStorageDownloadTokens';
 const firebaseHost = 'firebasestorage.googleapis.com';
 const firebaseBase = 'https://' + firebaseHost;
 const primaryPath = 'primary://';
-const fail = code => { throw Object.assign(new Error(code), { code }); };
+const fail = code => { throw Object.assign(new AthleteMediaFailure(code), { code }); };
 const invalid = () => fail('failed-precondition');
 const incomplete = () => fail('unavailable');
 const conflict = () => fail('aborted');
 const map = value => value !== null && typeof value === 'object' &&
   [Object.prototype, null].includes(Object.getPrototypeOf(value));
-const id = value => typeof value === 'string' && value.length > 0 && value.length <= 128 &&
-  value.isWellFormed() && value === value.trim() && !/[\\/%?#\s\x00-\x1f\x7f]|^\.{1,2}$/.test(value);
 const bucketName = value => typeof value === 'string' && /^[a-z0-9][a-z0-9._-]*$/.test(value);
 const decimal = value => typeof value === 'string' && /^[1-9][0-9]*$/.test(value);
 const token = value => typeof value === 'string' && /^[A-Za-z0-9._~-]+$/.test(value);

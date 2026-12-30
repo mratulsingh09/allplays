@@ -208,6 +208,10 @@ Athlete profile privacy holds pair a server-only operation with a hold bit on th
 profile; acquire and release them atomically. Primary Storage policy-dependent
 writes can read only the verification policy and profile, so they rely on the
 profile bit; direct profile edits resume only after the server binds the snapshot.
+The dormant transition coordinator uses exact Firestore snapshot metadata for
+intent and commits a receipt atomically with the profile change. Read-only replay
+requires an exact predecessor/successor witness from the profile update event,
+not an audit timestamp or a later profile read.
 
 ## 5) Deployment and Trust Flow
 
