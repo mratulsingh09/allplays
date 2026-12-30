@@ -68,7 +68,7 @@ export function createScope(endpoint, actor, spec = {}, gate = () => {}, deadlin
     port(endpoint); check(actor && typeof actor === 'string' && Number.isFinite(deadline) && deadline <= (recovery === active ? end : end - 60000));
     const freeze = x => { if (x && typeof x === 'object') { Object.values(x).forEach(freeze); Object.freeze(x); } return x; };
     const abort = new AbortController(), pending = new Set(), out = {}, dbs = [], contexts = [];
-    let primary, shutdown, closed, teardownFailed;
+    let primary, shutdown, closed, teardownFailed, expired;
     function fail(stage) {
         if (/^(terminate|binding|duplicate|missing|cleanup|delete)/.test(stage)) teardownFailed = true;
         primary ??= stage;
@@ -110,7 +110,7 @@ export function createScope(endpoint, actor, spec = {}, gate = () => {}, deadlin
             } finally { restore.forEach(fn => fn()); }
         });
     }
-    const expire = () => { s.timeout?.(); fail('expired'); };
+    const expire = () => { expired = true; s.timeout?.(); fail('expired'); };
     const timer = setTimeout(expire, deadline - Date.now());
     const s = { dbs, pending, out, fail, track, expire, sends:0, signal:abort.signal,
         live() { check(!closed && !primary && Date.now() < deadline); },
@@ -128,8 +128,8 @@ export function createScope(endpoint, actor, spec = {}, gate = () => {}, deadlin
             const join = async () => { while (pending.size) await Promise.allSettled([...pending]); };
             await join(); closed = true;
             await stop(); await join(); clearTimeout(timer);
-            if (Date.now() >= deadline) fail('expired');
-            const verdict = s.plan.method ? evidence(s,primary) : primary ? 'failed' : 'success';
+            if (Date.now() >= deadline) expire();
+            const verdict = s.plan.method ? evidence(s,primary,expired) : primary ? 'failed' : 'success';
             active.delete(s);
             if (running === s) running = undefined;
             const recover = teardownFailed || recovery ? null : (uid, plan) => createScope(endpoint, uid, plan, undefined, end, active);
@@ -184,10 +184,10 @@ function match({method,path,fields,writes}, options) {
     check(method === 'PATCH' && (equal(body,{fields}) || equal(body,{name,fields})));
     return name + '?' + write({path,fields}).updateMask.fieldPaths.map(key => 'updateMask.fieldPaths=' + key).join('&');
 }
-function evidence(s, primary) {
+function evidence(s, primary, expired) {
     if (!s.sends) return 'local';
     const {status,caller,clone,plan} = s;
-    if ((primary && !['work','public'].includes(primary)) || s.timedOut || !clone || !equal(caller,clone)) return 'uncertain';
+    if (expired || (primary && !['work','public'].includes(primary)) || s.timedOut || !clone || !equal(caller,clone)) return 'uncertain';
     if (status === 403 && !clone.writeResults && clone.error?.status === 'PERMISSION_DENIED') return 'denied';
     if (status !== 200) return 'http';
     const results = clone.writeResults;

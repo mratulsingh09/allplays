@@ -80,7 +80,7 @@ async function wire(endpoint, scenario) {
             const drained = s.drain();
             if (stage) try {
                 await entered.promise;
-                if (stage === 'clone') await caller;
+                if (stage === 'clone') await (code === 403 ? assert.rejects(caller) : caller);
                 else assert.equal(s.out.public, undefined);
                 if (late) { s.expire(); await caller.catch(() => {}); assert(s.signal.aborted); assert.throws(() => s.run(() => {})); }
                 assert(s.pending.size);
@@ -94,8 +94,8 @@ async function wire(endpoint, scenario) {
             if (!stage) { assert.equal(report.verdict, expected); assert.equal(s.status, code || undefined); }
             else {
                 assert.equal(s.out[stage], fault ? 'failed' : 'ok');
-                assert.equal(s.out.public, (late ? stage !== 'clone' : fault && !['caller','clone'].includes(stage)) ? 'failed' : 'ok');
-                assert.equal(s.out.work, !sent || (stage === 'wire' && fault) ? 'failed' : 'ok');
+                assert.equal(s.out.public, (code === 403 || (late ? stage !== 'clone' : fault && !['caller','clone'].includes(stage))) ? 'failed' : 'ok');
+                assert.equal(s.out.work, code === 403 || !sent || (stage === 'wire' && fault) ? 'failed' : 'ok');
                 if (['caller','clone'].includes(stage)) assert.equal(s.out[stage === 'clone' ? 'caller' : 'clone'], 'ok');
             }
             assert.equal(s.pending.size, 0);
@@ -105,7 +105,10 @@ async function wire(endpoint, scenario) {
                 for (const fault of [false,true]) await trial(stage, late, fault);
         } else {
             await trial();
-            for (const [code, response, verdict] of [[403,{error:{status:'PERMISSION_DENIED'}},'denied'],[503,{},'http'],
+            const refusal = {error:{status:'PERMISSION_DENIED'}};
+            await trial(null, false, false, 403, refusal, 'denied');
+            await trial('clone', true, false, 403, refusal, 'uncertain');
+            for (const [code, response, verdict] of [[503,{},'http'],
                 [200,'{','uncertain'],[200,{writeResults:[]},'uncertain'],[200,{writeResults:[{},{}]},'uncertain'],[0,{},'uncertain']])
                 await trial(null, false, false, code, response, verdict);
         }
