@@ -39,7 +39,7 @@
                         </div>
                         <button type="button" id="cancel-edit-btn" class="hidden px-3 py-2 text-sm border border-gray-300 rounded-md hover:bg-gray-50">Cancel</button>
                     </div>
-                    <form id="add-config-form" class="space-y-4">
+                    <form id="add-config-form" inert class="space-y-4">
                         <div class="rounded-lg border border-indigo-100 bg-indigo-50 p-3">
                             <label class="block text-sm font-medium text-gray-700">Preset Library</label>
                             <div class="flex gap-2 mt-1">
@@ -183,7 +183,9 @@
 
     <script type="module">
         import { getTeam, getUserTeams, getConfigs, createConfig, updateConfig, deleteConfig, resetTeamStatConfigs, getUnreadChatCount } from './js/db.js?v=4433240';
-        import { parseAdvancedStatDefinitions, validateStatDefinitionsForPublicLeaderboards } from './js/stat-leaderboards.js?v=5';
+        import { auth, onAuthStateChanged } from './js/firebase.js?v=4433200';
+        import { PLAYER_STAT_CONFIG_ERROR, validatePlayerStatConfig } from './js/player-stat-config-validation.js?v=1';
+        import { normalizeStatTrackerConfig, parseAdvancedStatDefinitions, validateStatDefinitionsForPublicLeaderboards } from './js/stat-leaderboards.js?v=5';
         import { getStatConfigPresetOptions, getStatConfigPresetById, serializeAdvancedStatDefinitions } from './js/stat-config-presets.js?v=5';
         import { renderHeader, renderFooter, getUrlParams } from './js/utils.js?v=443415';
         import { checkAuth } from './js/auth.js?v=4433244';
@@ -192,19 +194,52 @@
 
         renderFooter(document.getElementById('footer-container'));
 
-        let currentTeamId = null;
-        let currentUser = null;
-        let editingConfigId = null;
+        const el = id => document.getElementById(id);
+        const form = el('add-config-form');
+        const save = el('save-config-btn');
+        const advanced = el('advancedStatDefinitions');
+        let scope, draft, currentUser, editingConfigId;
         let currentConfigs = [];
         let importConfigLookup = new Map();
+        let listRequest = 0, importRequest = 0;
 
-        checkAuth((user) => {
+        // Each identity/team session and replacement draft gets its own token, even on A → B → A.
+        function current(owner = scope) {
+            return owner === scope && owner.uid === auth.currentUser?.uid && owner.teamId === getUrlParams().teamId;
+        }
+
+        function retire() {
+            scope = { uid: auth.currentUser?.uid, teamId: getUrlParams().teamId };
+            form.inert = true;
+            currentConfigs = [];
+            importConfigLookup.clear();
+            for (const id of ['header-container', 'team-admin-banner', 'team-name-display', 'config-list', 'import-config-select']) {
+                el(id).textContent = '';
+            }
+            resetFormState();
+        }
+
+        function navigate() {
+            if (current()) return;
+            if (scope.uid !== auth.currentUser?.uid) currentUser = null;
+            retire();
+            if (currentUser) init();
+        }
+
+        retire();
+        bindControls();
+        window.addEventListener('hashchange', navigate);
+        window.addEventListener('popstate', navigate);
+        onAuthStateChanged(auth, navigate);
+        checkAuth(user => {
+            if (user?.uid !== auth.currentUser?.uid) return;
             if (!user) {
                 window.location.href = '/app/#/auth';
                 return;
             }
+            if (currentUser === user && current()) return;
+            retire();
             currentUser = user;
-            renderHeader(document.getElementById('header-container'), user);
             init();
         });
 
@@ -217,16 +252,50 @@
                 .replace(/'/g, '&#39;');
         }
 
-        function getFormPayload() {
-            const name = document.getElementById('configName').value.trim();
-            const baseType = document.getElementById('baseType').value;
-            const columnsStr = document.getElementById('columns').value;
-            const advancedStatDefinitionsStr = document.getElementById('advancedStatDefinitions').value;
-            const columns = columnsStr.split(',').map(s => s.trim()).filter(s => s.length > 0);
-            const statDefinitions = parseAdvancedStatDefinitions(advancedStatDefinitionsStr);
-            const existingConfig = editingConfigId
-                ? currentConfigs.find((config) => config.id === editingConfigId)
-                : null;
+        const valid = config => validatePlayerStatConfig(config, normalizeStatTrackerConfig);
+
+        function parseChecked(text, check) {
+            try {
+                return parseAdvancedStatDefinitions(text, ({ labelPart, idPart, attributes }) => {
+                    const row = { id: idPart || labelPart };
+                    for (const key of ['scope', 'visibility']) {
+                        if (Object.hasOwn(attributes, key)) row[key] = attributes[key];
+                    }
+                    if (!valid({ statDefinitions: [row] })) check.invalid = true;
+                });
+            } catch {
+                check.invalid = true;
+                return [];
+            }
+        }
+
+        function matches(row, original) {
+            return original && row.label === original.label && row.visibility === original.visibility && row.scope === original.scope;
+        }
+
+        // Losing a binding is permanent in this draft, even if a later edit recreates the row.
+        function pruneBindings() {
+            const retained = new Set();
+            for (const line of advanced.value.split('\n')) {
+                const check = {};
+                const [row] = parseChecked(line, check);
+                const original = draft.bindings.get(row?.id);
+                if (check.invalid || (row && !matches(row, original))) draft.bindings.delete(row?.id);
+                else if (original) retained.add(row.id);
+            }
+            for (const id of draft.bindings.keys()) if (!retained.has(id)) draft.bindings.delete(id);
+        }
+
+        function getFormPayload(check = {}) {
+            const name = el('configName').value.trim();
+            const baseType = el('baseType').value;
+            const columns = el('columns').value.split(',').map(s => s.trim()).filter(Boolean);
+            const statDefinitions = parseChecked(advanced.value, check);
+            for (const row of statDefinitions) {
+                const original = draft.bindings.get(row.id);
+                if (matches(row, original)) row.acronym = original.acronym;
+            }
+            const existingConfig = draft.source;
             const scoringColumn = deriveBasketballScoringColumn({
                 baseType,
                 columns,
@@ -242,8 +311,8 @@
             };
         }
 
-        function getConfigWritePayload() {
-            const { name, baseType, columns, statDefinitions, scoringColumn } = getFormPayload();
+        function getConfigWritePayload(check) {
+            const { name, baseType, columns, statDefinitions, scoringColumn } = getFormPayload(check);
             return {
                 name,
                 baseType,
@@ -277,13 +346,15 @@
                 return '';
             }
 
+            const previousScoringColumn = String(existingConfig?.scoringColumn || '').trim();
+            const retained = safeColumns.find(column => column.toLowerCase() === previousScoringColumn.toLowerCase());
+            if (retained) return retained;
             const directMatch = findCanonicalBasketballScoringColumn(safeColumns);
             if (directMatch) {
                 return directMatch;
             }
 
             const previousColumns = Array.isArray(existingConfig?.columns) ? existingConfig.columns : [];
-            const previousScoringColumn = String(existingConfig?.scoringColumn || '').trim();
             const previousScoringIndex = previousScoringColumn
                 ? previousColumns.findIndex((column) => String(column || '').trim().toLowerCase() === previousScoringColumn.toLowerCase())
                 : previousColumns.findIndex((column) => Boolean(findCanonicalBasketballScoringColumn([column])));
@@ -323,12 +394,6 @@
             columnsInput.value = columns.join(', ');
         }
 
-        function getStatDefinitionLineId(line = '') {
-            const [head] = String(line || '').split('|');
-            const [labelPart, idPart] = head.split('=').map((segment) => segment.trim());
-            return (idPart || labelPart || '').trim().toLowerCase().replace(/[^a-z0-9_]+/g, '');
-        }
-
         function addOrUpdateStatDefinitionLine() {
             const label = document.getElementById('statDefinitionLabel').value.trim();
             const id = document.getElementById('statDefinitionId').value.trim();
@@ -363,23 +428,37 @@
             if (topStat) attributes.push('topStat=true');
 
             const line = `${label}=${id}${attributes.length ? `|${attributes.join('|')}` : ''}`;
-            const textarea = document.getElementById('advancedStatDefinitions');
-            const normalizedId = getStatDefinitionLineId(line);
-            const lines = textarea.value.split('\n').map((entry) => entry.trim()).filter(Boolean);
-            const existingIndex = lines.findIndex((entry) => getStatDefinitionLineId(entry) === normalizedId);
+            const check = {};
+            const [candidate] = parseChecked(line, check);
+            if (check.invalid || candidate?.id !== slugifyStatKey(id) || candidate?.label !== label) {
+                alert(PLAYER_STAT_CONFIG_ERROR);
+                return;
+            }
+            const lines = advanced.value.split('\n').map((entry) => entry.trim()).filter(Boolean);
+            const existingIndex = lines.findIndex((entry) => parseChecked(entry, {})[0]?.id === candidate.id);
             if (existingIndex >= 0) {
                 lines[existingIndex] = line;
             } else {
                 lines.push(line);
             }
-            textarea.value = lines.join('\n');
+            advanced.value = lines.join('\n');
+            advanced.dispatchEvent(new window.Event('input', { bubbles: true }));
 
             if (!formula && isPlayerScope) {
                 syncColumnsInputWithStatId(id);
             }
         }
 
+        function beginDraft(source = null) {
+            const bindings = new Map((source?.statDefinitions || [])
+                .filter(row => row.scope === 'player' && row.visibility === 'private')
+                .map(row => [row.id, row]));
+            draft = { source, bindings, revision: 0 };
+            save.disabled = !scope.ready;
+        }
+
         function resetFormState() {
+            beginDraft();
             editingConfigId = null;
             document.getElementById('add-config-form').reset();
             document.getElementById('config-form-heading').textContent = 'Create Config';
@@ -390,14 +469,26 @@
         }
 
         function populateFormFromConfig(config, options = {}) {
-            if (!config) return;
-            const clonedConfig = JSON.parse(JSON.stringify(config));
-            const isEditingCurrentConfig = options.editing === true;
-            editingConfigId = isEditingCurrentConfig ? clonedConfig.id : null;
-            document.getElementById('configName').value = clonedConfig.name || '';
-            document.getElementById('baseType').value = clonedConfig.baseType || 'Custom';
-            document.getElementById('columns').value = Array.isArray(clonedConfig.columns) ? clonedConfig.columns.join(', ') : '';
-            document.getElementById('advancedStatDefinitions').value = serializeAdvancedStatDefinitions(clonedConfig);
+            if (!current() || !scope.ready) return;
+            if (!valid(config)) return alert(PLAYER_STAT_CONFIG_ERROR);
+            try {
+                const source = normalizeStatTrackerConfig(JSON.parse(JSON.stringify(config)));
+                const text = serializeAdvancedStatDefinitions(source);
+                const columns = source.columns.join(', ');
+                beginDraft(source);
+                el('configName').value = source.name || '';
+                el('baseType').value = source.baseType || 'Custom';
+                el('columns').value = columns;
+                advanced.value = text;
+                setEditing(options.editing ? source.id : null);
+            } catch {
+                alert(PLAYER_STAT_CONFIG_ERROR);
+            }
+        }
+
+        function setEditing(id) {
+            editingConfigId = id;
+            const isEditingCurrentConfig = Boolean(id);
             document.getElementById('config-form-heading').textContent = isEditingCurrentConfig ? 'Edit Config' : 'Create Config';
             document.getElementById('config-form-subtitle').textContent = isEditingCurrentConfig
                 ? 'Adjust stat order, privacy, formulas, or top-stat flags and save your changes.'
@@ -420,21 +511,25 @@
         }
 
         async function loadImportConfigs() {
-            const importSelect = document.getElementById('import-config-select');
-            importConfigLookup = new Map();
-
+            const owner = scope;
+            const request = ++importRequest;
+            const latest = () => current(owner) && request === importRequest;
+            const importSelect = el('import-config-select');
+            const lookup = new Map();
             try {
                 const teams = await getUserTeams(currentUser.uid);
+                if (!latest()) return;
                 const teamConfigs = await Promise.all(teams.map(async (team) => ({
                     team,
                     configs: await getConfigs(team.id)
                 })));
 
+                if (!latest()) return;
                 const options = [];
                 teamConfigs.forEach(({ team, configs }) => {
                     configs.forEach((config) => {
                         const optionKey = `${team.id}::${config.id}`;
-                        importConfigLookup.set(optionKey, { ...config, sourceTeamId: team.id, sourceTeamName: team.name });
+                        lookup.set(optionKey, { ...config, sourceTeamId: team.id, sourceTeamName: team.name });
                         options.push({
                             key: optionKey,
                             label: `${team.name} • ${config.name}`
@@ -442,6 +537,7 @@
                     });
                 });
 
+                importConfigLookup = lookup;
                 if (!options.length) {
                     importSelect.innerHTML = '<option value="">No reusable schemas available</option>';
                     return;
@@ -451,7 +547,8 @@
                     .concat(options.map((option) => `<option value="${escapeHtml(option.key)}">${escapeHtml(option.label)}</option>`))
                     .join('');
             } catch (error) {
-                console.warn('Failed to load importable configs:', error);
+                if (!latest()) return;
+                importConfigLookup.clear();
                 importSelect.innerHTML = '<option value="">Unable to load reusable schemas</option>';
             }
         }
@@ -462,12 +559,20 @@
                 window.location.href = 'dashboard.html';
                 return;
             }
-            currentTeamId = teamId;
-
-            const accessDecision = getEditConfigAccessDecision(currentUser, await getTeam(teamId), teamId, 'stat_settings');
+            const owner = scope;
+            renderHeader(el('header-container'), currentUser);
+            let result;
+            try {
+                result = await getTeam(teamId);
+            } catch {
+                if (current(owner)) el('config-list').textContent = 'Unable to load team. Reload to try again.';
+                return;
+            }
+            if (!current(owner)) return;
+            const accessDecision = getEditConfigAccessDecision(currentUser, result, teamId, 'stat_settings');
             if (!accessDecision.allowed) {
                 alert('Team not found or access denied.');
-                window.location.href = accessDecision.exitUrl || 'dashboard.html';
+                if (current(owner)) window.location.href = accessDecision.exitUrl || 'dashboard.html';
                 return;
             }
             const team = accessDecision.team;
@@ -476,16 +581,27 @@
             try {
                 unreadCount = await getUnreadChatCount(currentUser.uid, teamId);
             } catch (e) {
-                console.warn('Failed to get unread count:', e);
+                unreadCount = 0;
             }
+            if (!current(owner)) return;
             renderTeamAdminBanner(document.getElementById('team-admin-banner'), { team, teamId, active: 'stats', unreadCount });
             document.getElementById('team-name-display').textContent = team.name;
 
             renderPresetOptions();
+            owner.ready = true;
             resetFormState();
+            form.inert = false;
             await loadConfigs();
-            await loadImportConfigs();
+        }
 
+        function bindControls() {
+            form.addEventListener('input', event => {
+                draft.revision++;
+                if (event.target === advanced && draft.bindings.size) pruneBindings();
+            });
+            form.addEventListener('click', event => {
+                if (!scope.ready || !current()) event.stopImmediatePropagation();
+            }, true);
             document.getElementById('preset-select').addEventListener('change', updatePresetDescription);
             document.getElementById('apply-preset-btn').addEventListener('click', () => {
                 const preset = getStatConfigPresetById(document.getElementById('preset-select').value);
@@ -516,24 +632,41 @@
             document.getElementById('add-stat-definition-btn').addEventListener('click', addOrUpdateStatDefinitionLine);
 
             document.getElementById('reset-configs-btn').addEventListener('click', async () => {
-                if (!confirm('Reset Stats Setup? This deletes all team stat schemas that are not assigned to games and returns you to the initial setup state.')) {
+                const owner = scope;
+                if (draft.pending || !confirm('Reset Stats Setup? This deletes all team stat schemas that are not assigned to games and returns you to the initial setup state.')) {
                     return;
                 }
-                try {
-                    await resetTeamStatConfigs(currentTeamId);
-                    resetFormState();
-                    await loadConfigs();
-                    await loadImportConfigs();
-                } catch (error) {
-                    console.error(error);
-                    alert(error?.message || 'Error resetting stats setup.');
-                }
+                if (current(owner)) await mutate('reset', teamId => resetTeamStatConfigs(teamId));
             });
         }
 
-        async function loadConfigs() {
-            currentConfigs = await getConfigs(currentTeamId);
-            const container = document.getElementById('config-list');
+        async function loadConfigs(feedback) {
+            const owner = scope;
+            const request = ++listRequest;
+            const latest = () => current(owner) && request === listRequest;
+            ++importRequest;
+            importConfigLookup.clear();
+            el('import-config-select').innerHTML = '<option value="">Loading…</option>';
+            el('reset-configs-btn').disabled = true;
+            const container = el('config-list');
+            container.textContent = 'Loading…';
+            try {
+                const configs = await getConfigs(owner.teamId);
+                if (!latest()) return;
+                currentConfigs = configs;
+                renderConfigs(container, latest);
+            } catch {
+                if (!latest()) return;
+                currentConfigs = [];
+                container.textContent = 'Unable to load configurations. Reload to try again.';
+                el('import-config-select').innerHTML = '<option value="">Unable to load reusable schemas</option>';
+                if (feedback?.draft === draft && feedback.revision === draft.revision) alert(feedback.message);
+                return;
+            }
+            await loadImportConfigs();
+        }
+
+        function renderConfigs(container, latest) {
             document.getElementById('reset-configs-btn').disabled = currentConfigs.length === 0;
             document.getElementById('reset-configs-btn').classList.toggle('opacity-50', currentConfigs.length === 0);
             document.getElementById('reset-configs-btn').classList.toggle('cursor-not-allowed', currentConfigs.length === 0);
@@ -554,20 +687,21 @@
                         ${Array.isArray(config.statDefinitions) && config.statDefinitions.length > (config.columns || []).length ? `
                             <div class="flex flex-wrap gap-2 mt-3">
                                 ${config.statDefinitions
-                                    .filter(def => def.type === 'derived' || def.topStat)
+                                    .filter(def => def?.type === 'derived' || def?.topStat)
                                     .map(def => `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${def.topStat ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'}">${escapeHtml(def.label || def.id)}${def.group ? ` • ${escapeHtml(def.group)}` : ''}${def.visibility === 'private' ? ' • Private' : ''}</span>`).join('')}
                             </div>
                         ` : ''}
                     </div>
                     <div class="flex gap-2 self-start md:self-center">
-                        <button data-id="${config.id}" class="text-indigo-600 hover:text-indigo-900 edit-btn px-3 py-1 border border-indigo-200 rounded hover:bg-indigo-50">Edit</button>
-                        <button data-id="${config.id}" class="text-red-600 hover:text-red-900 delete-btn px-3 py-1 border border-red-200 rounded hover:bg-red-50">Delete</button>
+                        <button data-id="${escapeHtml(config.id)}" class="text-indigo-600 hover:text-indigo-900 edit-btn px-3 py-1 border border-indigo-200 rounded hover:bg-indigo-50">Edit</button>
+                        <button data-id="${escapeHtml(config.id)}" class="text-red-600 hover:text-red-900 delete-btn px-3 py-1 border border-red-200 rounded hover:bg-red-50">Delete</button>
                     </div>
                 </div>
             `).join('');
 
             document.querySelectorAll('.edit-btn').forEach(btn => {
                 btn.addEventListener('click', (e) => {
+                    if (!latest()) return;
                     const config = currentConfigs.find((entry) => entry.id === e.target.dataset.id);
                     populateFormFromConfig(config, { editing: true });
                 });
@@ -575,57 +709,68 @@
 
             document.querySelectorAll('.delete-btn').forEach(btn => {
                 btn.addEventListener('click', async (e) => {
-                    if (confirm('Are you sure you want to delete this config?')) {
-                        try {
-                            await deleteConfig(currentTeamId, e.target.dataset.id);
-                            if (editingConfigId === e.target.dataset.id) {
-                                resetFormState();
-                            }
-                            await loadConfigs();
-                            await loadImportConfigs();
-                        } catch (error) {
-                            console.error(error);
-                            alert(error?.message || 'Error deleting config.');
-                        }
+                    const id = e.target.dataset.id;
+                    if (!draft.pending && latest() && confirm('Are you sure you want to delete this config?') && latest()) {
+                        await mutate('delete', teamId => deleteConfig(teamId, id), id);
                     }
                 });
             });
         }
 
-        document.getElementById('add-config-form').addEventListener('submit', async (e) => {
-            e.preventDefault();
-            const configPayload = getConfigWritePayload();
-            const { name, columns, statDefinitions } = configPayload;
-
-            if (!name) {
-                alert('Please add a config name.');
-                return;
-            }
-
-            if (columns.length === 0) {
-                alert('Please add at least one column.');
-                return;
-            }
-
-            const leaderboardValidation = validateStatDefinitionsForPublicLeaderboards(statDefinitions);
-            if (!leaderboardValidation.valid) {
-                alert(leaderboardValidation.errors.join('\n'));
-                return;
-            }
-
+        async function mutate(action, write, id) {
+            const owner = scope;
+            const submitted = draft;
+            const { revision } = submitted;
+            const active = () => current(owner) && draft === submitted;
+            if (!owner.ready || !active() || submitted.pending) return;
+            submitted.pending = save.disabled = true;
+            const saving = action === 'create' || action === 'update';
+            let createdId;
             try {
-                if (editingConfigId) {
-                    await updateConfig(currentTeamId, editingConfigId, configPayload);
-                } else {
-                    await createConfig(currentTeamId, configPayload);
-                }
-                resetFormState();
-                await loadConfigs();
-                await loadImportConfigs();
+                createdId = await write(owner.teamId);
             } catch (error) {
-                console.error(error);
-                alert(editingConfigId ? 'Error updating config.' : 'Error creating config.');
+                if (!active()) return;
+                if (saving) alert(action === 'update' ? 'Error updating config.' : 'Error creating config.');
+                else if (action === 'delete') alert(error?.message || 'Error deleting config.');
+                else alert(error?.message || 'Error resetting stats setup.');
+                return;
+            } finally {
+                if (active()) submitted.pending = save.disabled = false;
             }
+            if (!active()) return;
+            // Acknowledgement is final, independent of refresh. Typing edits this same
+            // record; only a replacement draft should create a different one.
+            const localSourceId = editingConfigId || (draft.source?.sourceTeamId === owner.teamId && draft.source.id);
+            if (revision === draft.revision && (action !== 'delete' || id === editingConfigId)) {
+                resetFormState();
+            } else if (action === 'create') {
+                setEditing(createdId);
+            } else if (!saving && localSourceId && (action === 'reset' || id === localSourceId)) {
+                draft.bindings.clear();
+                draft.source = null;
+                if (editingConfigId) setEditing(null);
+            }
+            await loadConfigs({
+                draft, revision: draft.revision,
+                message: saving ? 'Config saved. Reload to refresh the list.' : 'Reload to refresh the list.'
+            });
+        }
+
+        form.addEventListener('submit', async e => {
+            e.preventDefault();
+            if (!current() || !scope.ready || draft.pending) return;
+            if (!el('configName').value.trim()) return alert('Please add a config name.');
+            if (!el('columns').value.split(',').some(s => s.trim())) return alert('Please add at least one column.');
+
+            const check = {};
+            const configPayload = getConfigWritePayload(check);
+            const leaderboardValidation = validateStatDefinitionsForPublicLeaderboards(configPayload.statDefinitions);
+            if (!leaderboardValidation.valid) return alert(leaderboardValidation.errors.join('\n'));
+            if (check.invalid || !valid(configPayload)) return alert(PLAYER_STAT_CONFIG_ERROR);
+
+            const id = editingConfigId;
+            if (id) await mutate('update', teamId => updateConfig(teamId, id, configPayload));
+            else await mutate('create', teamId => createConfig(teamId, configPayload));
         });
     </script>
 </body>
