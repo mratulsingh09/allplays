@@ -467,3 +467,16 @@ test('deployed exports register only the default-off feature and the witness', (
     assert.doesNotMatch(source, /require\([^)]*(?:fixture|\.\/test\/)/i);
   }
 });
+
+test('the activation handoff separates local editor evidence from installed proof', () => {
+  const { readFileSync } = require('node:fs');
+  const doc = readFileSync(require.resolve('../../docs/security/athlete-profile-privacy-server.md'), 'utf8');
+  for (const editor of ['Static builder', 'React app source']) {
+    assert.match(doc, new RegExp('^\\| ' + editor + '.*(?:cleanup|deleted)', 'm'));
+  }
+  for (const platform of ['iOS', 'Android']) {
+    assert.match(doc, new RegExp('^\\| ' + platform +
+      ' \\| `ai\\.allplays\\.lite`, source default only.* \\| NOT TESTED; supported inventory unknown \\| BLOCKED \\|$', 'm'));
+  }
+  assert.match(doc, /Installed builds and activation checklist \(#6189\)/);
+});
