@@ -6,6 +6,7 @@ import * as shippedAuth from '../../js/vendor/firebase-auth.js';
 import * as shippedFunctions from '../../js/vendor/firebase-functions.js';
 import * as shippedStore from '../../js/vendor/firebase-firestore.js';
 import * as store from 'firebase/firestore';
+import { resolveGameDayEntry } from '../../js/game-day-entry-resolver.js';
 import { createGameDayEntryReads } from '../../js/game-day-entry-reads.js';
 
 vi.mock('../../js/firebase.js?v=4433199', () => ({ db: null, functions: null, httpsCallable: undefined,
@@ -335,6 +336,11 @@ describe.skipIf(process.env.GAME_DAY_CANDIDATES_EMULATOR !== '1')('Game Day call
             const item = items.find(({ id }) => id === 'b');
             expect(item).toEqual({ id: 'b', type: 'game', date: 1000, status: 'scheduled', liveStatus: '' });
             expect(await reads.detail('private-team', { kind: 'ordinary', id: item.id })).toMatchObject({ id: 'b', teamId: 'private-team' });
+            for (const [requestedGameId, gameId] of [['b', 'b'], [undefined, 'a']]) {
+                expect(await resolveGameDayEntry({ teamId: 'private-team', requestedGameId, now: new Date(0) }, reads))
+                    .toMatchObject({ kind: 'ready', gameId, game: { id: gameId, teamId: 'private-team' },
+                        grants: { full: false, streaming: true, modes: { streaming: 'selected' } } });
+            }
         };
         await shipped(exact);
         await expect(shipped(reads => reads.detail('other', { kind: 'ordinary', id: 'game' }))).rejects.toMatchObject({ code: 'permission-denied' });

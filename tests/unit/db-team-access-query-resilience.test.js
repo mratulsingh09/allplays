@@ -1,3 +1,4 @@
+import { resolveGameDayEntry } from '../../js/game-day-entry-resolver.js';
 import { browserSpecifier } from '../helpers/browser-release.js';
 import { createRequire } from 'node:module';
 import { getTeamScorePair } from '../../js/season-record.js';
@@ -1883,6 +1884,78 @@ describe('isolated Game Day entry reads', () => {
     expect(getDoc).not.toHaveBeenCalled();
     getDoc.mockResolvedValue(snapshot(ordinary, { id: 'stored' }));
     expect(await api.detail('t', target)).toMatchObject({ id: 'b', teamId: 't' });
+  });
+
+  it('selects only current scoped games through both real callable handlers and the adapter', async () => {
+    const { createGameDayEntryContextHandler, createListGameDayCandidatesHandler } =
+      createRequire(import.meta.url)('../../functions/delegated-team-context-core.cjs');
+    let actor, confirmed = 'b';
+    const games = { a: { date: 0, liveStatus: 'live' }, b: { date: 1.25, status: 'İ'.repeat(32) } };
+    const options = {
+      makeError: error,
+      withSnapshot: (_id, run) => run({
+        loadTeam: () => ({ ownerId: 'owner', adminEmails: ['admin@example.invalid'],
+          teamPermissions: { scorekeeping: { mode: 'all_confirmed' },
+            streaming: { mode: 'selected', memberIds: ['selected'] },
+            teamMediaManagement: { mode: 'selected', memberIds: ['media'] } } }),
+        loadUser: () => actor.user,
+        loadGame: id => games[id],
+        loadRsvp: id => ({ response: id === confirmed ? 'going' : 'no' }),
+        loadGames: () => Object.entries(games).map(([id, fields]) => ({ id, fields })),
+        loadRsvps: ids => ids.map(id => ({ response: id === confirmed ? 'going' : 'no' }))
+      })
+    };
+    const bind = handler => async data => ({ data: await handler(data, { auth: actor.auth }) });
+    entryContext.mockImplementation(bind(createGameDayEntryContextHandler(options)));
+    entryCandidates.mockImplementation(bind(createListGameDayCandidatesHandler(options)));
+    getDocs.mockImplementation(({ collectionRef }) => queryResult(...(collectionRef.path
+      ? Object.entries(games).map(([id, fields]) => snapshot('teams/t/games/' + id, fields)) : [])));
+    getDoc.mockImplementation(({ path }) => snapshot(path, games[path.split('/').at(-1)]));
+    for (const [uid, user, token, mode, gameId] of [
+      ['owner', {}, {}, 'full', 'a'], ['admin', {}, { email: 'admin@example.invalid', email_verified: true }, 'full', 'a'],
+      ['global', { isAdmin: true }, {}, 'full', 'a'], ['selected', {}, {}, 'selected', 'a'],
+      ['helper', {}, {}, 'all_confirmed', 'b'], ['parent', { parentTeamIds: ['t'] }, {}, 'all_confirmed', 'a'],
+      ['flag', { isPlatformAdmin: true }, {}, null], ['other-parent', { parentTeamIds: ['u'] }, {}, null],
+      ['admin', {}, { email: 'admin@example.invalid' }, null], ['media', {}, {}, null], ['visitor', {}, {}, null],
+      [null, {}, {}, null]
+    ]) {
+      if (uid === 'parent') confirmed = 'a';
+      if (uid === 'flag') confirmed = null;
+      actor = { user, auth: uid ? { uid, token } : null };
+      for (const requestedGameId of [undefined, 'a']) {
+        for (const mock of [entryContext, entryCandidates, getDocs, getDoc]) mock.mockClear();
+        const result = await resolveGameDayEntry({ teamId: 't', requestedGameId, now: new Date(0) }, api);
+        if (mode) {
+          expect(result).toMatchObject({ kind: 'ready', gameId, game: { id: gameId, teamId: 't' },
+            grants: { full: mode === 'full', modes: { [mode === 'all_confirmed' ? 'scorekeeping' : 'streaming']: mode } } });
+          expect(entryContext.mock.calls).toEqual([[{ teamId: 't' }], [{ teamId: 't', gameId }]]);
+          expect(getDoc.mock.calls).toEqual([[{ path: 'teams/t/games/' + gameId }]]);
+        } else {
+          expect(result).toEqual({ kind: 'denied' });
+          expect(getDoc).not.toHaveBeenCalled();
+        }
+        expect(entryCandidates.mock.calls).toEqual(mode === 'full' || !uid ? [] : [[{ teamId: 't' }]]);
+        expect(getDocs.mock.calls.filter(([query]) => query.collectionRef.path)).toHaveLength(mode === 'full' ? 1 : 0);
+      }
+    }
+    actor = { auth: { uid: 'owner', token: {} }, user: {} };
+    const canonical = 'shared_' + encodeURIComponent(path);
+    for (const readable of [0, 1]) {
+      const shared = readable === 0 ? home : snapshot(path, { awayTeamId: 't', homeTeamName: 'Home' });
+      getDocs.mockResolvedValueOnce(queryResult(snapshot(ordinary, { sharedGameId: 's' })));
+      for (const branch of [0, 1]) {
+        if (branch === readable) getDocs.mockResolvedValueOnce(queryResult(shared));
+        else getDocs.mockRejectedValueOnce(error('firestore/permission-denied'));
+      }
+      getDoc.mockResolvedValueOnce(shared);
+      expect(await resolveGameDayEntry({ teamId: 't', requestedGameId: canonical, now: new Date(0) }, api))
+        .toMatchObject({ kind: 'ready', gameId: canonical, game: { opponent: readable === 0 ? 'Away' : 'Home' }, grants: { full: true } });
+      expect(getDoc).toHaveBeenLastCalledWith({ path });
+      expect(entryContext).toHaveBeenLastCalledWith({ teamId: 't' });
+    }
+    expect(sdk.httpsCallable.mock.calls.map(([, name]) => name).filter(name =>
+      !['getGameDayEntryContext', 'listGameDayCandidates'].includes(name))).toEqual([]);
+    expect(firebaseMocks.getPublicTeamGamesProjection).not.toHaveBeenCalled();
   });
 
   it('pins ordinary inventory and limits index fallback to a single bare read', async () => {

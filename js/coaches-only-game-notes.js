@@ -92,7 +92,7 @@ async function hashSharedGamePath(sharedGamePath, cryptoApi = globalThis.crypto)
         .replace(/=+$/g, '')}`;
 }
 
-async function buildSharedGameRouteId(sharedGamePath, cryptoApi = globalThis.crypto) {
+export async function buildSharedGameRouteId(sharedGamePath, cryptoApi = globalThis.crypto) {
     const reversibleId = `${SHARED_GAME_ID_PREFIX}${encodeURIComponent(sharedGamePath)}`;
     if (reversibleId.length <= 128) return reversibleId;
     return hashSharedGamePath(sharedGamePath, cryptoApi);
