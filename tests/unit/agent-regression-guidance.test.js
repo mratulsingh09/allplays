@@ -40,6 +40,8 @@ describe('agent regression guidance', () => {
         expect(skill).toContain('Keep the assertions and test missing records separately');
         expect(skill).toContain('check supported legacy formats before treating an omission as invalid');
         expect(skill).toContain('a fully populated valid list saves at the limit and fails with one extra item');
+        expect(skill).toContain('Even if the limit is unchanged, test each changed save path, including after state transitions');
+        expect(skill).toContain('Read back the valid list to confirm it persisted');
         expect(skill).toContain('Use the emulator when rules enforce the limit');
         expect(skill).toContain("each new regression's name in the normal suite output");
         expect(skill).toContain("existing emulator suite with matching isolation");
