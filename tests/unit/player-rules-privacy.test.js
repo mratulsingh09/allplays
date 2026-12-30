@@ -275,7 +275,7 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('private team detail autho
             }
             await Promise.all(Object.entries(docs).map(([path, data]) => setDoc(doc(db, path), data)));
         });
-    });
+    }, 60000);
 
     afterAll(async () => env?.cleanup());
 

@@ -182,3 +182,78 @@ describe('rideshare request privacy Firestore rules', () => {
     });
   });
 });
+
+describe('local authorization parity', () => {
+  it('binds only the explicit verified fixture option to synthetic subjects', async () => {
+    const { createMockUserToken } = await import('@firebase/util');
+    const { createScope, loadBound } = await import('./helpers/firestore-loopback-transport.js');
+    for (const verifiedFixture of [undefined, false, 'true', true]) {
+      const plan = verifiedFixture === undefined ? {} : { verifiedFixture };
+      const scope = createScope('127.0.0.1:1', 'fixture', plan);
+      const claims = verifiedFixture === true ? { email_verified: true } : undefined;
+      const expected = createMockUserToken({ sub: 'fixture', ...claims }, 'demo-allplays');
+      const stop = Error('binding inspected');
+      let sdk = false, native = false;
+      scope.env = {
+        authenticatedContext(uid, options) {
+          sdk = uid === 'fixture' && JSON.stringify(options) === JSON.stringify(claims);
+          throw stop;
+        },
+        async cleanup() {}
+      };
+      scope.hold = (key, value) => {
+        if (key === 'auth') native = value === expected;
+        throw stop;
+      };
+      expect(() => scope.add('fixture')).toThrow(stop);
+      const commit = scope.run(() => loadBound(scope).commit([{ pathSegments: ['local', 'fixture'], data: { n: 0 } }]));
+      const report = await scope.drain();
+      await expect(commit).rejects.toBe(stop);
+      expect([sdk, native, scope.sends, scope.pending.size, report.verdict]).toEqual([true, true, 0, 0, 'failed']);
+    }
+  });
+
+  it('rejects incomplete or conflicting evidence even with a success receipt', async () => {
+    const { spawn } = await import('node:child_process');
+    const { expectedReport, launchParity } = await import('./helpers/firestore-variant-parity.js');
+    const env = { GCLOUD_PROJECT: 'demo-allplays', FIRESTORE_EMULATOR_HOST: '127.0.0.1:1' };
+    const report = expectedReport('normal', rules);
+    const good = JSON.stringify(report);
+    const trial = (data, hang = false) => launchParity('normal', env, rules, {
+      timeout: hang ? 2000 : 10000,
+      start(bin, args, opts) {
+        const source = `process.stdout.write(JSON.stringify({scenario:"normal",pending:0,ok:true}));
+          require('node:fs').writeFileSync(3, process.argv[1]);` + (hang ? 'setInterval(()=>{},1000)' : '');
+        return spawn(bin, ['-e', source, data], opts);
+      }
+    });
+    await expect(trial(good)).resolves.toEqual(report);
+    const { rows, uploads } = report;
+    for (const bad of ['', good.slice(0, -1), good + good, good + ' '.repeat(65536),
+      JSON.stringify({ ...report, rows: [] }), JSON.stringify({ ...report, rows: rows.slice(1) }),
+      JSON.stringify({ ...report, rows: [rows[1], rows[0], ...rows.slice(2)] }),
+      JSON.stringify({ ...report, rows: [...rows, rows[0]] }),
+      JSON.stringify({ ...report, rows: [rows[0], rows[0], ...rows.slice(2)] }),
+      JSON.stringify({ ...report, unexpected: true }),
+      JSON.stringify({ ...report, uploads: uploads.toReversed() }),
+      JSON.stringify({ ...report, uploads: [{ bytes: 1 }, ...uploads.slice(1)] }),
+      JSON.stringify({ ...report, sdk: report.sdk + 1 })]) {
+      await expect(trial(bad)).rejects.toThrow(/report/);
+    }
+    await expect(trial('{', true)).rejects.toThrow(/watchdog/);
+  }, 30000);
+
+  describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST).sequential('combined emulator evidence', () => {
+    let failed = false;
+    for (const scenario of ['normal', 'induced', 'faults']) {
+      it(`verifies ${scenario} controls and raw restoration`, async () => {
+        expect(failed).toBe(false);
+        failed = true;
+        const { launchParity } = await import('./helpers/firestore-variant-parity.js');
+        const result = await launchParity(scenario, process.env, rules);
+        console.info('Local authorization', JSON.stringify(result));
+        failed = false;
+      }, 195000);
+    }
+  });
+});
