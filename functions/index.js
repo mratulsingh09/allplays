@@ -10073,6 +10073,7 @@ async function getPublicGameProjection(teamId, gameId, team) {
       team: finalState.team,
       recordedReplayMarkerOnly: true,
       opponentStatKeys: finalState.opponentStatKeys,
+      exactReportScores: true,
       includeDiamondIdentity: true,
       sharedGamePath: sharedPath,
       diamondPublicTeamStats: finalState.diamondStats.publicTeamStats
@@ -10088,6 +10089,7 @@ async function getPublicGameProjection(teamId, gameId, team) {
   const opponentStatKeysByGameId = await getPublicOpponentStatKeysByGameId(teamId, [game]);
   return serializePublicGame(game, {
     team,
+    exactReportScores: true,
     recordedReplayMarkerOnly: true,
     opponentStatKeys: opponentStatKeysByGameId.get(String(game.id || game.gameId || ''))
   });

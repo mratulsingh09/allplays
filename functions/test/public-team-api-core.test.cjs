@@ -1464,3 +1464,15 @@ test('strict Final scoring follows the existing ordered public replay lifecycle'
     }
   }
 });
+
+test('exact public report score parsing agrees with the legacy Final header', async () => {
+  const { parseFinalReportScore } = await import('../../js/final-game-lock.js');
+  const game = { date: new Date('2026-07-28T18:00:00Z'), status: ' Final ', liveStatus: 'live', homeScore: 0 };
+  for (let n = 0; n < 32; n++) {
+    for (const raw of [n, -n, n + 0.5, String(n), ` ${n}.5 `, `+${n}`, `0x${n.toString(16)}`, `${n}e0`, [n], { n }]) {
+      const projected = serializePublicGame({ ...game, awayScore: raw }, { exactReportScores: true });
+      assert.equal(projected.teamScore, 0);
+      assert.equal(projected.opponentScore, parseFinalReportScore(raw), JSON.stringify(raw));
+    }
+  }
+});

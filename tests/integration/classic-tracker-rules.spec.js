@@ -872,7 +872,8 @@ test.describe('read-only Final reports with real rules and SDK listeners', () =>
         });
     });
 
-    test('anonymous exact projection verifies on the callable, then drops live on normalized Final', async ({ page }) => {
+    for (const width of [360, 1280]) test(`anonymous exact projection drops live and preserves an incomplete Final at ${width}px`, async ({ page }) => {
+        await page.setViewportSize({ width, height: 850 });
         await withReport({ publicReport: true }, async ({ path, id, team, urlFor }) => {
             let requests = 0;
             let releaseVerification;
@@ -880,20 +881,22 @@ test.describe('read-only Final reports with real rules and SDK listeners', () =>
             await boot(page, null, { url: urlFor(team), readPublicGame: async request => {
                 expect(request).toEqual({ teamId: team, gameId: id });
                 if (++requests === 2) await verify;
-                return serializePublicGame({ id, ...(await read(path)) });
+                return serializePublicGame({ id, ...(await read(path)) }, { exactReportScores: true });
             } });
             await expect(page.locator('#report-freshness')).toHaveText('Checking game status…');
             await expect(page.locator('#report-live-actions a')).toHaveCount(0);
             releaseVerification();
             await expect(page.locator('#report-live-actions a')).toHaveCount(2);
             await expect(page.locator('#summary-edit-btn')).toBeHidden();
-            await privileged(db => updateDoc(doc(db, path), { status: ' Final ', homeScore: 0, awayScore: 8 }));
+            await privileged(db => updateDoc(doc(db, path), { status: ' FINAL ', isHome: false, homeScore: '   ', awayScore: '0' }));
             await expect(page.locator('#report-freshness')).toContainText('Final · Previous score shown', { timeout: 20000 });
             await expect(page.locator('#report-live-actions a')).toHaveCount(0);
             expect(requests).toBe(3);
             expect(await page.evaluate(() => window.__reportListeners.attached)).toBe(0);
             await page.getByRole('button', { name: 'Reload report' }).click();
             await expect(page.locator('#report-freshness')).toHaveText('Final · Scoring is locked.');
+            await expect(page.locator('#report-outcome')).toHaveText('Match Report');
+            await expect(page.locator('#game-header .font-mono')).toHaveText(['0', '—']);
             await expect(page.locator('a', { hasText: 'View game replay' })).toHaveCount(0);
             expect(requests).toBe(4);
         });

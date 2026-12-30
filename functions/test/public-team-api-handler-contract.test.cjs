@@ -626,6 +626,25 @@ test('public score transport stays compatible across real callable, HTTP, and in
     assert.deepEqual(mapped(await clients.getPublicGameProjection(teamId, sharedId)), [2, 8, 'venue']);
   }
 
+  // The exact report must validate the stored values before Number coercion.
+  // The public list keeps its existing compatibility contract.
+  const saved = { ...game };
+  const { parseFinalReportScore } = await import('../../js/final-game-lock.js');
+  Object.assign(game, { status: ' FINAL ', liveStatus: 'live', awayScore: '0', teamScore: undefined });
+  for (const value of [' \t ', '', null, undefined, false, true, [], [0], {}, '0x2', '2e1', '-1', ' 2.5 ', '0', 0, 3]) {
+    game.homeScore = value;
+    const opponentScore = parseFinalReportScore(value);
+    const item = (await api.getPublicGameProjection(detail())).item;
+    assert.deepEqual(pair(item), [0, opponentScore, opponentScore === null ? null : opponentScore === 0 ? 'tie' : 'loss'],
+      JSON.stringify(value));
+    assert.deepEqual(mapped(await clients.getPublicGameProjection(list.teamId, 'final')), [opponentScore, 0, 'venue']);
+    assert.equal(item.videoLifecycle, 'invalid');
+  }
+  Object.assign(game, { ...saved, status: 'completed', homeScore: 2, awayScore: 8, teamScore: ' 0 ', opponentScore: ' ' });
+  assert.deepEqual(pair((await api.getPublicGameProjection(detail())).item), [0, null, null]);
+  Object.assign(game, saved);
+  delete game.opponentScore;
+
   away.isPublic = false;
   const notFound = { code: 'not-found' };
   for (const context of [{}, { auth: { uid: 'fixture-member' } }]) {

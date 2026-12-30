@@ -857,6 +857,13 @@ function strictScore(value) {
   return Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+// Keep in step with js/final-game-lock.js; the exact report must never
+// receive an invalid stored value already coerced to a valid number.
+function reportScore(value) {
+  if (typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value.trim())) value = Number(value);
+  return strictScore(value);
+}
+
 function sanitizePublicLocation(value) {
   const raw = typeof value === 'string' ? value.replace(/\r/g, '') : '';
   if (!raw.trim()) return '';
@@ -886,15 +893,14 @@ function serializePublicGame(game = {}, options = {}) {
   const scores = game?.trackingEngine === 'diamond-v2'
     ? { teamScore: isHome ? game.homeScore : game.awayScore, opponentScore: isHome ? game.awayScore : game.homeScore }
     : getTeamScorePair(game);
-  // Ordinary Finals use the same per-side selection as the saved game report.
-  const useReportScores = videoLifecycle.isCompleted && game?.trackingEngine !== 'diamond-v2';
-  const teamScore = useReportScores
-    ? strictScore(game.teamScore ?? scores.teamScore)
-    : finiteScore(scores.teamScore);
-  const opponentScore = useReportScores
-    ? strictScore(game.opponentScore ?? scores.opponentScore)
-    : finiteScore(scores.opponentScore);
   const status = normalizeGameStatus(game);
+  const exactFinalReport = options.exactReportScores === true && status === 'completed';
+  // Keep list results and strict replay classification on their existing paths.
+  const useReportAliases = game?.trackingEngine !== 'diamond-v2'
+    && (videoLifecycle.isCompleted || exactFinalReport);
+  const parseScore = exactFinalReport ? reportScore : useReportAliases ? strictScore : finiteScore;
+  const teamScore = parseScore(useReportAliases ? game.teamScore ?? scores.teamScore : scores.teamScore);
+  const opponentScore = parseScore(useReportAliases ? game.opponentScore ?? scores.opponentScore : scores.opponentScore);
   let sourceStatus = game?.isCancelled === true
     ? 'cancelled'
     : normalizePublicLifecycleStatus(game?.status);
