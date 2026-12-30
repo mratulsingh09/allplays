@@ -44,7 +44,7 @@ const rules = readFileSync(new URL('../../firestore.rules', import.meta.url), 'u
 // Bind the actual readers to one rules-context client and this suite's modular SDK.
 async function bindCanonicalReaders(db) {
     vi.resetModules();
-    vi.doMock('../../js/firebase.js?v=4433199', () => ({
+    vi.doMock('../../js/firebase.js?v=4433200', () => ({
         ...firestoreSdk, db, auth: {}, storage: {}, functions: {},
         httpsCallable: (_functions, name) => { throw new Error(`Unexpected callable: ${name}`); },
         ref: () => {}, uploadBytes: () => {}, getDownloadURL: () => {}, deleteObject: () => {}
@@ -55,7 +55,7 @@ async function bindCanonicalReaders(db) {
     try {
         return await import(browserSpecifier('js/db.js', '../../'));
     } finally {
-        vi.doUnmock('../../js/firebase.js?v=4433199');
+        vi.doUnmock('../../js/firebase.js?v=4433200');
         vi.doUnmock('../../js/firebase-images.js?v=18');
         vi.resetModules();
     }

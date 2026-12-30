@@ -35,7 +35,7 @@ import {
     uploadBytes,
     getDownloadURL,
     deleteObject
-} from './firebase.js?v=4433199';
+} from './firebase.js?v=4433200';
 import { getPrimaryAppCheckHeaders } from './firebase-app-check-rest.js?v=2';
 import { imageStorage, ensureImageAuth, requireImageAuth } from './firebase-images.js?v=18';
 import { uploadBytesResumable } from './vendor/firebase-storage.js';
@@ -120,7 +120,7 @@ import {
     summarizeAthleteProfileCareer,
     collectAthleteGameClipsForPlayer
 } from './athlete-profile-utils.js?v=9';
-import { loadCompleteAthleteProfileSeasonStats } from './diamond-legacy-game-context.js?v=5';
+import { loadCompleteAthleteProfileSeasonStats } from './diamond-legacy-game-context.js?v=6';
 import {
     DIAMOND_PLAYER_STAT_CATALOG,
     resolveDiamondPublicTeamStatDocument
@@ -135,7 +135,7 @@ import {
     FRIEND_INVITE_TYPE,
     buildFriendInviteAccessCodeData
 } from './friend-invite.js?v=2';
-import { commitCertificateDefaults } from './certificates/persistence.js?v=11';
+import { commitCertificateDefaults } from './certificates/persistence.js?v=12';
 
 export async function normalizeParentScopeLinks(parentLinks = []) {
     // Dedupe first (no I/O) so every remaining link is fetched exactly once.
@@ -272,7 +272,7 @@ import { buildOfficiatingNotificationRecord } from './officiating-notifications.
 import {
     getTeamEmailAttachmentTotalBytes,
     normalizeTeamEmailAttachments
-} from './team-email-attachments.js?v=13';
+} from './team-email-attachments.js?v=14';
 export {
     TEAM_EMAIL_ATTACHMENT_LIMIT_BYTES,
     assertTeamEmailAttachmentLimit,
@@ -281,7 +281,7 @@ export {
     getTeamEmailDraft,
     normalizeTeamEmailAttachments,
     uploadTeamEmailAttachment
-} from './team-email-attachments.js?v=13';
+} from './team-email-attachments.js?v=14';
 // import { getAI, getGenerativeModel, GoogleAIBackend } from 'https://www.gstatic.com/firebasejs/12.6.0/firebase-vertexai.js';
 export { collection, getDocs, deleteDoc, query };
 const limitQuery = limit;
@@ -849,7 +849,7 @@ export async function uploadStatSheetPhoto(teamId, gameId, file, options = {}) {
         : downloadURL;
 }
 
-import { resolveZip } from './utils.js?v=443413'; // Import resolveZip
+import { resolveZip } from './utils.js?v=443414'; // Import resolveZip
 
 function normalizePublicTeamSearchValue(value, { uppercase = false } = {}) {
     const normalized = String(value || '').trim();

@@ -1,4 +1,4 @@
-import { functions, httpsCallable } from './firebase.js?v=4433199';
+import { functions, httpsCallable } from './firebase.js?v=4433200';
 
 export async function queueInviteEmail(inviteCode, options = {}) {
     const code = String(inviteCode || '').trim().toUpperCase();

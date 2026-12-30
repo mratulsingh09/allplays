@@ -8,15 +8,25 @@ const firestoreMocks = vi.hoisted(() => ({
     persistentMultipleTabManager: vi.fn(() => ({ kind: 'persistentMultipleTabManager' }))
 }));
 
-vi.mock('../../js/vendor/firebase-app.js', () => ({
-    getApps: vi.fn(() => []),
-    initializeApp: vi.fn((config) => ({ name: '[DEFAULT]', options: config }))
-}));
+const appRegistry = vi.hoisted(() => ({ current: [] }));
+const mockApp = () => {
+    const apps = [];
+    appRegistry.current = apps;
+    return {
+        getApps: () => apps.slice(),
+        initializeApp: vi.fn((config) => {
+            const app = { name: '[DEFAULT]', options: config };
+            apps.push(app);
+            return app;
+        })
+    };
+};
+vi.mock('../../js/vendor/firebase-app.js', () => mockApp());
 
 vi.mock('../../js/vendor/firebase-auth.js', () => ({
-    getAuth: vi.fn(() => ({ currentUser: null })),
+    getAuth: vi.fn((app) => ({ app, currentUser: null })),
     indexedDBLocalPersistence: { kind: 'indexedDBLocalPersistence' },
-    initializeAuth: vi.fn(() => ({ currentUser: null })),
+    initializeAuth: vi.fn((app) => ({ app, currentUser: null })),
     onAuthStateChanged: vi.fn(),
     signInWithEmailAndPassword: vi.fn(),
     createUserWithEmailAndPassword: vi.fn(),
@@ -54,7 +64,7 @@ const mockFirestore = () => ({
     query: vi.fn(),
     where: vi.fn(),
     orderBy: vi.fn(),
-    Timestamp: { now: vi.fn() },
+    Timestamp: Object.assign(class Timestamp {}, { fromDate: vi.fn() }),
     increment: vi.fn(),
     arrayUnion: vi.fn(),
     arrayRemove: vi.fn(),
@@ -99,7 +109,14 @@ vi.mock('../../js/firebase-runtime-config.js?v=23', () => ({
     }))
 }));
 
+const dbKey = '__allplaysFirebaseDb';
+const readKey = Symbol.for('allplays.firebaseReadTransport.v1');
+const writeKey = Symbol.for('allplays.firebaseWriteTransport.v1');
+const keys = [dbKey, readKey, writeKey];
+const browser = { location: { protocol: 'https:', hostname: 'allplays.ai' } };
+
 describe('firebase firestore initialization', () => {
+    let descriptors;
     beforeEach(() => {
         vi.resetModules();
         vi.clearAllMocks();
@@ -116,18 +133,21 @@ describe('firebase firestore initialization', () => {
         firestoreMocks.persistentMultipleTabManager.mockImplementation(() => ({
             kind: 'persistentMultipleTabManager'
         }));
-        delete globalThis.__allplaysFirebaseDb;
-        delete globalThis[Symbol.for('allplays.firebaseReadTransport.v1')];
+        descriptors = keys.map(key => Object.getOwnPropertyDescriptor(globalThis, key));
+        keys.forEach(key => delete globalThis[key]);
     });
 
     afterEach(() => {
         vi.unstubAllGlobals();
-        delete globalThis[Symbol.for('allplays.firebaseReadTransport.v1')];
+        keys.forEach((key, i) => {
+            delete globalThis[key];
+            if (descriptors[i]) Object.defineProperty(globalThis, key, descriptors[i]);
+        });
     });
 
     async function loadFirebaseForWindow(windowValue) {
         vi.stubGlobal('window', windowValue);
-        return import('../../js/firebase.js?v=4433199');
+        return import('../../js/firebase.js?v=4433200');
     }
 
     it.each([
@@ -191,38 +211,107 @@ describe('firebase firestore initialization', () => {
         });
 
         expect(module.db).toBe(existingDb);
+        expect(module.getFirebaseWriteTransport()).toBeUndefined();
         expect(firestoreMocks.initializeFirestore).not.toHaveBeenCalled();
         expect(firestoreMocks.memoryLocalCache).not.toHaveBeenCalled();
         expect(firestoreMocks.persistentLocalCache).not.toHaveBeenCalled();
     });
 
-    it('keeps read operations and auth with the SDK copy that owns the shared Firestore', async () => {
-        const browser = { location: { protocol: 'https:', hostname: 'allplays.ai' } };
-        const owner = await loadFirebaseForWindow(browser);
-        const ownerTransport = owner.firebaseReadTransport;
-        expect(ownerTransport).toEqual({
-            db: owner.db,
-            doc: owner.doc,
-            onSnapshot: owner.onSnapshot,
-            auth: owner.auth,
-            onAuthStateChanged: owner.onAuthStateChanged
+    it.each([
+        ['raw first', false], ['bundle first', false],
+        ['raw first', true], ['bundle first', true]
+    ])('pins the exact owner with %s (recovered=%s)', async (order, recovered) => {
+        const sdk = mockFirestore();
+        const copies = { raw: sdk, bundle: mockFirestore() };
+        async function load(copy) {
+            vi.resetModules();
+            vi.doMock('../../js/vendor/firebase-app.js', () => mockApp());
+            vi.doMock('../../js/vendor/firebase-firestore.js', () => copies[copy]);
+            return loadFirebaseForWindow(browser);
+        }
+        firestoreMocks.initializeFirestore.mockImplementation(app => {
+            if (recovered) throw Object.assign(new Error('initializeFirestore() has already been called'), {
+                code: 'failed-precondition'
+            });
+            return { app };
         });
-
-        vi.resetModules();
-        vi.doMock('../../js/vendor/firebase-firestore.js', () => ({
-            ...mockFirestore(),
-            doc: vi.fn(() => { throw new Error('Firestore belongs to a different SDK copy'); }),
-            onSnapshot: vi.fn()
-        }));
+        firestoreMocks.getFirestore.mockImplementation(app => ({ app }));
+        const [first, second] = order.startsWith('raw') ? ['raw', 'bundle'] : ['bundle', 'raw'];
         try {
-            const other = await loadFirebaseForWindow(browser);
+            const owner = await load(first);
+            const registry = appRegistry.current;
+            const other = await load(second);
+            const read = owner.firebaseReadTransport;
+            expect(Object.isFrozen(read)).toBe(true);
+            expect(read).toEqual({
+                db: owner.db, doc: owner.doc, auth: owner.auth,
+                onSnapshot: owner.onSnapshot, onAuthStateChanged: owner.onAuthStateChanged
+            });
+            expect(other.firebaseReadTransport).toBe(read);
             expect(other.db).toBe(owner.db);
-            expect(other.doc).not.toBe(owner.doc);
-            expect(other.auth).not.toBe(owner.auth);
-            expect(other.firebaseReadTransport).toBe(ownerTransport);
+            expect(other.auth.app).not.toBe(owner.auth.app);
+            expect(other.auth.app).toEqual(owner.auth.app);
+            for (const name of ['doc', 'updateDoc', 'Timestamp', 'auth']) {
+                expect(other[name]).not.toBe(owner[name]);
+            }
+            const tuple = owner.getFirebaseWriteTransport();
+            expect(Object.keys(tuple).sort()).toEqual(['Timestamp', 'auth', 'db', 'doc', 'updateDoc']);
+            expect(Object.isFrozen(tuple)).toBe(true);
+            for (const name of Object.keys(tuple)) expect(tuple[name]).toBe(owner[name]);
+            expect(owner.getFirebaseWriteTransport()).toBe(tuple);
+            expect(other.getFirebaseWriteTransport()).toBe(tuple);
+
+            const companion = globalThis[writeKey];
+            for (const [key, replacement] of [
+                [dbKey, { ...owner.db }], [readKey, Object.freeze({ ...read })],
+                [readKey, Object.freeze({ ...read, auth: other.auth })],
+                [writeKey, undefined], [writeKey, Object.freeze({})],
+                [writeKey, Object.freeze({ ...companion })]
+            ]) {
+                const original = globalThis[key];
+                globalThis[key] = replacement;
+                const newcomer = await load(second);
+                for (const client of [owner, other, newcomer]) {
+                    expect(client.getFirebaseWriteTransport()).toBeUndefined();
+                }
+                expect(globalThis[key]).toBe(replacement);
+                globalThis[key] = original;
+                expect(newcomer.getFirebaseWriteTransport()).toBeUndefined();
+                expect(other.getFirebaseWriteTransport()).toBe(tuple);
+            }
+            owner.auth.app = other.auth.app;
+            expect(other.getFirebaseWriteTransport()).toBeUndefined();
+            owner.auth.app = owner.db.app;
+            expect(other.getFirebaseWriteTransport()).toBe(tuple);
+            const registeredApp = registry.pop();
+            expect(other.getFirebaseWriteTransport()).toBeUndefined();
+            registry.push(registeredApp);
+            Object.defineProperty(owner.db, 'app', { get() { throw new Error('deleted'); } });
+            expect(owner.getFirebaseWriteTransport()).toBeUndefined();
+            expect(other.getFirebaseWriteTransport()).toBeUndefined();
+            expect(firestoreMocks.initializeFirestore).toHaveBeenCalledTimes(1);
+            expect(firestoreMocks.getFirestore).toHaveBeenCalledTimes(Number(recovered));
+            expect(firestoreMocks.memoryLocalCache).toHaveBeenCalledTimes(1);
+            for (const name of ['doc', 'updateDoc', 'getDoc', 'onSnapshot', 'onAuthStateChanged']) {
+                expect(owner[name]).not.toHaveBeenCalled();
+                expect(other[name]).not.toHaveBeenCalled();
+            }
         } finally {
+            vi.doMock('../../js/vendor/firebase-app.js', () => mockApp());
             vi.doMock('../../js/vendor/firebase-firestore.js', () => mockFirestore());
         }
+    });
+
+    it('does not retrofit a legacy read owner', async () => {
+        const db = {};
+        const read = Object.freeze({ db, doc: vi.fn(), onSnapshot: vi.fn(), auth: {}, onAuthStateChanged: vi.fn() });
+        globalThis[dbKey] = db;
+        globalThis[readKey] = read;
+        const legacy = await loadFirebaseForWindow(browser);
+        expect(legacy.firebaseReadTransport).toBe(read);
+        expect(legacy.getFirebaseWriteTransport()).toBeUndefined();
+        expect(globalThis[writeKey]).toBeUndefined();
+        expect(firestoreMocks.initializeFirestore).not.toHaveBeenCalled();
     });
 
     it('falls back to getFirestore when initializeFirestore was already called elsewhere', async () => {

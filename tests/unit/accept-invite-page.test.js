@@ -5,7 +5,7 @@ import { createInviteProcessor, getInviteDashboardUrl, isInviteAlreadyRedeemedEr
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const ACCEPT_INVITE_DB_IMPORT = `import { validateAccessCode, redeemParentInvite, redeemHouseholdInvite, redeemCoParentInvite, redeemFriendInvite, updateUserProfile, updateTeam, getTeam, getUserProfile, markAccessCodeAsUsed } from './js/db.js?v=${releaseVersion('js/db.js')}';`;
-const ACCEPT_INVITE_ADMIN_IMPORT = "import { redeemAdminInviteAtomically } from './js/admin-invite.js?v=16';";
+const ACCEPT_INVITE_ADMIN_IMPORT = "import { redeemAdminInviteAtomically } from './js/admin-invite.js?v=17';";
 
 class MockClassList {
     constructor(initial = []) {

@@ -255,9 +255,9 @@ describe('awards and certificates workflow wiring', () => {
         expect(studio).toContain("from './defaultsReconciliation.js?v=1'");
         expect(studio).toContain('if (!certificateDefaultsMatch(state.shared, authoritativeDefaults))');
         expect(studio).toContain(`from '../db.js?v=${releaseVersion('js/db.js')}'`);
-        expect(db).toContain("from './certificates/persistence.js?v=11'");
+        expect(db).toContain("from './certificates/persistence.js?v=12'");
         expect(db).toContain('return commitCertificateDefaults(teamId, defaults);');
-        expect(studio).toContain("import('./assets.js?v=17')");
+        expect(studio).toContain("import('./assets.js?v=18')");
         expect(studio).toContain('state.shared.signers[index].signatureImagePath = result.path;');
         expect(studio).toContain('signers: normalizeSigners(state.shared.signers),');
         expect(studio).not.toContain('.map(({ signatureImagePath, ...signer }) => signer)');
@@ -312,7 +312,7 @@ describe('awards and certificates workflow wiring', () => {
         expect(studio).toContain('readFileAsDataUrl');
         expect(studio).toContain('formatImageUploadError');
         expect(studio).toContain('Local preview only');
-        expect(studio).toContain("import('./assets.js?v=17')");
+        expect(studio).toContain("import('./assets.js?v=18')");
         expect(studio).toContain('backgroundOpacity');
         expect(css).toContain('@media print');
         expect(css).toContain('.cert-template-banner');

@@ -161,6 +161,8 @@ The internal practice reader drains Timestamp, text, then numeric dates, and an 
 
 The dormant linked-Final schedule API in `js/db.js` pins both canonical game records in a server transaction. Its session-bound baseline is single-use for a write attempt; an unconfirmed attempt requires a fresh open, not a fallback or replay.
 
+The raw web module and React bundle can use different Firebase SDK copies. The optional Firestore write transport stays pinned to the SDK and live app that shared the database; callers must reacquire it before dispatch, and Firestore rules still decide authorization.
+
 | Pattern | Where found | Why it exists |
 | --- | --- | --- |
 | Firebase singleton/config resolver | `js/firebase.js`, `js/firebase-runtime-config.js` | Share initialized SDK state across many static pages and hosts |

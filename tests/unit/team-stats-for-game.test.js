@@ -43,7 +43,7 @@ const firebase = vi.hoisted(() => ({
     deleteObject: vi.fn()
 }));
 
-vi.mock('../../js/firebase.js?v=4433199', () => firebase);
+vi.mock('../../js/firebase.js?v=4433200', () => firebase);
 vi.mock('../../js/firebase.js', () => firebase);
 vi.mock('../../js/firebase-images.js?v=18', () => ({
     imageStorage: {},

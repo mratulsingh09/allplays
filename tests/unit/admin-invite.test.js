@@ -5,7 +5,7 @@ const firebaseMocks = vi.hoisted(() => ({
     httpsCallable: vi.fn()
 }));
 
-vi.mock('../../js/firebase.js?v=4433199', () => firebaseMocks);
+vi.mock('../../js/firebase.js?v=4433200', () => firebaseMocks);
 
 const { redeemAdminInviteAcceptance, redeemAdminInviteAtomically } = await import('../../js/admin-invite.js');
 

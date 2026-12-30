@@ -3,11 +3,11 @@ import {
   functions,
   httpsCallable,
   onAuthStateChanged,
-} from "./firebase.js?v=4433199";
+} from "./firebase.js?v=4433200";
 import {
   subscribeLiveChat,
   subscribeReactions,
-} from "./diamond-live-engagement-subscriptions.js?v=6";
+} from "./diamond-live-engagement-subscriptions.js?v=7";
 import {
   formatDiamondInning,
   normalizeDiamondPublicGame,

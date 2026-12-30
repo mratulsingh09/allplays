@@ -1,9 +1,9 @@
 import { PREMIUM_ACCESS_CONFIG_PATH } from './premium-access-core.js?v=1';
-import { readPremiumAccessConfig } from './premium-access.js?v=11';
+import { readPremiumAccessConfig } from './premium-access.js?v=12';
 
 async function loadFirebase(deps = {}) {
     if (deps.firebase) return deps.firebase;
-    return import('./firebase.js?v=4433199');
+    return import('./firebase.js?v=4433200');
 }
 
 function unavailableConfig(reason) {

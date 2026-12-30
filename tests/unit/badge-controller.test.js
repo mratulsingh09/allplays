@@ -5,7 +5,7 @@ const mocks = vi.hoisted(() => ({ checkAuth: vi.fn(), getUserTeamsWithAccess: vi
 const { browserSpecifier } = await vi.hoisted(() => import('../helpers/browser-release.js'));
 vi.mock(browserSpecifier('js/auth.js', '../../'), () => ({ checkAuth: mocks.checkAuth }));
 vi.mock(browserSpecifier('js/db.js', '../../'), () => ({ getUserTeamsWithAccess: mocks.getUserTeamsWithAccess, getGames: mocks.getGames }));
-vi.mock('../../js/firebase.js?v=4433199', () => ({ functions: {}, httpsCallable: () => mocks.configure }));
+vi.mock('../../js/firebase.js?v=4433200', () => ({ functions: {}, httpsCallable: () => mocks.configure }));
 const settle = () => new Promise(resolve => setTimeout(resolve, 0));
 beforeEach(async () => {
     vi.resetModules(); vi.clearAllMocks();

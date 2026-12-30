@@ -7,7 +7,7 @@ describe('co-parent invite workflow regression', () => {
     it('surfaces a shareable co-parent invite link on the parent dashboard', () => {
         const dashboardSource = readFileSync(resolve(process.cwd(), 'parent-dashboard.html'), 'utf8');
 
-        expect(dashboardSource).toContain("import { functions, httpsCallable } from './js/firebase.js?v=4433199';");
+        expect(dashboardSource).toContain("import { functions, httpsCallable } from './js/firebase.js?v=4433200';");
         expect(dashboardSource).toContain("const createCoParentInvite = httpsCallable(functions, 'createCoParentInvite');");
         expect(dashboardSource).toContain('const response = await createCoParentInvite({');
         expect(dashboardSource).toContain('const invite = response?.data || {};');

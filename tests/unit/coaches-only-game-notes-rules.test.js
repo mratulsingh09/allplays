@@ -397,7 +397,7 @@ describe.skipIf(!process.env.FIRESTORE_EMULATOR_HOST)('coaches-only game note Fi
             increment: vi.fn(), serverTimestamp, deleteField: vi.fn()
         };
         vi.doMock('@legacy/firebase.js', () => boundary);
-        vi.doMock('@legacy/firebase.js?v=4433199', () => boundary);
+        vi.doMock('@legacy/firebase.js?v=4433200', () => boundary);
         vi.doMock('@legacy/vendor/firebase-firestore.js', () => ({ waitForPendingWrites: write }));
         vi.doMock('@legacy/db.js', () => ({ upsertPracticePacketCompletion: write }));
         vi.doMock('../../apps/app/src/lib/firebaseAuthRuntime', () => ({ auth, onAuthStateChanged: vi.fn() }));
