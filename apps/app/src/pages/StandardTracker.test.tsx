@@ -212,6 +212,7 @@ function installTestLocalStorage() {
 
 describe('StandardTracker', () => {
   beforeEach(() => {
+    vi.restoreAllMocks();
     vi.clearAllMocks();
     countStatEvents.mockReset().mockResolvedValue(0);
     installTestLocalStorage();
@@ -221,6 +222,128 @@ describe('StandardTracker', () => {
   afterEach(() => {
     cleanup();
     window.localStorage.clear();
+  });
+
+  it('logs a private visit note without changing stats or storage', async () => {
+    renderTracker();
+    const field = await screen.findByRole('textbox', { name: /Notes.*Team.*Avery Smith/ });
+    const log = screen.getByRole('button', { name: /Log.*Team.*Avery Smith/ });
+    expect(log).toBeDisabled();
+    fireEvent.change(field, { target: { value: '  <b>synthetic observation</b>  ' } });
+    fireEvent.blur(field);
+    expect(screen.getByText('No plays this visit.')).toBeVisible();
+    fireEvent.click(log);
+    expect(screen.getByText('<b>synthetic observation</b>')).toBeVisible();
+    expect(field).toHaveValue('  <b>synthetic observation</b>  ');
+    expect(log).toBeDisabled();
+    expect(statTrackingMocks.getLastService().recordEvent).not.toHaveBeenCalled();
+    expect(window.localStorage.setItem).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: /Remove note.*Avery Smith/ }));
+    expect(screen.getByRole('heading', { name: 'Game log · this visit' })).toHaveFocus();
+    expect(log).toBeEnabled();
+    expect(screen.getByText('No plays this visit.')).toBeVisible();
+    expect(countStatEvents).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [{ liveClockMs: 120000, liveClockRunning: true, liveClockPeriod: 'H2' }, 'H2 · 02:05'],
+    [{ liveClockMs: 0, liveClockRunning: false }, 'H1 · 00:00'],
+    [{ liveClockMs: null, liveClockRunning: true, liveClockPeriod: '' }, 'Q1 · Clock unavailable · logged at']
+  ])('keeps duplicate rows independent and freezes the tap clock (%j)', async (clock, expected) => {
+    const tap = Date.parse('2026-01-01T01:00:05Z');
+    const now = vi.spyOn(Date, 'now').mockReturnValue(tap);
+    scheduleServiceMocks.loadParentScheduleEventDetail.mockResolvedValue({
+      events: [buildEvent({ isHome: false, opponentTeamId: 'linked', liveClockUpdatedAt: new Date(tap - 5000), ...clock })]
+    });
+    const player = { name: 'Fixture', number: '0', stats: {} };
+    scheduleServiceMocks.loadHomeScoringPlayers.mockResolvedValue([{ ...player, id: 'p1' }, { ...player, id: 'p2' }]);
+    scheduleServiceMocks.loadOpponentScoringPlayers.mockResolvedValue([{ ...player, id: 'p1' }]);
+    renderTracker();
+    const fields = await screen.findAllByRole('textbox', { name: /Notes for.*#0 Fixture/ });
+    const buttons = screen.getAllByRole('button', { name: /Log note for.*#0 Fixture/ });
+    fields.forEach((field, index) => {
+      fireEvent.change(field, { target: { value: index === 1 ? '   ' : 'same observation' } });
+      fireEvent.click(buttons[index]);
+    });
+    const log = screen.getByRole('list', { name: 'Plays this visit' });
+    const plays = () => within(log).getAllByRole('listitem');
+    expect(plays()).toHaveLength(2);
+    expect(plays()[0]).toHaveTextContent('Opponent #0 Fixture (row 1)');
+    expect(plays()[1]).toHaveTextContent('Team #0 Fixture (row 1)');
+    expect(plays()[0]).toHaveTextContent(expected);
+    if (expected.includes('unavailable')) expect(plays()[0]).toHaveTextContent(new Date(tap).toLocaleTimeString());
+    fireEvent.click(buttons[0]);
+    expect(plays()).toHaveLength(2);
+    fireEvent.change(fields[0], { target: { value: 'different' } });
+    fireEvent.change(fields[0], { target: { value: 'same observation' } });
+    fireEvent.click(buttons[0]);
+    expect(plays()).toHaveLength(3);
+    fireEvent.click(within(plays()[2]).getByRole('button'));
+    expect(buttons[0]).toBeDisabled();
+    fireEvent.click(within(plays()[0]).getByRole('button'));
+    expect(buttons[0]).toBeEnabled();
+    expect(buttons[2]).toBeDisabled();
+    expect(fields[1]).toHaveValue('   ');
+
+    const service = statTrackingMocks.getLastService();
+    const gate = deferred<void>();
+    const record = service.recordEvent.getMockImplementation();
+    service.recordEvent.mockImplementationOnce(async (...args: unknown[]) => { await gate.promise; return record(...args); });
+    fireEvent.click(screen.getAllByRole('button', { name: '#0 Fixture GOALS add one' })[0]);
+    expect(buttons[0]).toBeDisabled();
+    expect(within(plays()[0]).getByRole('button')).toBeDisabled();
+    now.mockReturnValue(tap + 10000);
+    await act(async () => gate.resolve());
+    expect(plays()[0]).toHaveTextContent(expected);
+    expect(plays()[0]).toHaveTextContent('GOALS +1');
+    expect(screen.getByText('1-1')).toBeVisible();
+    expect(service.recordEvent.mock.calls[0][2]).toMatchObject({ timestamp: tap, teamSide: 'away' });
+    now.mockRestore();
+  });
+
+  it.each([
+    [{}, true, false],
+    [{ liveStatus: ' Final ' }, false, false],
+    [{ status: ' Final ' }, false, false],
+    [{ opponentTeamId: 'linked' }, false, true]
+  ])('does not grant note controls from ineligible detail or an aggregate opponent (%j)', async (overrides, isPartial, teamNotes) => {
+    scheduleServiceMocks.loadParentScheduleEventDetail.mockResolvedValue({ events: [buildEvent(overrides)], isPartial });
+    scheduleServiceMocks.loadOpponentScoringPlayers.mockRejectedValue(new Error('Roster unavailable'));
+    renderTracker();
+    await screen.findByTestId('standard-tracker-opponent-grid');
+    expect(screen.queryAllByRole('textbox', { name: /Notes for Team/ })).toHaveLength(teamNotes ? 2 : 0);
+    expect(screen.queryByRole('textbox', { name: /Notes for Opponent/ })).not.toBeInTheDocument();
+    if (isPartial) expect(screen.getByText(/Player notes unavailable/)).toBeVisible();
+  });
+
+  it('retires notes on a same-UID refresh even if loading fails, and ignores an older loader', async () => {
+    const app = (state: AuthState) => (
+      <MemoryRouter initialEntries={['/schedule/team-1/game-1/track']}>
+        <Routes><Route path="/schedule/:teamId/:eventId/track" element={<StandardTracker auth={state} />} /></Routes>
+      </MemoryRouter>
+    );
+    const view = render(app(auth));
+    const name = /Notes for Team.*Avery Smith/;
+    fireEvent.change(await screen.findByRole('textbox', { name }), { target: { value: 'retired observation' } });
+    fireEvent.click(screen.getByRole('button', { name: /Log note for Team.*Avery Smith/ }));
+    expect(screen.getByText('retired observation')).toBeVisible();
+    const older = deferred<unknown>();
+    scheduleServiceMocks.loadParentScheduleEventDetail.mockReturnValueOnce(older.promise)
+      .mockRejectedValueOnce(new Error('Refresh failed'));
+    view.rerender(app({ ...auth, user: { ...auth.user! } }));
+    expect(screen.queryByRole('textbox', { name })).not.toBeInTheDocument();
+    view.rerender(app({ ...auth, user: { ...auth.user! } }));
+    expect(await screen.findByText('Refresh failed')).toBeVisible();
+    expect(screen.queryByText('retired observation')).not.toBeInTheDocument();
+    expect(screen.queryByRole('textbox', { name })).not.toBeInTheDocument();
+    view.rerender(app({ ...auth, user: { ...auth.user! } }));
+    expect(await screen.findByRole('textbox', { name })).toHaveValue('');
+    fireEvent.change(screen.getByRole('textbox', { name }), { target: { value: 'current observation' } });
+    fireEvent.click(screen.getByRole('button', { name: /Log note for Team.*Avery Smith/ }));
+    await act(async () => older.resolve({ events: [buildEvent({ homeScore: 9 })] }));
+    expect(screen.getByText('current observation')).toBeVisible();
+    expect(screen.getByText('1-0')).toBeVisible();
+    expect(window.localStorage.setItem).not.toHaveBeenCalled();
   });
 
   it('records config-column roster stats through the shared tracking service and syncs undo UI state', async () => {
@@ -346,7 +469,7 @@ describe('StandardTracker', () => {
     const initial = deferred<number>();
     const offline = deferred<number>();
     countStatEvents.mockReturnValueOnce(initial.promise).mockResolvedValueOnce(3)
-      .mockReturnValueOnce(offline.promise).mockResolvedValueOnce(2);
+      .mockResolvedValueOnce(3).mockResolvedValueOnce(3).mockReturnValueOnce(offline.promise).mockResolvedValueOnce(2);
     renderTracker();
     expect(await screen.findByText('Counting events…')).toBeVisible();
     const hit = screen.getByRole('button', { name: '#12 Avery Smith GOALS add one' });
@@ -358,23 +481,71 @@ describe('StandardTracker', () => {
     });
     expect(screen.getByText('3 events')).toBeVisible();
 
+    const field = screen.getByRole('textbox', { name: /Notes for Team.*Avery Smith/ });
+    const logNote = screen.getByRole('button', { name: /Log note for Team.*Avery Smith/ });
+    const list = screen.getByRole('list', { name: 'Plays this visit' });
+    const plays = () => within(list).getAllByRole('listitem');
+    const key = getStandardTrackerSessionKey('team-1', 'game-1');
+    const firstSave = window.localStorage.getItem(key);
+    fireEvent.change(field, { target: { value: 'offline observation' } });
+    const readsBeforeNote = countStatEvents.mock.calls.length;
+    fireEvent.click(logNote);
+    expect(countStatEvents).toHaveBeenCalledTimes(readsBeforeNote);
+    expect(window.localStorage.getItem(key)).toBe(firstSave);
+    expect(plays().map((play) => play.textContent)).toEqual([
+      expect.stringContaining('offline observation'), expect.stringContaining('GOALS +1')
+    ]);
     const undo = screen.getByRole('button', { name: 'Undo last' });
     const service = statTrackingMocks.getLastService();
+    service.recordEvent.mockRejectedValueOnce(new Error('Stat denied'));
+    fireEvent.click(hit);
+    expect(await screen.findByText('Stat denied')).toBeVisible();
+    expect(plays()).toHaveLength(2);
+    expect(window.localStorage.getItem(key)).toBe(firstSave);
+    fireEvent.click(hit);
+    await waitFor(() => expect(plays()).toHaveLength(3));
+    expect(screen.getByText('3-0')).toBeVisible();
+    const secondSave = window.localStorage.getItem(key);
+    expect(JSON.parse(secondSave!).eventLog.map((entry: { eventId: string }) => entry.eventId)).toEqual(['event-1', 'event-2']);
+    expect(secondSave).not.toContain('offline observation');
     service.undoLastEvent.mockRejectedValueOnce(new Error('Delete denied'));
     fireEvent.click(undo);
     expect(await screen.findByText('Delete denied')).toBeVisible();
     expect(screen.getByText('3 events')).toBeVisible();
-    expect(screen.getByText('2-0')).toBeVisible();
+    expect(screen.getByText('3-0')).toBeVisible();
+    expect(plays()).toHaveLength(3);
+    expect(window.localStorage.getItem(key)).toBe(secondSave);
     await act(async () => { offline.reject(new Error('Offline')); });
     expect(screen.getByText('Event count unavailable')).toBeVisible();
     expect(screen.getByText('Delete denied')).toBeVisible();
 
+    fireEvent.click(within(plays()[1]).getByRole('button'));
+    expect(plays()).toHaveLength(2);
+    expect(window.localStorage.getItem(key)).toBe(secondSave);
+    fireEvent.click(logNote);
+    expect(plays()[0]).toHaveTextContent('offline observation');
+    const undoGate = deferred<void>();
+    const remove = within(plays()[0]).getByRole('button');
+    const realUndo = service.undoLastEvent.getMockImplementation();
+    service.undoLastEvent.mockImplementationOnce(async () => { await undoGate.promise; return realUndo(); });
     fireEvent.click(undo);
+    expect(remove).toBeDisabled();
+    await act(async () => undoGate.resolve());
     expect(await screen.findByText('2 events')).toBeVisible();
-    expect(undo).toBeDisabled();
+    expect(undo).toBeEnabled();
+    expect(plays()).toHaveLength(2);
+    expect(plays()[0]).toHaveTextContent('offline observation');
+    expect(screen.getByText('2-0')).toBeVisible();
+    expect(JSON.parse(window.localStorage.getItem(key)!).eventLog).toEqual(JSON.parse(firstSave!).eventLog);
+    const storage = window.localStorage.getItem(key);
+    fireEvent.click(within(plays()[0]).getByRole('button'));
+    expect(plays()).toHaveLength(1);
+    expect(window.localStorage.getItem(key)).toBe(storage);
   });
 
-  it.each(['user', 'game'])('isolates pending mutations across a %s change', async (scope) => {
+  it.each([
+    ['user', 'resolve'], ['user', 'reject'], ['game', 'resolve'], ['game', 'reject']
+  ])('isolates pending mutations across a %s change on %s', async (scope, outcome) => {
     countStatEvents.mockResolvedValueOnce(2);
     if (scope === 'game') countStatEvents.mockResolvedValueOnce(3);
     countStatEvents.mockResolvedValueOnce(8).mockResolvedValue(9);
@@ -392,6 +563,10 @@ describe('StandardTracker', () => {
     const view = render(renderScope(auth));
     const hit = () => screen.getByRole('button', { name: '#12 Avery Smith GOALS add one' });
     await screen.findByText('2 events');
+    const noteField = () => screen.getByRole('textbox', { name: /Notes for Team.*Avery Smith/ });
+    const logNote = () => fireEvent.click(screen.getByRole('button', { name: /Log note for Team.*Avery Smith/ }));
+    fireEvent.change(noteField(), { target: { value: 'previous visit' } });
+    logNote();
     const serviceA = statTrackingMocks.getLastService();
     const previous = deferred<void>();
     if (scope === 'user') {
@@ -415,12 +590,22 @@ describe('StandardTracker', () => {
       fireEvent.click(screen.getByRole('link', { name: 'Switch game' }));
     }
     await screen.findByText('8 events');
+    expect(noteField()).toHaveValue('');
+    expect(screen.queryByText('previous visit')).not.toBeInTheDocument();
+    fireEvent.change(noteField(), { target: { value: 'current visit' } });
+    logNote();
     const current = deferred<never>();
     const serviceB = statTrackingMocks.getLastService();
     serviceB.recordEvent.mockReturnValueOnce(current.promise);
     fireEvent.click(hit());
     expect(hit()).toBeDisabled();
-    await act(async () => { previous.resolve(); });
+    await act(async () => {
+      if (outcome === 'resolve') previous.resolve();
+      else previous.reject(new Error('Retired action failed'));
+    });
+    expect(screen.queryByText('Retired action failed')).not.toBeInTheDocument();
+    expect(within(screen.getByRole('list', { name: 'Plays this visit' })).getAllByRole('listitem')).toHaveLength(1);
+    expect(screen.getByText('current visit')).toBeVisible();
     expect(countStatEvents).toHaveBeenCalledTimes(scope === 'game' ? 3 : 2);
     expect(serviceB.getEventLog).not.toHaveBeenCalled();
     expect(screen.queryByText(/recorded\./)).toBeNull();
@@ -445,6 +630,7 @@ describe('StandardTracker', () => {
     renderTracker();
     expect(await screen.findByText(/Tracker access is limited|does not have an assigned tracker config/)).toBeVisible();
     expect(countStatEvents).not.toHaveBeenCalled();
+    expect(screen.queryByRole('textbox', { name: /Notes for/ })).not.toBeInTheDocument();
   });
 
   it('supports a local-only editable voice-note draft lifecycle without changing game data', async () => {
@@ -500,7 +686,13 @@ describe('StandardTracker', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Open note draft' }));
     fireEvent.change(screen.getByRole('textbox', { name: 'Typed note draft' }), { target: { value: 'Protect the left channel' } });
     fireEvent.click(screen.getByRole('button', { name: 'Start voice draft' })); fireEvent.click(screen.getByRole('button', { name: 'Stop voice draft' }));
-    fireEvent.click(screen.getByLabelText('Shared · team summary')); fireEvent.click(screen.getByRole('button', { name: 'Save note' }));
+    fireEvent.click(screen.getByLabelText('Shared · team summary'));
+    const field = screen.getByRole('textbox', { name: /Notes for Team.*Avery Smith/ });
+    fireEvent.change(field, { target: { value: 'visit-only marker' } });
+    fireEvent.click(screen.getByRole('button', { name: /Log note for Team.*Avery Smith/ }));
+    expect(screen.getByRole('textbox', { name: 'Typed note draft' })).toHaveValue('Protect the left channel');
+    expect(screen.getByText('visit-only marker')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Save note' }));
     await waitFor(() => expect(screen.getByRole('button', { name: 'Open note draft' })).toBeTruthy());
     const saved = JSON.parse(window.localStorage.getItem('allplays:mobile-voice-notes:team-1:game-1:coach-1') || '[]');
     expect(saved).toHaveLength(1); expect(saved[0]).toMatchObject({ text: 'Protect the left channel', audience: 'shared', status: 'approved' });
@@ -716,6 +908,7 @@ describe('StandardTracker', () => {
     expect(await screen.findByText('2 events')).toBeVisible();
 
     expect(await screen.findByTestId('standard-tracker-grid')).toBeTruthy();
+    expect(screen.getByText('No plays this visit.')).toBeVisible();
     expect(statTrackingMocks.createDefaultStatTrackingService).toHaveBeenCalledWith(expect.objectContaining({
       initialScore: { homeScore: 2, awayScore: 0 },
       initialEventLog: [expect.objectContaining({ eventId: 'restored-goal-2' })]
@@ -812,6 +1005,7 @@ describe('StandardTracker', () => {
     expect(scheduleServiceMocks.loadHomeScoringPlayers).not.toHaveBeenCalled();
     expect(statTrackingMocks.createDefaultStatTrackingService).not.toHaveBeenCalled();
     expect(countStatEvents).not.toHaveBeenCalled();
+    expect(screen.queryByRole('textbox', { name: /Notes for/ })).not.toBeInTheDocument();
   });
 
   it('blocks parent-only access before loading tracker config or roster', async () => {
@@ -830,5 +1024,6 @@ describe('StandardTracker', () => {
     expect(scheduleServiceMocks.loadOpponentScoringPlayers).not.toHaveBeenCalled();
     expect(statTrackingMocks.createDefaultStatTrackingService).not.toHaveBeenCalled();
     expect(countStatEvents).not.toHaveBeenCalled();
+    expect(screen.queryByRole('textbox', { name: /Notes for/ })).not.toBeInTheDocument();
   });
 });

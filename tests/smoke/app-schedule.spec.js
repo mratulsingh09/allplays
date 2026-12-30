@@ -1196,6 +1196,7 @@ async function mockScheduleModules(page, options = {}) {
                     const log = Array.isArray(options.initialEventLog) ? [...options.initialEventLog] : [];
                     return {
                         async recordEvent(teamId, gameId, input, user) {
+                            if (window.__rejectTrackerStat) throw new Error("Stat save unavailable");
                             const statKey = normalizeStatKey(input?.undoData?.statKey);
                             const value = Number(input?.undoData?.value || 0);
                             const scoreBefore = { ...currentScore };
@@ -1438,47 +1439,95 @@ test('parent can RSVP to multiple games and practices from the schedule', async 
     await expect(page.getByRole('dialog', { name: 'Respond to multiple events' }).locator('span').filter({ hasText: /^Going$/ })).toHaveCount(2);
 });
 
-test('app standard tracker records linked opponent stat entry', async ({ page, baseURL }) => {
-    await mockScheduleModules(page, { isCoach: true, linkedOpponent: true });
-    await page.goto(appUrl(baseURL, '/schedule/team-1/game-1/track'), { waitUntil: 'domcontentloaded' });
+for (const width of [320, 1280]) {
+    test(`app standard tracker records linked opponent stat entry and visit notes at ${width}px`, async ({ page, baseURL }) => {
+        await page.setViewportSize({ width, height: 844 });
+        await page.route('**/*', route => new URL(route.request().url()).origin === new URL(appBaseUrl).origin
+            ? route.fallback() : route.abort());
+        await mockScheduleModules(page, { isCoach: true, linkedOpponent: true });
+        await page.goto(appUrl(baseURL, '/schedule/team-1/game-1/track'), { waitUntil: 'domcontentloaded' });
 
-    await waitForScheduleRoute(page, page.getByTestId('standard-tracker-opponent-grid'));
-    await expect(page.getByText('Ravens Academy')).toBeVisible();
-    await page.getByRole('button', { name: 'Opponent #9 Taylor Guard GOALS add one' }).click();
+        await waitForScheduleRoute(page, page.getByTestId('standard-tracker-opponent-grid'));
+        await expect(page.getByText('Ravens Academy')).toBeVisible();
+        const teamNote = page.getByRole('textbox', { name: /Notes for Team/ }).first();
+        const opponentNote = page.getByRole('textbox', { name: /Notes for Opponent/ });
+        const logTeamNote = page.getByRole('button', { name: /Log note for Team/ }).first();
+        const logOpponentNote = page.getByRole('button', { name: /Log note for Opponent/ });
+        const expectTouchHeight = async (control, label) => {
+            await expect(control).toBeEnabled();
+            expect.soft(await control.evaluate(node => node.getBoundingClientRect().height), label).toBeGreaterThanOrEqual(44);
+        };
+        const log = page.getByRole('list', { name: 'Plays this visit' });
+        await expect(page.getByText('No plays this visit.')).toBeVisible();
+        await teamNote.fill('team observation');
+        await teamNote.press('Enter');
+        await expect(page.getByText('No plays this visit.')).toBeVisible();
+        await expectTouchHeight(teamNote, 'Team note field height');
+        await expectTouchHeight(logTeamNote, 'Team Log button height');
+        await logTeamNote.click();
+        await expect(teamNote).toBeFocused();
+        const stat = page.getByRole('button', { name: 'Opponent #9 Taylor Guard GOALS add one' });
+        await page.evaluate(() => { window.__rejectTrackerStat = true; });
+        await stat.click();
+        await expect(page.getByText('Stat save unavailable')).toBeVisible();
+        await expect(log.getByRole('listitem')).toHaveCount(1);
+        await page.evaluate(() => { window.__rejectTrackerStat = false; });
+        await stat.click();
 
-    await expect(page.getByText('0-1')).toBeVisible();
-    await expect(page.getByText('Opponent #9 Taylor Guard GOALS +1 recorded.')).toBeVisible();
-    await expect.poll(() => page.evaluate(() => window.__trackerCalls.recordEvents[0]?.input)).toMatchObject({
-        text: 'Opponent #9 Taylor Guard GOALS +1',
-        teamSide: 'away',
-        opponentStatsEntryId: 'opp-9',
-        opponentStatsEntryBefore: {
-            name: 'Taylor Guard',
-            number: '9',
-            playerId: 'opp-9',
-            photoUrl: 'https://allplays.ai/opp-9.png',
-            goals: 0,
-            shots: 0,
-            fouls: 0
-        },
-        opponentStatsEntryAfter: {
-            name: 'Taylor Guard',
-            number: '9',
-            playerId: 'opp-9',
-            photoUrl: 'https://allplays.ai/opp-9.png',
-            goals: 1,
-            shots: 0,
-            fouls: 0
-        },
-        undoData: {
-            type: 'stat',
-            playerId: 'opp-9',
-            statKey: 'goals',
-            value: 1,
-            isOpponent: true
-        }
+        await expect(page.getByText('0-1')).toBeVisible();
+        await expect(page.getByText('Opponent #9 Taylor Guard GOALS +1 recorded.')).toBeVisible();
+        await expect.poll(() => page.evaluate(() => window.__trackerCalls.recordEvents[0]?.input)).toMatchObject({
+            text: 'Opponent #9 Taylor Guard GOALS +1',
+            teamSide: 'away',
+            opponentStatsEntryId: 'opp-9',
+            opponentStatsEntryBefore: {
+                name: 'Taylor Guard',
+                number: '9',
+                playerId: 'opp-9',
+                photoUrl: 'https://allplays.ai/opp-9.png',
+                goals: 0,
+                shots: 0,
+                fouls: 0
+            },
+            opponentStatsEntryAfter: {
+                name: 'Taylor Guard',
+                number: '9',
+                playerId: 'opp-9',
+                photoUrl: 'https://allplays.ai/opp-9.png',
+                goals: 1,
+                shots: 0,
+                fouls: 0
+            },
+            undoData: {
+                type: 'stat',
+                playerId: 'opp-9',
+                statKey: 'goals',
+                value: 1,
+                isOpponent: true
+            }
+        });
+        await opponentNote.fill('<b>' + 'x'.repeat(240) + '</b>');
+        expect((await opponentNote.inputValue()).length).toBe(240);
+        await expectTouchHeight(opponentNote, 'Opponent note field height');
+        await expectTouchHeight(logOpponentNote, 'Opponent Log button height');
+        await logOpponentNote.click();
+        await expect(log.getByRole('listitem')).toHaveText([
+            /Opponent.*<b>x+/, /Opponent.*GOALS \+1/, /Team.*team observation/
+        ]);
+        expect(await log.evaluate(node => node.scrollWidth)).toBe(await log.evaluate(node => node.clientWidth));
+        expect(await page.evaluate(() => window.__trackerCalls.recordEvents.length)).toBe(1);
+        const removeOpponentNote = log.getByRole('button', { name: /Remove note.*Opponent/ });
+        await expectTouchHeight(log.getByRole('button', { name: /Remove note.*Team/ }), 'Team Remove note button height');
+        await expectTouchHeight(removeOpponentNote, 'Opponent Remove note button height');
+        await removeOpponentNote.click();
+        await expect(page.getByRole('heading', { name: 'Game log · this visit' })).toBeFocused();
+        await expect(log.getByRole('listitem')).toHaveCount(2);
+        await page.reload();
+        await expect(page.getByText('No plays this visit.')).toBeVisible();
+        await expect(teamNote).toHaveValue('');
+        await expect(opponentNote).toHaveValue('');
     });
-});
+}
 
 test('tournament game keeps RSVP, tracking, finalization, and reports on the shared game lifecycle', async ({ page, baseURL }) => {
     await page.setViewportSize({ width: 1280, height: 900 });
