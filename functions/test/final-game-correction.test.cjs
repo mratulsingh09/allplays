@@ -1109,6 +1109,41 @@ test('C3: malformed or unoffered leaves reject the whole patch before staging', 
   assert.deepEqual(await h.begin(), draft);
 });
 
+for (const [scope, path, validKey] of [
+  ['public', publicStats + '/a', 'points'],
+  ['private', privateStats + '/a', 'Coach_Note'],
+  ['team', singleton, 'Turnovers!']
+]) {
+  test('C3: configured reserved leaves stay read-only in ' + scope + ' stats', async () => {
+    const h = seedCounts(await linked());
+    const config = h.record(catalog + '/main')[0];
+    const names = ['eventId', 'createdBy', 'clientCreatedAt', 'scoreOrientation', 'score_orientation',
+      'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable', 'toString', 'valueOf', 'toLocaleString'];
+    const keys = scope === 'public' ? names.map((key) => key.toLowerCase()) : names;
+    if (scope === 'public') config.columns.push(...keys);
+    else config.statDefinitions.push(...keys.map((id) => ({ id, scope: scope === 'team' ? 'team' : 'player',
+      visibility: 'private' })));
+    const row = h.record(path)[0];
+    Object.assign(row.stats, Object.fromEntries(keys.map((key) => [key, 5])));
+    const before = store(h);
+    const draft = await h.begin();
+    const offered = scope === 'team' ? draft.teamStats : draft.players[0].stats;
+    const patch = (key) => scope === 'team' ? { teamStats: { [key]: 0 } } : countPatch({ [key]: 0 });
+    for (const key of keys) {
+      await assert.rejects(h.save(draft.revision, { ...patch(key), awayScore: 0 }), invalidPatch, key);
+      assert.equal(Object.hasOwn(offered, key), false, key);
+    }
+    assert.deepEqual(h.staged, []);
+    assert.deepEqual(store(h), before);
+
+    assert.deepEqual(await h.save(draft.revision, patch(validKey)), { saved: true });
+    before[path].stats[validKey] = 0;
+    if (scope === 'team') before[path].updatedAt = 'committed-server-time';
+    Object.assign(before[gamePath], markers);
+    assert.deepEqual(store(h), before);
+  });
+}
+
 test('C3: unavailable due to DNP, epoch, or absent row is not a writable leaf', async () => {
   for (const change of [
     (h) => put(h, publicStats + '/a', { didNotPlay: true, stats: { points: 8 } }),

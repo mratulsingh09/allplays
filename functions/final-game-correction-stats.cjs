@@ -10,12 +10,21 @@ const entries = (row) => Object.entries(map(row?.stats) ? row.stats : {});
 const count = (value) => Number.isSafeInteger(value) && value >= 0;
 const scalar = (value) => value === null || Number.isFinite(value) ||
   typeof value === 'string' || typeof value === 'boolean';
-const metadata = new Set(('proto prototype constructor id name firstname lastname fullname number notes photourl ' +
-  'playerid playername playernumber jersey jerseynumber teamid gameid didnotplay participated participationstatus participationsource ' +
-  'time timems min mins minute minutes playingtime playingtimems minutesplayed secondsplayed ' +
-  'updatedat createdat livestatsversion livestatsepoch liveresetat livereseteventid diamondcoverage').split(' '));
+// Normalize only for the exclusion check; selected leaves retain their exact spelling.
+const reservedId = (key) => slug(key).replaceAll('_', '');
+const metadata = new Set([
+  ...Object.getOwnPropertyNames(Object.prototype).map(reservedId),
+  ...('proto prototype id name firstname lastname fullname number notes photourl ' +
+    'playerid playername playernumber jersey jerseynumber teamid gameid didnotplay participated participationstatus participationsource ' +
+    'time timems min mins minute minutes playingtime playingtimems minutesplayed secondsplayed ' +
+    'updatedat createdat livestatsversion livestatsepoch liveresetat livereseteventid diamondcoverage ' +
+    // Tracker event metadata is not a count even when configured and stored as a number.
+    'stats score homescore awayscore period createdby timestamp gametime scoreorientation ' +
+    'streamrelativetimestampms videotimestampcaptureactive videotimestampunavailablereason ' +
+    'type description text value statkey isopponent undodata eventid clientcreatedat note notetype oncourt bench').split(' ')
+]);
 function safeKey(key) {
-  const id = slug(key).replaceAll('_', '');
+  const id = reservedId(key);
   return key === key.trim() && !!id && !/[./]/.test(key) && !/^__.*__$/s.test(key) &&
     !/^(opponent|metadata|(live|game|shot|saved)?clock)/.test(id) && !/revisions?$/.test(id) && !metadata.has(id);
 }
