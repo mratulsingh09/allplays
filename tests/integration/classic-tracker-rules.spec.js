@@ -783,13 +783,13 @@ test('settings transport rejects invalid destinations, redirects and unavailable
 });
 
 test.describe('read-only Final reports with real rules and SDK listeners', () => {
-    async function withReport({ shared = false, publicReport = false } = {}, callback) {
+    async function withReport({ shared = false, sharedPrefix = "shared_", publicReport = false } = {}, callback) {
         const nonce = randomUUID();
         const team = `report-${nonce}`;
         const opponent = `away-${nonce}`;
         const directPath = `teams/${team}/games/game`;
         const path = shared ? `tournaments/${nonce}/sharedGames/game` : directPath;
-        const id = shared ? `shared_${encodeURIComponent(path)}` : 'game';
+        const id = shared ? `${sharedPrefix}${encodeURIComponent(path)}` : 'game';
         const event = `${path}/events/play`;
         const player = `teams/${team}/players/player`;
         const stat = `${path}/aggregatedStats/player`;
@@ -804,7 +804,7 @@ test.describe('read-only Final reports with real rules and SDK listeners', () =>
             [`teams/${team}`, { name: 'Contract Home', sport: 'Basketball', ownerId: 'report-owner', isPublic: publicReport, active: true }],
             [`teams/${opponent}`, { name: 'Contract Away', sport: 'Basketball', ownerId: 'report-owner', active: true }],
             [path, game], [event, { type: 'stat', text: 'Opening basket', timestamp: game.date }],
-            [player, roster], [stat, { playerName: roster.name, stats: { pts: 0 }, timeMs: 120000 }]
+            [player, roster], ...(shared ? [[`teams/${opponent}/players/player`, roster]] : []), [stat, { playerName: roster.name, stats: { pts: 0 }, timeMs: 120000 }]
         ];
         const written = [];
         try {
@@ -859,18 +859,38 @@ test.describe('read-only Final reports with real rules and SDK listeners', () =>
         });
     });
 
-    for (const away of [false, true]) test(`shared canonical ${away ? 'away' : 'home'} report drops live actions on remote finish`, async ({ page }) => {
-        await withReport({ shared: true }, async ({ path, team, opponent, urlFor }) => {
-            await boot(page, 'report-owner', { url: urlFor(away ? opponent : team) });
-            await expect(page.locator('#report-live-actions a')).toHaveCount(2);
-            await privileged(db => updateDoc(doc(db, path), { liveStatus: ' Final ', homeScore: 0, awayScore: 8 }));
-            await expect(page.locator('#report-freshness')).toContainText('Final · Previous score shown');
-            await expect(page.locator('#report-live-actions a')).toHaveCount(0);
-            await page.getByRole('button', { name: 'Reload report' }).click();
-            await expect(page.locator('#report-freshness')).toHaveText('Final · Scoring is locked.');
-            await expect(page.locator('#report-outcome')).toHaveText(away ? 'Victory' : 'Defeat');
+    for (const sharedPrefix of ['shared_', 'shared::']) {
+        for (const away of [false, true]) test(`shared canonical ${away ? 'away' : 'home'} report stays visible on Final reload (${sharedPrefix})`, async ({ page }) => {
+            await withReport({ shared: true, sharedPrefix }, async ({ path, team, opponent, urlFor }) => {
+                const url = urlFor(away ? opponent : team);
+                await boot(page, 'report-owner', { url });
+                const links = page.locator('#report-live-actions a');
+                const expectFinal = async () => {
+                    await expect(page.locator('#game-log').getByText('Opening basket')).toBeVisible();
+                    const playerRow = page.locator('#stats-body tr').filter({ hasText: 'Contract Ballplayer' });
+                    await expect(playerRow.getByText('0', { exact: true }).first()).toBeVisible();
+                    await expect(page.locator('#player-stats-status')).toBeHidden();
+                    await expect(page.locator('#report-content')).toBeVisible();
+                    await expect(page.locator('#report-load-error')).toBeHidden();
+                    await expect(page.locator('#report-freshness')).toHaveText('Final · Scoring is locked.');
+                    await expect(page.locator('#game-header .text-5xl')).toHaveText(away ? ['8', '0'] : ['0', '8']);
+                    await expect(page.locator('#report-outcome')).toHaveText(away ? 'Victory' : 'Defeat');
+                    await expect(links).toHaveCount(0);
+                    expect(await page.evaluate(() => window.__reportListeners)).toEqual({ attached: 0, detached: 0 });
+                };
+                await expect(links).toHaveCount(2);
+                await privileged(db => updateDoc(doc(db, path), { liveStatus: ' Final ', homeScore: 0, awayScore: 8 }));
+                await expect(page.locator('#report-freshness')).toContainText('Final · Previous score shown');
+                await expect(links).toHaveCount(0);
+                expect(await page.evaluate(() => window.__reportListeners)).toEqual({ attached: 1, detached: 1 });
+                await page.getByRole('button', { name: 'Reload report' }).click();
+                await expectFinal();
+                await page.goto('/about.html');
+                await page.goto(url);
+                await expectFinal();
+            });
         });
-    });
+    }
 
     for (const width of [360, 1280]) test(`anonymous exact projection drops live and preserves an incomplete Final at ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height: 850 });

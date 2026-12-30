@@ -380,6 +380,7 @@
 
     <script type="module">
         import { getReportTerminalStatus, parseFinalReportScore } from './js/final-game-lock.js?v=1';
+        import { decodeSharedGameSyntheticId } from './js/shared-games.js?v=2';
         import { getTeamScorePair } from './js/season-record.js';
         import { getLiveStatsEpoch } from './js/live-aggregate-stats.js?v=2';
         import { getTeam, getDelegatedTeamContext, getGame, subscribeGame, getPlayers, getUnreadChatCounts, getUserProfile, updateGame, uploadStatSheetPhoto, deleteUploadedMediaObjects, getTeamStatsForGameSnapshot } from './js/db.js?v=4433241';
@@ -422,6 +423,9 @@
 
         let stopReportObservation = () => {};
         let activeReportRoute;
+        let reportPageRetired = false;
+        let reportHeaderRendered = false;
+        const reportStatusUnavailable = 'Game status unavailable. Reload report to check again.';
         const reportRoute = () => JSON.stringify([getUrlParams().teamId, getUrlParams().gameId]);
         function invalidateReportLoad() {
             gameLoadGeneration += 1;
@@ -435,6 +439,15 @@
         }
         window.addEventListener('hashchange', handleReportRouteChange);
         window.addEventListener('popstate', handleReportRouteChange);
+        window.addEventListener('pagehide', () => {
+            reportPageRetired = true;
+            // A rendered report keeps its draft and its live observer handles interruption.
+            // Before rendering, retire the whole generation, including pending verification.
+            if (reportHeaderRendered) return;
+            activeReportRoute ??= reportRoute();
+            invalidateReportLoad();
+            showReportStatusRetry(gameLoadGeneration, currentUser?.uid || '');
+        });
 
         function showReportLoadError(message, { retryId, retryLabel, current = () => true } = {}) {
             const error = document.getElementById('report-load-error');
@@ -455,9 +468,21 @@
             error.hidden = false;
         }
 
-        async function readVerifiedGameReport(teamId, gameId, preferPublicProjection, current) {
+        function showReportStatusRetry(generation, expectedUid) {
+            showReportLoadError(reportStatusUnavailable, {
+                retryId: 'retry-game-status', retryLabel: 'Reload report',
+                current: () => isCurrentGameLoad(generation, expectedUid)
+            });
+        }
+
+        function isReportAccessDenied(error) {
+            return ['permission-denied', 'functions/permission-denied'].includes(error?.code);
+        }
+
+        async function readVerifiedGameReport(teamId, gameId, preferPublicProjection, current, signal) {
             let timer;
             let expired = false;
+            let onAbort;
             try {
                 return await Promise.race([
                     getGame(teamId, gameId, {
@@ -465,14 +490,25 @@
                         reportIsCurrent: () => !expired && current()
                     }),
                     new Promise((_, reject) => {
+                        onAbort = () => reject(signal.reason);
+                        signal.addEventListener('abort', onAbort, { once: true });
+                        if (signal.aborted) onAbort();
                         timer = setTimeout(() => reject(Object.assign(new Error('Game report verification timed out.'), {
                             code: 'allplays/game-report-unverified'
                         })), 10000);
                     })
                 ]);
+            } catch (error) {
+                if (['unavailable', 'deadline-exceeded', 'functions/unavailable', 'functions/deadline-exceeded'].includes(error?.code)) {
+                    throw Object.assign(new Error('Game report verification was interrupted.', { cause: error }), {
+                        code: 'allplays/game-report-unverified'
+                    });
+                }
+                throw error;
             } finally {
                 expired = true;
                 clearTimeout(timer);
+                if (onAbort) signal.removeEventListener('abort', onAbort);
             }
         }
 
@@ -499,7 +535,7 @@
                 outcome.hidden = true;
                 status.textContent = (terminal
                     ? terminal + ' · Previous score shown. Reload report for the saved result.'
-                    : 'Game status unavailable. Reload report to check again.')
+                    : reportStatusUnavailable)
                     + ' Reloading discards unsaved summary changes.';
                 reload.hidden = false;
                 if (!document.getElementById('summary-editor')?.contains(document.activeElement)) status.focus();
@@ -521,24 +557,29 @@
                 stop();
                 onDenied();
             };
-            unsubscribe = subscribeGame(teamId, gameId, updatedGame => {
-                if (!current() || lifecycle.signal.aborted) return;
-                const terminal = getReportTerminalStatus(updatedGame);
-                if (terminal || !getGameReplayLifecycle(updatedGame).isActiveLive) return interrupt(terminal);
-                clearTimeout(timer);
-                if (!confirmed) actions.append(template.content.cloneNode(true));
-                confirmed = true;
-                status.textContent = '';
-            }, error => {
-                if (['permission-denied', 'functions/permission-denied'].includes(error?.code)) denied();
+            const handleError = error => {
+                if (isReportAccessDenied(error)) denied();
                 else interrupt();
-            }, {
-                reportFreshness: true,
-                publicProjection: game.isPublicProjection === true,
-                onUnverified: () => { if (confirmed) interrupt(); },
-                onProjectionPollStart: () => { if (confirmed) timer = setTimeout(interrupt, 10000); },
-                onCanonicalDenied: () => { denied(); return false; }
-            });
+            };
+            try {
+                unsubscribe = subscribeGame(teamId, gameId, updatedGame => {
+                    if (!current() || lifecycle.signal.aborted) return;
+                    const terminal = getReportTerminalStatus(updatedGame);
+                    if (terminal || !getGameReplayLifecycle(updatedGame).isActiveLive) return interrupt(terminal);
+                    clearTimeout(timer);
+                    if (!confirmed) actions.append(template.content.cloneNode(true));
+                    confirmed = true;
+                    status.textContent = '';
+                }, handleError, {
+                    reportFreshness: true,
+                    publicProjection: game.isPublicProjection === true,
+                    onUnverified: () => { if (confirmed) interrupt(); },
+                    onProjectionPollStart: () => { if (confirmed) timer = setTimeout(interrupt, 10000); },
+                    onCanonicalDenied: () => { denied(); return false; }
+                });
+            } catch (error) {
+                handleError(error);
+            }
             if (lifecycle.signal.aborted) unsubscribe?.();
         }
 
@@ -580,6 +621,7 @@
         }
 
         function clearManagerGameReportOnAuthChange() {
+            reportHeaderRendered = false;
             canManageStatSheet = false;
             canEditSummary = false;
             canEditStats = false;
@@ -683,6 +725,7 @@
             }
             currentUser = user;
             renderHeader(document.getElementById('header-container'), user);
+            if (reportPageRetired && identityChanged) showReportStatusRetry(gameLoadGeneration, nextUid);
             loadGame({ forceAuthenticatedReload: shouldRefreshPermissions, generation: gameLoadGeneration, expectedUid: nextUid });
         });
 
@@ -2085,6 +2128,7 @@ Write the match report now:`, excludePlayingTime);
         }
 
         async function loadGame({ forceAuthenticatedReload = false, generation = gameLoadGeneration, expectedUid = currentUser?.uid || '' } = {}) {
+            if (reportPageRetired) return;
             if (gameLoadPromise) {
                 await gameLoadPromise;
                 if (!isCurrentGameLoad(generation, expectedUid)) return;
@@ -2136,7 +2180,8 @@ Write the match report now:`, excludePlayingTime);
                 const [team, game, players] = await Promise.all([
                     // Reports are historical and must resolve soft-deleted teams when viewers can access them.
                     teamPromise,
-                    readVerifiedGameReport(teamId, gameId, preferPublicProjection, () => isCurrentGameLoad(generation, expectedUid)),
+                    readVerifiedGameReport(teamId, gameId, preferPublicProjection,
+                        () => isCurrentGameLoad(generation, expectedUid), authBoundActionController.signal),
                     playersPromise
                 ]);
                 if (!isCurrentGameLoad(generation, expectedUid)) return;
@@ -2344,6 +2389,7 @@ Write the match report now:`, excludePlayingTime);
                     ` : ''}
                 `;
                 prependTeamBanner(document.getElementById('game-header'), resolvedTeam);
+                reportHeaderRendered = true;
                 if (openedLive) observeLiveReport({ teamId, gameId, game, generation, expectedUid, onDenied: () => {
                     reportFailed = true;
                     invalidateReportLoad();
@@ -2394,14 +2440,15 @@ Write the match report now:`, excludePlayingTime);
 
                 // Legacy games keep their established aggregate collection.
                 // Diamond player stats are isolated beneath the immutable game generation.
+                const classicGamePath = decodeSharedGameSyntheticId(gameId) || `teams/${teamId}/games/${gameId}`;
                 const publicPlayerStatsPath = diamondGame
                     ? diamondReportTarget.publicPlayerStatsPath
-                    : `teams/${teamId}/games/${gameId}/aggregatedStats`;
+                    : `${classicGamePath}/aggregatedStats`;
                 if (!publicPlayerStatsPath) {
                     throw new Error('The Diamond public stat head is unavailable.');
                 }
                 const loadLegacyGameEventsSnapshot = () => getDocs(
-                    query(collection(db, `teams/${teamId}/games/${gameId}/events`), orderBy('timestamp', 'asc'))
+                    query(collection(db, `${classicGamePath}/events`), orderBy('timestamp', 'asc'))
                 );
                 const statsSnapshot = diamondGame ? await getDocs(collection(db, publicPlayerStatsPath)) : null;
                 if (!isCurrentGameLoad(generation, expectedUid)) return;
@@ -3187,14 +3234,15 @@ Write the match report now:`, excludePlayingTime);
                 stopReportObservation();
                 renewAuthBoundActionLifecycle();
                 console.error(error);
-                const needsAuth = error?.code === 'permission-denied';
+                if (error?.code === 'allplays/game-report-unverified') {
+                    showReportStatusRetry(generation, expectedUid);
+                    return;
+                }
                 const needsConfigRetry = error?.code === 'allplays/diamond-stat-config-unavailable';
-                const needsStatusRetry = error?.code === 'allplays/game-report-unverified';
-                showReportLoadError(needsAuth ? 'Please sign in to view this game.'
-                    : needsConfigRetry ? 'Diamond statistic definitions could not be verified.'
-                    : needsStatusRetry ? 'Game status unavailable. Reload report to check again.' : 'Error loading game.', {
-                    retryId: needsConfigRetry ? 'retry-diamond-config' : needsStatusRetry ? 'retry-game-status' : '',
-                    retryLabel: needsConfigRetry ? 'Retry' : 'Reload report',
+                showReportLoadError(isReportAccessDenied(error) ? 'Please sign in to view this game.'
+                    : needsConfigRetry ? 'Diamond statistic definitions could not be verified.' : 'Error loading game.', {
+                    retryId: needsConfigRetry ? 'retry-diamond-config' : '',
+                    retryLabel: 'Retry',
                     current: () => isCurrentGameLoad(generation, expectedUid)
                 });
             }
