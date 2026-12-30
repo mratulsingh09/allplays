@@ -133,8 +133,9 @@ applicable and fails closed on classification or native failures.
 The third `pr-integration.yml` child, `preview-smoke.yml`, classifies served-web impact. Backend, native, docs,
 migration, root unit-test, and rule-only diffs may skip heavy work. Applicable
 changes build/stage the root plus app, start static and app servers, and run
-nonvisual and deterministic visual Playwright suites. The stable aggregate job
-named `preview-smoke` passes a valid not-applicable skip and fails closed on
+nonvisual and deterministic visual Playwright suites, in two halves side by side
+(Playwright's `--shard`); both halves must pass. The stable aggregate job named
+`preview-smoke` passes a valid not-applicable skip and fails closed on
 inconsistent classification or smoke failure.
 
 These aggregate names are the stable branch-protection signals. Check their

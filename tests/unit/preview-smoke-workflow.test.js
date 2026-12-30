@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
+import { parse } from 'yaml';
 
 const workflow = readFileSync(
     new URL('../../.github/workflows/preview-smoke.yml', import.meta.url),
@@ -104,6 +105,26 @@ describe('preview-smoke CI workflow', () => {
         const gate = workflow.slice(workflow.indexOf('  preview-smoke:'));
 
         expect(gate).toContain("if: ${{ always() && !cancelled() && github.event_name == 'workflow_dispatch' }}");
+    });
+
+    it('runs every browser test in halves side by side, and one failed half fails the job', () => {
+        const run = parse(workflow).jobs['preview-smoke-run'];
+        const { shard } = run.strategy.matrix;
+        const part = '--shard=${{ matrix.shard }}/${{ strategy.job-total }}';
+        const step = (name) => run.steps.find((candidate) => candidate.name === name);
+
+        expect(Object.keys(run.strategy.matrix)).toEqual(['shard']);
+        expect(shard).toEqual(shard.map((_, index) => index + 1));
+        expect(run.strategy['fail-fast']).toBe(false);
+        expect(run['continue-on-error']).toBeUndefined();
+        for (const name of ['Run static-hosting smoke', 'Run deterministic visual regression']) {
+            expect(step(name).run).toContain(part);
+            expect(step(name).if).toBeUndefined();
+            expect(step(name)['continue-on-error']).toBeUndefined();
+        }
+        for (const name of ['Upload visual regression diffs', 'Upload server log on failure']) {
+            expect(step(name).with.name).toContain('${{ matrix.shard }}');
+        }
     });
 
     it('serves the isolated staged Firebase config to the React dev server', () => {
