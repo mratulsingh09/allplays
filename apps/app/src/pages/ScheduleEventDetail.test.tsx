@@ -6282,6 +6282,10 @@ describe('ScheduleEventDetail wrap-up', () => {
     });
     scheduleServiceMocks.updateGameScore.mockImplementation(async (_team, _game, score) => score);
     scheduleServiceMocks.publishLiveScoreUpdateEvent.mockRejectedValueOnce(new LiveScorePublishingClosedError('final'));
+    // Flush the completed event's score reset before editing the next score.
+    let finishFirst!: () => void;
+    const firstCompletion = new Promise<void>((resolve) => { finishFirst = resolve; });
+    scheduleServiceMocks.completeGameWrapupForApp.mockReturnValueOnce(firstCompletion);
     renderScheduleEventDetail();
     fireEvent.click((await screen.findAllByRole('button', { name: 'Game' }))[0]);
     fireEvent.click(await screen.findByRole('button', { name: 'Post-game wrap-up' }));
@@ -6291,6 +6295,8 @@ describe('ScheduleEventDetail wrap-up', () => {
     fireEvent.click(complete);
     expect(screen.getByRole('button', { name: 'Saving wrap-up' })).toBeDisabled();
     fireEvent.click(complete);
+    await waitFor(() => expect(scheduleServiceMocks.completeGameWrapupForApp).toHaveBeenCalledTimes(1));
+    await act(async () => { finishFirst(); });
     await screen.findByText('Wrap-up saved without AI summary.');
     expect(scheduleServiceMocks.updateGameScore).toHaveBeenCalledTimes(1);
     expect(scheduleServiceMocks.publishLiveScoreUpdateEvent).toHaveBeenCalledExactlyOnceWith(
@@ -6302,6 +6308,8 @@ describe('ScheduleEventDetail wrap-up', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Final away score up' }));
     fireEvent.click(screen.getByRole('button', { name: 'Run wrap-up again' }));
     await screen.findByText('Wrap-up saved without AI summary.');
+    expect(scheduleServiceMocks.updateGameScore).toHaveBeenCalledTimes(2);
+    expect(scheduleServiceMocks.completeGameWrapupForApp).toHaveBeenCalledTimes(2);
     expect(scheduleServiceMocks.updateGameScore).toHaveBeenLastCalledWith('team-1', 'game-1', { homeScore: 2, awayScore: 3 }, auth.user);
     expect(scheduleServiceMocks.completeGameWrapupForApp).toHaveBeenLastCalledWith(
       'team-1', 'game-1', expect.objectContaining({ homeScore: 2, awayScore: 3 }), auth.user
