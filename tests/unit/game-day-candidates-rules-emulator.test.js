@@ -1,5 +1,16 @@
 import { createRequire } from 'node:module';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { JSDOM } from 'jsdom';
+import * as shippedApps from '../../js/vendor/firebase-app.js';
+import * as shippedAuth from '../../js/vendor/firebase-auth.js';
+import * as shippedFunctions from '../../js/vendor/firebase-functions.js';
+import * as shippedStore from '../../js/vendor/firebase-firestore.js';
+import * as store from 'firebase/firestore';
+import { createGameDayEntryReads } from '../../js/game-day-entry-reads.js';
+
+vi.mock('../../js/firebase.js?v=4433199', () => ({ db: null, functions: null, httpsCallable: undefined,
+    collection: undefined, collectionGroup: undefined, doc: undefined, query: undefined,
+    orderBy: undefined, where: undefined, getDocs: undefined, getDoc: undefined }));
 import { deleteApp, initializeApp } from 'firebase/app';
 import { connectAuthEmulator, getAuth, signInWithEmailAndPassword } from 'firebase/auth';
 import { collection, connectFirestoreEmulator, doc, getDocFromServer, getDocsFromServer, getFirestore } from 'firebase/firestore';
@@ -36,8 +47,8 @@ describe.skipIf(process.env.GAME_DAY_CANDIDATES_EMULATOR !== '1')('Game Day call
         db = adminApp.firestore();
 
         await Promise.all(['owner', 'score', 'stream', 'video', 'legacy', 'unverified', 'parent',
-            'confirmed-video', 'other', 'legacy-admin'].map(uid => adminApp.auth().createUser({
-            uid, email: email(uid), password, emailVerified: ['legacy', 'legacy-admin'].includes(uid)
+            'confirmed-video', 'other', 'legacy-admin', 'verified-admin', 'flag', 'new', 'assistant', 'media'].map(uid => adminApp.auth().createUser({
+            uid, email: email(uid), password, emailVerified: ['legacy', 'legacy-admin', 'verified-admin'].includes(uid)
         })));
         const docs = {
             [team]: {
@@ -85,6 +96,8 @@ describe.skipIf(process.env.GAME_DAY_CANDIDATES_EMULATOR !== '1')('Game Day call
         connectFunctionsEmulator(functions, '127.0.0.1', functionsPort);
         const callable = httpsCallable(functions, 'listGameDayCandidates');
         return {
+            reads: createGameDayEntryReads({ ...store, db: firestore, functions, httpsCallable }),
+            sharedQuery: (field, teamId) => getDocsFromServer(store.query(store.collectionGroup(firestore, 'sharedGames'), store.where(field, '==', teamId))),
             entry: async (data = { teamId: 'entry-team' }) => (await httpsCallable(functions, 'getGameDayEntryContext')(data)).data,
             general: async data => (await httpsCallable(functions, 'getDelegatedTeamContext')(data)).data.item,
             list: async (teamId = 'private-team') => (await callable({ teamId })).data.items,
@@ -97,6 +110,9 @@ describe.skipIf(process.env.GAME_DAY_CANDIDATES_EMULATOR !== '1')('Game Day call
         for (const uid of ['owner', 'stream', 'video', 'legacy', 'legacy-admin']) {
             const actor = await client(uid);
             const items = await actor.list();
+            expect(await actor.reads.candidates('private-team')).toEqual({ items });
+            expect((await actor.reads.context('private-team')).item.id).toBe('private-team');
+            expect(await actor.reads.detail('private-team', { kind: 'ordinary', id: 'b' })).toMatchObject({ id: 'b', teamId: 'private-team' });
             expect(items).toEqual([
                 { id: 'a', type: 'game', date: 0, status: 'scheduled', liveStatus: 'live' },
                 { id: 'b', type: 'game', date: 1000, status: 'scheduled', liveStatus: '' }
@@ -141,18 +157,23 @@ describe.skipIf(process.env.GAME_DAY_CANDIDATES_EMULATOR !== '1')('Game Day call
         const notAllowed = { code: 'functions/permission-denied', message: expect.stringMatching(/^No current Game Day access was found\.(?: \[403\])?$/) };
         const deniedRead = { code: 'permission-denied' };
         const permissions = { scorekeeping: confirmed, streaming: selected(['stream']), videography: selected(['legacy-admin', 'video']) };
-        const teamFixture = { ownerId: 'owner', adminEmails: [` ${email('legacy-admin')} `],
+        const teamFixture = { ownerId: 'owner', adminEmails: [` ${email('legacy-admin')} `, email('verified-admin')],
             streamAccessMode: 'selected_volunteers', streamVolunteerEmails: [email('legacy'), email('unverified')],
-            teamPermissions: permissions, privateField: 'sentinel' };
+            teamPermissions: { ...permissions, teamMediaManagement: selected(['media']) }, assistantCoachIds: ['assistant'], privateField: 'sentinel' };
         const fixtures = {
             [root]: teamFixture,
-            [game]: { id: 'not-the-path', sharedGameId: 'legacy-link', privateField: 'sentinel' },
+            [game]: { date: 10, id: 'not-the-path', sharedGameId: 'legacy-link', privateField: 'sentinel' },
             [note]: { text: 'sentinel' },
-            [`${root}/games/empty-mask`]: { privateField: 'sentinel' },
+            [`${root}/games/empty-mask`]: { date: null, privateField: 'sentinel' },
             [`${root}/games/practice`]: { type: 'practice' },
             [`${game}/rsvps/video`]: { status: 'attending', privateField: 'sentinel' },
             [`${game}/rsvps/score`]: { response: 'confirmed' },
             'users/other': { isAdmin: true },
+            'users/flag': { isPlatformAdmin: true },
+            'users/media': { parentTeamIds: [scope.teamId] },
+            'users/assistant': { coachTeamIds: [scope.teamId] },
+            'leagues/home/sharedGames/same': { id: 'stored', homeTeamId: scope.teamId, awayTeamId: 'private-team', awayTeamName: 'Away' },
+            'leagues/away/sharedGames/same': { homeTeamId: 'private-team', awayTeamId: scope.teamId, homeTeamName: 'Home' },
             'users/legacy-admin': { parentTeamIds: [scope.teamId], isPlatformAdmin: true },
             'users/score': { parentTeamIds: [scope.teamId] },
             'users/parent': { parentTeamIds: ['private-team', scope.teamId] },
@@ -177,6 +198,20 @@ describe.skipIf(process.env.GAME_DAY_CANDIDATES_EMULATOR !== '1')('Game Day call
             expect((await actor.listGames(path)).size).toBeGreaterThan(0);
             expect((await actor.read(`${path}/games/game`)).exists()).toBe(true);
             expect((await actor.read(`${path}/games/game/coachNotes/main`)).exists()).toBe(true);
+        }
+        for (const actor of [owner, manager, global, await client('verified-admin')]) {
+            const { item } = await actor.reads.context(scope.teamId);
+            expect(item.delegatedAccess.full).toBe(true);
+            expect((await actor.reads.managerGames(scope.teamId)).map(row => row.id)).toEqual(['empty-mask', 'game']);
+            expect(await actor.reads.detail(scope.teamId, { kind: 'ordinary', id: 'practice' })).toMatchObject({ id: 'practice' });
+        }
+        for (const uid of ['flag', 'new', 'assistant', 'media', 'signed-out']) {
+            const actor = await client(uid);
+            const code = uid === 'signed-out' ? 'functions/unauthenticated' : notAllowed.code;
+            await expect(actor.reads.context(scope.teamId)).rejects.toMatchObject({ code });
+            await expect(actor.reads.candidates(scope.teamId)).rejects.toMatchObject({ code });
+            if (uid === 'media') expect((await actor.reads.managerGames(scope.teamId)).map(row => row.id)).toContain('game');
+            else await expect(actor.reads.managerGames(scope.teamId)).rejects.toMatchObject(deniedRead);
         }
         expect((await owner.entry({ ...scope, gameId: 'empty-mask' })).item.id).toBe(scope.teamId);
         await expect(owner.entry({ ...scope, gameId: 'missing' })).rejects.toMatchObject({ code: 'functions/not-found', message: expect.stringMatching(/^Game not found\.(?: \[404\])?$/) });
@@ -209,6 +244,20 @@ describe.skipIf(process.env.GAME_DAY_CANDIDATES_EMULATOR !== '1')('Game Day call
         const parent = await client('parent');
         await expectReader(parent);
         await expect(parent.entry(scope)).rejects.toMatchObject(notAllowed);
+        await expect(parent.reads.context(scope.teamId)).rejects.toMatchObject(notAllowed);
+        expect((await parent.reads.managerGames(scope.teamId)).map(row => row.id)).toContain('game');
+        const stream = await client('stream');
+        expect(await stream.reads.sharedGames(scope.teamId)).toEqual([]);
+        for (const field of ['homeTeamId', 'awayTeamId']) await expect(stream.sharedQuery(field, scope.teamId)).rejects.toMatchObject(deniedRead);
+        const shared = await parent.reads.sharedGames(scope.teamId);
+        expect(shared.map(row => row.sharedGamePath)).toEqual(['leagues/home/sharedGames/same', 'leagues/away/sharedGames/same']);
+        for (const [i, row] of shared.entries()) {
+            expect((await parent.read(row.sharedGamePath)).exists()).toBe(true);
+            await expect(stream.read(row.sharedGamePath)).rejects.toMatchObject(deniedRead);
+            expect(await parent.reads.detail(scope.teamId, { kind: 'shared', row })).toMatchObject({
+                id: 'shared_' + encodeURIComponent(row.sharedGamePath), sharedGameId: 'same', opponent: i ? 'Home' : 'Away'
+            });
+        }
 
         await db.doc(root).update({ adminEmails: [] });
         const { item } = await manager.entry(scope);
@@ -225,7 +274,10 @@ describe.skipIf(process.env.GAME_DAY_CANDIDATES_EMULATOR !== '1')('Game Day call
         await expect(score.entry({ ...scope, gameId: 'empty-mask' })).rejects.toMatchObject(notAllowed);
         expect((await score.entry(scope)).item.teamPermissions).toEqual({ scorekeeping: { ...confirmed, memberIds: [] } });
         expect((await score.list(scope.teamId)).map(({ id }) => id)).toEqual(['game']);
+        expect((await score.reads.context(scope.teamId, scope.gameId)).item.delegatedAccess.modes.scorekeeping).toBe('all_confirmed');
         await db.doc(`${game}/rsvps/score`).delete();
+        await expect(score.reads.context(scope.teamId, scope.gameId)).rejects.toMatchObject(notAllowed);
+        await expect(score.reads.candidates(scope.teamId)).rejects.toMatchObject(notAllowed);
         await expect(score.entry(scope)).rejects.toMatchObject(notAllowed);
         await expectReader(score);
         await db.doc(`${game}/rsvps/score__player`).set({
@@ -236,9 +288,57 @@ describe.skipIf(process.env.GAME_DAY_CANDIDATES_EMULATOR !== '1')('Game Day call
         await db.doc(`${game}/rsvps/score`).set({ response: 'going' });
         expect((await score.entry(scope)).item.delegatedAccess.modes).toEqual({ scorekeeping: 'all_confirmed' });
         expect((await score.read(game)).exists()).toBe(true);
+        expect((await score.reads.context(scope.teamId, scope.gameId)).item.delegatedAccess.modes.scorekeeping).toBe('all_confirmed');
         await db.doc(`${game}/rsvps/score`).delete();
+        await expect(score.reads.context(scope.teamId, scope.gameId)).rejects.toMatchObject(notAllowed);
+        await expect(score.reads.candidates(scope.teamId)).rejects.toMatchObject(notAllowed);
         await expect(score.entry(scope)).rejects.toMatchObject(notAllowed);
         await expect(score.read(game)).rejects.toMatchObject(deniedRead);
         await expect(score.listGames(root)).rejects.toMatchObject(deniedRead);
+    }, 90_000);
+
+    it('uses the shipped SDK for scoped detail and cleans up after both success and rejection', async () => {
+        const control = await client('owner');
+        const names = () => shippedApps.getApps().map(app => app.name);
+        const baseline = names(), xhr = 'XMLHttpRequest';
+        const prior = Object.getOwnPropertyDescriptor(globalThis, xhr);
+        async function shipped(run) {
+            const dom = new JSDOM('', { url: `http://${firestoreHost}` });
+            let app, firestore;
+            try {
+                Object.defineProperty(globalThis, xhr, { configurable: true, value: dom.window.XMLHttpRequest });
+                app = shippedApps.initializeApp({ projectId, apiKey: 'emulator-only' }, `shipped-${++appNumber}`);
+                const auth = shippedAuth.initializeAuth(app, { persistence: shippedAuth.inMemoryPersistence });
+                shippedAuth.connectAuthEmulator(auth, `http://${authHost}`, { disableWarnings: true });
+                await shippedAuth.signInWithEmailAndPassword(auth, email('stream'), password);
+                firestore = shippedStore.initializeFirestore(app, { experimentalForceLongPolling: true });
+                shippedStore.connectFirestoreEmulator(firestore, '127.0.0.1', Number(firestoreHost.split(':')[1]));
+                const functions = shippedFunctions.getFunctions(app);
+                shippedFunctions.connectFunctionsEmulator(functions, '127.0.0.1', functionsPort);
+                return await run(createGameDayEntryReads({ ...shippedStore, db: firestore, functions, httpsCallable: shippedFunctions.httpsCallable }));
+            } finally {
+                try {
+                    try { if (firestore) await shippedStore.terminate(firestore); }
+                    finally { if (app) await shippedApps.deleteApp(app); }
+                } finally {
+                    dom.window.close();
+                    if (prior) Object.defineProperty(globalThis, xhr, prior);
+                    else delete globalThis[xhr];
+                }
+                expect(names()).toEqual(baseline);
+                expect(Object.getOwnPropertyDescriptor(globalThis, xhr)).toEqual(prior);
+            }
+        }
+        const exact = async reads => {
+            expect((await reads.context('private-team')).item.teamPermissions).toEqual({ streaming: selected(['stream']) });
+            const { items } = await reads.candidates('private-team');
+            const item = items.find(({ id }) => id === 'b');
+            expect(item).toEqual({ id: 'b', type: 'game', date: 1000, status: 'scheduled', liveStatus: '' });
+            expect(await reads.detail('private-team', { kind: 'ordinary', id: item.id })).toMatchObject({ id: 'b', teamId: 'private-team' });
+        };
+        await shipped(exact);
+        await expect(shipped(reads => reads.detail('other', { kind: 'ordinary', id: 'game' }))).rejects.toMatchObject({ code: 'permission-denied' });
+        await shipped(exact);
+        expect((await control.read(`${team}/games/b`)).exists()).toBe(true);
     }, 90_000);
 });

@@ -20,6 +20,9 @@ const firebaseMocks = vi.hoisted(() => ({
   getPublicGameProjection: vi.fn(),
   query: vi.fn((collectionRef, ...constraints) => ({ collectionRef, constraints })),
   where: vi.fn((field, op, value) => ({ field, op, value })),
+  collectionGroup: vi.fn((_db, group) => ({ group })),
+  entryContext: vi.fn(),
+  entryCandidates: vi.fn(),
   onSnapshot: vi.fn()
 }));
 
@@ -48,12 +51,14 @@ const mockFirebase = () => ({
   getCountFromServer: vi.fn(),
   onSnapshot: firebaseMocks.onSnapshot,
   serverTimestamp: vi.fn(),
-  collectionGroup: vi.fn(),
+  collectionGroup: firebaseMocks.collectionGroup,
   documentId: vi.fn(),
   writeBatch: vi.fn(),
   runTransaction: vi.fn(),
   functions: {},
   httpsCallable: vi.fn((_functions, name) => {
+    if (name === 'getGameDayEntryContext') return firebaseMocks.entryContext;
+    if (name === 'listGameDayCandidates') return firebaseMocks.entryCandidates;
     if (name === 'listPublicTeams') return firebaseMocks.listPublicTeams;
     if (name === 'listManagedTeams') return firebaseMocks.listManagedTeams;
     if (name === 'getPublicTeamProfile') return firebaseMocks.getPublicTeamProfile;
@@ -1820,4 +1825,255 @@ it('preserves the app report mapper input for initial and refreshed reads', asyn
     expect(mapped).not.toHaveProperty('path');
   }
   expect(firebaseMocks.getDoc).toHaveBeenCalledTimes(2);
+});
+
+describe('isolated Game Day entry reads', () => {
+  const sdk = mockFirebase();
+  const { getDocs, getDoc, doc, entryContext, entryCandidates } = firebaseMocks;
+  const metadata = { fromCache: false, hasPendingWrites: false };
+  const queryResult = (...docs) => ({ docs, metadata });
+  const snapshot = (path, fields = {}) => ({
+    id: path.split('/').at(-1), ref: { path }, metadata, exists: () => true, data: () => fields
+  });
+  const ordinary = 'teams/t/games/b';
+  const path = 'leagues/l/sharedGames/s';
+  const home = snapshot(path, { id: 'stored', homeTeamId: 't', homeTeamName: 'Home', awayTeamId: 'u', awayTeamName: 'Away' });
+  const target = { kind: 'ordinary', id: 'b' };
+  const error = (code, message = code) => Object.assign(new Error(message), { code });
+  let api, create;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    for (const mock of [getDocs, getDoc, entryContext, entryCandidates]) mock.mockReset();
+    ({ gameDayEntryReads: api, createGameDayEntryReads: create } = await import('../../js/game-day-entry-reads.js'));
+  });
+
+  it('forwards scoped callable payloads, raw envelopes and producer errors without other reads', async () => {
+    const { createGameDayEntryContextHandler, createListGameDayCandidatesHandler } =
+      createRequire(import.meta.url)('../../functions/delegated-team-context-core.cjs');
+    const options = {
+      makeError: error,
+      withSnapshot: (_id, run) => run({
+        loadTeam: () => ({ teamPermissions: { scorekeeping: { mode: 'all_confirmed' } } }),
+        loadUser: () => ({ parentTeamIds: ['t'] }),
+        loadGame: () => ({ id: 'stored' }),
+        loadRsvp: (first, second) => (first === 't' ? second : first) === 'b' ? { response: 'going' } : { response: 'no' },
+        loadGames: () => [{ id: 'a', fields: { liveStatus: 'live' } }, { id: 'b', fields: { id: 'stored', date: 1.25 } }],
+        loadRsvps: ids => ids.map(id => ({ response: id === 'b' ? 'going' : 'no' }))
+      })
+    };
+    const bind = handler => async data => ({ data: await handler(data, { auth: { uid: 'helper', token: {} } }) });
+    entryContext.mockImplementation(bind(createGameDayEntryContextHandler(options)));
+    entryCandidates.mockImplementation(bind(createListGameDayCandidatesHandler(options)));
+    for (const scope of [undefined, null]) await expect(api.context('t', scope)).rejects.toMatchObject({ code: 'permission-denied' });
+    expect((await api.context('t', 'b')).item.id).toBe('t');
+    expect(entryContext.mock.calls).toEqual([[{ teamId: 't' }], [{ teamId: 't' }], [{ teamId: 't', gameId: 'b' }]]);
+    expect(await api.candidates('t')).toEqual({ items: [{ id: 'b', type: 'game', date: 1.25, status: 'scheduled', liveStatus: '' }] });
+    expect(entryCandidates.mock.calls).toEqual([[{ teamId: 't' }]]);
+    const offline = error('functions/unavailable');
+    for (const [read, mock] of [[() => api.context('t'), entryContext], [() => api.candidates('t'), entryCandidates]]) {
+      for (const data of [null, undefined, { malformed: true }, { items: [] }]) {
+        mock.mockResolvedValueOnce({ data });
+        expect(await read()).toBe(data);
+      }
+      mock.mockRejectedValueOnce(offline);
+      await expect(read()).rejects.toBe(offline);
+    }
+    expect(getDocs).not.toHaveBeenCalled();
+    expect(getDoc).not.toHaveBeenCalled();
+    getDoc.mockResolvedValue(snapshot(ordinary, { id: 'stored' }));
+    expect(await api.detail('t', target)).toMatchObject({ id: 'b', teamId: 't' });
+  });
+
+  it('pins ordinary inventory and limits index fallback to a single bare read', async () => {
+    const collectionRef = { path: 'teams/t/games' };
+    const index = error('firestore/failed-precondition', 'Requires a composite index');
+    for (const err of [index, error('failed-precondition', 'missing index')]) {
+      getDocs.mockRejectedValueOnce(err).mockResolvedValueOnce(queryResult(
+        snapshot(ordinary, { id: 'stored', teamId: 'wrong', _sharedGamePath: path, sharedGamePath: path,
+          isSharedGame: true, isPublicProjection: true, date: null, type: 'practice', status: 'completed',
+          sharedGameId: 'mirror', sharedScheduleId: 'schedule' }),
+        ...['shared_', 'shared::', 'sharedh_'].map(prefix => snapshot(collectionRef.path + '/' + prefix + 'fake'))));
+      expect(await api.managerGames('t')).toEqual([{
+        id: 'b', teamId: 't', isSharedGame: false, isPublicProjection: false, date: null,
+        type: 'practice', status: 'completed', sharedGameId: 'mirror', sharedScheduleId: 'schedule'
+      }]);
+      expect(getDocs.mock.calls.slice(-2)).toEqual([[{ collectionRef, constraints: [{ orderBy: 'date', direction: undefined }] }], [collectionRef]]);
+    }
+    for (const err of [error('permission-denied'), error('unavailable', 'requires an index'), error('failed-precondition', 'generic')]) {
+      getDocs.mockClear().mockRejectedValueOnce(err);
+      await expect(api.managerGames('t')).rejects.toBe(err);
+      expect(getDocs).toHaveBeenCalledTimes(1);
+    }
+    const denied = error('permission-denied');
+    getDocs.mockClear().mockRejectedValueOnce(index).mockRejectedValueOnce(denied);
+    await expect(api.managerGames('t')).rejects.toBe(denied);
+    expect(getDocs).toHaveBeenCalledTimes(2);
+    getDocs.mockClear().mockResolvedValueOnce(queryResult());
+    expect(await api.managerGames('t')).toEqual([]);
+    expect(getDocs).toHaveBeenCalledTimes(1);
+    expect(firebaseMocks.getPublicTeamGamesProjection).not.toHaveBeenCalled();
+  });
+
+  it('waits for both shared columns, dedupes by path, and only omits genuine denied branches', async () => {
+    const away = snapshot(path, { homeTeamId: 't', awayTeamId: 't' });
+    const distinct = snapshot('leagues/m/sharedGames/s', { awayTeamId: 't' });
+    for (const first of [0, 1]) {
+      const branches = [Promise.withResolvers(), Promise.withResolvers()];
+      getDocs.mockClear().mockReturnValueOnce(branches[0].promise).mockReturnValueOnce(branches[1].promise);
+      const done = vi.fn();
+      const read = api.sharedGames('t').then(done);
+      const results = [queryResult(home), queryResult(away, distinct)];
+      branches[first].resolve(results[first]);
+      await Promise.resolve();
+      expect(done).not.toHaveBeenCalled();
+      branches[1 - first].resolve(results[1 - first]);
+      await read;
+      expect(done.mock.calls[0][0].map(row => row.sharedGamePath)).toEqual([path, distinct.ref.path]);
+      expect(getDocs.mock.calls.flat()).toEqual(['homeTeamId', 'awayTeamId'].map(field => ({
+        collectionRef: { group: 'sharedGames' }, constraints: [{ field, op: '==', value: 't' }]
+      })));
+    }
+    const denied = () => error('firestore/permission-denied');
+    for (const successful of [0, 1, -1]) {
+      [home, away].forEach((row, i) => i === successful ? getDocs.mockResolvedValueOnce(queryResult(row)) : getDocs.mockRejectedValueOnce(denied()));
+      expect(await api.sharedGames('t')).toHaveLength(successful < 0 ? 0 : 1);
+    }
+    const offline = error('unavailable');
+    getDocs.mockRejectedValueOnce(denied()).mockRejectedValueOnce(offline);
+    await expect(api.sharedGames('t')).rejects.toBe(offline);
+    getDocs.mockResolvedValueOnce(queryResult(home)).mockResolvedValueOnce(queryResult(home));
+    await expect(api.sharedGames('t')).rejects.toThrow();
+  });
+
+  it('rejects non-fresh and malformed snapshots at every query and document boundary', async () => {
+    getDocs.mockResolvedValueOnce(queryResult(home)).mockResolvedValueOnce(queryResult());
+    const [row] = await api.sharedGames('t');
+    const shared = { kind: 'shared', row };
+    for (const flags of [undefined, {}, { fromCache: false }, { hasPendingWrites: false },
+      { ...metadata, fromCache: true }, { ...metadata, hasPendingWrites: true }, { ...metadata, fromCache: 0 },
+      { ...metadata, hasPendingWrites: 'false' }]) {
+      for (const result of [{ ...queryResult(), metadata: flags },
+        { ...queryResult(snapshot(ordinary)), metadata: flags },
+        queryResult({ ...snapshot(ordinary), metadata: flags })]) {
+        getDocs.mockClear().mockResolvedValueOnce(result);
+        await expect(api.managerGames('t')).rejects.toThrow();
+        expect(getDocs).toHaveBeenCalledTimes(1);
+        getDocs.mockRejectedValueOnce(error('failed-precondition', 'requires an index')).mockResolvedValueOnce(result);
+        await expect(api.managerGames('t')).rejects.toThrow();
+        expect(getDocs).toHaveBeenCalledTimes(3);
+      }
+      for (const result of [{ ...queryResult(), metadata: flags }, { ...queryResult(home), metadata: flags },
+        queryResult({ ...home, metadata: flags })]) {
+        getDocs.mockResolvedValueOnce(result).mockRejectedValueOnce(error('permission-denied'));
+        await expect(api.sharedGames('t')).rejects.toThrow();
+      }
+      for (const [key, snap] of [[target, snapshot(ordinary)], [shared, home]]) {
+        for (const exists of [true, false]) {
+          getDoc.mockResolvedValueOnce({ ...snap, metadata: flags, exists: () => exists });
+          await expect(api.detail('t', key)).rejects.toThrow();
+        }
+      }
+    }
+    for (const broken of [{ id: 'wrong' }, { ref: { path: 'teams/u/games/b' } }, { exists: () => 0 },
+      { exists: undefined }, ...[null, [], 1, new Date()].map(value => ({ data: () => value }))]) {
+      for (const [key, snap] of [[target, snapshot(ordinary)], [shared, home]]) {
+        getDoc.mockResolvedValueOnce({ ...snap, ...broken });
+        await expect(api.detail('t', key)).rejects.toThrow();
+      }
+    }
+    for (const result of [{ metadata, docs: {} }, queryResult(null), queryResult(snapshot('teams/u/games/b')), queryResult(snapshot(ordinary, null))]) {
+      getDocs.mockResolvedValueOnce(result);
+      await expect(api.managerGames('t')).rejects.toThrow();
+    }
+  });
+
+  it('reads exact detail, only accepts owned shared rows, and projects the current perspective', async () => {
+    getDocs.mockResolvedValueOnce(queryResult(home)).mockResolvedValueOnce(queryResult());
+    const [row] = await api.sharedGames('t');
+    expect(row).toMatchObject({ id: 's', sharedGameId: 's', _sharedGamePath: path, sharedGamePath: path, isSharedGame: true, isPublicProjection: false });
+    expect(row).not.toHaveProperty('opponent');
+    const shared = { kind: 'shared', row };
+    for (const [adapter, teamId, key] of [[api, 'u', shared], [create(sdk), 't', shared], [api, 't', { ...shared, row: { ...row } }],
+      [api, 't', path], [api, '..', target], ...['', '.', '..', 'a/b', 'shared_s', 'shared::s', 'sharedh_s'].map(id => [api, 't', { ...target, id }])]) {
+      await expect(adapter.detail(teamId, key)).rejects.toThrow();
+    }
+    for (const field of ['id', 'sharedGameId', 'sharedGamePath', '_sharedGamePath']) {
+      const original = row[field];
+      row[field] = 'wrong';
+      await expect(api.detail('t', shared)).rejects.toThrow();
+      row[field] = original;
+    }
+    expect(doc).not.toHaveBeenCalled();
+    for (const [key, snap, segments] of [[target, snapshot(ordinary), ['teams', 't', 'games', 'b']], [shared, home, [path]]]) {
+      getDoc.mockResolvedValueOnce({ ...snap, exists: () => false });
+      expect(await api.detail('t', key)).toBeNull();
+      expect(doc.mock.calls.at(-1).slice(1)).toEqual(segments);
+    }
+    getDoc.mockResolvedValueOnce(snapshot(ordinary));
+    expect(await api.detail('t', target)).toEqual({ id: 'b', teamId: 't', isPublicProjection: false, isSharedGame: false });
+    for (const type of ['practice', false, '', 0]) {
+      getDoc.mockResolvedValueOnce(home).mockResolvedValueOnce(snapshot(path, { homeTeamId: 'u', homeTeamName: 'Current', awayTeamId: 't', type, status: 'canceled' }));
+      expect(await api.detail('t', shared)).toMatchObject({ opponent: 'Away', isHome: true });
+      expect(await api.detail('t', shared)).toMatchObject({ id: 'shared_' + encodeURIComponent(path), sharedGameId: 's',
+        opponent: 'Current', teamId: 't', isHome: false, type, status: 'canceled' });
+    }
+    getDoc.mockResolvedValueOnce(snapshot(path));
+    await expect(api.detail('t', shared)).rejects.toMatchObject({ code: 'permission-denied' });
+    expect(getDoc.mock.calls.every(([ref]) => [ordinary, path].includes(ref.path))).toBe(true);
+    const denied = error('firestore/permission-denied');
+    getDoc.mockRejectedValueOnce(denied).mockRejectedValueOnce(denied);
+    await expect(api.detail('t', target)).rejects.toBe(denied);
+    await expect(api.detail('t', shared)).rejects.toBe(denied);
+    expect(firebaseMocks.getPublicGameProjection).not.toHaveBeenCalled();
+  });
+
+  it('keeps overlapping and retried reads independent at each transport stage', async () => {
+    const offline = error('unavailable');
+    getDocs.mockResolvedValueOnce(queryResult(home)).mockResolvedValueOnce(queryResult());
+    const [row] = await api.sharedGames('t');
+    for (const [mock, oldRead, value, prepare, sharedColumn] of [
+      [entryContext, () => api.context('t'), { data: 't' }],
+      [entryCandidates, () => api.candidates('t'), { data: 't' }],
+      [getDocs, () => api.managerGames('t'), queryResult(snapshot(ordinary))],
+      [getDocs, () => api.managerGames('t'), queryResult(snapshot(ordinary)), () => getDocs.mockRejectedValueOnce(error('failed-precondition', 'missing index'))],
+      ...['homeTeamId', 'awayTeamId'].map(field => [getDocs, () => api.sharedGames('t'), queryResult(), null, field]),
+      [getDoc, () => api.detail('t', target), snapshot(ordinary)],
+      [getDoc, () => api.detail('t', { kind: 'shared', row }), home]
+    ]) {
+      for (const [rejection, newerFirst] of [[false, true], [true, true], [false, false], [true, false]]) {
+        const held = Promise.withResolvers(), started = Promise.withResolvers();
+        prepare?.();
+        const hold = () => { started.resolve(); return held.promise; };
+        if (sharedColumn) {
+          for (const field of ['homeTeamId', 'awayTeamId']) {
+            mock.mockImplementationOnce(field === sharedColumn ? hold : async () => queryResult());
+          }
+        } else mock.mockImplementationOnce(hold);
+        const old = oldRead();
+        await started.promise;
+        const fresh = Promise.withResolvers();
+        getDocs.mockReturnValueOnce(fresh.promise);
+        const newest = api.managerGames('u');
+        const checkNewest = async () => {
+          fresh.resolve(queryResult(snapshot('teams/u/games/new')));
+          expect(await newest).toMatchObject([{ id: 'new', teamId: 'u' }]);
+        };
+        if (newerFirst) await checkNewest();
+        if (rejection) {
+          held.reject(offline);
+          await expect(old).rejects.toBe(offline);
+        } else {
+          held.resolve(value);
+          const result = await old;
+          if (value.data === 't') expect(result).toBe('t');
+          else if (sharedColumn) expect(result).toEqual([]);
+          else if (value === home) expect(result).toMatchObject({ teamId: 't', sharedGameId: 's' });
+          else if (value.docs) expect(result).toMatchObject([{ teamId: 't', id: 'b' }]);
+          else expect(result).toMatchObject({ teamId: 't', id: 'b' });
+        }
+        if (!newerFirst) await checkNewest();
+      }
+    }
+  });
 });
