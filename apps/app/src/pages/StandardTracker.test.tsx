@@ -224,6 +224,106 @@ describe('StandardTracker', () => {
     window.localStorage.clear();
   });
 
+  function configurePhotoFixtures() {
+    scheduleServiceMocks.loadParentScheduleEventDetail.mockImplementation(async (_user, { eventId }) => ({
+      events: [buildEvent({ id: eventId, isTeamAdmin: true, opponentTeamId: 'linked', opponentTeamPhoto: '/team-logo.png' })]
+    }));
+    const player = { name: 'Fixture', number: '4', stats: {} };
+    scheduleServiceMocks.loadHomeScoringPlayers.mockImplementation(async (_teamId, gameId) => [
+      { ...player, id: 'p1', photoUrl: gameId === 'game-2' ? '/new-roster.png' : '/home-roster.png' },
+      { ...player, id: 'p2', photoUrl: '   ' },
+      { ...player, id: 'p3' }
+    ]);
+    scheduleServiceMocks.loadOpponentScoringPlayers.mockResolvedValue([{ ...player, id: 'p1', photoUrl: '/rival-roster.png' }]);
+    scheduleServiceMocks.loadOpponentStatsForGame.mockResolvedValue({ p1: { photoUrl: '/saved-stat.png', shots: 2 } });
+  }
+
+  const verifiedAuth = { ...auth, user: { ...auth.user!, emailVerified: true } };
+  const fallback = 'svg.lucide-user';
+
+  it('shows current roster photos by side and keeps tally and Undo independent of image failures', async () => {
+    configurePhotoFixtures();
+    renderTracker(verifiedAuth);
+    const home = await screen.findByTestId('standard-tracker-row-p1');
+    const rival = screen.getByTestId('standard-tracker-opponent-row-p1');
+    const blank = screen.getByTestId('standard-tracker-row-p2');
+    const missing = screen.getByTestId('standard-tracker-row-p3');
+    const image = home.querySelector('img')!;
+    expect(image).toHaveAttribute('src', '/home-roster.png');
+    expect(image).toHaveAttribute('alt', '');
+    expect(image).toHaveAttribute('loading', 'lazy');
+    expect(image).toHaveAttribute('decoding', 'async');
+    expect(rival.querySelector('img')).toHaveAttribute('src', '/rival-roster.png');
+    expect(blank.querySelector('img')).toBeNull();
+    expect(blank.querySelector(fallback)).toHaveAttribute('aria-hidden', 'true');
+    expect(missing.querySelector(fallback)).toBeInTheDocument();
+
+    const shots = within(home).getByRole('button', { name: '#4 Fixture SHOTS add one' });
+    fireEvent.click(shots);
+    await waitFor(() => expect(shots).toHaveTextContent('+1 / 1'));
+    fireEvent.error(image);
+    expect(home.querySelector('img')).toBeNull();
+    expect(home.querySelector(fallback)).toBeInTheDocument();
+    expect(rival.querySelector('img')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Undo last' }));
+    await waitFor(() => expect(shots).toHaveTextContent('+1 / 0'));
+
+    const opponentShots = within(rival).getByRole('button', { name: 'Opponent #4 Fixture SHOTS add one' });
+    fireEvent.click(opponentShots);
+    await waitFor(() => expect(opponentShots).toHaveTextContent('+1 / 3'));
+    expect(shots).toHaveTextContent('+1 / 0');
+    expect(statTrackingMocks.getLastService().recordEvent).toHaveBeenLastCalledWith('team-1', 'game-1',
+      expect.objectContaining({ opponentStatsEntryId: 'p1', opponentPlayerPhoto: '/rival-roster.png', teamSide: 'away' }), verifiedAuth.user);
+    const session = window.localStorage.getItem(getStandardTrackerSessionKey('team-1', 'game-1'));
+    expect(session).toContain('eventLog');
+    expect(session).not.toContain('/home-roster.png');
+  });
+
+  it.each([
+    ['limited scorekeeper', false, true],
+    ['unverified manager', true, false]
+  ])('renders only decorative fallbacks for a %s', async (_role, isTeamAdmin, emailVerified) => {
+    configurePhotoFixtures();
+    scheduleServiceMocks.loadParentScheduleEventDetail.mockResolvedValue({ events: [buildEvent({ isTeamAdmin, opponentTeamId: 'linked' })] });
+    const view = renderTracker({ ...verifiedAuth, user: { ...verifiedAuth.user, emailVerified } });
+    const home = await screen.findByTestId('standard-tracker-row-p1');
+    expect(view.container.querySelector('img')).toBeNull();
+    expect(home.querySelector(fallback)).toBeInTheDocument();
+    expect(screen.getByTestId('standard-tracker-opponent-row-p1').querySelector(fallback)).toBeInTheDocument();
+  });
+
+  it('does not treat the anonymous opponent logo or saved stats as a player avatar', async () => {
+    configurePhotoFixtures();
+    scheduleServiceMocks.loadOpponentScoringPlayers.mockResolvedValue([]);
+    renderTracker(verifiedAuth);
+    const row = await screen.findByTestId('standard-tracker-opponent-row-opponent');
+    expect(row.querySelector('img')).toBeNull();
+    expect(row.querySelector(fallback)).toBeNull();
+  });
+
+  it('clears cards after a failed same-user reload and uses the current roster on a game switch', async () => {
+    configurePhotoFixtures();
+    const app = (currentAuth: AuthState) => (
+      <MemoryRouter initialEntries={['/schedule/team-1/game-1/track']}>
+        <Link to="/schedule/team-1/game-2/track">Switch photo fixture</Link>
+        <Routes>
+          <Route path="/schedule/:teamId/:eventId/track" element={<StandardTracker auth={currentAuth} />} />
+        </Routes>
+      </MemoryRouter>
+    );
+    const view = render(app(verifiedAuth));
+    const row = await screen.findByTestId('standard-tracker-row-p1');
+    expect(row.querySelector('img')).toHaveAttribute('src', '/home-roster.png');
+    scheduleServiceMocks.loadHomeScoringPlayers.mockRejectedValueOnce(new Error('Roster unavailable'));
+    view.rerender(app({ ...verifiedAuth, user: { ...verifiedAuth.user } }));
+    expect(await screen.findByText('Roster unavailable')).toBeVisible();
+    expect(screen.queryByTestId('standard-tracker-grid')).not.toBeInTheDocument();
+    expect(view.container.querySelector('img')).toBeNull();
+    fireEvent.click(screen.getByRole('link', { name: 'Switch photo fixture' }));
+    const newRow = await screen.findByTestId('standard-tracker-row-p1');
+    expect(newRow.querySelector('img')).toHaveAttribute('src', '/new-roster.png');
+  });
+
   it('logs a private visit note without changing stats or storage', async () => {
     renderTracker();
     const field = await screen.findByRole('textbox', { name: /Notes.*Team.*Avery Smith/ });

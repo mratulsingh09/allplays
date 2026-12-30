@@ -1,6 +1,6 @@
 import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { ChevronLeft, RotateCcw } from 'lucide-react';
+import { ChevronLeft, RotateCcw, User } from 'lucide-react';
 import {
   loadHomeScoringPlayers,
   loadOpponentScoringPlayers,
@@ -27,6 +27,7 @@ import {
   type StandardTrackerTallies
 } from '../lib/standardTrackerViewModel';
 import { readStandardTrackerSession, writeStandardTrackerSession } from '../lib/standardTrackerSession';
+import { AvatarImage } from '../components/AvatarImage';
 import { EventDetailPageSkeleton } from '../components/PageSkeletons';
 import { WORKFLOW_TIMING, startWorkflowTimer } from '../lib/workflowTiming';
 import type { AuthState } from '../lib/types';
@@ -65,6 +66,23 @@ function getTrackerPeriod(event: ParentScheduleEvent | null) {
 
 function getPlayerLabel(player: { name: string; number?: string | null }) {
   return `${player.number ? `#${player.number} ` : ''}${player.name}`;
+}
+
+function TrackerPlayerAvatar({ src }: { src?: string }) {
+  const photoUrl = src?.trim() || '';
+  return (
+    <span aria-hidden="true" className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-gray-100 text-gray-500">
+      <AvatarImage
+        key={photoUrl}
+        src={photoUrl}
+        alt=""
+        loading="lazy"
+        decoding="async"
+        className="h-full w-full object-cover"
+        fallback={<User aria-hidden="true" className="h-4 w-4" />}
+      />
+    </span>
+  );
 }
 
 function getOpponentName(event: ParentScheduleEvent | null) {
@@ -357,6 +375,7 @@ function StandardTrackerGame({ auth, decodedTeamId, decodedEventId }: {
   useLayoutEffect(() => {
     let cancelled = false;
     let latestCountRequest = 0;
+    setConfig(null);
     setVisitReady(false);
     setPartialDetail(false);
     setPlays([]);
@@ -680,6 +699,8 @@ function StandardTrackerGame({ auth, decodedTeamId, decodedEventId }: {
     return <EventDetailPageSkeleton />;
   }
 
+  const canShowRosterPhotos = event?.isTeamAdmin === true && auth.user?.emailVerified === true;
+
   return (
     <div className="space-y-3">
       <Link to={backTarget} className="ghost-button min-h-9 px-3 text-xs">
@@ -779,7 +800,8 @@ function StandardTrackerGame({ auth, decodedTeamId, decodedEventId }: {
             <section className="space-y-3" data-testid="standard-tracker-grid">
               {viewModel.rows.map((row, index) => (
                 <div key={row.player.id} className="rounded-2xl border border-gray-200 bg-white p-3 shadow-sm" data-testid={`standard-tracker-row-${row.player.id}`}>
-                  <div className="mb-3 flex items-center justify-between gap-3">
+                  <div className="mb-3 flex items-center gap-3">
+                    <TrackerPlayerAvatar src={canShowRosterPhotos ? row.player.photoUrl : undefined} />
                     <div className="min-w-0">
                       <div className="truncate text-base font-black text-gray-950">{getPlayerLabel(row.player)}</div>
                       <div className="text-xs font-semibold text-gray-500">{row.cells.reduce((sum, cell) => sum + cell.value, 0)} tracked stats</div>
@@ -830,7 +852,8 @@ function StandardTrackerGame({ auth, decodedTeamId, decodedEventId }: {
               </div>
               {opponentViewModel.rows.map((row, index) => (
                 <div key={row.player.id} className="rounded-2xl border border-rose-100 bg-white p-3 shadow-sm" data-testid={`standard-tracker-opponent-row-${row.player.id}`}>
-                  <div className="mb-3 flex items-center justify-between gap-3">
+                  <div className="mb-3 flex items-center gap-3">
+                    {row.player.playerId ? <TrackerPlayerAvatar src={canShowRosterPhotos ? row.player.photoUrl : undefined} /> : null}
                     <div className="min-w-0">
                       <div className="truncate text-base font-black text-gray-950">{getPlayerLabel(row.player)}</div>
                       <div className="text-xs font-semibold text-gray-500">{row.cells.reduce((sum, cell) => sum + cell.value, 0)} tracked stats</div>
