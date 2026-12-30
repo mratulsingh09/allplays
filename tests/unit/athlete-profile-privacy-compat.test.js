@@ -272,6 +272,39 @@ describe.skipIf(hosts.every((host) => !host))('athlete privacy rules artifact pa
             }
             await seed({ [policy]: null });
         }, 60000);
+        it.each([
+            ['missing', null],
+            ['default', {}],
+            ['observe', { mode: 'observe' }],
+            ['disabled', { mode: 'disabled' }],
+            ['enforce with owner exemption', { mode: 'enforce', exemptUserIds: [uid] }]
+        ])('saves ten clips after binding with %s verification policy', async (_mode, gate) => {
+            const db = env.authenticatedContext(uid, { email: 'synthetic@example.invalid' }).firestore();
+            const record = doc(db, profile());
+            const clips = Array.from({ length: 10 }, (_, i) => ({
+                url: 'https://example.invalid/' + i, title: 'Clip ' + i, label: 'Highlight',
+                source: 'external', mediaType: 'link'
+            }));
+            const seedBound = async (data) => {
+                await seed({ [policy]: gate, [profile()]: data, [operation]: pending });
+                await bindOperation();
+            };
+            const before = { ...held, clips };
+            await seedBound(before);
+            const invalid = [...clips.slice(0, -1), { ...clips[9], url: 'about:blank' }];
+            await deny(setDoc(record, { privacy: 'private', clips: invalid }, { merge: true }));
+            await deny(setDoc(record, { privacy: 'private', clips: [...clips, clips[0]] }, { merge: true }));
+            expect(await inspect(profile())).toEqual(before);
+
+            // Test both write paths independently from a public, bound snapshot.
+            await updateDoc(record, { privacy: 'private' });
+            expect((await getDocFromServer(record)).data()).toEqual({ ...before, privacy: 'private' });
+
+            await seedBound(held);
+            await setDoc(record, { privacy: 'private', clips }, { merge: true });
+            expect((await getDocFromServer(record)).data()).toEqual({ ...before, privacy: 'private' });
+        }, 60000);
+
         it.each(['legacy', 'app'])('keeps %s saves and rollback working through the shared SDK writer (T6–T8)', async (editor) => {
             const ctx = env.authenticatedContext(uid);
             const db = ctx.firestore();

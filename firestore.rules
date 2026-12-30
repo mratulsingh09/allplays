@@ -3582,14 +3582,22 @@ service cloud.firestore {
                c.get('mediaType', 'link') in ['link', 'image', 'video'] &&
                t is string && t.size() <= 160 && l is string && l.size() <= 160;
       }
-      function ok(c, i) {
-        return c.size() <= i || isClipOk(c[i]);
-      }
       function hasValidAthleteClips(d) {
         let c = d.get('clips', []);
-        return c is list && c.size() <= 10 &&
-                ok(c, 0) && ok(c, 1) && ok(c, 2) && ok(c, 3) && ok(c, 4) &&
-                ok(c, 5) && ok(c, 6) && ok(c, 7) && ok(c, 8) && ok(c, 9);
+        // Reuse the length and short-circuit each index to stay within the
+        // expression limit when verification and hold binding also run.
+        let count = c is list ? c.size() : 11;
+        return count <= 10 &&
+               (count <= 0 || isClipOk(c[0])) &&
+               (count <= 1 || isClipOk(c[1])) &&
+               (count <= 2 || isClipOk(c[2])) &&
+               (count <= 3 || isClipOk(c[3])) &&
+               (count <= 4 || isClipOk(c[4])) &&
+               (count <= 5 || isClipOk(c[5])) &&
+               (count <= 6 || isClipOk(c[6])) &&
+               (count <= 7 || isClipOk(c[7])) &&
+               (count <= 8 || isClipOk(c[8])) &&
+               (count <= 9 || isClipOk(c[9]));
       }
       function operationPath() {
         return /databases/$(database)/documents/athleteProfilePrivacyOperations/$(profileId);
