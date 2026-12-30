@@ -451,9 +451,10 @@ test('default-off registration never resolves storage for reads or fresh transit
   assert.deepEqual([f.commits.length, f.inventories.length], [0, 0]);
 });
 
-test('deployed exports register only the default-off feature and the witness', () => {
+test('staged exports register only the default-off feature and the witness', () => {
   const { readFileSync } = require('node:fs');
   const entry = readFileSync(require.resolve('../index.js'), 'utf8');
+  assert.match(entry, /const ATHLETE_PROFILE_PRIVACY_REGISTERED = false;/);
   const wiring = entry.slice(entry.indexOf('const ATHLETE_PROFILE_PRIVACY_ENABLED'), entry.indexOf('exports.witnessAthleteProfilePrivacyCommit') + 140);
   assert.match(wiring, /const ATHLETE_PROFILE_PRIVACY_ENABLED = false;/);
   assert.match(wiring, /enabled: ATHLETE_PROFILE_PRIVACY_ENABLED\b/);
