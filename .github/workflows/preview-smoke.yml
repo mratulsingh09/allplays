@@ -93,6 +93,11 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository) &&
       needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
+    # Every browser test, in two halves side by side. This job's result is success only when both halves succeed.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
 
     steps:
       - name: Record preview-smoke start
@@ -202,7 +207,7 @@ jobs:
           fi
 
       - name: Run static-hosting smoke
-        run: npx playwright test --config=playwright.smoke.config.js --grep-invert @visual --reporter=line
+        run: npx playwright test --config=playwright.smoke.config.js --grep-invert @visual --reporter=line --shard=${{ matrix.shard }}/${{ strategy.job-total }}
         env:
           SMOKE_BASE_URL: http://127.0.0.1:4173
           SMOKE_APP_BASE_URL: http://127.0.0.1:5174
@@ -220,7 +225,7 @@ jobs:
           SMOKE_PLAYER_ID: ${{ vars.SMOKE_PLAYER_ID }}
 
       - name: Run deterministic visual regression
-        run: npm run test:smoke:visual -- --reporter=line
+        run: npm run test:smoke:visual -- --reporter=line --shard=${{ matrix.shard }}/${{ strategy.job-total }}
         env:
           SMOKE_BASE_URL: http://127.0.0.1:4173
           SMOKE_APP_BASE_URL: http://127.0.0.1:5174
@@ -230,7 +235,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: preview-visual-regression-diffs
+          name: preview-visual-regression-diffs-${{ matrix.shard }}
           path: test-results/
           if-no-files-found: ignore
           retention-days: 7
@@ -239,7 +244,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: preview-smoke-http-log
+          name: preview-smoke-http-log-${{ matrix.shard }}
           path: |
             /tmp/allplays-preview-smoke.log
             /tmp/allplays-app-preview-smoke.log
@@ -256,7 +261,7 @@ jobs:
           end_epoch="$(date -u +%s)"
           duration_seconds=$((end_epoch - start_epoch))
           {
-            echo "### preview-smoke timing"
+            echo "### preview-smoke timing (half ${{ matrix.shard }} of ${{ strategy.job-total }})"
             echo
             echo "- Duration: ${duration_seconds}s"
             echo "- Playwright browser cache hit: ${PLAYWRIGHT_CACHE_HIT:-unknown}"
