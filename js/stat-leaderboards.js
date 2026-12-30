@@ -120,7 +120,7 @@ function mergeDefinitions(baseDefinitions = [], providedDefinitions = []) {
   return Array.from(byId.values());
 }
 
-export function parseAdvancedStatDefinitions(text = '') {
+export function parseAdvancedStatDefinitions(text = '', observe) {
   return String(text || '')
     .split('\n')
     .map((line) => line.trim())
@@ -134,6 +134,7 @@ export function parseAdvancedStatDefinitions(text = '') {
         if (!key || rawValue.length === 0) return;
         attributes[key.trim()] = rawValue.join('=').trim();
       });
+      observe?.({ labelPart, idPart, attributes: { ...attributes } });
 
       return normalizeDefinition({
         label: normalizeLabel(labelPart),

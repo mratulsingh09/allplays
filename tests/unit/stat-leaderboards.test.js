@@ -13,6 +13,41 @@ import {
 } from '../../js/stat-leaderboards.js';
 
 describe('stat leaderboard helpers', () => {
+  it('observes trimmed tokens in order without changing normalized definitions', () => {
+    const text = ' Blocks | group= | scope=team | scope=Other\r\n \r\nBlocks = | rankingOrder=Asc\r\n' +
+      'Pace = P_x1 | formula=PTS/2 | group=A=B | visibility=private | format=Unknown | precision=0 | topStat=0';
+    const rows = [], parsed = parseAdvancedStatDefinitions(text, row => rows.push(row));
+    expect(rows).toStrictEqual([
+      { labelPart: 'Blocks', idPart: undefined, attributes: { group: '', scope: 'Other' } },
+      { labelPart: 'Blocks', idPart: '', attributes: { rankingOrder: 'Asc' } },
+      { labelPart: 'Pace', idPart: 'P_x1', attributes: { formula: 'PTS/2', group: 'A=B', visibility: 'private', format: 'Unknown', precision: '0', topStat: '0' } }
+    ]);
+    expect(parsed).toStrictEqual(parseAdvancedStatDefinitions(text));
+    expect(parsed[0]).toMatchObject({ id: 'blocks', group: 'General', scope: 'player' });
+    expect(parsed[1]).toMatchObject({ id: 'blocks', group: 'General', rankingOrder: 'asc' });
+    expect(parsed[2]).toMatchObject({ id: 'p_x1', type: 'derived', formula: 'PTS/2', visibility: 'private', format: 'number', precision: 0, topStat: false });
+  });
+  it('isolates observer edits and ignores returned values across rows and calls', () => {
+    const text = 'PTS=p|group=A\nPTS=p|group=A', rows = [];
+    const observe = row => {
+      rows.push(row);
+      if (rows.length === 1) Object.assign(row, { labelPart: 'X', idPart: 'x' }).attributes.group = 'B';
+      return {};
+    };
+    for (const input of [text, text, ' \n', undefined]) {
+      expect(parseAdvancedStatDefinitions(input, observe)).toStrictEqual(input?.trim() ? parseAdvancedStatDefinitions(input) : []);
+    }
+    for (const refs of [rows, rows.map(row => row.attributes)]) expect(new Set(refs).size).toBe(4);
+    expect(rows.slice(1)).toStrictEqual(Array(3).fill({ labelPart: 'PTS', idPart: 'p', attributes: { group: 'A' } }));
+  });
+  it('stops immediately on observer and tokenizer errors', () => {
+    const error = new Error('stop'), seen = [], malformed = 'A\n||\nC';
+    expect(() => parseAdvancedStatDefinitions('A\nB\nC', row => { seen.push(row.labelPart); throw error; })).toThrow(expect.toSatisfy(value => value === error));
+    expect(() => parseAdvancedStatDefinitions(malformed)).toThrow(TypeError);
+    expect(() => parseAdvancedStatDefinitions(malformed, row => seen.push(row.labelPart))).toThrow(TypeError);
+    expect(seen).toStrictEqual(['A', 'A']);
+  });
+
   it('builds every public player stat for every roster player, including zeroes', () => {
     const table = buildRosterStatisticsTable({
       config: {
