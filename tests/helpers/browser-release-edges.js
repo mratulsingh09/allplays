@@ -169,8 +169,13 @@ function scan(consumer, source, rendered) {
         for (const script of fragment.querySelectorAll('script')) {
             const module = script.matches('script[type="module" i]');
             if (module && script.hasAttribute('src')) add('src', script.getAttribute('src'));
-            else if (!script.hasAttribute('src') && (module || (help && !script.hasAttribute('nomodule') && isClassicScript(script))))
-                walk(parseAst(script.textContent));
+            else if (!script.hasAttribute('src') && (module || (help && !script.hasAttribute('nomodule') && isClassicScript(script)))) {
+                const ast = parseAst(script.textContent);
+                // parseAst accepts module syntax even when the browser would run a classic script.
+                if (!module && ast.body.some(node => node.type === 'ImportDeclaration'))
+                    throw Error('static imports require an inline module');
+                walk(ast);
+            }
         }
         for (const link of fragment.querySelectorAll('link[rel~="modulepreload" i][href]')) add('preload', link.getAttribute('href'));
         if (help && (imports.length !== 1 || imports[0].type !== 'ImportDeclaration' || imports[0].attributes?.length ||

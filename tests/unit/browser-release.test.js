@@ -135,6 +135,12 @@ it.each([generator, mirror])('checks classic inline scripts in %s but ignores da
     const required = chrome.filter(([path]) => path === file);
     const check = source => checkRelease({ ...files, [file]: source }, required);
     const source = files[file];
+    const moduleTag = `<script type="module">\n      ${entry}`;
+    expect(source).toContain(moduleTag);
+    for (const tag of ['<script>', '<script type="text/javascript">']) {
+        expect(() => check(source.replace(moduleTag, moduleTag.replace('<script type="module">', tag))))
+            .toThrow(/static imports require an inline module/);
+    }
     const marker = file === generator ? '${standardChromeScript()}' : '</body>';
     expect(source).toContain(marker);
     const parts = source.split(marker);
