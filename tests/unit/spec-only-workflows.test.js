@@ -15,10 +15,15 @@ const postDeploy = parseYaml(postDeploySource);
 describe('spec-only workflow routing', () => {
     it('keeps stable fast-check contexts while avoiding dependency-heavy suites', () => {
         expect(fast.jobs['change-impact'].outputs.lane).toContain('steps.classify.outputs.lane');
-        for (const name of ['unit-tests', 'cache-bust-guard', 'app-quality']) {
+        for (const name of ['cache-bust-guard', 'app-quality']) {
             expect(fast.jobs[name].needs).toBe('change-impact');
+        }
+        expect(fast.jobs['unit-tests'].needs).toEqual(['change-impact', 'unit-suites']);
+        for (const name of ['unit-tests', 'cache-bust-guard', 'app-quality']) {
             expect(fast.jobs[name].if).toContain('always()');
         }
+        expect(fast.jobs['unit-suites'].needs).toBe('change-impact');
+        expect(fast.jobs['unit-suites'].if).toContain("lane != 'spec-only'");
         expect(fastSource).toContain('node scripts/validate-spec-docs.mjs');
         expect(fastSource).toContain("needs.change-impact.outputs.lane != 'spec-only'");
         expect(fastSource).toContain('Confirm app checks are intentionally not applicable');
