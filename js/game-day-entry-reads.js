@@ -1,4 +1,4 @@
-import * as firebase from './firebase.js?v=4433199';
+import * as firebase from './firebase.js?v=4433200';
 import { projectSharedGameForTeam } from './shared-games.js?v=2';
 
 const segment = value => typeof value === 'string' && value.length > 0 && !value.includes('/') && value !== '.' && value !== '..';

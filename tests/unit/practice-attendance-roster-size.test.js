@@ -8,7 +8,7 @@ const drillsHtml = readFileSync(path.resolve(process.cwd(), 'drills.html'), 'utf
 const updateDoc = vi.fn();
 const doc = vi.fn((database, ...segments) => ({ database, path: segments.join('/') }));
 
-vi.mock('../../js/firebase.js?v=4433199', () => ({
+vi.mock('../../js/firebase.js?v=4433200', () => ({
     db: { name: 'mock-db' },
     auth: {},
     storage: {},

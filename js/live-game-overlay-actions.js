@@ -1,5 +1,5 @@
 import { createReplayAlignment } from './replay-alignment.js?v=1';
-import { createTapReplayTiming } from './replay-tap-timing.js?v=3';
+import { createTapReplayTiming } from './replay-tap-timing.js?v=4';
 
 const ACTION_ID = /^[A-Za-z0-9_-]{1,160}$/;
 const REVISION = /^[a-f0-9]{64}$/;

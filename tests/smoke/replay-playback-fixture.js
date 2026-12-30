@@ -18,7 +18,7 @@ window.__FIRE_RAW_AUTH__ = user => {
 export async function stubDelayedProfileAuth(page) {
     await page.route(/\/js\/auth\.js(?:\?.*)?$/, route => route.fulfill({
         contentType: 'application/javascript',
-        body: `import { auth, onAuthStateChanged } from './firebase.js?v=4433199';
+        body: `import { auth, onAuthStateChanged } from './firebase.js?v=4433200';
         export const fixtureUrl = import.meta.url;
         export function checkAuth(callback) {
             return onAuthStateChanged(auth, async user => {

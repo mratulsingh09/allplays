@@ -1,11 +1,11 @@
 import { createFinishSummaryDraft } from './track-finish-summary.js?v=1';
 import { getTeamScorePair } from './season-record.js';
 // Mobile-first basketball tracker, now backed by Firebase like track.html.
-import { getGameDayTeamContext, getGame, getPlayers, getConfigs, updateGame, getMyRsvp, collection, getDocs, deleteDoc, query } from './db.js?v=4433238';
-import { db } from './firebase.js?v=4433199';
-import { getUrlParams, escapeHtml } from './utils.js?v=443413';
-import { checkAuth } from './auth.js?v=4433242';
-import { writeBatch, runTransaction, serverTimestamp, doc, setDoc, addDoc } from './firebase.js?v=4433199';
+import { getGameDayTeamContext, getGame, getPlayers, getConfigs, updateGame, getMyRsvp, collection, getDocs, deleteDoc, query } from './db.js?v=4433239';
+import { db } from './firebase.js?v=4433200';
+import { getUrlParams, escapeHtml } from './utils.js?v=443414';
+import { checkAuth } from './auth.js?v=4433243';
+import { writeBatch, runTransaction, serverTimestamp, doc, setDoc, addDoc } from './firebase.js?v=4433200';
 import { getAI, getGenerativeModel, GoogleAIBackend } from './firebase-ai.js?v=1';
 import { getApp } from './vendor/firebase-app.js';
 import { canApplySubstitution, applySubstitution, canApplySubstitutionQueue, canApplyQueuedSubstitution, resolveFinalScoreForCompletion } from './live-tracker-integrity.js?v=5';

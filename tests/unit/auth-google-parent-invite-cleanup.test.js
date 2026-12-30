@@ -15,7 +15,7 @@ const rollbackParentInviteRedemptionMock = vi.fn();
 const redeemAdminInviteAcceptanceMock = vi.fn();
 
 const { browserSpecifier } = await vi.hoisted(() => import('../helpers/browser-release.js'));
-vi.mock('../../js/firebase.js?v=4433199', () => ({
+vi.mock('../../js/firebase.js?v=4433200', () => ({
     auth: { currentUser: null },
     signInWithEmailAndPassword: vi.fn(),
     createUserWithEmailAndPassword: vi.fn(),
@@ -54,7 +54,7 @@ vi.mock('../../js/signup-flow.js?v=16', () => ({
     executeEmailPasswordSignup: vi.fn()
 }));
 
-vi.mock('../../js/admin-invite.js?v=16', () => ({
+vi.mock('../../js/admin-invite.js?v=17', () => ({
     redeemAdminInviteAcceptance: redeemAdminInviteAcceptanceMock,
     redeemAdminInviteAtomically: vi.fn()
 }));

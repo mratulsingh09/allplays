@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 const queueInviteSignInEmailMock = vi.fn();
 
 const { browserSpecifier } = await vi.hoisted(() => import('../helpers/browser-release.js'));
-vi.mock('../../js/firebase.js?v=4433199', () => ({
+vi.mock('../../js/firebase.js?v=4433200', () => ({
     auth: { currentUser: null },
     signInWithEmailAndPassword: vi.fn(),
     createUserWithEmailAndPassword: vi.fn(),
@@ -35,13 +35,13 @@ vi.mock(browserSpecifier('js/db.js', '../../'), () => ({
     normalizeParentScopeLinks: vi.fn()
 }));
 
-vi.mock('../../js/auth-email.js?v=12', () => ({
+vi.mock('../../js/auth-email.js?v=13', () => ({
     queueCurrentUserVerificationEmail: vi.fn(),
     queueInviteSignInEmail: queueInviteSignInEmailMock,
     queuePasswordResetEmail: vi.fn()
 }));
 
-vi.mock('../../js/admin-invite.js?v=16', () => ({
+vi.mock('../../js/admin-invite.js?v=17', () => ({
     redeemAdminInviteAcceptance: vi.fn()
 }));
 

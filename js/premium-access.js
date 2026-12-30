@@ -5,7 +5,7 @@ import {
 
 async function loadFirebase(deps = {}) {
     if (deps.firebase) return deps.firebase;
-    return import('./firebase.js?v=4433199');
+    return import('./firebase.js?v=4433200');
 }
 
 function snapshotToConfig(snapshot) {

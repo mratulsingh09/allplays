@@ -35,7 +35,7 @@ const firebaseMocks = vi.hoisted(() => ({
     deleteField: vi.fn(() => ({ __deleteField: true }))
 }));
 
-vi.mock('../../js/firebase.js?v=4433199', () => ({
+vi.mock('../../js/firebase.js?v=4433200', () => ({
     db: { kind: 'db' },
     auth: firebaseMocks.auth,
     storage: {},

@@ -112,21 +112,36 @@ function initializeFirebaseAuth(appInstance) {
     }
 }
 
+const globalDbKey = '__allplaysFirebaseDb';
+const writeTransportKey = Symbol.for('allplays.firebaseWriteTransport.v1');
 const readTransportKey = Symbol.for('allplays.firebaseReadTransport.v1');
 
 function initializeFirebaseDb(appInstance) {
-    const globalDbKey = '__allplaysFirebaseDb';
     const existingDb = globalThis?.[globalDbKey];
     if (existingDb) {
         return existingDb;
     }
 
     // The raw module and app bundle can have distinct SDK constructors.
-    // Save the read operations and auth from the copy that owns this instance.
+    // Publish both capabilities from the SDK copy that owns this instance.
     function share(firestore) {
-        globalThis[readTransportKey] = Object.freeze({
+        const read = Object.freeze({
             db: firestore, doc, onSnapshot, auth, onAuthStateChanged
         });
+        const tuple = Object.freeze({ db: firestore, doc, updateDoc, auth, Timestamp });
+        const companion = Object.freeze({
+            resolve(candidate, candidateRead, candidateDb) {
+                if (candidate !== companion || candidateRead !== read || candidateDb !== tuple.db
+                    || read.db !== tuple.db || read.doc !== tuple.doc || read.auth !== tuple.auth
+                    || ![tuple.doc, tuple.updateDoc, tuple.Timestamp, tuple.Timestamp?.fromDate,
+                        read.onSnapshot, read.onAuthStateChanged].every(fn => typeof fn === 'function')
+                    || tuple.db.app !== appInstance || tuple.auth.app !== appInstance
+                    || !getApps().includes(appInstance)) return undefined;
+                return tuple;
+            }
+        });
+        globalThis[readTransportKey] = read;
+        globalThis[writeTransportKey] = companion;
         globalThis[globalDbKey] = firestore;
         return firestore;
     }
@@ -149,6 +164,30 @@ export const auth = initializeFirebaseAuth(app);
 export const db = initializeFirebaseDb(app);
 const sharedReadTransport = globalThis[readTransportKey];
 export const firebaseReadTransport = sharedReadTransport?.db === db ? sharedReadTransport : undefined;
+const sharedWriteCompanion = globalThis[writeTransportKey];
+
+function resolveWriteTransport() {
+    try {
+        if (globalThis[globalDbKey] !== db || !firebaseReadTransport
+            || globalThis[readTransportKey] !== firebaseReadTransport
+            || globalThis[writeTransportKey] !== sharedWriteCompanion) return undefined;
+        return sharedWriteCompanion?.resolve(sharedWriteCompanion, firebaseReadTransport, db);
+    } catch {
+        // A deleted SDK app can throw when its properties are accessed.
+        return undefined;
+    }
+}
+
+const pinnedWriteTransport = resolveWriteTransport();
+
+// This is SDK ownership, not permission to write. Acquire again at dispatch.
+export function getFirebaseWriteTransport() {
+    if (pinnedWriteTransport && resolveWriteTransport() === pinnedWriteTransport) {
+        return pinnedWriteTransport;
+    }
+    return undefined;
+}
+
 export const storage = getStorage(app);
 export const functions = getFunctions(app);
 

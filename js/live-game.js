@@ -20,12 +20,12 @@ import {
   updateGame,
   uploadGameClip,
   deleteUploadedMediaObjects
-} from './db.js?v=4433238';
-import { getUrlParams, escapeHtml, renderHeader, renderFooter, formatShortDate, formatTime, shareOrCopy } from './utils.js?v=443413';
+} from './db.js?v=4433239';
+import { getUrlParams, escapeHtml, renderHeader, renderFooter, formatShortDate, formatTime, shareOrCopy } from './utils.js?v=443414';
 import { hasFullTeamAccess } from './team-access.js?v=44339';
 import { buildScoreLinkedClipRecord, isScoredPlayEvent, validateGameClipFile } from './game-clips.js?v=1';
 import { computePanelVisibility } from './live-stream-utils.js?v=2';
-import { checkAuth } from './auth.js?v=4433242';
+import { checkAuth } from './auth.js?v=4433243';
 import { isViewerChatEnabled } from './live-game-chat.js?v=4';
 import { createPlayAnnouncer } from './live-game-announcer.js?v=2';
 import {
@@ -40,10 +40,10 @@ import {
 import { BROADCAST_SETUP_STATUSES, BROADCAST_STREAM_STATUSES, MAX_HIGHLIGHT_CLIP_MS, buildBroadcastSetupSession, buildHighlightReelPlaylist, buildHighlightShareUrl, buildStreamScoreContext, canAccessNativeCameraCapture, canSaveBroadcastSetupSession, createHighlightClipDraft, hasActiveLiveLifecycle, hasCompletedReplayLifecycle, resolveBroadcastProviderMetadata, resolveBroadcastStreamControlState, resolveReplayVideoOptions, shouldReloadVideoPlayback } from './live-game-video.js?v=443322';
 import { resolvePublicProjectionVideoOptions, getOverlayLiveClockMs } from './live-game-overlay-model.js?v=39';
 import { buildGameReportShareUrl, buildGameWatchShareUrl } from './game-share-links.js?v=2';
-import { TEAM_PASS_FEATURES, canAccessPremiumFanFeature, getTeamEntitlementStatus, isRecordedReplayTeamPassGateEnabled, resolveTeamEntitlementSeasonId } from './team-entitlements.js?v=13';
+import { TEAM_PASS_FEATURES, canAccessPremiumFanFeature, getTeamEntitlementStatus, isRecordedReplayTeamPassGateEnabled, resolveTeamEntitlementSeasonId } from './team-entitlements.js?v=14';
 import { getAI, getGenerativeModel, GoogleAIBackend } from './firebase-ai.js?v=1';
 import { getApp } from './vendor/firebase-app.js';
-import { resolveOpponentDisplayName, normalizeLiveStatColumns, resolveLiveStatColumns, renderViewerLineupSections, renderOpponentStatsCards, applyResetEventState, applyViewerEventToState, shouldResetViewerFromGameDoc, collectVisibleLiveEventsSequentially } from './live-game-state.js?v=85';
+import { resolveOpponentDisplayName, normalizeLiveStatColumns, resolveLiveStatColumns, renderViewerLineupSections, renderOpponentStatsCards, applyResetEventState, applyViewerEventToState, shouldResetViewerFromGameDoc, collectVisibleLiveEventsSequentially } from './live-game-state.js?v=86';
 import { getDefaultLivePeriod } from './live-sport-config.js?v=2';
 import { BROADCAST_STREAM_HEARTBEAT_MS, buildBroadcastRuntimeSession } from './game-day-broadcast.js?v=5';
 import { createSafeImageElement, resolveSafeProfilePhotoUrl, resolveSafeProfilePhotoWriteUrl } from './safe-image-url.js?v=1';
@@ -55,7 +55,7 @@ import {
   postDiamondLiveReaction,
   subscribeLiveChat as subscribeDiamondLiveChat,
   subscribeReactions as subscribeDiamondReactions
-} from './diamond-live-engagement-subscriptions.js?v=6';
+} from './diamond-live-engagement-subscriptions.js?v=7';
 import {
   appendExcludePlayingTimeAiInstruction,
   filterPlayingTimeStatColumns,
@@ -877,7 +877,7 @@ async function refreshVideoPanelNow({ force = false } = {}) {
     if (projection !== replayPlaybackProjection) setupVideoPanel(unavailable);
     replayPlaybackProjection = projection;
     try {
-      const { resolveAuthorizedReplayPlayback } = await import('./game-replay-playback.js?v=7');
+      const { resolveAuthorizedReplayPlayback } = await import('./game-replay-playback.js?v=8');
       if (requestId !== replayPlaybackRequestId) return false;
       const authorizedPlayback = await resolveAuthorizedReplayPlayback({
         teamId: state.teamId, gameId: state.gameId,
@@ -3354,7 +3354,7 @@ async function init() {
   }
 
   if (game.isPublicProjection === true) {
-    const { observeReplayPlaybackAuth, unavailableReplayPlayback, createReplayPlaybackRevalidator } = await import('./game-replay-playback.js?v=7');
+    const { observeReplayPlaybackAuth, unavailableReplayPlayback, createReplayPlaybackRevalidator } = await import('./game-replay-playback.js?v=8');
     if (state.isReplay && game.hasRecordedReplay !== false && hasCompletedReplayLifecycle(game)) {
       replayPlaybackRevalidator = createReplayPlaybackRevalidator({
         refresh: () => refreshVideoPanelNow(),

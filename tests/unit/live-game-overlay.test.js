@@ -350,7 +350,7 @@ describe('live game overlay page', () => {
         expect(source).toContain("from './game-share-links.js?v=2'");
         expect(source).toContain(`from './utils.js?v=${releaseVersion('js/utils.js')}'`);
         expect(source).toContain("from './live-game-announcer.js?v=2'");
-        expect(source).toContain("import('./team-entitlements.js?v=13')");
+        expect(source).toContain("import('./team-entitlements.js?v=14')");
         expect(source).toContain('isRecordedReplayTeamPassGateEnabled');
         expect(source).toContain('getTeamEntitlementStatus');
         expect(source).toContain('showReplayAccessGate');

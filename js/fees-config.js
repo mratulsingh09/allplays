@@ -207,7 +207,7 @@ function browserEligibility(win) {
     return { watchEligibility, isEligible };
 }
 
-export function createBrowserFeesConfigStore(win, load = async () => (await import('./firebase.js?v=4433199')).firebaseReadTransport) {
+export function createBrowserFeesConfigStore(win, load = async () => (await import('./firebase.js?v=4433200')).firebaseReadTransport) {
     return createFeesConfigStore({
         ...browserEligibility(win),
         async connect(work) {

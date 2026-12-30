@@ -33,7 +33,7 @@ const firebaseMocks = vi.hoisted(() => ({
     })
 }));
 
-vi.mock('../../js/firebase.js?v=4433199', () => ({
+vi.mock('../../js/firebase.js?v=4433200', () => ({
     db: {},
     auth: { currentUser: { uid: 'user-42' } },
     storage: 'main-storage',

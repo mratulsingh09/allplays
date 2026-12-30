@@ -9,7 +9,7 @@ import * as store from 'firebase/firestore';
 import { resolveGameDayEntry } from '../../js/game-day-entry-resolver.js';
 import { createGameDayEntryReads } from '../../js/game-day-entry-reads.js';
 
-vi.mock('../../js/firebase.js?v=4433199', () => ({ db: null, functions: null, httpsCallable: undefined,
+vi.mock('../../js/firebase.js?v=4433200', () => ({ db: null, functions: null, httpsCallable: undefined,
     collection: undefined, collectionGroup: undefined, doc: undefined, query: undefined,
     orderBy: undefined, where: undefined, getDocs: undefined, getDoc: undefined }));
 import { deleteApp, initializeApp } from 'firebase/app';

@@ -41,7 +41,7 @@ describe('dashboard parent membership sync', () => {
 
     it('uses the rich auth path before loading parent-linked teams', () => {
         expect(html).toContain(`import { deleteTeam, getUnreadChatCounts } from './js/db.js?v=${releaseVersion('js/db.js')}';`);
-        expect(html).toContain("import { loadDashboardTeams } from './js/dashboard-team-load.js?v=10';");
+        expect(html).toContain("import { loadDashboardTeams } from './js/dashboard-team-load.js?v=11';");
         expect(html).toContain(`import { checkAuth } from './js/auth.js?v=${releaseVersion('js/auth.js')}';`);
         expect(html).toContain('function requireSyncedAuth()');
         expect(html).toContain('const user = await requireSyncedAuth();');

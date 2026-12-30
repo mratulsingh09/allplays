@@ -74,7 +74,7 @@ const mockFirebase = () => ({
   getDownloadURL: vi.fn(),
   deleteObject: vi.fn()
 });
-vi.mock('../../js/firebase.js?v=4433199', () => mockFirebase());
+vi.mock('../../js/firebase.js?v=4433200', () => mockFirebase());
 vi.mock('../../js/firebase.js', () => mockFirebase());
 
 vi.mock('../../js/firebase-images.js?v=18', () => ({
