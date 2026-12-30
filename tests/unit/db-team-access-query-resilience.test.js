@@ -1,3 +1,5 @@
+import { getReportTerminalStatus, publicReportTerminalStatus } from '../../js/final-game-lock.js?v=1';
+import { getGameReplayLifecycle } from '../../js/game-replay-video.js';
 import { resolveGameDayEntry } from '../../js/game-day-entry-resolver.js';
 import { browserSpecifier } from '../helpers/browser-release.js';
 import { createRequire } from 'node:module';
@@ -2148,5 +2150,92 @@ describe('isolated Game Day entry reads', () => {
         if (!newerFirst) await checkNewest();
       }
     }
+  });
+});
+
+describe('Match Report freshness and display evidence', () => {
+  const fresh = { fromCache: false, hasPendingWrites: false };
+  const canonicalPath = 'teams/team-1/games/report';
+  function reportSnapshot({ metadata = fresh, path = canonicalPath, data = {}, exists = true } = {}) {
+    return { id: 'report', ref: { path }, metadata, exists: () => exists, data: () => data };
+  }
+
+  it('checks server metadata, exact ref and shared participant without changing default reads', async () => {
+    firebaseMocks.getDoc.mockResolvedValueOnce(reportSnapshot({ metadata: { ...fresh, fromCache: true } }));
+    await expect(getGame('team-1', 'report', { reportFreshness: true })).rejects.toMatchObject({
+      code: 'allplays/game-report-unverified'
+    });
+    firebaseMocks.getDoc.mockResolvedValueOnce(reportSnapshot({ path: 'teams/team-2/games/report', data: { id: 'report' } }));
+    await expect(getGame('team-1', 'report', { reportFreshness: true })).rejects.toMatchObject({
+      code: 'allplays/game-report-unverified'
+    });
+    const path = 'tournaments/test/sharedGames/report';
+    const id = 'shared::' + encodeURIComponent(path);
+    const data = { id: 'stored-lookalike', teamId: 'team-1', homeTeamId: 'team-2', awayTeamId: 'team-3' };
+    firebaseMocks.getDoc.mockResolvedValue(reportSnapshot({ path, data }));
+    await expect(getGame('team-1', id, { reportFreshness: true })).rejects.toMatchObject({
+      code: 'allplays/game-report-unverified'
+    });
+    await expect(getGame('team-1', id)).resolves.toMatchObject({ id: data.id });
+    const included = reportSnapshot({ path, data: { ...data, awayTeamId: 'team-1' } });
+    firebaseMocks.getDoc.mockResolvedValueOnce(included);
+    await expect(getGame('team-1', id, { reportFreshness: true })).resolves.toMatchObject({
+      sharedGameId: 'report', isHome: false, teamId: 'team-1'
+    });
+  });
+
+  it('waits for metadata confirmation and discards queued success and denial after unsubscribe', () => {
+    let next, fail;
+    const detach = vi.fn();
+    firebaseMocks.onSnapshot.mockImplementationOnce((ref, options, callback, onError) => {
+      expect(ref.path).toBe(canonicalPath);
+      expect(options).toEqual({ includeMetadataChanges: true });
+      next = callback;
+      fail = onError;
+      return detach;
+    });
+    const onGame = vi.fn();
+    const onCanonicalDenied = vi.fn();
+    const onUnverified = vi.fn();
+    const stop = subscribeGame('team-1', 'report', onGame, vi.fn(), {
+      reportFreshness: true, onCanonicalDenied, onUnverified
+    });
+    for (const metadata of [{ ...fresh, fromCache: true }, { ...fresh, hasPendingWrites: true }, { fromCache: false }]) {
+      next(reportSnapshot({ metadata, data: { status: 'live' } }));
+    }
+    expect(onGame).not.toHaveBeenCalled();
+    expect(onUnverified).toHaveBeenCalledTimes(3);
+    next(reportSnapshot({ data: { status: 'live', id: 'stored-lookalike', isPublicProjection: true } }));
+    expect(onGame).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      id: 'report', status: 'live', isPublicProjection: false
+    }));
+    stop();
+    next(reportSnapshot({ data: { status: ' Final ' } }));
+    fail({ code: 'permission-denied' });
+    expect(onGame).toHaveBeenCalledTimes(1);
+    expect(onCanonicalDenied).not.toHaveBeenCalled();
+    expect(detach).toHaveBeenCalledOnce();
+  });
+
+  it('uses exact and list serialized projections without promoting display state into replay evidence', async () => {
+    const base = { id: 'report', date: new Date('2026-06-01'), homeScore: 0, awayScore: 11 };
+    for (const [markers, display] of [
+      [{ status: ' Final ', liveStatus: 'live' }, 'Final'],
+      [{ status: 'postponed', liveStatus: ' Final ' }, ''],
+      [{ status: 'live', liveStatus: ' CANCELED ' }, 'Cancelled']
+    ]) {
+      const item = serializePublicGame({ ...base, ...markers });
+      firebaseMocks.getPublicGameProjection.mockResolvedValueOnce({ data: { item } });
+      firebaseMocks.getPublicTeamGamesProjection.mockResolvedValueOnce({ data: { games: [item], nextCursor: null } });
+      const exact = await getGame('team-1', 'report', { preferPublicProjection: true, reportFreshness: true });
+      const [listed] = await getGames('team-1', { preferPublicProjection: true });
+      for (const projected of [exact, listed]) {
+        expect(getReportTerminalStatus(projected)).toBe(display);
+        expect(getGameReplayLifecycle(projected).isCompleted).toBe(false);
+        expect(getTeamScorePair(projected)).toEqual({ teamScore: 0, opponentScore: 11 });
+        expect({ ...projected }[publicReportTerminalStatus]).toBeUndefined();
+      }
+    }
+    expect(serializePublicGame({ ...base, deleted: true, status: 'Final' })).toBeNull();
   });
 });

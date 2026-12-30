@@ -1,3 +1,4 @@
+import { publicReportTerminalStatus } from '../../js/final-game-lock.js';
 import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
@@ -251,10 +252,10 @@ describe('track-live baseball score persistence', () => {
 const { serializePublicGame } = createRequire(import.meta.url)('../../functions/public-team-api-core.cjs');
 const dbSource = readFileSync(new URL('../../js/db.js', import.meta.url), 'utf8');
 const mapperStart = dbSource.indexOf('function mapPublicGameProjection(');
-const mapProjection = new Function('mapExactPublicDiamondEnvelope', `
+const mapProjection = new Function('mapExactPublicDiamondEnvelope', 'publicReportTerminalStatus', `
     ${dbSource.slice(mapperStart, dbSource.indexOf('\n}', mapperStart) + 2)}
     return mapPublicGameProjection;
-`)(() => null);
+`)(() => null, publicReportTerminalStatus);
 
 it.each([false, true])('keeps the visitor lead in either callback order (projected=%s)', async projected => {
     const team = { name: 'Visiting Owls', photoUrl: '/owls.png', sport: 'Baseball' };

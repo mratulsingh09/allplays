@@ -195,7 +195,7 @@ const firebasePair = (file, first, second) =>
 
 export const compatibility = [
     ['edit-config.html', boards, 'parseAdvancedStatDefinitions validateStatDefinitionsForPublicLeaderboards'],
-    ['game.html', boards, 'normalizeStatTrackerConfig ' + split],
+    ['game.html', boards, 'normalizeStatTrackerConfig'],
     ['player.html', boards, 'buildPlayerLeaderboardSnapshot selectAnalyticsConfig summarizePlayerTopStats'],
     ['team.html', boards, 'aggregateSeasonStatsByPlayerId buildPlayerLeaderboardSnapshot selectAnalyticsConfig'],
     ['track-live.html', boards, split + ' ' + privateIds], ['track.html', boards, privateIds],
@@ -212,7 +212,7 @@ export const compatibility = [
     ['dashboard.html', './js/db.js', 'deleteTeam getUnreadChatCounts'],
     ['edit-roster.html', './js/db.js', 'getPlayers listTeamTrackingItems setTeamTrackingStatus'],
     ['edit-team.html', './js/db.js', 'createTeam updateTeam getTeam copySelectedPlayersForTeamRollover'],
-    ['game.html', './js/db.js', 'setCompletedGamePlayerStats setCompletedGameTeamStats'],
+    ['game.html', './js/db.js', 'getGame subscribeGame getTeamStatsForGameSnapshot'],
     ['game.html', './js/live-game-state.js', 'resolveLiveStatConfig'],
     ['officials.html', './js/db.js', 'claimOpenOfficiatingSlot respondToOfficiatingAssignment'],
     ['drills.html', './js/db.js', 'getPlayers updatePracticeAttendance'],

@@ -61,8 +61,9 @@ describe('game away score view regression', () => {
 
         expect(source).toContain('const scoreView = resolveGameReportScoreView(game);');
         expect(source).toContain('Final Score: ${scoreView.teamScore} - ${scoreView.opponentScore}');
-        expect(source).toContain('const { teamScore, opponentScore, isWin, isLoss, isTie } = scoreView;');
-        expect(source).toMatch(/\}\">\$\{teamScore\}<\/div>/);
-        expect(source).toMatch(/\}\">\$\{opponentScore\}<\/div>/);
+        expect(source).toContain('final ? parseFinalReportScore(scoreView.teamFinal) : scoreView.teamScore');
+        expect(source).toContain('final ? parseFinalReportScore(scoreView.opponentFinal) : scoreView.opponentScore');
+        expect(source).toContain('${teamScore ?? "—"}');
+        expect(source).toContain('${opponentScore ?? "—"}');
     });
 });

@@ -1,3 +1,4 @@
+import { publicReportTerminalStatus } from '../../js/final-game-lock.js';
 import { readFileSync } from 'node:fs';
 import { serializePublicGame } from '../../functions/public-team-api-core.cjs';
 import { test, expect } from '@playwright/test';
@@ -1481,7 +1482,7 @@ for (const projected of [true, false]) {
         const games = [{ ...seasonGames[0], seasonLabel: label }, seasonGames[1]];
         const db = readFileSync(new URL('../../js/db.js', import.meta.url), 'utf8');
         const mapper = db.match(/function mapPublicGameProjection\([\s\S]*?\n}/)[0];
-        const map = new Function('mapExactPublicDiamondEnvelope', `${mapper}; return mapPublicGameProjection;`)(() => null);
+        const map = new Function('mapExactPublicDiamondEnvelope', 'publicReportTerminalStatus', `${mapper}; return mapPublicGameProjection;`)(() => null, publicReportTerminalStatus);
         const errors = await openSeasonPage(page, baseURL, {
             authenticatedManager: !projected,
             games: projected ? games.map(game => map(serializePublicGame(game), 'team-a')) : games

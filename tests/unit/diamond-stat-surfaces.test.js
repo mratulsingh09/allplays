@@ -71,7 +71,7 @@ describe('legacy Diamond stat surface contracts', () => {
         expect(gameSource).toContain("statVisibility === 'manager-internal'");
         expect(gameSource).toContain('const legacyParallelReads = !diamondGame ? {');
         expect(gameSource).toContain('teamStats: canEditStats ? readClassicSection(');
-        expect(gameSource).toContain('if (diamondGame || !isActiveReport() || !canEditStats');
+        expect(gameSource).not.toContain('startClassicPlayerEditor');
         expect(gameSource).toContain('loadCompleteDiamondManagerStats');
         expect(playerSource).toContain('resolveDiamondStatConfigsForGames({');
         expect(playerSource).toContain('prepareDiamondStatDocumentForSeason(data, allowedStatIds');
@@ -86,18 +86,7 @@ describe('legacy Diamond stat surface contracts', () => {
 
     it('never sets up legacy direct-write stat editors for Diamond reports', () => {
         const gameSource = readRootFile('game.html');
-        const setupStart = gameSource.indexOf('function setupPostGameTeamStatEditor');
-        const setupEnd = gameSource.indexOf('const gameLogFiltersDiv', setupStart);
-        const setupSource = gameSource.slice(setupStart, setupEnd);
-
-        expect(setupStart).toBeGreaterThan(-1);
-        expect(setupSource.match(/if \(isDiamondV2Game\(game\) \|\| !canEditStats/g)).toHaveLength(2);
-        expect(setupSource.match(/if \(!isAuthBoundActionCurrent\(actionContext\) \|\| isDiamondV2Game\(game\)\) return;/g)).toHaveLength(2);
-        expect(setupSource).toContain(`if (!diamondGame && legacyCatalogResolved && readReady) {
-                        setupPostGameTeamStatEditor({`);
-        expect(setupSource).toContain(`if (!diamondGame && legacyCatalogResolved && publicStatus === 'fresh') {
-                            setupPostGameStatEditor({`);
-        expect(setupSource.match(/!canEditStats \|\| !readReady \|\| !gameCompleted/g)).toHaveLength(2);
+        expect(gameSource).not.toMatch(/setupPostGame(?:Team)?StatEditor|setCompletedGame(?:Player|Team)Stats/);
     });
 
     it('requires activation-matched configs, retries bounded failures, and exposes an accessible retry action', () => {
@@ -109,7 +98,7 @@ describe('legacy Diamond stat surface contracts', () => {
             expect(source).toContain('resolveDiamondStatConfigsForGames({');
             expect(source).toContain('allplays/diamond-stat-config-unavailable');
             expect(source).toContain('Diamond statistic definitions could not be verified.');
-            expect(source).toContain('aria-label="Retry loading Diamond statistic definitions"');
+            expect(source).toMatch(/aria-label.{0,6}Retry loading Diamond statistic definitions/);
             expect(source).toContain('min-h-11');
             expect(source).toContain('window.location.reload()');
             expect(source).not.toContain('getPublicDiamondStatCatalog(');

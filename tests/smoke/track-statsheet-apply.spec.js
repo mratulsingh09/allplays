@@ -186,6 +186,12 @@ async function installModuleMocks(page) {
             return clone(loadStore().team);
         }
 
+        export function subscribeGame(_teamId, _gameId, callback) {
+            let active = true;
+            getGame().then(game => { if (active) callback(game); });
+            return () => { active = false; };
+        }
+
         export async function getGame() {
             return clone(loadStore().game);
         }

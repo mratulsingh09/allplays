@@ -145,6 +145,8 @@ The legacy basketball Match Report derives quarter scores from the existing auth
 
 Classic Final team totals have two read contracts: `getTeamStatsForGameSnapshot` returns the SDK snapshot unchanged, while existing web and app reports keep using `getTeamStatsForGame` for a stats map. Consumers that need confirmed absence must require both metadata flags to be explicitly false; the reader does not decide freshness.
 
+The legacy Match Report is a reader of classic results and stats, not a correction writer. Its display-only terminal evidence does not feed replay or authorization; live entry requires a matching server-confirmed game or exact public projection, and the observer only changes live actions and the reload notice.
+
 The unused native fees bridge observes the live Capacitor transport rather than cached plugin proxies. If exact transport identity is lost, new bindings wait for restoration and old listener cleanup; this adapter does not interpret events or decide checkout policy.
 
 Legacy team creation publishes a per-owner, same-origin browser revision after the team write. The app fences Home and My Teams cache requests with that revision; the marker contains no team data and does not grant access.

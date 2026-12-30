@@ -42,9 +42,8 @@ describe('legacy game report identity and auth-change contracts', () => {
             'summary-editor',
             'summary-edit-status',
             'summary-textarea',
-            'stats-editor-status',
-            'stats-editor-player-name',
-            'stats-editor-player-meta'
+            'game-header',
+            'stopReportObservation'
         ]) {
             expect(clearSource).toContain(id);
         }
@@ -70,9 +69,7 @@ describe('legacy game report identity and auth-change contracts', () => {
         const setupNames = [
             'setupReplayVideoControls',
             'setupStatSheetControls',
-            'setupSummaryControls',
-            'setupPostGameTeamStatEditor',
-            'setupPostGameStatEditor'
+            'setupSummaryControls'
         ];
         for (const [index, setupName] of setupNames.entries()) {
             const start = gameSource.indexOf(`function ${setupName}`);
@@ -87,15 +84,10 @@ describe('legacy game report identity and auth-change contracts', () => {
         }
     });
 
-    it('checks the active UID and generation immediately after the legacy private stat read', () => {
-        const readStart = gameSource.indexOf('const privateStatsSnapshot = await getDocs(');
-        const processingStart = gameSource.indexOf('privateStatsSnapshot.forEach', readStart);
-        const guardStart = gameSource.indexOf('if (!isCurrentGameLoad(generation, expectedUid)) return;', readStart);
-
-        expect(readStart).toBeGreaterThan(-1);
-        expect(processingStart).toBeGreaterThan(readStart);
-        expect(guardStart).toBeGreaterThan(readStart);
-        expect(guardStart).toBeLessThan(processingStart);
+    it('never starts editor-only private classic hydration, even after delayed reads', () => {
+        expect(gameSource).not.toContain('privateStatsSnapshot');
+        expect(gameSource).not.toContain('startClassicPlayerEditor');
+        expect(gameSource).toContain('if (!isActiveReport()) return;');
     });
 
     it('reconciles ambiguous stat-sheet writes before deleting the exact uploaded object', () => {

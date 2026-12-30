@@ -35,6 +35,8 @@
     <div id="header-container"></div>
 
     <main>
+        <div id="report-load-error" class="text-center py-12 text-red-500" role="status" hidden></div>
+        <div id="report-content">
         <!-- Public Match Report Page Banner -->
         <section class="ap-page-banner">
             <div class="container mx-auto px-4 pt-6 pb-8 md:pt-8 md:pb-10">
@@ -263,60 +265,6 @@
                         class="hidden px-4 py-2 border border-primary-200 bg-primary-50 text-primary-700 rounded-lg hover:bg-primary-100 font-semibold text-sm">
                         Export stats CSV
                     </button>
-                    <button id="edit-stats-btn"
-                        class="hidden px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 font-semibold text-sm">
-                        Edit Stats
-                    </button>
-                </div>
-            </div>
-            <div id="stats-editor-admin" class="hidden mb-4 bg-white shadow-sm rounded-xl p-4 border border-gray-200">
-                <div class="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                        <div class="text-sm font-semibold text-gray-900">Post-game stat corrections</div>
-                        <p class="text-sm text-gray-500">Update one player at a time and move through the roster quickly.</p>
-                    </div>
-                    <span id="stats-editor-status" class="text-sm text-gray-500"></span>
-                </div>
-                <div id="stats-editor-panel" class="hidden mt-4 space-y-4">
-                    <div class="flex flex-wrap items-center justify-between gap-3">
-                        <div>
-                            <div id="stats-editor-player-name" class="text-lg font-bold text-gray-900"></div>
-                            <div id="stats-editor-player-meta" class="text-sm text-gray-500"></div>
-                        </div>
-                        <div class="flex flex-wrap items-center gap-2">
-                            <button id="stats-prev-btn"
-                                class="px-3 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 text-sm font-semibold">
-                                Previous
-                            </button>
-                            <button id="stats-next-btn"
-                                class="px-3 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 text-sm font-semibold">
-                                Next
-                            </button>
-                        </div>
-                    </div>
-                    <label class="inline-flex items-center gap-2 text-sm font-medium text-gray-700">
-                        <input id="stats-dnp-toggle" type="checkbox" class="rounded border-gray-300 text-primary-600 focus:ring-primary-500">
-                        Did not play
-                    </label>
-                    <div id="stats-editor-fields" class="grid grid-cols-2 md:grid-cols-4 gap-3"></div>
-                    <div class="flex flex-wrap gap-2">
-                        <button id="stats-save-btn"
-                            class="px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 font-semibold text-sm">
-                            Save
-                        </button>
-                        <button id="stats-save-prev-btn"
-                            class="px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 font-semibold text-sm">
-                            Save and Previous
-                        </button>
-                        <button id="stats-save-next-btn"
-                            class="px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 font-semibold text-sm">
-                            Save and Next
-                        </button>
-                        <button id="stats-cancel-btn"
-                            class="px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 font-semibold text-sm">
-                            Cancel
-                        </button>
-                    </div>
                 </div>
             </div>
             <div class="bg-white shadow-lg rounded-2xl overflow-hidden border border-gray-200">
@@ -346,32 +294,6 @@
                 <div class="flex items-center gap-3">
                     <div class="h-1 w-8 bg-gradient-to-r from-primary-500 to-primary-700 rounded-full"></div>
                     <h2 class="text-2xl md:text-3xl font-bold text-gray-900">Team Performance</h2>
-                </div>
-                <button id="edit-team-stats-btn"
-                    class="hidden px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 font-semibold text-sm">
-                    Edit Team Stats
-                </button>
-            </div>
-            <div id="team-stats-editor-admin" class="hidden mb-4 bg-white shadow-sm rounded-xl p-4 border border-gray-200">
-                <div class="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                        <div class="text-sm font-semibold text-gray-900">Manager-only team stats</div>
-                        <p class="text-sm text-gray-500">Update game-level team metrics without assigning them to a player.</p>
-                    </div>
-                    <span id="team-stats-editor-status" class="text-sm text-gray-500"></span>
-                </div>
-                <div id="team-stats-editor-panel" class="hidden mt-4 space-y-4">
-                    <div id="team-stats-editor-fields" class="grid grid-cols-2 md:grid-cols-4 gap-3"></div>
-                    <div class="flex flex-wrap gap-2">
-                        <button id="team-stats-save-btn"
-                            class="px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 font-semibold text-sm">
-                            Save
-                        </button>
-                        <button id="team-stats-cancel-btn"
-                            class="px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 font-semibold text-sm">
-                            Cancel
-                        </button>
-                    </div>
                 </div>
             </div>
             <div class="bg-white shadow-lg rounded-2xl overflow-hidden border border-gray-200">
@@ -451,25 +373,27 @@
         </div>
             </div>
         </div>
+        </div>
     </main>
 
     <div id="footer-container"></div>
 
     <script type="module">
+        import { getReportTerminalStatus, parseFinalReportScore } from './js/final-game-lock.js?v=1';
         import { getTeamScorePair } from './js/season-record.js';
         import { getLiveStatsEpoch } from './js/live-aggregate-stats.js?v=2';
-        import { getTeam, getDelegatedTeamContext, getGame, getPlayers, getUnreadChatCounts, getUserProfile, updateGame, uploadStatSheetPhoto, deleteUploadedMediaObjects, setCompletedGamePlayerStats, getTeamStatsForGameSnapshot, setCompletedGameTeamStats } from './js/db.js?v=4433240';
+        import { getTeam, getDelegatedTeamContext, getGame, subscribeGame, getPlayers, getUnreadChatCounts, getUserProfile, updateGame, uploadStatSheetPhoto, deleteUploadedMediaObjects, getTeamStatsForGameSnapshot } from './js/db.js?v=4433241';
         import { generateGameInsights } from './js/post-game-insights.js?v=3';
         import { appendExcludePlayingTimeAiInstruction, filterPlayingTimeStatColumns, isPlayingTimeExcluded } from './js/playing-time-visibility.js?v=1';
-        import { renderHeader, renderFooter, getUrlParams, formatDate, formatShortDate, escapeHtml, shareOrCopy } from './js/utils.js?v=443415';
-        import { checkAuth } from './js/auth.js?v=4433244';
+        import { renderHeader, renderFooter, getUrlParams, formatDate, formatShortDate, escapeHtml, shareOrCopy } from './js/utils.js?v=443416';
+        import { checkAuth } from './js/auth.js?v=4433245';
         import { collection, deleteField, doc, functions, getDocs, httpsCallable, query, orderBy, runTransaction } from "./js/firebase.js?v=4433200";
         import { db } from './js/firebase.js?v=4433200';
-        import { renderTeamAdminBanner, getTeamAccessInfo } from './js/team-admin-banner.js?v=443390';
-        import { resolveLiveStatConfig } from './js/live-game-state.js?v=87';
-        import { normalizeStatTrackerConfig, splitPlayerStatsByVisibility } from './js/stat-leaderboards.js?v=5';
+        import { renderTeamAdminBanner, getTeamAccessInfo } from './js/team-admin-banner.js?v=443391';
+        import { resolveLiveStatConfig } from './js/live-game-state.js?v=88';
+        import { normalizeStatTrackerConfig } from './js/stat-leaderboards.js?v=5';
         import { formatGameReportEventTimestamp, resolveReportStatColumns, resolveOpponentReportStatColumns } from './js/game-report-stats.js?v=8';
-        import { normalizeStatKey, resolvePostGameStatFields, resolvePostGameTeamStatFields, resolvePostGameEditorDidNotPlay, buildCompletedGamePlayerStatsPayload, buildCompletedGameTeamStatsPayload, getPostGameEditorNextIndex } from './js/post-game-stat-editor.js?v=12';
+        import { resolvePostGameTeamStatFields } from './js/post-game-stat-editor.js?v=12';
         import { getActivationPinnedDiamondStatCatalog, getCoverageAwareStatValue, getDiamondProjectionIdentity, getDiamondPublicPlayerStatsCollectionPath, isDiamondV2Game, readCoverageAwareOpponentStats, readCoverageAwareStatDocument, resolveDiamondManagerStatDocuments, resolveDiamondManagerTeamStatDocument, resolveDiamondProjectionState, resolveDiamondPublicStatDocuments, resolveDiamondPublicTeamStatDocument, resolveDiamondStatConfigsForGames } from './js/diamond-stat-presentation.js?v=7';
         import { buildDiamondReportPlayers, loadCompleteDiamondManagerStats } from './js/diamond-manager-stats.js?v=5';
         import { buildDiamondStatsCsv, downloadDiamondStatsCsv, getDiamondStatsExportFilename } from './js/diamond-stat-export.js?v=7';
@@ -479,7 +403,7 @@
         import { normalizePublishedDiamondAiArtifact } from './js/diamond-ai-presentation.js?v=1';
         import { GAME_REPLAY_ARCHIVE_FIELDS, GAME_REPLAY_CLEAR_FIELDS, buildYouTubeReplayVideo, fingerprintGameReplayArchiveState, getGameReplayArchiveState, getGameReplayLifecycle, hasGameReplayArchiveEvidence, normalizeYouTubeReplayUrl } from './js/game-replay-video.js?v=3';
         import { loadCompleteDiamondReportEvents } from './js/diamond-report-events.js?v=1';
-        import { cleanPlayByPlayText, filterMeaningfulOpponentPlayers, formatStatColumnHeader, renderAvatarMarkup, renderGameVisualsMarkup } from './js/public-page-ux.js?v=27';
+        import { cleanPlayByPlayText, filterMeaningfulOpponentPlayers, formatStatColumnHeader, renderAvatarMarkup, renderGameVisualsMarkup } from './js/public-page-ux.js?v=28';
         import { prependTeamBanner } from './js/team-banner.js?v=1';
 
         let currentUser = null;
@@ -496,13 +420,136 @@
         let gameLoadGeneration = 0;
         let authBoundActionController = new AbortController();
 
+        let stopReportObservation = () => {};
+        let activeReportRoute;
+        const reportRoute = () => JSON.stringify([getUrlParams().teamId, getUrlParams().gameId]);
+        function invalidateReportLoad() {
+            gameLoadGeneration += 1;
+            renewAuthBoundActionLifecycle();
+            clearManagerGameReportOnAuthChange();
+        }
+        function handleReportRouteChange() {
+            if (activeReportRoute === undefined || activeReportRoute === reportRoute()) return;
+            invalidateReportLoad();
+            window.location.reload();
+        }
+        window.addEventListener('hashchange', handleReportRouteChange);
+        window.addEventListener('popstate', handleReportRouteChange);
+
+        function showReportLoadError(message, { retryId, retryLabel, current = () => true } = {}) {
+            const error = document.getElementById('report-load-error');
+            const detail = document.createElement('p');
+            detail.textContent = message;
+            error.replaceChildren(detail);
+            if (retryId) {
+                const retry = document.createElement('button');
+                retry.id = retryId;
+                retry.type = 'button';
+                retry.className = 'mt-4 min-h-11 rounded-lg bg-primary-600 px-4 py-2 font-semibold text-white focus-visible:ring-2';
+                retry.textContent = retryLabel;
+                if (retryLabel === 'Retry') retry.setAttribute('aria-label', 'Retry loading Diamond statistic definitions');
+                retry.onclick = () => { if (retry.isConnected && current()) window.location.reload(); };
+                error.append(retry);
+            }
+            document.getElementById('report-content').hidden = true;
+            error.hidden = false;
+        }
+
+        async function readVerifiedGameReport(teamId, gameId, preferPublicProjection, current) {
+            let timer;
+            let expired = false;
+            try {
+                return await Promise.race([
+                    getGame(teamId, gameId, {
+                        exactPublicDiamondReport: true, preferPublicProjection, reportFreshness: true,
+                        reportIsCurrent: () => !expired && current()
+                    }),
+                    new Promise((_, reject) => {
+                        timer = setTimeout(() => reject(Object.assign(new Error('Game report verification timed out.'), {
+                            code: 'allplays/game-report-unverified'
+                        })), 10000);
+                    })
+                ]);
+            } finally {
+                expired = true;
+                clearTimeout(timer);
+            }
+        }
+
+        function observeLiveReport({ teamId, gameId, game, generation, expectedUid, onDenied }) {
+            const status = document.getElementById('report-freshness');
+            const actions = document.getElementById('report-live-actions');
+            const template = document.getElementById('report-live-template');
+            const reload = document.getElementById('reload-report');
+            const outcome = document.getElementById('report-outcome');
+            const lifecycle = new AbortController();
+            const current = () => status.isConnected && isCurrentGameLoad(generation, expectedUid);
+            let unsubscribe;
+            let confirmed = false;
+            const stop = () => {
+                if (lifecycle.signal.aborted) return;
+                lifecycle.abort();
+                clearTimeout(timer);
+                actions.replaceChildren();
+                unsubscribe?.();
+            };
+            function interrupt(terminal = '') {
+                if (!current() || lifecycle.signal.aborted) return;
+                stop();
+                outcome.hidden = true;
+                status.textContent = (terminal
+                    ? terminal + ' · Previous score shown. Reload report for the saved result.'
+                    : 'Game status unavailable. Reload report to check again.')
+                    + ' Reloading discards unsaved summary changes.';
+                reload.hidden = false;
+                if (!document.getElementById('summary-editor')?.contains(document.activeElement)) status.focus();
+            }
+            let timer = setTimeout(interrupt, 10000);
+            stopReportObservation = stop;
+            reload.onclick = () => {
+                if (!current() || reload.disabled) return;
+                reload.disabled = true;
+                stop();
+                window.location.reload();
+            };
+            const options = { signal: lifecycle.signal };
+            window.addEventListener('offline', () => interrupt(), options);
+            window.addEventListener('pagehide', () => interrupt(), options);
+            if (!navigator.onLine) return interrupt();
+            const denied = () => {
+                if (!current() || lifecycle.signal.aborted) return;
+                stop();
+                onDenied();
+            };
+            unsubscribe = subscribeGame(teamId, gameId, updatedGame => {
+                if (!current() || lifecycle.signal.aborted) return;
+                const terminal = getReportTerminalStatus(updatedGame);
+                if (terminal || !getGameReplayLifecycle(updatedGame).isActiveLive) return interrupt(terminal);
+                clearTimeout(timer);
+                if (!confirmed) actions.append(template.content.cloneNode(true));
+                confirmed = true;
+                status.textContent = '';
+            }, error => {
+                if (['permission-denied', 'functions/permission-denied'].includes(error?.code)) denied();
+                else interrupt();
+            }, {
+                reportFreshness: true,
+                publicProjection: game.isPublicProjection === true,
+                onUnverified: () => { if (confirmed) interrupt(); },
+                onProjectionPollStart: () => { if (confirmed) timer = setTimeout(interrupt, 10000); },
+                onCanonicalDenied: () => { denied(); return false; }
+            });
+            if (lifecycle.signal.aborted) unsubscribe?.();
+        }
+
         let summaryExpanded = true;
         const summaryToggle = document.getElementById('summary-toggle');
         const summaryContent = document.getElementById('game-summary');
         const summaryChevron = document.getElementById('summary-chevron');
 
         function isCurrentGameLoad(generation, uid) {
-            return generation === gameLoadGeneration && (currentUser?.uid || '') === uid;
+            return generation === gameLoadGeneration && (currentUser?.uid || '') === uid
+                && (activeReportRoute === undefined || activeReportRoute === reportRoute());
         }
 
         function renewAuthBoundActionLifecycle() {
@@ -547,13 +594,13 @@
                 exportButton.textContent = 'Export stats CSV';
             }
 
-            document.querySelector('#game-header .ap-team-banner')?.remove();
+            stopReportObservation();
+            document.getElementById('game-header')?.replaceChildren();
+            document.getElementById('report-load-error')?.replaceChildren();
             ['team-nav-banner', 'game-visuals-section', 'game-log-filters', 'stats-header-row', 'stats-body', 'team-stats-body', 'team-insights-body',
                 'player-insights-body', 'published-diamond-ai-recap', 'game-log',
                 'player-stats-status', 'opponent-stats-header-row', 'opponent-stats-body', 'game-summary',
-                'playing-time-meta', 'playing-time-body', 'stats-editor-status',
-                'stats-editor-player-name', 'stats-editor-player-meta', 'stats-editor-fields',
-                'team-stats-editor-status', 'team-stats-editor-fields', 'stat-sheet-status',
+                'playing-time-meta', 'playing-time-body', 'stat-sheet-status',
                 'replay-video-current', 'replay-video-status'].forEach((id) => {
                 const element = document.getElementById(id);
                 if (element) element.innerHTML = '';
@@ -566,9 +613,7 @@
             document.getElementById('team-stats-section')?.classList.add('hidden');
             document.getElementById('diamond-report-status')?.remove();
 
-            ['summary-admin', 'summary-editor', 'stats-editor-admin', 'stats-editor-panel',
-                'team-stats-editor-admin', 'team-stats-editor-panel', 'stat-sheet-admin',
-                'replay-video-admin', 'edit-stats-btn', 'edit-team-stats-btn'].forEach((id) => {
+            ['summary-admin', 'summary-editor', 'stat-sheet-admin', 'replay-video-admin'].forEach((id) => {
                 document.getElementById(id)?.classList.add('hidden');
             });
             summaryExpanded = true;
@@ -593,14 +638,14 @@
             if (statSheetFileInput) statSheetFileInput.value = '';
             document.getElementById('stat-sheet-upload-preview')?.classList.add('hidden');
             document.getElementById('stat-sheet-upload-img')?.removeAttribute('src');
+            document.getElementById('stat-sheet-section')?.classList.add('hidden');
+            document.getElementById('stat-sheet-link')?.removeAttribute('href');
+            document.getElementById('stat-sheet-img')?.removeAttribute('src');
             const replayForm = document.getElementById('replay-video-form');
             if (replayForm) replayForm.setAttribute('aria-busy', 'false');
             ['summary-save-btn', 'summary-generate-btn', 'stat-sheet-upload-btn', 'stat-sheet-save',
                 'stat-sheet-cancel', 'stat-sheet-remove', 'replay-video-url', 'replay-video-title',
-                'replay-video-save', 'replay-video-remove', 'replay-video-cancel', 'edit-stats-btn', 'stats-prev-btn',
-                'stats-next-btn', 'stats-dnp-toggle', 'stats-save-btn', 'stats-save-prev-btn',
-                'stats-save-next-btn', 'stats-cancel-btn', 'edit-team-stats-btn',
-                'team-stats-save-btn', 'team-stats-cancel-btn'].forEach((id) => {
+                'replay-video-save', 'replay-video-remove', 'replay-video-cancel'].forEach((id) => {
                 const control = document.getElementById(id);
                 if (control) control.disabled = false;
             });
@@ -2039,302 +2084,6 @@ Write the match report now:`, excludePlayingTime);
             }).join('');
         }
 
-        function setupPostGameTeamStatEditor({
-            teamId,
-            gameId,
-            game,
-            teamStats,
-            teamStatFields,
-            rerenderTeamStats,
-            readReady
-        }) {
-            const actionContext = captureAuthBoundActionContext();
-            const editBtn = document.getElementById('edit-team-stats-btn');
-            const admin = document.getElementById('team-stats-editor-admin');
-            const panel = document.getElementById('team-stats-editor-panel');
-            const status = document.getElementById('team-stats-editor-status');
-            const fieldsEl = document.getElementById('team-stats-editor-fields');
-            const saveBtn = document.getElementById('team-stats-save-btn');
-            const cancelBtn = document.getElementById('team-stats-cancel-btn');
-
-            if (!editBtn || !admin || !panel || !status || !fieldsEl || !saveBtn || !cancelBtn) return;
-
-            const gameCompleted = game?.status === 'completed' || game?.liveStatus === 'completed';
-            if (isDiamondV2Game(game) || !canEditStats || !readReady || !gameCompleted || !Array.isArray(teamStatFields) || teamStatFields.length === 0) {
-                editBtn.classList.add('hidden');
-                admin.classList.add('hidden');
-                return;
-            }
-
-            function renderEditor() {
-                if (!isAuthBoundActionCurrent(actionContext)) return;
-                fieldsEl.innerHTML = teamStatFields.map((field) => {
-                    const key = normalizeStatKey(field.fieldName);
-                    const value = teamStats[key] || 0;
-                    return `
-                        <label class="block">
-                            <span class="block text-xs font-semibold uppercase tracking-wider text-gray-500 mb-1">${escapeHtml(field.label || key.toUpperCase())}</span>
-                            <input
-                                type="number"
-                                min="0"
-                                step="1"
-                                data-team-stat-field="${escapeHtml(key)}"
-                                value="${escapeHtml(String(value))}"
-                                class="w-full px-3 py-2 rounded-lg border border-gray-300 text-sm"
-                            >
-                        </label>
-                    `;
-                }).join('');
-            }
-
-            function openEditor() {
-                if (!isAuthBoundActionCurrent(actionContext)) return;
-                admin.classList.remove('hidden');
-                panel.classList.remove('hidden');
-                status.textContent = '';
-                renderEditor();
-            }
-
-            function closeEditor() {
-                if (!isAuthBoundActionCurrent(actionContext)) return;
-                panel.classList.add('hidden');
-                status.textContent = '';
-            }
-
-            async function saveTeamStats() {
-                if (!isAuthBoundActionCurrent(actionContext)) return;
-                const values = {};
-                fieldsEl.querySelectorAll('[data-team-stat-field]').forEach((input) => {
-                    values[input.dataset.teamStatField] = input.value;
-                });
-
-                const payload = buildCompletedGameTeamStatsPayload({
-                    statFields: teamStatFields,
-                    values
-                });
-
-                [saveBtn, cancelBtn, editBtn].forEach((button) => {
-                    if (button) button.disabled = true;
-                });
-                status.textContent = 'Saving team stats…';
-
-                try {
-                    if (!isAuthBoundActionCurrent(actionContext) || isDiamondV2Game(game)) return;
-                    await setCompletedGameTeamStats(teamId, gameId, payload);
-                    if (!isAuthBoundActionCurrent(actionContext)) return;
-                    Object.keys(teamStats).forEach((key) => delete teamStats[key]);
-                    Object.assign(teamStats, payload.stats || {});
-                    rerenderTeamStats();
-                    closeEditor();
-                } catch (error) {
-                    if (!isAuthBoundActionCurrent(actionContext)) return;
-                    console.error('Error saving team stats:', error);
-                    status.textContent = `Error: ${error.message}`;
-                } finally {
-                    if (isAuthBoundActionCurrent(actionContext)) {
-                        [saveBtn, cancelBtn, editBtn].forEach((button) => {
-                            if (button) button.disabled = false;
-                        });
-                    }
-                }
-            }
-
-            editBtn.classList.remove('hidden');
-            admin.classList.remove('hidden');
-            panel.classList.add('hidden');
-
-            addAuthBoundEventListener(editBtn, 'click', openEditor, actionContext);
-            addAuthBoundEventListener(cancelBtn, 'click', closeEditor, actionContext);
-            addAuthBoundEventListener(saveBtn, 'click', saveTeamStats, actionContext);
-        }
-
-        function setupPostGameStatEditor({
-            teamId,
-            gameId,
-            game,
-            players,
-            statsMap,
-            tableStatsMap = statsMap,
-            didNotPlayMap,
-            timeMap,
-            resolvedConfig,
-            rerenderTable,
-            readReady
-        }) {
-            const actionContext = captureAuthBoundActionContext();
-            const editBtn = document.getElementById('edit-stats-btn');
-            const admin = document.getElementById('stats-editor-admin');
-            const panel = document.getElementById('stats-editor-panel');
-            const status = document.getElementById('stats-editor-status');
-            const nameEl = document.getElementById('stats-editor-player-name');
-            const metaEl = document.getElementById('stats-editor-player-meta');
-            const fieldsEl = document.getElementById('stats-editor-fields');
-            const dnpToggle = document.getElementById('stats-dnp-toggle');
-            const prevBtn = document.getElementById('stats-prev-btn');
-            const nextBtn = document.getElementById('stats-next-btn');
-            const saveBtn = document.getElementById('stats-save-btn');
-            const savePrevBtn = document.getElementById('stats-save-prev-btn');
-            const saveNextBtn = document.getElementById('stats-save-next-btn');
-            const cancelBtn = document.getElementById('stats-cancel-btn');
-
-            if (!editBtn || !admin || !panel || !status || !nameEl || !metaEl || !fieldsEl || !dnpToggle) {
-                return;
-            }
-
-            const gameCompleted = game?.status === 'completed' || game?.liveStatus === 'completed';
-            if (isDiamondV2Game(game) || !canEditStats || !readReady || !gameCompleted || !Array.isArray(players) || players.length === 0) {
-                editBtn.classList.add('hidden');
-                admin.classList.add('hidden');
-                return;
-            }
-
-            const statFields = resolvePostGameStatFields({ resolvedConfig, statsMap });
-            const pendingDidNotPlayMap = {};
-            let currentIndex = 0;
-
-            function renderEditor() {
-                if (!isAuthBoundActionCurrent(actionContext)) return;
-                const player = players[currentIndex];
-                if (!player) return;
-                const playerStats = statsMap[player.id] || {};
-                const didNotPlay = resolvePostGameEditorDidNotPlay({
-                    playerId: player.id,
-                    didNotPlayMap,
-                    pendingDidNotPlayMap
-                });
-
-                nameEl.textContent = player.name || 'Player';
-                metaEl.textContent = `#${player.number || '-'} • Player ${currentIndex + 1} of ${players.length}`;
-                dnpToggle.checked = didNotPlay;
-                fieldsEl.innerHTML = statFields.map((field) => {
-                    const key = normalizeStatKey(field.fieldName);
-                    const value = didNotPlay ? 0 : (playerStats[key] || 0);
-                    return `
-                        <label class="block">
-                            <span class="block text-xs font-semibold uppercase tracking-wider text-gray-500 mb-1">${escapeHtml(field.label || key.toUpperCase())}</span>
-                            <input
-                                type="number"
-                                min="0"
-                                step="1"
-                                data-stat-field="${escapeHtml(key)}"
-                                value="${escapeHtml(String(value))}"
-                                class="w-full px-3 py-2 rounded-lg border border-gray-300 text-sm ${didNotPlay ? 'bg-gray-100 text-gray-400' : ''}"
-                                ${didNotPlay ? 'disabled' : ''}
-                            >
-                        </label>
-                    `;
-                }).join('');
-
-                prevBtn.disabled = currentIndex === 0;
-                nextBtn.disabled = currentIndex === players.length - 1;
-            }
-
-            function openEditor() {
-                if (!isAuthBoundActionCurrent(actionContext)) return;
-                Object.keys(pendingDidNotPlayMap).forEach((playerId) => {
-                    delete pendingDidNotPlayMap[playerId];
-                });
-                admin.classList.remove('hidden');
-                panel.classList.remove('hidden');
-                status.textContent = '';
-                renderEditor();
-            }
-
-            function closeEditor() {
-                if (!isAuthBoundActionCurrent(actionContext)) return;
-                panel.classList.add('hidden');
-                status.textContent = '';
-            }
-
-            async function saveCurrent(direction = null) {
-                if (!isAuthBoundActionCurrent(actionContext)) return;
-                const player = players[currentIndex];
-                if (!player) return;
-
-                const values = {};
-                fieldsEl.querySelectorAll('[data-stat-field]').forEach((input) => {
-                    values[input.dataset.statField] = input.value;
-                });
-
-                const payload = buildCompletedGamePlayerStatsPayload({
-                    player,
-                    statFields,
-                    values,
-                    didNotPlay: dnpToggle.checked,
-                    existingTimeMs: timeMap[player.id] || 0
-                });
-
-                const buttons = [saveBtn, savePrevBtn, saveNextBtn, prevBtn, nextBtn, cancelBtn, editBtn];
-                buttons.forEach((button) => {
-                    if (button) button.disabled = true;
-                });
-                status.textContent = 'Saving stats…';
-
-                try {
-                    if (!isAuthBoundActionCurrent(actionContext) || isDiamondV2Game(game)) return;
-                    await setCompletedGamePlayerStats(teamId, gameId, player.id, {
-                        ...payload,
-                        statTrackerConfig: resolvedConfig,
-                        expectedEpoch: getLiveStatsEpoch(game)
-                    });
-                    if (!isAuthBoundActionCurrent(actionContext)) return;
-                    const { publicStats } = splitPlayerStatsByVisibility(resolvedConfig || {}, payload.stats || {});
-                    tableStatsMap[player.id] = publicStats;
-                    statsMap[player.id] = { ...(payload.stats || {}) };
-                    didNotPlayMap[player.id] = payload.didNotPlay === true;
-                    pendingDidNotPlayMap[player.id] = payload.didNotPlay === true;
-                    timeMap[player.id] = payload.timeMs || 0;
-                    rerenderTable();
-
-                    if (direction) {
-                        currentIndex = getPostGameEditorNextIndex(currentIndex, direction, players.length);
-                        renderEditor();
-                        status.textContent = 'Saved.';
-                    } else {
-                        closeEditor();
-                    }
-                } catch (error) {
-                    if (!isAuthBoundActionCurrent(actionContext)) return;
-                    console.error('Error saving post-game stats:', error);
-                    status.textContent = `Error: ${error.message}`;
-                } finally {
-                    if (isAuthBoundActionCurrent(actionContext)) {
-                        buttons.forEach((button) => {
-                            if (button) button.disabled = false;
-                        });
-                    }
-                }
-            }
-
-            editBtn.classList.remove('hidden');
-            admin.classList.remove('hidden');
-            panel.classList.add('hidden');
-
-            addAuthBoundEventListener(editBtn, 'click', openEditor, actionContext);
-            addAuthBoundEventListener(cancelBtn, 'click', closeEditor, actionContext);
-            addAuthBoundEventListener(prevBtn, 'click', () => {
-                if (!isAuthBoundActionCurrent(actionContext)) return;
-                currentIndex = getPostGameEditorNextIndex(currentIndex, 'previous', players.length);
-                renderEditor();
-            }, actionContext);
-            addAuthBoundEventListener(nextBtn, 'click', () => {
-                if (!isAuthBoundActionCurrent(actionContext)) return;
-                currentIndex = getPostGameEditorNextIndex(currentIndex, 'next', players.length);
-                renderEditor();
-            }, actionContext);
-            addAuthBoundEventListener(dnpToggle, 'change', () => {
-                if (!isAuthBoundActionCurrent(actionContext)) return;
-                const player = players[currentIndex];
-                if (player) {
-                    pendingDidNotPlayMap[player.id] = dnpToggle.checked;
-                }
-                renderEditor();
-            }, actionContext);
-            addAuthBoundEventListener(saveBtn, 'click', () => saveCurrent(null), actionContext);
-            addAuthBoundEventListener(savePrevBtn, 'click', () => saveCurrent('previous'), actionContext);
-            addAuthBoundEventListener(saveNextBtn, 'click', () => saveCurrent('next'), actionContext);
-        }
-
         async function loadGame({ forceAuthenticatedReload = false, generation = gameLoadGeneration, expectedUid = currentUser?.uid || '' } = {}) {
             if (gameLoadPromise) {
                 await gameLoadPromise;
@@ -2356,6 +2105,10 @@ Write the match report now:`, excludePlayingTime);
             canManageReplayVideo = false;
             canRemoveReplayVideoOutsideFinal = false;
             const { teamId, gameId } = getUrlParams();
+            activeReportRoute = reportRoute();
+            document.getElementById('report-load-error').hidden = true;
+            document.getElementById('report-load-error').replaceChildren();
+            document.getElementById('report-content').hidden = false;
             if (!teamId || !gameId) {
                 window.location.href = 'index.html';
                 return;
@@ -2383,13 +2136,13 @@ Write the match report now:`, excludePlayingTime);
                 const [team, game, players] = await Promise.all([
                     // Reports are historical and must resolve soft-deleted teams when viewers can access them.
                     teamPromise,
-                    getGame(teamId, gameId, { exactPublicDiamondReport: true, preferPublicProjection }),
+                    readVerifiedGameReport(teamId, gameId, preferPublicProjection, () => isCurrentGameLoad(generation, expectedUid)),
                     playersPromise
                 ]);
                 if (!isCurrentGameLoad(generation, expectedUid)) return;
 
                 if (!game) {
-                    document.querySelector('main').innerHTML = '<div class="text-center py-12 text-red-500">Game not found</div>';
+                    showReportLoadError('Game not found');
                     return;
                 }
 
@@ -2504,64 +2257,76 @@ Write the match report now:`, excludePlayingTime);
                 // Render Header
                 const opponentLabel = game.opponent || game.opponentTeamName || 'TBD';
                 const scoreView = resolveGameReportScoreView(game);
-                const { teamScore, opponentScore, isWin, isLoss, isTie } = scoreView;
+                const terminal = getReportTerminalStatus(game);
+                const final = terminal === 'Final';
+                const teamScore = final ? parseFinalReportScore(scoreView.teamFinal) : scoreView.teamScore;
+                const opponentScore = final ? parseFinalReportScore(scoreView.opponentFinal) : scoreView.opponentScore;
+                const incompleteFinal = final && (teamScore === null || opponentScore === null);
+                const showOutcome = !incompleteFinal && (!terminal || final);
+                const isWin = showOutcome && teamScore > opponentScore;
+                const isLoss = showOutcome && teamScore < opponentScore;
+                const isTie = final && showOutcome && teamScore === opponentScore;
                 const reportLifecycle = getGameReplayLifecycle(game);
+                const openedLive = !terminal && reportLifecycle.isActiveLive;
                 const replayReportAction = renderReplayReportAction({ teamId, gameId, game, team: resolvedTeam });
 
                 document.getElementById('game-header').innerHTML = `
                     <div class="inline-flex items-center gap-2 mb-4">
-                        <div class="px-4 py-1.5 rounded-full text-xs font-semibold uppercase tracking-wider ${isWin ? 'bg-green-100 text-green-700' :
+                        <div id="report-outcome" class="px-4 py-1.5 rounded-full text-xs font-semibold uppercase tracking-wider ${isWin ? 'bg-green-100 text-green-700' :
                         isLoss ? 'bg-red-100 text-red-700' :
                             isTie ? 'bg-gray-100 text-gray-700' :
                                 'bg-primary-100 text-primary-700'
                     }">
-                            ${isWin ? 'Victory' : isLoss ? 'Defeat' : isTie ? 'Tie' : 'Match Report'}
+                            ${terminal && !final ? terminal : isWin ? 'Victory' : isLoss ? 'Defeat' : isTie ? 'Tie' : 'Match Report'}
                         </div>
                         <div class="text-gray-500 font-medium text-sm">${formatDate(game.date)}</div>
                     </div>
-                    <h1 class="text-3xl md:text-4xl lg:text-5xl font-bold mb-6 md:mb-8 text-gray-900">
-                        <span class="inline-flex items-center gap-2">
+                    <h1 class="text-3xl md:text-4xl lg:text-5xl font-bold mb-6 md:mb-8 text-gray-900 break-words">
+                        <span class="inline-flex max-w-full items-center gap-2">
                             ${resolvedTeam.photoUrl ? `<img decoding="async" src="${escapeHtml(resolvedTeam.photoUrl)}" alt="" class="ap-team-logo w-10 h-10 rounded-full object-cover border border-gray-200">` : ''}
-                            ${escapeHtml(resolvedTeam.name)}
+                            <span class="min-w-0">${escapeHtml(resolvedTeam.name)}</span>
                         </span>
                         <span class="text-gray-400 mx-2 md:mx-3">vs</span>
-                        <span class="inline-flex items-center gap-2">
+                        <span class="inline-flex max-w-full items-center gap-2">
                             ${game.opponentTeamPhoto ? `<img decoding="async" src="${escapeHtml(game.opponentTeamPhoto)}" alt="" class="w-10 h-10 rounded-full object-cover border border-gray-200">` : ''}
-                            ${escapeHtml(opponentLabel)}
+                            <span class="min-w-0">${escapeHtml(opponentLabel)}</span>
                         </span>
                     </h1>
-                    <div class="flex justify-center items-center gap-6 md:gap-8 mb-6">
-                        <div class="text-center">
+                    <div class="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 mb-4">
+                        <div role="status"><h2 id="report-freshness" tabindex="-1">${final ? 'Final · Scoring is locked.' : openedLive ? 'Checking game status…' : ''}</h2></div>
+                        <button id="reload-report" type="button" hidden class="min-h-11 px-3 underline focus-visible:ring-2">Reload report</button>
+                    </div>
+                    <div class="flex justify-center items-center gap-2 sm:gap-6 md:gap-8 mb-6 break-words">
+                        <div class="text-center min-w-0">
                             <div class="text-sm text-gray-500 mb-2 font-medium">${escapeHtml(resolvedTeam.name)}</div>
                             <div class="text-5xl md:text-6xl lg:text-7xl font-mono font-bold ${isWin ? 'text-green-600' : 'text-primary-600'
-                    }">${teamScore}</div>
+                    }">${teamScore ?? "—"}</div>
                         </div>
                         <div class="text-3xl md:text-4xl text-gray-300 font-light">-</div>
-                        <div class="text-center">
+                        <div class="text-center min-w-0">
                             <div class="text-sm text-gray-500 mb-2 font-medium flex items-center justify-center gap-2">
                                 ${game.opponentTeamPhoto ? `<img decoding="async" src="${escapeHtml(game.opponentTeamPhoto)}" alt="" class="w-6 h-6 rounded-full object-cover border border-gray-200">` : ''}
-                                <span>${escapeHtml(opponentLabel)}</span>
+                                <span class="min-w-0">${escapeHtml(opponentLabel)}</span>
                             </div>
                             <div class="text-5xl md:text-6xl lg:text-7xl font-mono font-bold ${isLoss ? 'text-red-600' : 'text-gray-600'
-                    }">${opponentScore}</div>
+                    }">${opponentScore ?? "—"}</div>
                         </div>
                     </div>
                     <div class="flex flex-wrap justify-center gap-3 mb-4">
                     <span id="replay-report-action">${replayReportAction}</span>
-                    ${reportLifecycle.isActiveLive ? `
-                        <a href="live-game-overlay.html?teamId=${teamId}&gameId=${gameId}"
+                    <span id="report-live-actions" class="contents"></span>
+                    ${openedLive ? `<template id="report-live-template">
+                        <a href="live-game-overlay.html?teamId=${encodeURIComponent(teamId)}&gameId=${encodeURIComponent(gameId)}"
                            class="inline-flex items-center gap-2 bg-red-500 text-white px-5 py-2 rounded-full font-semibold shadow hover:bg-red-600 transition">
                             <span class="w-2 h-2 bg-white rounded-full animate-pulse"></span>
                             Live Now
                         </a>
-                    ` : ''}
-                    ${game.status !== 'completed' && reportLifecycle.isActiveLive ? `
-                        <a href="live-game-overlay.html?teamId=${teamId}&gameId=${gameId}"
+                        <a href="live-game-overlay.html?teamId=${encodeURIComponent(teamId)}&gameId=${encodeURIComponent(gameId)}"
                            class="inline-flex items-center gap-2 bg-slate-800 text-white px-5 py-2 rounded-full font-semibold shadow hover:bg-slate-900 transition">
                             <span class="text-xs">👁️</span>
                             View Live
                         </a>
-                    ` : ''}
+                    </template>` : ''}
                         <button id="share-report-btn"
                             class="inline-flex items-center gap-2 bg-white text-slate-700 px-5 py-2 rounded-full font-semibold shadow border border-gray-200 hover:bg-gray-50 transition">
                             <span class="text-xs">🔗</span>
@@ -2579,6 +2344,16 @@ Write the match report now:`, excludePlayingTime);
                     ` : ''}
                 `;
                 prependTeamBanner(document.getElementById('game-header'), resolvedTeam);
+                if (openedLive) observeLiveReport({ teamId, gameId, game, generation, expectedUid, onDenied: () => {
+                    reportFailed = true;
+                    invalidateReportLoad();
+                    const deniedGeneration = gameLoadGeneration;
+                    showReportLoadError('This report is no longer available. Reload to verify access.', {
+                        retryId: 'retry-report-access', retryLabel: 'Reload report',
+                        current: () => isCurrentGameLoad(deniedGeneration, expectedUid)
+                    });
+                } });
+                if (!isCurrentGameLoad(generation, expectedUid)) return;
 
                 const replayPreviewImage = document.querySelector('[data-replay-preview-thumbnail]');
                 replayPreviewImage?.addEventListener('error', () => replayPreviewImage.remove(), { once: true });
@@ -2919,11 +2694,7 @@ Write the match report now:`, excludePlayingTime);
                     const teamStatFields = legacyCatalogResolved && readReady ? fields : fields.filter(({ fieldName }) =>
                         hasRecordedStatValue(teamStats, fieldName)
                         && teamStats[fieldName] != null && String(teamStats[fieldName]).trim() !== '');
-                    const rerenderTeamStats = () => renderTeamStatsSection({ game, teamStats, teamStatFields });
-                    rerenderTeamStats();
-                    if (!diamondGame && legacyCatalogResolved && readReady) {
-                        setupPostGameTeamStatEditor({ teamId, gameId, game, teamStats, teamStatFields, rerenderTeamStats, readReady });
-                    }
+                    renderTeamStatsSection({ game, teamStats, teamStatFields });
                 }
 
                 function renderPlayingTime() {
@@ -3157,31 +2928,6 @@ Write the match report now:`, excludePlayingTime);
                 let freshPeriodEvents = false;
                 let eventsLoadStatus = 'complete';
                 const isActiveReport = () => !reportFailed && isCurrentGameLoad(generation, expectedUid);
-                let playerEditorStarted = false;
-                async function startClassicPlayerEditor() {
-                    if (diamondGame || !isActiveReport() || !canEditStats || !legacyCatalogResolved || publicStatus !== 'fresh' || playerEditorStarted) return;
-                    playerEditorStarted = true;
-                    try {
-                        const privateStatsSnapshot = await getDocs(collection(db, `teams/${teamId}/games/${gameId}/privatePlayerStats`));
-                        if (!isCurrentGameLoad(generation, expectedUid)) return;
-                        if (reportFailed || !isFreshReportSnapshot(privateStatsSnapshot)) return;
-                        const editorStatsMap = { ...statsMap };
-                        privateStatsSnapshot.forEach(doc => {
-                            editorStatsMap[doc.id] = { ...editorStatsMap[doc.id], ...(doc.data()?.stats || {}) };
-                        });
-                        if (!diamondGame && legacyCatalogResolved && publicStatus === 'fresh') {
-                            setupPostGameStatEditor({
-                                teamId, gameId, game, players: reportPlayers, statsMap: editorStatsMap,
-                                tableStatsMap: statsMap, didNotPlayMap, timeMap, resolvedConfig,
-                                rerenderTable: renderStatsTable, readReady: true
-                            });
-                        }
-                    } catch (error) {
-                        if (isActiveReport()) console.error('Error fetching private player stats:', error);
-                    }
-                }
-                // All classic reads advance their own sections. Only event failures
-                // retain the existing report-wide error policy.
                 async function readClassicSection(read, apply, update) {
                     try {
                         const snapshot = await read();
@@ -3212,7 +2958,6 @@ Write the match report now:`, excludePlayingTime);
                             renderOpponent();
                             if (teamStatus !== 'pending') renderClassicTeamStats();
                             renderVisualsAndInsights();
-                            void startClassicPlayerEditor();
                         }
                     ),
                     publicStats: readClassicSection(
@@ -3243,7 +2988,6 @@ Write the match report now:`, excludePlayingTime);
                                 setupSummaryControls(teamId, gameId, game, resolvedTeam, reportPlayers, statsMap,
                                     reportColumns.statKeys, reportColumns.statLabels, () => reportColumns.statKeys);
                             }
-                            void startClassicPlayerEditor();
                         }
                     ),
                     teamStats: canEditStats ? readClassicSection(
@@ -3286,15 +3030,15 @@ Write the match report now:`, excludePlayingTime);
                         });
                     }
                 } catch (error) {
-                    if (!diamondGame) throw error;
-                    console.warn('Diamond play-by-play unavailable for game report:', error);
+                    if (!diamondGame && !openedLive) throw error;
+                    console.warn('Play-by-play unavailable for game report:', error);
                     eventsLoadStatus = 'unavailable';
                 }
                 if (!isCurrentGameLoad(generation, expectedUid)) return;
 
                 function renderVisualsAndInsights() {
                     const reportSport = String(game.sport ?? '').trim() || String(team?.sport ?? '').trim();
-                    const periodScoring = !diamondGame && reportLifecycle.isCompleted
+                    const periodScoring = !incompleteFinal && !diamondGame && reportLifecycle.isCompleted
                         && reportSport.toLowerCase() === 'basketball' && freshPeriodEvents
                         ? {
                             teamName: resolvedTeam.name,
@@ -3316,7 +3060,7 @@ Write the match report now:`, excludePlayingTime);
                             statsMap: diamondGame ? publicCompleteStatsMap : publicStatus === 'fresh' ? statsMap : {},
                             statKeys: filterPlayingTimeStatColumns(reportColumns.statKeys, excludePlayingTime),
                             statLabels: reportColumns.statLabels,
-                            events,
+                            events: incompleteFinal ? [] : events,
                             periodScoring
                         });
                         visualsSection.innerHTML = visualsHtml;
@@ -3413,14 +3157,14 @@ Write the match report now:`, excludePlayingTime);
                         renderFilterButtons();
                     }
                     renderGameLogEntries();
-                } else if (diamondGame && eventsLoadStatus !== 'complete') {
+                } else if (eventsLoadStatus !== 'complete') {
                     if (gameLogFiltersDiv) gameLogFiltersDiv.innerHTML = '';
                     document.getElementById('game-log').innerHTML = `
                         <div class="flex flex-col items-center justify-center h-full text-center py-12">
                             <svg class="w-16 h-16 text-amber-400 mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01M5.07 19h13.86c1.54 0 2.5-1.67 1.73-3L13.73 4c-.77-1.33-2.69-1.33-3.46 0L3.34 16c-.77 1.33.19 3 1.73 3z"></path>
                             </svg>
-                            <p class="text-gray-700 font-medium">Diamond play-by-play could not be refreshed completely.</p>
+                            <p class="text-gray-700 font-medium">${diamondGame ? 'Diamond play-by-play could not be refreshed completely.' : 'Play-by-play unavailable. Reload report to try again.'}</p>
                             <p class="text-gray-500 text-sm mt-1">Refresh this report to retry.</p>
                         </div>
                     `;
@@ -3440,24 +3184,19 @@ Write the match report now:`, excludePlayingTime);
             } catch (error) {
                 if (!isCurrentGameLoad(generation, expectedUid)) return;
                 reportFailed = true;
+                stopReportObservation();
                 renewAuthBoundActionLifecycle();
                 console.error(error);
-                const main = document.querySelector('main');
-                if (main) {
-                    const needsAuth = error?.code === 'permission-denied';
-                    const needsConfigRetry = error?.code === 'allplays/diamond-stat-config-unavailable';
-                    main.innerHTML = `
-                        <div class="text-center py-12 text-red-500">
-                            <p>${needsAuth
-                                ? 'Please sign in to view this game.'
-                                : needsConfigRetry
-                                    ? 'Diamond statistic definitions could not be verified.'
-                                    : 'Error loading game.'}</p>
-                            ${needsConfigRetry ? '<button id="retry-diamond-config" type="button" aria-label="Retry loading Diamond statistic definitions" class="mt-4 min-h-11 rounded-lg bg-primary-600 px-4 py-2 font-semibold text-white hover:bg-primary-700 focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2">Retry</button>' : ''}
-                        </div>
-                    `;
-                    document.getElementById('retry-diamond-config')?.addEventListener('click', () => window.location.reload());
-                }
+                const needsAuth = error?.code === 'permission-denied';
+                const needsConfigRetry = error?.code === 'allplays/diamond-stat-config-unavailable';
+                const needsStatusRetry = error?.code === 'allplays/game-report-unverified';
+                showReportLoadError(needsAuth ? 'Please sign in to view this game.'
+                    : needsConfigRetry ? 'Diamond statistic definitions could not be verified.'
+                    : needsStatusRetry ? 'Game status unavailable. Reload report to check again.' : 'Error loading game.', {
+                    retryId: needsConfigRetry ? 'retry-diamond-config' : needsStatusRetry ? 'retry-game-status' : '',
+                    retryLabel: needsConfigRetry ? 'Retry' : 'Reload report',
+                    current: () => isCurrentGameLoad(generation, expectedUid)
+                });
             }
             })();
             gameLoadPromise = pendingLoad;

@@ -6,6 +6,7 @@ import {
     buildCompletedGamePlayerStatsPayload,
     buildCompletedGameTeamStatsPayload,
     getPostGameEditorNextIndex,
+    normalizeStatKey,
     resolvePostGameEditorDidNotPlay,
     resolvePostGameStatFields,
     resolvePostGameTeamStatFields
@@ -248,34 +249,21 @@ describe('post-game stat editor helpers', () => {
         expect(getPostGameEditorNextIndex(3, 'next', 4)).toBe(3);
     });
 
-    it('wires completed-game edit controls into the match report page', () => {
+    it('preserves the team read path and does not bind stat setters in the report', () => {
         const pageSource = readFileSync(new URL('../../game.html', import.meta.url), 'utf8');
         const dbSource = readFileSync(new URL('../../js/db.js', import.meta.url), 'utf8');
 
-        expect(pageSource).toContain('id="edit-stats-btn"');
-        expect(pageSource).toContain('id="stats-save-next-btn"');
-        expect(pageSource).toContain('resolvePostGameEditorDidNotPlay');
-        expect(pageSource).toContain('setCompletedGamePlayerStats');
+        expect(pageSource).not.toContain('id="edit-stats-btn"');
+        expect(pageSource).not.toContain('id="stats-save-next-btn"');
+        expect(pageSource).not.toContain('resolvePostGameEditorDidNotPlay');
+        expect(pageSource).not.toContain('setCompletedGamePlayerStats');
         expect(pageSource).toContain(`from './js/db.js?v=${releaseVersion('js/db.js')}'`);
         expect(dbSource).toContain('participated: !didNotPlay');
         expect(dbSource).toContain("participationStatus: didNotPlay ? 'did-not-appear' : (statsPayload.participationStatus || 'appeared')");
         expect(dbSource).toContain('transaction.delete(privateDocRef);');
         expect(pageSource).toContain('id="team-stats-section"');
-        expect(pageSource).toContain('setCompletedGameTeamStats');
+        expect(pageSource).not.toContain('setCompletedGameTeamStats');
         expect(pageSource).toContain('getTeamStatsForGame');
-    });
-
-    it('keeps completed-game player save updates scoped to injected stat maps', () => {
-        const pageSource = readFileSync(new URL('../../game.html', import.meta.url), 'utf8');
-        const setupStart = pageSource.indexOf('function setupPostGameStatEditor({');
-        const setupEnd = pageSource.indexOf('function setupStatSheetControls', setupStart);
-        const setupSource = pageSource.slice(setupStart, setupEnd);
-
-        expect(setupSource).toContain('tableStatsMap = statsMap');
-        expect(setupSource).toContain('tableStatsMap[player.id] = publicStats;');
-        expect(setupSource).toContain('statsMap[player.id] = { ...(payload.stats || {}) };');
-        expect(setupSource).not.toContain('editorStatsMap[player.id]');
-        expect(pageSource).toContain('tableStatsMap: statsMap');
     });
 
     it('renders missing configured stats as blank cells instead of forced zeros', () => {
@@ -287,25 +275,10 @@ describe('post-game stat editor helpers', () => {
         expect(pageSource).toContain('renderCoverageAwareStat({ presentation: p.statPresentation, stats: p.stats, key');
     });
 
-    it('uses normalizeStatKey for form input keys so custom stat names round-trip correctly', () => {
-        // Regression for issue #2196: form inputs were rendered with raw fieldName (e.g. "3-pt")
-        // but buildCompletedGamePlayerStatsPayload reads back using normalizeStatKey (e.g. "3pt"),
-        // causing a key mismatch that wiped custom stat values on save.
-        const pageSource = readFileSync(new URL('../../game.html', import.meta.url), 'utf8');
-
-        // The team stat editor comes first in the file, then the player stat editor
-        const teamEditorStart = pageSource.indexOf('function setupPostGameTeamStatEditor({');
-        const playerEditorStart = pageSource.indexOf('function setupPostGameStatEditor({');
-
-        // The team stat editor renderEditor function must normalize field keys before use
-        const teamEditorEnd = playerEditorStart;
-        const teamEditorSource = pageSource.slice(teamEditorStart, teamEditorEnd);
-        expect(teamEditorSource).toContain('normalizeStatKey(field.fieldName)');
-        expect(teamEditorSource).toContain('data-team-stat-field=');
-
-        // The player stat editor renderEditor function must also normalize field keys
-        const playerEditorSource = pageSource.slice(playerEditorStart);
-        expect(playerEditorSource).toContain('normalizeStatKey(field.fieldName)');
-        expect(playerEditorSource).toContain('data-stat-field=');
+    it('preserves the normalized custom field key in player and team payload helpers', () => {
+        expect(normalizeStatKey('3-pt')).toBe('3pt');
+        const field = { fieldName: '3-pt' };
+        expect(buildCompletedGameTeamStatsPayload({ statFields: [field], values: { '3pt': '4' } }).stats)
+            .toMatchObject({ '3pt': 4 });
     });
 });

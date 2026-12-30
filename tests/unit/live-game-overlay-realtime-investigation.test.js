@@ -1,3 +1,4 @@
+import { publicReportTerminalStatus } from '../../js/final-game-lock.js';
 // Regression fixtures promoted from the read-only investigation; original red artifact is preserved in its checkout.
 // No Firebase, network, credentials, or production writes. Includes badge master integration.
 import { readFileSync } from 'node:fs';
@@ -437,10 +438,10 @@ async function finalOverlay(initial, { initialHistory = [], params = {} } = {}) 
 
 function publicLegacyGame(overrides = {}) {
     const dbSource = readFileSync(new URL('../../js/db.js', import.meta.url), 'utf8');
-    const map = new Function('mapExactPublicDiamondEnvelope', `
+    const map = new Function('mapExactPublicDiamondEnvelope', 'publicReportTerminalStatus', `
         ${pageFunction(dbSource, 'mapPublicGameProjection')}
         return mapPublicGameProjection;
-    `)(() => null);
+    `)(() => null, publicReportTerminalStatus);
     return map({
         id: 'fixture-game', status: 'completed', sourceStatus: 'completed', liveStatus: 'live',
         isHome: false, teamScore: 3, opponentScore: 1, sport: 'Baseball',

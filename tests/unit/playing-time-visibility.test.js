@@ -128,7 +128,7 @@ describe('legacy dashboard, match report, live viewer, team, player, and tracker
         expect(html).toContain("excludePlayingTime: document.getElementById('excludePlayingTime').checked");
     });
 
-    it('gates MIN column, Playing Time Distribution, Insights, and AI summary in game.html while preserving stat-editor timeMap', () => {
+    it('gates MIN column, Playing Time Distribution, Insights, and AI summary in game.html while preserving recorded time', () => {
         const html = readRepoFile('game.html');
         expect(html).toContain("from './js/playing-time-visibility.js?v=1'");
         expect(html).toContain("from './js/post-game-insights.js?v=3'");
@@ -137,9 +137,7 @@ describe('legacy dashboard, match report, live viewer, team, player, and tracker
         expect(html).toContain('const tableStatKeys = filterPlayingTimeStatColumns(rawTableStatKeys, excludePlayingTime);');
         expect(html).toContain('timeMap: excludePlayingTime ? {} : timeMap');
         expect(html).toContain('appendExcludePlayingTimeAiInstruction(');
-        // Post-game stat editor still keeps raw timeMap so tracking data is preserved on stat corrections.
-        expect(html).toContain('setupPostGameStatEditor({');
-        expect(html).toMatch(/setupPostGameStatEditor\(\{[^}]*timeMap,\s*resolvedConfig/);
+        expect(html).toContain('timeMap[id] = data.timeMs || 0;');
     });
 
     it('hides Playing Time Insights in team.html when excludePlayingTime is enabled', () => {

@@ -1,3 +1,4 @@
+import { publicReportTerminalStatus } from './final-game-lock.js?v=1';
 import { resolveSafeProfilePhotoWriteUrl } from './safe-image-url.js?v=1';
 import { getLiveStatsEpoch, liveStatsMetadata, readLiveStatsForWrite } from './live-aggregate-stats.js?v=2';
 import {
@@ -849,7 +850,7 @@ export async function uploadStatSheetPhoto(teamId, gameId, file, options = {}) {
         : downloadURL;
 }
 
-import { resolveZip } from './utils.js?v=443415'; // Import resolveZip
+import { resolveZip } from './utils.js?v=443416'; // Import resolveZip
 
 function normalizePublicTeamSearchValue(value, { uppercase = false } = {}) {
     const normalized = String(value || '').trim();
@@ -4401,7 +4402,7 @@ function mapPublicGameProjection(game = {}, teamId = '') {
     const exactDiamondEnvelope = mapExactPublicDiamondEnvelope(game, teamId);
     const projectedSharedGame = game?.isSharedGame === true
         && Boolean(decodeSharedGameSyntheticId(String(game?.id || '')));
-    return {
+    const projection = {
         id: String(game?.id || ''),
         teamId,
         type: 'game',
@@ -4451,6 +4452,10 @@ function mapPublicGameProjection(game = {}, teamId = '') {
         isSharedGame: projectedSharedGame,
         isPublicProjection: true
     };
+    if (['completed', 'cancelled'].includes(game?.status)) {
+        Object.defineProperty(projection, publicReportTerminalStatus, { value: game.status });
+    }
+    return projection;
 }
 
 function markCanonicalGameProjectionProvenance(game) {
@@ -4816,8 +4821,19 @@ export async function getAggregatedStatsDocumentForPlayer(teamId, gameId, player
     return docSnap.data() || {};
 }
 
+function isVerifiedReportGameSnapshot(snapshot, ref, teamId, gameId) {
+    if (snapshot.ref?.path !== ref.path || snapshot.metadata?.fromCache !== false
+        || snapshot.metadata.hasPendingWrites !== false) return false;
+    if (!isSharedGameSyntheticId(gameId)) return true;
+    if (decodeSharedGameSyntheticId(gameId) !== ref.path) return false;
+    if (!snapshot.exists()) return true;
+    const data = snapshot.data();
+    return data?.homeTeamId === teamId || data?.awayTeamId === teamId;
+}
+
 export async function getGame(teamId, gameId, options = {}) {
     const onCanonicalRead = options?.onCanonicalRead;
+    const stillCurrent = options?.reportIsCurrent;
     let preferredProjectionError = null;
     if (options?.preferPublicProjection === true) {
         try {
@@ -4829,16 +4845,22 @@ export async function getGame(teamId, gameId, options = {}) {
             preferredProjectionError = projectionError;
         }
     }
+    if (stillCurrent?.() === false) return null;
     const docRef = getGameDocRef(teamId, gameId);
     let docSnap;
     try {
         docSnap = await getDoc(docRef);
     } catch (error) {
+        if (stillCurrent?.() === false) return null;
         if (isPermissionDeniedError(error)) {
             if (preferredProjectionError) throw preferredProjectionError;
             return getPublicGameProjection(teamId, gameId);
         }
         throw error;
+    }
+    if (stillCurrent?.() === false) return null;
+    if (options?.reportFreshness && !isVerifiedReportGameSnapshot(docSnap, docRef, teamId, gameId)) {
+        throw Object.assign(new Error('Game report could not be verified.'), { code: 'allplays/game-report-unverified' });
     }
     if (docSnap.exists()) {
         const data = docSnap.data();
@@ -4858,6 +4880,7 @@ export async function getGame(teamId, gameId, options = {}) {
             return markCanonicalGameProjectionProvenance(projectSharedGameForTeam({
                 id: docSnap.id,
                 ...data,
+                ...(options?.reportFreshness ? { id: docSnap.id } : {}),
                 _sharedGamePath: docRef.path
             }, teamId) || {
                 id: gameId,
@@ -4869,7 +4892,8 @@ export async function getGame(teamId, gameId, options = {}) {
         }
         const game = markCanonicalGameProjectionProvenance({
             id: docSnap.id,
-            ...data
+            ...data,
+            ...(options?.reportFreshness ? { id: docSnap.id } : {})
         });
         notifyCanonicalRead(onCanonicalRead, docSnap, `teams/${teamId}/games/${gameId}`);
         return game;
@@ -4890,6 +4914,7 @@ export function subscribeGame(teamId, gameId, callback, onError, options = {}) {
         // Order completed requests without suppressing every response when the
         // projection service is consistently slower than the polling interval.
         const pollRevision = ++projectionPollRevision;
+        if (options.reportFreshness) options.onProjectionPollStart?.();
         let projectedGame;
         try {
             projectedGame = await getPublicGameProjection(teamId, gameId);
@@ -4922,7 +4947,12 @@ export function subscribeGame(teamId, gameId, callback, onError, options = {}) {
         startProjectionPolling();
         return () => stopSubscription();
     }
-    const unsubscribe = onSnapshot(docRef, (snapshot) => {
+    const handleSnapshot = (snapshot) => {
+        if (options.reportFreshness && (stopped || projectionPollingStarted)) return;
+        if (options.reportFreshness && !isVerifiedReportGameSnapshot(snapshot, docRef, teamId, gameId)) {
+            options.onUnverified?.();
+            return;
+        }
         if (!snapshot.exists()) {
             callback(null);
             return;
@@ -4932,6 +4962,7 @@ export function subscribeGame(teamId, gameId, callback, onError, options = {}) {
             callback(markCanonicalGameProjectionProvenance(projectSharedGameForTeam({
                 id: snapshot.id,
                 ...data,
+                ...(options.reportFreshness ? { id: snapshot.id } : {}),
                 _sharedGamePath: docRef.path
             }, teamId) || {
                 id: gameId,
@@ -4944,15 +4975,22 @@ export function subscribeGame(teamId, gameId, callback, onError, options = {}) {
         }
         callback(markCanonicalGameProjectionProvenance({
             id: snapshot.id,
-            ...data
+            ...data,
+            ...(options.reportFreshness ? { id: snapshot.id } : {})
         }));
-    }, (error) => {
+    };
+    const handleError = (error) => {
+        if (options.reportFreshness && stopped) return;
         if (isPermissionDeniedError(error)) {
+            if (options.reportFreshness && options.onCanonicalDenied?.(error) === false) return;
             startProjectionPolling();
             return;
         }
         if (typeof onError === 'function') onError(error);
-    });
+    };
+    const unsubscribe = options.reportFreshness
+        ? onSnapshot(docRef, { includeMetadataChanges: true }, handleSnapshot, handleError)
+        : onSnapshot(docRef, handleSnapshot, handleError);
     return () => stopSubscription(unsubscribe);
 }
 
