@@ -78,19 +78,19 @@ jobs:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_BASE_REF: ${{ github.base_ref }}
 
-  unit-tests:
+  unit-suites:
     needs: change-impact
-    if: ${{ always() && github.event.pull_request.draft == false }}
+    if: ${{ github.event.pull_request.draft == false && needs.change-impact.outputs.lane != 'spec-only' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    # The same tests as one job after another, side by side. unit-tests below needs every suite to succeed.
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [unit, rules, flows]
 
     steps:
-      - name: Require successful change classification
-        env:
-          IMPACT_RESULT: ${{ needs.change-impact.result }}
-        run: test "$IMPACT_RESULT" = success
-
       - name: Checkout
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
@@ -104,22 +104,18 @@ jobs:
           cache: npm
 
       - name: Setup Java
-        if: ${{ needs.change-impact.outputs.lane != 'spec-only' }}
         uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: 21
 
       - name: Install dependencies
-        if: ${{ needs.change-impact.outputs.lane != 'spec-only' }}
         run: npm ci
 
       - name: Install Functions dependencies
-        if: ${{ needs.change-impact.outputs.lane != 'spec-only' }}
         run: npm ci --prefix functions
 
       - name: Install app dependencies
-        if: ${{ needs.change-impact.outputs.lane != 'spec-only' }}
         run: |
           npm config set fetch-retries 5
           npm config set fetch-retry-factor 2
@@ -135,7 +131,7 @@ jobs:
           done
 
       - name: Validate app performance evidence when present
-        if: ${{ needs.change-impact.outputs.lane != 'spec-only' }}
+        if: matrix.suite == 'unit'
         run: |
           if [ -f docs/app-performance-measurements.json ]; then
             npm run app:validate-performance-measurements -- docs/app-performance-measurements.json
@@ -144,52 +140,99 @@ jobs:
           fi
 
       - name: Run Diamond scorebook acceptance gate
-        if: ${{ needs.change-impact.outputs.lane != 'spec-only' }}
-        # Root Diamond assertions run in the broad root/rules step below.
+        if: matrix.suite == 'flows'
+        # Root Diamond assertions run in the unit and rules suites.
         run: npm run test:diamond:pr
 
+      # These two are `npm run test:unit:ci`, in two suites.
       - name: Run unit tests
-        if: ${{ needs.change-impact.outputs.lane != 'spec-only' }}
-        run: npm run test:unit:ci
+        if: matrix.suite == 'unit'
+        run: npm run test:unit -- --reporter=dot
+
+      - name: Run Firestore and Storage rules tests
+        if: matrix.suite == 'rules'
+        run: npm run test:storage-rules:ci
 
       - name: Run isolated resource packet rules and callable tests
-        if: ${{ needs.change-impact.outputs.lane != 'spec-only' }}
+        if: matrix.suite == 'flows'
         run: npm run test:resource-packets:emulators
 
       - name: Run isolated resource packet trigger tests
-        if: ${{ needs.change-impact.outputs.lane != 'spec-only' }}
+        if: matrix.suite == 'flows'
         run: npm run test:resource-packets:triggers
 
       - name: Install resource packet browser runtime
-        if: ${{ needs.change-impact.outputs.lane != 'spec-only' }}
+        if: matrix.suite == 'flows'
         run: npx playwright install --with-deps chromium
 
       - name: Run isolated invitation browser flow
-        if: ${{ needs.change-impact.outputs.lane != 'spec-only' }}
+        if: matrix.suite == 'flows'
         timeout-minutes: 10
         run: npm run test:invitations:browser
 
       - name: Run isolated resource packet browser flow
-        if: ${{ needs.change-impact.outputs.lane != 'spec-only' }}
+        if: matrix.suite == 'flows'
         run: npm run test:resource-packets:browser
         env:
           RESOURCE_PACKET_FULL_SHELL: '1'
 
       - name: Run notification functions coverage
-        if: ${{ needs.change-impact.outputs.lane != 'spec-only' }}
+        if: matrix.suite == 'unit'
         run: npm run test:functions:notifications
 
       - name: Run authentication email functions coverage
-        if: ${{ needs.change-impact.outputs.lane != 'spec-only' }}
+        if: matrix.suite == 'unit'
         run: npm run test:functions:auth-email
 
       - name: Run team email functions coverage
-        if: ${{ needs.change-impact.outputs.lane != 'spec-only' }}
+        if: matrix.suite == 'unit'
         run: npm run test:functions:team-email
 
       - name: Run Functions security boundary coverage
-        if: ${{ needs.change-impact.outputs.lane != 'spec-only' }}
+        if: matrix.suite == 'unit'
         run: npm run test:functions:security-boundaries
+
+  unit-tests:
+    needs: [change-impact, unit-suites]
+    if: ${{ always() && github.event.pull_request.draft == false }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Require every unit suite
+        env:
+          IMPACT_RESULT: ${{ needs.change-impact.result }}
+          IMPACT_LANE: ${{ needs.change-impact.outputs.lane }}
+          SUITES_RESULT: ${{ needs.unit-suites.result }}
+        run: |
+          set -euo pipefail
+          if [ "$IMPACT_RESULT" != "success" ]; then
+            echo "Change impact classification did not succeed ($IMPACT_RESULT)." >&2
+            exit 1
+          fi
+          case "$IMPACT_LANE" in
+            full) expected=success ;;
+            spec-only) expected=skipped ;;
+            *) echo "Change impact selection is unknown ($IMPACT_LANE)." >&2; exit 1 ;;
+          esac
+          if [ "$SUITES_RESULT" != "$expected" ]; then
+            echo "The unit suites ended with $SUITES_RESULT, not $expected." >&2
+            exit 1
+          fi
+
+      - name: Checkout
+        if: ${{ needs.change-impact.outputs.lane == 'spec-only' }}
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node
+        if: ${{ needs.change-impact.outputs.lane == 'spec-only' }}
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
 
       - name: Validate changed product specifications
         if: ${{ needs.change-impact.outputs.lane == 'spec-only' }}

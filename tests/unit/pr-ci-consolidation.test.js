@@ -36,6 +36,7 @@ describe('pull request CI consolidation', () => {
         for (const jobName of ['cache-bust-guard', 'unit-tests', 'app-quality']) {
             expect(fast.jobs[jobName].if).toBe('${{ always() && github.event.pull_request.draft == false }}');
         }
+        expect(fast.jobs['unit-suites'].if).toContain('github.event.pull_request.draft == false');
         expect(integration.jobs['change-impact'].if).toBe('${{ github.event.pull_request.draft == false }}');
         for (const jobName of ['regression-integration', 'mobile-integration', 'preview-integration']) {
             expect(integration.jobs[jobName].if).toContain('github.event.pull_request.draft == false');

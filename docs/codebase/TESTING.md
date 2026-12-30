@@ -103,11 +103,15 @@ must not regain competing pull-request or master-push triggers.
 `pr-fast.yml` owns:
 
 - `cache-bust-guard`: verifies selected legacy asset query-version updates.
-- `unit-tests`: installs root, Functions, and app packages; validates optional
-  performance evidence; runs root/rules tests and notification/auth/team-email
-  coverage. The isolated invitation browser flow runs in this job for code
-  changes, skips the spec-only lane, and has a ten-minute step timeout. A failure
-  fails the job; this does not change branch protection or repository rulesets.
+- `unit-tests`: passes only when all three `unit-suites` do. They run side by
+  side, and each installs the root, Functions, and app packages. `unit` validates
+  optional performance evidence and runs root tests and
+  notification/auth/team-email/security coverage. `rules` runs the Firestore and
+  Storage rules tests. `flows` runs the Diamond gate, the resource packet
+  emulators, and the browser flows; the isolated invitation browser flow has a
+  ten-minute step timeout. The spec-only lane skips the suites, and `unit-tests`
+  validates the specifications instead. This does not change branch protection
+  or repository rulesets.
 - `app-quality`: audits app production dependencies, typechecks, performs
   diff-aware lint, and runs app tests.
 

@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
@@ -61,13 +62,14 @@ describe("Diamond scorebook CI contract", () => {
     expect(Object.keys(workflow.jobs)).toEqual([
       "change-impact",
       "cache-bust-guard",
+      "unit-suites",
       "unit-tests",
       "app-quality",
     ]);
     expect(
       commandForStep(
         workflow,
-        "unit-tests",
+        "unit-suites",
         "Run Diamond scorebook acceptance gate",
       ),
     ).toBe("npm run test:diamond:pr");
@@ -97,22 +99,67 @@ describe("Diamond scorebook CI contract", () => {
       "tests/unit/diamond-scorebook-rules.test.js",
     );
 
-    const { workflow } = loadWorkflow(".github/workflows/pr-fast.yml");
-    const job = workflow.jobs["unit-tests"];
-    const diamond = job.steps.find(
-      (step) => step.name === "Run Diamond scorebook acceptance gate",
-    );
-    const root = job.steps.find((step) => step.name === "Run unit tests");
-    expect(root.run).toBe("npm run test:unit:ci");
-    expect(root.if).toBe(diamond.if);
-    expect(root.if).toBe("${{ needs.change-impact.outputs.lane != 'spec-only' }}");
-    expect(job.steps.indexOf(root)).toBeGreaterThan(job.steps.indexOf(diamond));
-    for (const step of [diamond, root]) {
-      expect(step["continue-on-error"]).toBeUndefined();
-      expect(step.env).toBeUndefined();
-      expect(step["working-directory"]).toBeUndefined();
-    }
+    const { jobs } = loadWorkflow(".github/workflows/pr-fast.yml").workflow;
+    const job = jobs["unit-suites"];
+    expect(job.strategy).toEqual({
+      "fail-fast": false,
+      matrix: { suite: ["unit", "rules", "flows"] },
+    });
     expect(job["continue-on-error"]).toBeUndefined();
+
+    // Every command that the one job ran, each in exactly one suite. unit and rules together are test:unit:ci.
+    const tests = job.steps.filter((step) => step.run?.startsWith("npm run "));
+    expect(tests.map((step) => [step.if, step.run])).toEqual([
+      ["matrix.suite == 'flows'", "npm run test:diamond:pr"],
+      ["matrix.suite == 'unit'", "npm run test:unit -- --reporter=dot"],
+      ["matrix.suite == 'rules'", "npm run test:storage-rules:ci"],
+      ["matrix.suite == 'flows'", "npm run test:resource-packets:emulators"],
+      ["matrix.suite == 'flows'", "npm run test:resource-packets:triggers"],
+      ["matrix.suite == 'flows'", "npm run test:invitations:browser"],
+      ["matrix.suite == 'flows'", "npm run test:resource-packets:browser"],
+      ["matrix.suite == 'unit'", "npm run test:functions:notifications"],
+      ["matrix.suite == 'unit'", "npm run test:functions:auth-email"],
+      ["matrix.suite == 'unit'", "npm run test:functions:team-email"],
+      ["matrix.suite == 'unit'", "npm run test:functions:security-boundaries"],
+    ]);
+    for (const step of job.steps) {
+      expect(step["continue-on-error"]).toBeUndefined();
+      expect(step["working-directory"]).toBeUndefined();
+      if (step.if) expect(step.if).toMatch(/^matrix\.suite == '(unit|rules|flows)'$/);
+    }
+  });
+
+  it("lets unit-tests pass only when every suite did, or a spec-only change skipped them", () => {
+    const { jobs } = loadWorkflow(".github/workflows/pr-fast.yml").workflow;
+    const gate = jobs["unit-tests"];
+    expect(gate.needs).toEqual(["change-impact", "unit-suites"]);
+    expect(gate.if).toBe("${{ always() && github.event.pull_request.draft == false }}");
+    expect(gate["continue-on-error"]).toBeUndefined();
+    const [step] = gate.steps;
+    expect(step.if).toBeUndefined();
+    expect(step["continue-on-error"]).toBeUndefined();
+    expect(step.env).toEqual({
+      IMPACT_RESULT: "${{ needs.change-impact.result }}",
+      IMPACT_LANE: "${{ needs.change-impact.outputs.lane }}",
+      SUITES_RESULT: "${{ needs.unit-suites.result }}",
+    });
+
+    const results = ["success", "failure", "cancelled", "skipped", ""];
+    const passed = [];
+    for (const IMPACT_RESULT of results) {
+      for (const IMPACT_LANE of ["full", "spec-only", "other", ""]) {
+        for (const SUITES_RESULT of results) {
+          const { status } = spawnSync("bash", ["-c", step.run], {
+            env: { PATH: process.env.PATH, IMPACT_RESULT, IMPACT_LANE, SUITES_RESULT },
+          });
+          if (status === 0) passed.push([IMPACT_RESULT, IMPACT_LANE, SUITES_RESULT]);
+        }
+      }
+    }
+    expect(passed).toEqual([
+      ["success", "full", "success"],
+      ["success", "spec-only", "skipped"],
+    ]);
   });
 
   it("reruns the same gate when production cannot reuse exact-head PR evidence", () => {
