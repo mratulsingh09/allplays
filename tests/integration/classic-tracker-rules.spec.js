@@ -176,9 +176,13 @@ async function boot(page, uid = 'owner', { revokeAfterPage = false, acceptConfir
             }
             export async function getDocs(q) {
                 const snapshot = await sdkGetDocs(q);
-                if (${holdReportEvents} && snapshot.docs.some(d => d.ref.path.includes('/events/'))) {
+                if (${holdReportEvents} && !sessionStorage.getItem('report-event-read-released') && snapshot.docs.some(d => d.ref.path.includes('/events/'))) {
                     await new Promise((resolve, reject) => {
-                        window.__releaseReportEvents = denied => denied ? reject(new Error('Interrupted event read')) : resolve();
+                        window.__releaseReportEvents = denied => {
+                            sessionStorage.setItem('report-event-read-released', 'yes');
+                            if (denied) reject(new Error('Interrupted event read'));
+                            else resolve();
+                        };
                     });
                 }
                 return snapshot;
@@ -834,10 +838,7 @@ test.describe('read-only Final reports with real rules and SDK listeners', () =>
             await expect(links).toHaveCount(0);
             await expect(page.locator('#report-freshness')).toContainText('Final · Previous score shown');
             await expect(draft).toBeFocused();
-            await page.evaluate(rejected => {
-                window.__releaseReportEvents(rejected);
-                // Do not hold the new document's read after the intentional reload.
-            }, rejectEvents);
+            await page.evaluate(rejected => window.__releaseReportEvents(rejected), rejectEvents);
             await expect(page.locator('#game-log')).toContainText(rejectEvents ? 'Play-by-play unavailable' : 'Opening basket');
             await expect(draft).toHaveValue('Saved contract summary');
             await expect(page.locator('#game-header')).not.toContainText('14');
@@ -897,42 +898,23 @@ test.describe('read-only Final reports with real rules and SDK listeners', () =>
             expect(requests).toBe(4);
         });
     });
-});
-
-test('real rule revocation clears live actions and the protected summary draft', async ({ page }) => {
-    // This case reuses the scoped report fixture without clearing the emulator.
-    const team = `revoked-${randomUUID()}`;
-    const teamPath = `teams/${team}`;
-    const path = `${teamPath}/games/report`;
-    const keys = [];
-    try {
-        await privileged(async db => {
-            for (const [key, value] of [
-                [teamPath, { name: 'Contract Team', ownerId: 'report-owner', active: true }],
-                [path, { opponent: 'Contract Visitor', date: new Date('2026-10-01'), status: 'scheduled',
-                    liveStatus: 'live', visibility: 'private', summary: 'Protected summary' }]
-            ]) {
-                const ref = doc(db, key);
-                expect((await getDoc(ref)).exists()).toBe(false);
-                await setDoc(ref, value);
-                keys.push(key);
-            }
+    test('real rule revocation clears live actions and the protected summary draft', async ({ page }) => {
+        await withReport({}, async ({ path, team, urlFor }) => {
+            await boot(page, 'report-owner', { url: urlFor(team) });
+            await expect(page.locator('#report-live-actions a')).toHaveCount(2);
+            await page.locator('#summary-edit-btn').click();
+            await page.locator('#summary-textarea').fill('Unsaved protected draft');
+            await privileged(async db => {
+                await updateDoc(doc(db, `teams/${team}`), { ownerId: 'other-manager' });
+                await updateDoc(doc(db, path), { homeScore: 1 });
+            });
+            await expect(page.locator('#report-load-error')).toContainText('This report is no longer available.');
+            await expect(page.locator('#game-header')).toBeEmpty();
+            await expect(page.locator('#summary-textarea')).toHaveValue('');
+            await expect(page.locator('#report-live-actions a')).toHaveCount(0);
+            await expect(page.locator('#game-summary')).toBeEmpty();
+            expect(await page.evaluate(() => window.__reportListeners)).toEqual({ attached: 1, detached: 1 });
+            await assertFails(getDoc(doc(env.authenticatedContext('report-owner').firestore(), path)));
         });
-        await boot(page, 'report-owner', { url: `/game.html#teamId=${team}&gameId=report` });
-        await expect(page.locator('#report-live-actions a')).toHaveCount(2);
-        await page.locator('#summary-edit-btn').click();
-        await page.locator('#summary-textarea').fill('Unsaved protected draft');
-        await privileged(async db => {
-            await updateDoc(doc(db, teamPath), { ownerId: 'other-manager' });
-            await updateDoc(doc(db, path), { homeScore: 1 });
-        });
-        await expect(page.locator('#report-load-error')).toContainText('This report is no longer available.');
-        await expect(page.locator('#game-header')).toBeEmpty();
-        await expect(page.locator('#summary-textarea')).toHaveValue('');
-        await expect(page.locator('#report-live-actions a')).toHaveCount(0);
-        await expect(page.locator('#game-summary')).toBeEmpty();
-        expect(await page.evaluate(() => window.__reportListeners)).toEqual({ attached: 1, detached: 1 });
-    } finally {
-        await privileged(db => Promise.all(keys.map(key => deleteDoc(doc(db, key)))));
-    }
+    });
 });

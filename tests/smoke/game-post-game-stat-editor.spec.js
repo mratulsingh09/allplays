@@ -3853,7 +3853,9 @@ test("verification timeout and offline loss never restore actions from old callb
     window.__reportSubscriptions[0].onError({ code: 'permission-denied' });
   });
   await expect(links).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Reload report" })).toBeVisible();
+  const reload = page.getByRole("button", { name: "Reload report" });
+  await expect(reload).toBeVisible();
+  expect((await reload.boundingBox()).height).toBeGreaterThanOrEqual(44);
   await page.evaluate(() => window.__GAME_AUTH_CALLBACK__({ uid: "coach-2" }));
   await expect(notice).toHaveText("Checking game status…");
   await page.evaluate(() => {
